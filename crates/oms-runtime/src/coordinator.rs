@@ -23,7 +23,7 @@ use oms_contracts::{
     ModuleId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult,
     ReplayAttachment, ResourceHandleId, RetentionRecord, RetentionStatus, RunId, SessionHeader,
     SessionId, StorageFence, TokenUsage, ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput,
-    ToolProgressUpdate, ToolResultBlock, TurnId, SESSION_SCHEMA_VERSION,
+    ToolProgressUpdate, ToolResultBlock, TrajectoryEvent, TurnId, SESSION_SCHEMA_VERSION,
 };
 use oms_kernel::{
     self, admit_capability, evaluate_policy, ApprovalBinding, ApprovalChannel, ApprovalMode,
@@ -35,7 +35,7 @@ use oms_kernel::{
 use oms_memory_local::{LocalMemorySystem, PromptPlanner, ReplayResult};
 use oms_sdk::{
     CancelSignal, HostCapProxy, MemorySystem, Middleware, ProgressReporter, ProgressSink, Provider,
-    SdkError, SessionStore, ToolExecutionContext, TrustedApprovalChannel,
+    SdkError, SessionStore, Tool, ToolExecutionContext, TrajectoryObserver, TrustedApprovalChannel,
 };
 use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
 use oms_storage_sqlite::{session_blob_scope, SqliteSessionStore, UNSCOPED_BLOB_SCOPE};
@@ -43,8 +43,9 @@ use oms_wire::WireError;
 use semver::Version;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinSet;
 
@@ -296,6 +297,7 @@ pub struct SessionCoordinatorBuilder {
     planner: PromptPlanner,
     middlewares: Vec<Arc<dyn Middleware>>,
     post_approval_middlewares: Vec<Arc<dyn Middleware>>,
+    observers: Vec<Arc<dyn TrajectoryObserver>>,
     approval_channel: Arc<dyn TrustedApprovalChannel>,
     authority_layers: AuthorityLayers,
     redactor: Option<StreamingLiteralRedactor>,
@@ -324,6 +326,7 @@ impl SessionCoordinatorBuilder {
             planner: PromptPlanner::default(),
             middlewares: Vec::new(),
             post_approval_middlewares: Vec::new(),
+            observers: Vec::new(),
             approval_channel: Arc::new(DenyAllApprovalChannel::default()),
             authority_layers: unbounded_authority_layers(),
             redactor: None,
@@ -351,6 +354,11 @@ impl SessionCoordinatorBuilder {
         self
     }
 
+    pub fn with_contribution_loader(mut self, loader: Arc<dyn ContributionBlobLoader>) -> Self {
+        self.contribution_loader = Some(loader);
+        self
+    }
+
     /// Convenience helper wiring a [`LocalMemorySystem`] as both [`MemorySystem`] and
     /// [`ContributionBlobLoader`].
     pub fn with_local_memory(mut self, memory: Arc<LocalMemorySystem>) -> Self {
@@ -375,6 +383,13 @@ impl SessionCoordinatorBuilder {
     /// to enforce TOCTOU invalidation via `oms_kernel::ApprovalBinding::revalidate` (Scenario 5).
     pub fn with_post_approval_middleware(mut self, middleware: Arc<dyn Middleware>) -> Self {
         self.post_approval_middlewares.push(middleware);
+        self
+    }
+
+    /// Attach a Slot 2 companion [`TrajectoryObserver`] (such as `ObservationalObserver`)
+    /// receiving non-blocking redacted [`TrajectoryEvent`]s on every turn.
+    pub fn with_observer(mut self, observer: Arc<dyn TrajectoryObserver>) -> Self {
+        self.observers.push(observer);
         self
     }
 
@@ -475,6 +490,7 @@ impl SessionCoordinatorBuilder {
             provider: self.provider,
             middlewares: self.middlewares,
             post_approval_middlewares: self.post_approval_middlewares,
+            observers: self.observers,
             approval_channel: self.approval_channel,
             authority_layers: self.authority_layers,
             approval_policy: self.config.approval_policy,
@@ -501,6 +517,7 @@ impl SessionCoordinatorBuilder {
             next_entry_id: 1,
             last_entry_id: None,
             next_journal_seq: 1,
+            next_trajectory_event_id: AtomicU64::new(1),
         };
 
         let _ = coordinator.event_tx.send(EngineEvent::SessionReady {
@@ -609,6 +626,7 @@ impl SessionCoordinatorBuilder {
             provider: self.provider,
             middlewares: self.middlewares,
             post_approval_middlewares: self.post_approval_middlewares,
+            observers: self.observers,
             approval_channel: self.approval_channel,
             authority_layers: self.authority_layers,
             approval_policy: self.config.approval_policy,
@@ -647,6 +665,7 @@ impl SessionCoordinatorBuilder {
             next_journal_seq: max_journal_seq
                 .checked_add(1)
                 .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?,
+            next_trajectory_event_id: AtomicU64::new(1),
         };
 
         // 1. Reconcile pending `DispatchCommitted` / `Dispatched` journal entries -> `OutcomeUnknown`.
@@ -866,6 +885,7 @@ pub struct SessionCoordinator {
     provider: Arc<dyn Provider>,
     middlewares: Vec<Arc<dyn Middleware>>,
     post_approval_middlewares: Vec<Arc<dyn Middleware>>,
+    observers: Vec<Arc<dyn TrajectoryObserver>>,
     approval_channel: Arc<dyn TrustedApprovalChannel>,
     authority_layers: AuthorityLayers,
     approval_policy: ApprovalPolicyConfig,
@@ -895,6 +915,7 @@ pub struct SessionCoordinator {
     next_entry_id: u64,
     last_entry_id: Option<u64>,
     next_journal_seq: u64,
+    next_trajectory_event_id: AtomicU64,
 }
 
 impl SessionCoordinator {
@@ -1006,6 +1027,11 @@ impl SessionCoordinator {
         self.pre_tool_io_hook = hook;
     }
 
+    /// Borrow all configured [`TrajectoryObserver`]s attached to this coordinator.
+    pub fn observers(&self) -> &[Arc<dyn TrajectoryObserver>] {
+        &self.observers
+    }
+
     /// Subscribe to public [`EngineEvent`]s emitted by this session coordinator.
     pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
         self.event_tx.subscribe()
@@ -1100,6 +1126,17 @@ impl SessionCoordinator {
         self.observed_rev = new_rev;
         self.last_entry_id = Some(user_entry_id);
         self.transcript.push(user_msg);
+
+        self.emit_trajectory_event(
+            Some(initial_turn_id),
+            "user_message",
+            json!({
+                "role": "user",
+                "text": user_prompt,
+                "entry_id": user_entry_id,
+            }),
+        )
+        .await;
 
         // 2. Prompt planning & pre-dispatch freezing (`B1`, `R12`, Scenario 11).
         let mut active_frozen_contributions: Vec<(InjectionReceipt, ContributionRecord)> =
@@ -1498,6 +1535,33 @@ impl SessionCoordinator {
                     .await?;
                 self.observed_rev = new_rev;
                 self.last_entry_id = Some(assistant_entry_id);
+                for block in &assistant_msg.content {
+                    if let ContentBlock::Reasoning { text, .. } = block {
+                        if !text.is_empty() {
+                            self.emit_trajectory_event(
+                                Some(current_turn_id),
+                                "reasoning",
+                                json!({
+                                    "role": "assistant",
+                                    "thinking": text,
+                                    "entry_id": assistant_entry_id,
+                                }),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                self.emit_trajectory_event(
+                    Some(current_turn_id),
+                    "assistant_message",
+                    json!({
+                        "role": "assistant",
+                        "text": final_text,
+                        "entry_id": assistant_entry_id,
+                        "finish_reason": turn_result.finish_reason,
+                    }),
+                )
+                .await;
                 self.transcript.push(assistant_msg);
 
                 // Best-effort delivery of enqueued retention outbox to local memory backend.
@@ -2430,6 +2494,15 @@ impl SessionCoordinator {
                                 .invoke_tool_with_events(invocation, Some(&event_tx))
                                 .await
                         }
+                        ToolBackend::ConfinedWasm(wasm_tool) => {
+                            let sink = Arc::new(BroadcastProgressSink { event_tx });
+                            let ctx = ToolExecutionContext {
+                                host_caps,
+                                progress: ProgressReporter::new(lcid, sink),
+                                cancel: CancelSignal::never(),
+                            };
+                            wasm_tool.execute(invocation, ctx).await
+                        }
                     };
                     (s_idx, b_idx, result)
                 });
@@ -2712,6 +2785,38 @@ impl SessionCoordinator {
             .await?;
         self.observed_rev = new_rev;
         self.last_entry_id = Some(assistant_entry_id);
+        for block in &assistant_msg.content {
+            match block {
+                ContentBlock::Reasoning { text, .. } if !text.is_empty() => {
+                    self.emit_trajectory_event(
+                        Some(turn_id),
+                        "reasoning",
+                        json!({
+                            "role": "assistant",
+                            "thinking": text,
+                            "entry_id": assistant_entry_id,
+                        }),
+                    )
+                    .await;
+                }
+                ContentBlock::ToolCall(spec) => {
+                    self.emit_trajectory_event(
+                        Some(turn_id),
+                        "tool_call",
+                        json!({
+                            "role": "assistant",
+                            "entry_id": assistant_entry_id,
+                            "logical_call_id": spec.logical_call_id.as_u64(),
+                            "tool_name": spec.tool_name,
+                            "arguments": spec.arguments_json,
+                            "providerItemId": spec.provider_item_id.as_ref().map(|p| p.as_str()),
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
         self.transcript.push(assistant_msg);
 
         // Build ToolResultBlocks strictly in `batch.published_outcomes()` canonical order!
@@ -2770,6 +2875,29 @@ impl SessionCoordinator {
             .await?;
         self.observed_rev = new_rev;
         self.last_entry_id = Some(tool_entry_id);
+        for block in &ordered_results {
+            let summary_text = match &block.outcome {
+                ToolOutcome::Completed { output } => extract_text_from_blocks(&output.content_blocks),
+                ToolOutcome::Failed { message, .. } => message.clone(),
+                ToolOutcome::Denied { reason, .. } => reason.clone(),
+                ToolOutcome::Cancelled { reason, .. } => reason.clone(),
+                ToolOutcome::OutcomeUnknown { reason, .. } => reason.clone(),
+            };
+            self.emit_trajectory_event(
+                Some(turn_id),
+                "tool_result",
+                json!({
+                    "role": "tool",
+                    "entry_id": tool_entry_id,
+                    "logical_call_id": block.logical_call_id.as_u64(),
+                    "tool_name": block.tool_name,
+                    "text": summary_text,
+                    "outcome": block.outcome,
+                    "providerItemId": block.provider_item_id.as_ref().map(|p| p.as_str()),
+                }),
+            )
+            .await;
+        }
         self.transcript.push(tool_msg);
 
         // Best-effort delivery of enqueued retention records.
@@ -2901,6 +3029,48 @@ impl SessionCoordinator {
                 result,
             });
             *emitted_count += 1;
+        }
+    }
+
+    fn redact_json_value(&self, value: Value) -> Value {
+        let Some(ref redactor) = self.redactor else {
+            return value;
+        };
+        match serde_json::to_vec(&value) {
+            Ok(raw) => {
+                let safe = redactor.redact_bytes(&raw);
+                serde_json::from_slice(&safe).unwrap_or_else(|_| {
+                    Value::String(String::from_utf8_lossy(&safe).into_owned())
+                })
+            }
+            Err(_) => value,
+        }
+    }
+
+    async fn emit_trajectory_event(
+        &self,
+        turn_id: Option<TurnId>,
+        category: &str,
+        payload: Value,
+    ) {
+        if self.observers.is_empty() {
+            return;
+        }
+        let event_id = self
+            .next_trajectory_event_id
+            .fetch_add(1, Ordering::Relaxed);
+        let redacted_payload_json = self.redact_json_value(payload);
+        let event = TrajectoryEvent {
+            event_id,
+            session_id: self.session_id,
+            turn_id,
+            category: category.to_owned(),
+            redacted_payload_json,
+            timestamp_unix_ms: now_unix_ms(),
+        };
+        for obs in &self.observers {
+            // Bounded non-blocking delivery: observer slowness or errors never stall or fail a turn.
+            let _ = tokio::time::timeout(Duration::from_millis(25), obs.observe(event.clone())).await;
         }
     }
 

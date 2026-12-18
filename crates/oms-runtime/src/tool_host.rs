@@ -22,6 +22,7 @@ use oms_sdk::{
 };
 use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::{execution_context_key, GrantCheck, StoreError, StoreManager};
+use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmComponentTool};
 use oms_wire::{WireDeadlines, WireLimits};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -35,6 +36,9 @@ pub enum ToolBackend {
     TrustedStatic(Arc<dyn Tool>),
     /// Out-of-process OS-confined Protobuf RPC tool mediated by the Host Capability Broker.
     ConfinedRpc(Arc<ConfinedRpcToolHandle>),
+    /// Wasmtime Component Model (`ConfinedComponent`, WIT `oms:plugin@0.1.0`) tool
+    /// running with zero ambient WASI authority and per-invocation isolated `wasmtime::Store`.
+    ConfinedWasm(Arc<WasmComponentTool>),
 }
 
 impl std::fmt::Debug for ToolBackend {
@@ -45,6 +49,10 @@ impl std::fmt::Debug for ToolBackend {
                 .field(&t.descriptor().tool_id)
                 .finish(),
             Self::ConfinedRpc(h) => f.debug_tuple("ConfinedRpc").field(h).finish(),
+            Self::ConfinedWasm(t) => f
+                .debug_tuple("ConfinedWasm")
+                .field(&t.descriptor().tool_id)
+                .finish(),
         }
     }
 }
@@ -251,6 +259,42 @@ impl ToolRegistry {
                 trust_class: TrustClass::ConfinedNative,
                 authorization_domain: Some(auth_domain),
                 backend: ToolBackend::ConfinedRpc(handle),
+            },
+        );
+        Ok(())
+    }
+
+    /// Register a Wasmtime Component Model tool (`TrustClass::ConfinedComponent`).
+    pub fn register_wasm(&mut self, tool: Arc<WasmComponentTool>) -> Result<(), RuntimeError> {
+        let descriptor = tool.descriptor();
+        let digest = ArtifactDigest::sha256_of(
+            format!("confined-wasm:{}", descriptor.tool_id).as_bytes(),
+        );
+        self.register_wasm_with_digest(tool, digest)
+    }
+
+    /// Register a Wasmtime Component Model tool (`TrustClass::ConfinedComponent`) bound to an
+    /// explicit `.wasm` [`ArtifactDigest`].
+    pub fn register_wasm_with_digest(
+        &mut self,
+        tool: Arc<WasmComponentTool>,
+        module_digest: ArtifactDigest,
+    ) -> Result<(), RuntimeError> {
+        let descriptor = tool.descriptor();
+        if descriptor.tool_id.trim().is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "wasm tool_id must not be empty".to_owned(),
+            ));
+        }
+        let tool_id = descriptor.tool_id.clone();
+        self.tools.insert(
+            tool_id,
+            RegisteredTool {
+                descriptor,
+                module_digest,
+                trust_class: TrustClass::ConfinedComponent,
+                authorization_domain: None,
+                backend: ToolBackend::ConfinedWasm(tool),
             },
         );
         Ok(())
@@ -520,6 +564,27 @@ impl ToolHost {
 
         self.processes.insert(pool_key, Arc::clone(&handle));
         Ok(handle)
+    }
+
+    /// Compile, validate, and discover all tools exported by a `wasm32-wasip2` WebAssembly
+    /// Component (`package oms:plugin@0.1.0`, `world tool-plugin`), registering each discovered
+    /// tool into `registry` as [`ToolBackend::ConfinedWasm`] (`TrustClass::ConfinedComponent`).
+    pub async fn load_wasm_component(
+        &self,
+        wasm_bytes: &[u8],
+        config: WasmComponentConfig,
+        registry: &mut ToolRegistry,
+    ) -> Result<Vec<Arc<WasmComponentTool>>, RuntimeError> {
+        let module_digest = ArtifactDigest::sha256_of(wasm_bytes);
+        let host = WasmComponentHost::from_bytes(wasm_bytes, config)?;
+        let tools = host.load_tools().await?;
+        let mut registered = Vec::with_capacity(tools.len());
+        for tool in tools {
+            let arc_tool = Arc::new(tool);
+            registry.register_wasm_with_digest(Arc::clone(&arc_tool), module_digest.clone())?;
+            registered.push(arc_tool);
+        }
+        Ok(registered)
     }
 
     /// Gracefully shut down and kill+reap all supervised confined tool subprocesses.

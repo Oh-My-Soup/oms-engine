@@ -22,6 +22,7 @@ use oms_contracts::{
     LeaseEpoch, ModuleManifest, ProviderAccountAffinity, RedirectPolicy, ResourceHandleId,
     SecretHandleId, SessionId, StoreTrustRootId,
 };
+use oms_daemon::{DaemonClient, DaemonServer, DaemonServices};
 use oms_memory_local::LocalMemorySystem;
 use oms_provider_openai::{
     ContributionResolver, EpochProvider, EpochSnapshot, OpenAiResponsesConfig,
@@ -40,10 +41,13 @@ use oms_security_runtime::{
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{
     current_target_triple, execution_context_key, package_module_tar_gz, project_context_scope,
-    sign_local_store, write_packaged_artifact_to_store, HostGrantStore, StoreConfig, StoreKeypair,
-    StoreManager, TrustedStoreRoot, STORE_INDEX_SIG_FILENAME,
+    sign_local_store, write_packaged_artifact_to_store, HostGrantStore, SignedTufRole, StoreConfig,
+    StoreKeypair, StoreManager, TrustedStoreRoot, TufBootstrapRoot, TufRemoteClient,
+    TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufTargetsRole,
+    STORE_INDEX_SIG_FILENAME,
 };
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -82,6 +86,16 @@ enum Commands {
         #[command(subcommand)]
         command: ProfileCommands,
     },
+    /// Import legacy JSONL v3 sessions or export/import versioned OMS v2 JSONL v4 sessions.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommands,
+    },
+    /// Run or ping the per-user OMS coordination daemon over a `0o600` Unix domain socket.
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommands,
+    },
     /// Run or resume a durable OMS v2 session turn against an OpenAI Responses endpoint.
     Run(RunArgs),
 }
@@ -92,12 +106,34 @@ enum StoreCommands {
     InitDev(InitDevArgs),
     /// Package a compiled module binary + manifest into a local dev store and re-sign the index.
     PublishDev(PublishDevArgs),
+    /// Create/update and sign a Phase 2 TUF repository directory (`1.root.json`, `targets`, `snapshot`, `timestamp`).
+    PublishTuf(PublishTufArgs),
     /// Authenticate a store target and record an explicit context-bound capability grant locally.
     Grant(GrantArgs),
-    /// Verify, extract, confined-handshake, and install a module from a configured store.
+    /// Verify, extract, confined-handshake, and install a module from a configured local store.
     Install(InstallArgs),
+    /// Verify, extract, confined-handshake, and install a module from an HTTP(S) or offline TUF remote repository.
+    InstallTuf(InstallTufArgs),
     /// Re-hash every file in an installed module generation and verify grant + lockfile integrity.
     Verify(VerifyArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommands {
+    /// Atomically import a legacy `oh-my-soup` JSONL v3 session into SQLite WAL.
+    ImportV3(SessionImportV3Args),
+    /// Export an OMS v2 session from SQLite WAL into lossless versioned JSONL v4 format.
+    ExportV4(SessionExportV4Args),
+    /// Atomically validate and import an OMS v2 JSONL v4 session into SQLite WAL.
+    ImportV4(SessionImportV4Args),
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommands {
+    /// Bind and serve the per-user OMS coordination daemon over a `0o600` Unix domain socket.
+    Serve(DaemonServeArgs),
+    /// Ping a running OMS coordination daemon over its Unix domain socket.
+    Ping(DaemonPingArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -142,16 +178,62 @@ struct PublishDevArgs {
 }
 
 #[derive(Debug, Args)]
+struct PublishTufArgs {
+    /// Directory where the TUF repository metadata and `artifacts/` tree will be written.
+    #[arg(long)]
+    repo_dir: PathBuf,
+    /// Trust root identifier embedded in all signed TUF role documents.
+    #[arg(long)]
+    trust_root: String,
+    /// Output path for the Ed25519 secret signing key hex (written mode 0600).
+    #[arg(long)]
+    key_out: PathBuf,
+    /// Output path for the 64-char hex Ed25519 public key.
+    #[arg(long)]
+    pubkey_out: PathBuf,
+    /// Output path for the independently bootstrapped `1.root.json` copy.
+    #[arg(long)]
+    bootstrap_out: PathBuf,
+    /// Path to the module's `oms-module.toml` manifest.
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Path to the compiled module entrypoint binary.
+    #[arg(long)]
+    binary: PathBuf,
+    /// Optional existing Ed25519 secret key hex file to reuse when updating an existing TUF repo.
+    #[arg(long)]
+    key_in: Option<PathBuf>,
+    /// Signature quorum threshold embedded in `1.root.json` (defaults to 1).
+    #[arg(long, default_value_t = 1)]
+    threshold: u64,
+    /// Metadata validity horizon in seconds from current UTC time (defaults to 365 days).
+    #[arg(long, default_value_t = 365 * 86_400)]
+    expires_in_secs: u64,
+    /// Optional explicit version number for `(targets, snapshot, timestamp)`.
+    #[arg(long)]
+    metadata_version: Option<u64>,
+}
+
+#[derive(Debug, Args)]
 struct GrantArgs {
     /// Local OMS host data directory (must be outside project repositories).
     #[arg(long)]
     data_dir: PathBuf,
-    /// Local signed store directory path.
+    /// Local signed store directory path (for local signed stores; pair with `--pubkey`).
     #[arg(long)]
-    store_root: String,
-    /// Independently bootstrapped 64-char hex Ed25519 public key for the store.
+    store_root: Option<String>,
+    /// Independently bootstrapped 64-char hex Ed25519 public key (for local signed stores).
     #[arg(long)]
-    pubkey: String,
+    pubkey: Option<String>,
+    /// HTTP(S) TUF repository base URL (for Phase 2 TUF stores; pair with `--bootstrap-root`).
+    #[arg(long)]
+    repo_url: Option<String>,
+    /// Independently bootstrapped `1.root.json` path (for Phase 2 TUF stores; pair with `--repo-url`).
+    #[arg(long)]
+    bootstrap_root: Option<PathBuf>,
+    /// Resolve TUF metadata strictly from cached offline state in `tuf_state.sqlite`.
+    #[arg(long)]
+    offline: bool,
     /// Expected trust root identifier of the store.
     #[arg(long)]
     trust_root: String,
@@ -191,6 +273,86 @@ struct InstallArgs {
     /// Stage & publish immutable generation without activating if no host grant exists.
     #[arg(long)]
     allow_ungranted: bool,
+}
+
+#[derive(Debug, Args)]
+struct InstallTufArgs {
+    /// Module ID to install (e.g. `oms/tool-files`).
+    module_id: String,
+    /// Local OMS host data directory.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// HTTP(S) TUF remote repository base URL.
+    #[arg(long)]
+    repo_url: String,
+    /// Path to the independently bootstrapped `1.root.json` file.
+    #[arg(long)]
+    bootstrap_root: PathBuf,
+    /// Expected trust root identifier of the TUF repository.
+    #[arg(long)]
+    trust_root: String,
+    /// Verify & install strictly from offline cached metadata/artifacts in `tuf_state.sqlite`.
+    #[arg(long)]
+    offline: bool,
+    /// Optional semantic version pin.
+    #[arg(long)]
+    version: Option<String>,
+    /// Execution context scope (`user` or `project:/path`). Defaults to `user`.
+    #[arg(long, default_value = "user")]
+    context: String,
+    /// Stage & publish immutable generation without activating if no host grant exists.
+    #[arg(long)]
+    allow_ungranted: bool,
+}
+
+#[derive(Debug, Args)]
+struct SessionImportV3Args {
+    /// Local OMS host data directory containing `sessions.sqlite`.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Path to the legacy `oh-my-soup` JSONL v3 session file.
+    #[arg(long)]
+    jsonl: PathBuf,
+    /// Non-zero numeric OMS v2 session ID to assign to the imported session.
+    #[arg(long)]
+    session_id: u64,
+}
+
+#[derive(Debug, Args)]
+struct SessionExportV4Args {
+    /// Local OMS host data directory containing `sessions.sqlite`.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Non-zero numeric OMS v2 session ID to export.
+    #[arg(long)]
+    session_id: u64,
+    /// Optional destination file path (writes mode 0600; prints to stdout when omitted).
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct SessionImportV4Args {
+    /// Local OMS host data directory containing `sessions.sqlite`.
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Path to the OMS v2 JSONL v4 interchange file.
+    #[arg(long)]
+    jsonl: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct DaemonServeArgs {
+    /// Path to the per-user Unix domain socket (`0o600`).
+    #[arg(long)]
+    socket: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct DaemonPingArgs {
+    /// Path to the running daemon's Unix domain socket.
+    #[arg(long)]
+    socket: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -313,6 +475,69 @@ struct PublishDevOutput {
 }
 
 #[derive(Debug, Serialize)]
+struct PublishTufOutput {
+    trust_root_id: String,
+    repo_dir: PathBuf,
+    secret_key_path: PathBuf,
+    public_key_path: PathBuf,
+    bootstrap_root_path: PathBuf,
+    key_id: u64,
+    public_key_hex: String,
+    threshold: u64,
+    root_version: u64,
+    targets_version: u64,
+    snapshot_version: u64,
+    timestamp_version: u64,
+    expires_at_unix_secs: u64,
+    module_id: String,
+    publisher_id: String,
+    version: String,
+    target_triple: String,
+    artifact_digest: String,
+    manifest_sha256: String,
+    archive_rel_path: String,
+    entrypoint_rel_path: String,
+    targets_sha256: String,
+    snapshot_sha256: String,
+    total_targets: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionExportV4Output {
+    session_id: u64,
+    out_path: Option<PathBuf>,
+    bytes_written: usize,
+    line_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jsonl_v4: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionImportV4Output {
+    session_id: u64,
+    active_branch_id: u64,
+    revision: u64,
+    lease_holder: u64,
+    lease_epoch: u64,
+    context_key: String,
+    schema_version: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonServeReadyOutput {
+    status: &'static str,
+    socket: PathBuf,
+    daemon_pid: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonPingOutput {
+    status: &'static str,
+    socket: PathBuf,
+    daemon_pid: u32,
+}
+
+#[derive(Debug, Serialize)]
 struct GrantOutput {
     grant_id: String,
     module_id: String,
@@ -393,12 +618,23 @@ async fn dispatch(cli: Cli) -> CliResult<()> {
         Commands::Store { command } => match command {
             StoreCommands::InitDev(args) => cmd_store_init_dev(args, json_output),
             StoreCommands::PublishDev(args) => cmd_store_publish_dev(args, json_output),
-            StoreCommands::Grant(args) => cmd_store_grant(args, json_output),
+            StoreCommands::PublishTuf(args) => cmd_store_publish_tuf(args, json_output),
+            StoreCommands::Grant(args) => cmd_store_grant(args, json_output).await,
             StoreCommands::Install(args) => cmd_store_install(args, json_output).await,
+            StoreCommands::InstallTuf(args) => cmd_store_install_tuf(args, json_output).await,
             StoreCommands::Verify(args) => cmd_store_verify(args, json_output),
         },
         Commands::Profile { command } => match command {
             ProfileCommands::Show(args) => cmd_profile_show(args, json_output),
+        },
+        Commands::Session { command } => match command {
+            SessionCommands::ImportV3(args) => cmd_session_import_v3(args, json_output),
+            SessionCommands::ExportV4(args) => cmd_session_export_v4(args, json_output),
+            SessionCommands::ImportV4(args) => cmd_session_import_v4(args, json_output),
+        },
+        Commands::Daemon { command } => match command {
+            DaemonCommands::Serve(args) => cmd_daemon_serve(args, json_output).await,
+            DaemonCommands::Ping(args) => cmd_daemon_ping(args, json_output).await,
         },
         Commands::Run(args) => cmd_run(args, json_output).await,
     }
@@ -641,31 +877,182 @@ fn cmd_store_publish_dev(args: PublishDevArgs, json_output: bool) -> CliResult<(
 }
 
 // ============================================================================
+// Subcommand 2b: `oms store publish-tuf` (Phase 2)
+// ============================================================================
+
+fn cmd_store_publish_tuf(args: PublishTufArgs, json_output: bool) -> CliResult<()> {
+    let trust_root_id = StoreTrustRootId::new(args.trust_root.trim())
+        .map_err(|e| format!("invalid --trust-root: {e}"))?;
+    if args.threshold == 0 {
+        return Err("--threshold must be >= 1".to_owned());
+    }
+    if args.threshold > 1 {
+        return Err(
+            "single-key CLI publish-tuf requires --threshold 1 (use TufRepositoryPublisher API for multi-key quorums)"
+                .to_owned(),
+        );
+    }
+
+    let signer = match &args.key_in {
+        Some(key_in_path) => {
+            let secret_hex = fs::read_to_string(key_in_path).map_err(|e| {
+                format!(
+                    "failed to read --key-in `{}`: {e}",
+                    key_in_path.display()
+                )
+            })?;
+            TufSigningKey::from_secret_hex(1, &secret_hex).map_err(|e| {
+                format!(
+                    "invalid Ed25519 secret key in `{}`: {e}",
+                    key_in_path.display()
+                )
+            })?
+        }
+        None => TufSigningKey::generate(1),
+    };
+
+    let secret_hex = signer.keypair.secret_key_hex();
+    let pubkey_hex = signer.public_key_hex();
+    write_file_with_mode(&args.key_out, format!("{secret_hex}\n").as_bytes(), 0o600)?;
+    write_file_with_mode(&args.pubkey_out, format!("{pubkey_hex}\n").as_bytes(), 0o644)?;
+
+    let manifest_toml = fs::read_to_string(&args.manifest)
+        .map_err(|e| format!("failed to read --manifest `{}`: {e}", args.manifest.display()))?;
+    let manifest = ModuleManifest::from_toml_str(&manifest_toml)
+        .map_err(|e| format!("invalid module manifest `{}`: {e}", args.manifest.display()))?;
+    let binary_bytes = fs::read(&args.binary)
+        .map_err(|e| format!("failed to read --binary `{}`: {e}", args.binary.display()))?;
+
+    let now = now_unix_secs();
+    let expires_at = now.saturating_add(args.expires_in_secs.max(60));
+
+    let publisher = TufRepositoryPublisher::new(&args.repo_dir, trust_root_id.clone())
+        .map_err(|e| format!("failed to initialize TUF repository publisher: {e}"))?;
+
+    // Preserve existing `1.root.json` if updating with `--key-in`, otherwise publish initial root v1.
+    let existing_root_path = args.repo_dir.join("1.root.json");
+    let (root_version, bootstrap_bytes) = if args.key_in.is_some() && existing_root_path.exists() {
+        let bytes = fs::read(&existing_root_path).map_err(|e| {
+            format!(
+                "failed to read existing `{}`: {e}",
+                existing_root_path.display()
+            )
+        })?;
+        let parsed = TufBootstrapRoot::from_json_bytes(trust_root_id.clone(), &bytes, now)
+            .map_err(|e| format!("existing 1.root.json failed validation: {e}"))?;
+        (parsed.signed_root.signed.version, bytes)
+    } else {
+        let keys = BTreeMap::from([signer.public_key_entry()]);
+        let signed_root = publisher
+            .publish_initial_root(args.threshold, keys, &[&signer], expires_at)
+            .map_err(|e| format!("failed to publish initial TUF 1.root.json: {e}"))?;
+        let bytes = signed_root
+            .to_pretty_json_bytes()
+            .map_err(|e| format!("failed to serialize 1.root.json: {e}"))?;
+        (signed_root.signed.version, bytes)
+    };
+    write_file_with_mode(&args.bootstrap_out, &bootstrap_bytes, 0o644)?;
+
+    // Preserve existing targets and bump metadata version if updating an existing TUF repo with `--key-in`.
+    let existing_targets_path = args.repo_dir.join("targets.json");
+    let (mut targets, auto_version) = if args.key_in.is_some() && existing_targets_path.exists() {
+        let raw = fs::read(&existing_targets_path).map_err(|e| {
+            format!(
+                "failed to read existing `{}`: {e}",
+                existing_targets_path.display()
+            )
+        })?;
+        let parsed: SignedTufRole<TufTargetsRole> = serde_json::from_slice(&raw)
+            .map_err(|e| format!("failed to parse existing targets.json: {e}"))?;
+        (
+            parsed.signed.targets,
+            parsed.signed.version.saturating_add(1),
+        )
+    } else {
+        (Vec::new(), 1u64)
+    };
+
+    let meta_version = args.metadata_version.unwrap_or(auto_version);
+    if meta_version == 0 {
+        return Err("--metadata-version must be >= 1".to_owned());
+    }
+
+    let packaged = package_module_tar_gz(&manifest, &binary_bytes, &[])
+        .map_err(|e| format!("failed to package module archive: {e}"))?;
+    let target = publisher
+        .add_packaged_artifact(&packaged)
+        .map_err(|e| format!("failed to write packaged artifact to TUF repo: {e}"))?;
+
+    targets.retain(|existing| {
+        !(existing.module_id == target.module_id
+            && existing.version == target.version
+            && existing.target_triple == target.target_triple)
+    });
+    targets.push(target.clone());
+
+    let published = publisher
+        .publish_metadata(
+            meta_version,
+            meta_version,
+            meta_version,
+            targets,
+            &[&signer],
+            expires_at,
+        )
+        .map_err(|e| format!("failed to publish signed TUF metadata: {e}"))?;
+
+    let out = PublishTufOutput {
+        trust_root_id: trust_root_id.as_str().to_owned(),
+        repo_dir: args.repo_dir,
+        secret_key_path: args.key_out,
+        public_key_path: args.pubkey_out,
+        bootstrap_root_path: args.bootstrap_out,
+        key_id: signer.key_id,
+        public_key_hex: pubkey_hex,
+        threshold: args.threshold,
+        root_version,
+        targets_version: published.targets.signed.version,
+        snapshot_version: published.snapshot.signed.version,
+        timestamp_version: published.timestamp.signed.version,
+        expires_at_unix_secs: expires_at,
+        module_id: target.module_id.as_str().to_owned(),
+        publisher_id: target.publisher_id.as_str().to_owned(),
+        version: target.version.to_string(),
+        target_triple: target.target_triple.as_str().to_owned(),
+        artifact_digest: target.artifact_digest.as_hex().to_owned(),
+        manifest_sha256: target.manifest_sha256.as_hex().to_owned(),
+        archive_rel_path: target.archive_rel_path.as_str().to_owned(),
+        entrypoint_rel_path: target.entrypoint_rel_path.as_str().to_owned(),
+        targets_sha256: published.targets_sha256.as_hex().to_owned(),
+        snapshot_sha256: published.snapshot_sha256.as_hex().to_owned(),
+        total_targets: published.targets.signed.targets.len(),
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Published signed TUF repository:");
+        println!("  trust_root      : {}", out.trust_root_id);
+        println!("  repo_dir        : {}", out.repo_dir.display());
+        println!("  bootstrap_root  : {}", out.bootstrap_root_path.display());
+        println!("  module_id       : {}@{}", out.module_id, out.version);
+        println!("  artifact_sha256 : {}", out.artifact_digest);
+        println!(
+            "  role_versions   : root={}, targets={}, snapshot={}, timestamp={}",
+            out.root_version, out.targets_version, out.snapshot_version, out.timestamp_version
+        );
+    }
+    Ok(())
+}
+
+// ============================================================================
 // Subcommand 3: `oms store grant`
 // ============================================================================
 
-fn cmd_store_grant(args: GrantArgs, json_output: bool) -> CliResult<()> {
+async fn cmd_store_grant(args: GrantArgs, json_output: bool) -> CliResult<()> {
     let trust_root_id = StoreTrustRootId::new(args.trust_root.trim())
         .map_err(|e| format!("invalid --trust-root: {e}"))?;
     let (context, project_path) = parse_context_scope(&args.context)?;
-
-    let store_cfg = StoreConfig::from_source(
-        trust_root_id,
-        args.pubkey.trim().to_owned(),
-        args.store_root.trim(),
-    );
-    let trusted_root = store_cfg
-        .admit_phase1()
-        .map_err(|e| format!("store rejected by Phase 1 policy: {e}"))?;
-    let verified_index = trusted_root
-        .load_verified_index()
-        .map_err(|e| format!("failed to verify store index: {e}"))?;
-
-    let host_target = current_target_triple();
-    let target = verified_index
-        .index
-        .resolve_target(&args.module, args.version.as_deref(), &host_target)
-        .map_err(|e| format!("failed to resolve module `{}` in store: {e}", args.module))?;
 
     let grant_store = HostGrantStore::open(args.data_dir.join("grants.sqlite"))
         .map_err(|e| format!("failed to open HostGrantStore: {e}"))?;
@@ -674,6 +1061,74 @@ fn cmd_store_grant(args: GrantArgs, json_output: bool) -> CliResult<()> {
             .assert_outside_project(proj)
             .map_err(|e| format!("unsafe grant store location: {e}"))?;
     }
+
+    let host_target = current_target_triple();
+    let target = match (
+        &args.store_root,
+        &args.pubkey,
+        &args.repo_url,
+        &args.bootstrap_root,
+    ) {
+        (Some(store_root), Some(pubkey), None, None) => {
+            let store_cfg = StoreConfig::from_source(
+                trust_root_id,
+                pubkey.trim().to_owned(),
+                store_root.trim(),
+            );
+            let trusted_root = store_cfg
+                .admit_phase1()
+                .map_err(|e| format!("store rejected by Phase 1 policy: {e}"))?;
+            let verified_index = trusted_root
+                .load_verified_index()
+                .map_err(|e| format!("failed to verify store index: {e}"))?;
+            verified_index
+                .index
+                .resolve_target(&args.module, args.version.as_deref(), &host_target)
+                .map_err(|e| format!("failed to resolve module `{}` in store: {e}", args.module))?
+                .clone()
+        }
+        (None, None, Some(repo_url), Some(bootstrap_path)) => {
+            let now = now_unix_secs();
+            let bootstrap =
+                TufBootstrapRoot::from_path(trust_root_id.clone(), bootstrap_path, now)
+                    .map_err(|e| format!("failed to load TUF --bootstrap-root: {e}"))?;
+            let tuf_cfg = TufRemoteStoreConfig::new(trust_root_id, repo_url.trim(), bootstrap)
+                .map_err(|e| format!("invalid TUF remote configuration: {e}"))?
+                .with_offline(args.offline);
+            let store_mgr = StoreManager::new(args.data_dir.clone(), grant_store.clone());
+            let tuf_state = store_mgr
+                .open_tuf_state_store()
+                .map_err(|e| format!("failed to open TufStateStore: {e}"))?;
+            if let Some(ref proj) = project_path {
+                tuf_state
+                    .assert_outside_project(proj)
+                    .map_err(|e| format!("unsafe TUF state store location: {e}"))?;
+            }
+            let client = TufRemoteClient::new(tuf_cfg, tuf_state)
+                .map_err(|e| format!("failed to initialize TUF client: {e}"))?;
+            let catalog = client
+                .sync_verified_targets_at(now)
+                .await
+                .map_err(|e| format!("failed to verify TUF remote metadata: {e}"))?;
+            catalog
+                .targets
+                .signed
+                .resolve_target(&args.module, args.version.as_deref(), &host_target)
+                .map_err(|e| {
+                    format!(
+                        "failed to resolve module `{}` in TUF targets: {e}",
+                        args.module
+                    )
+                })?
+                .clone()
+        }
+        _ => {
+            return Err(
+                "specify either (--store-root <DIR> --pubkey <HEX>) for a local signed store or (--repo-url <URL> --bootstrap-root <ROOT_JSON>) for a TUF remote repository"
+                    .to_owned(),
+            );
+        }
+    };
 
     let policy_epoch = grant_store
         .current_policy_epoch()
@@ -791,6 +1246,91 @@ async fn cmd_store_install(args: InstallArgs, json_output: bool) -> CliResult<()
 }
 
 // ============================================================================
+// Subcommand 4b: `oms store install-tuf` (Phase 2)
+// ============================================================================
+
+async fn cmd_store_install_tuf(args: InstallTufArgs, json_output: bool) -> CliResult<()> {
+    let trust_root_id = StoreTrustRootId::new(args.trust_root.trim())
+        .map_err(|e| format!("invalid --trust-root: {e}"))?;
+    let (context, project_path) = parse_context_scope(&args.context)?;
+
+    let grant_store = HostGrantStore::open(args.data_dir.join("grants.sqlite"))
+        .map_err(|e| format!("failed to open HostGrantStore: {e}"))?;
+    if let Some(ref proj) = project_path {
+        grant_store
+            .assert_outside_project(proj)
+            .map_err(|e| format!("unsafe grant store location: {e}"))?;
+    }
+    let policy_epoch = grant_store
+        .current_policy_epoch()
+        .map_err(|e| format!("failed to read current policy_epoch: {e}"))?;
+
+    let store_mgr = StoreManager::new(args.data_dir, grant_store);
+    let tuf_state = store_mgr
+        .open_tuf_state_store()
+        .map_err(|e| format!("failed to open TufStateStore: {e}"))?;
+    if let Some(ref proj) = project_path {
+        tuf_state
+            .assert_outside_project(proj)
+            .map_err(|e| format!("unsafe TUF state store location: {e}"))?;
+    }
+
+    let now = now_unix_secs();
+    let bootstrap = TufBootstrapRoot::from_path(trust_root_id.clone(), &args.bootstrap_root, now)
+        .map_err(|e| format!("failed to load TUF --bootstrap-root: {e}"))?;
+    let tuf_cfg = TufRemoteStoreConfig::new(trust_root_id, args.repo_url.trim(), bootstrap)
+        .map_err(|e| format!("invalid TUF remote configuration: {e}"))?
+        .with_offline(args.offline);
+
+    let installed = store_mgr
+        .install_from_tuf_remote_at(
+            &tuf_cfg,
+            &tuf_state,
+            &args.module_id,
+            args.version.as_deref(),
+            &context,
+            policy_epoch,
+            args.allow_ungranted,
+            now,
+        )
+        .await
+        .map_err(|e| format!("TUF module install failed: {e}"))?;
+
+    let discovered_tools: Vec<String> = installed
+        .discovered_tools
+        .iter()
+        .map(|t| t.tool_id.clone())
+        .collect();
+
+    let out = InstallOutput {
+        module_id: installed.identity.module_id.as_str().to_owned(),
+        version: installed.identity.version.to_string(),
+        target_triple: installed.identity.target_triple.as_str().to_owned(),
+        trust_root_id: installed.identity.store_trust_root_id.as_str().to_owned(),
+        artifact_digest: installed.identity.artifact_digest.as_hex().to_owned(),
+        activated: installed.activated,
+        generation_dir: installed.generation_dir,
+        entrypoint_path: installed.entrypoint_path,
+        discovered_tools,
+        grant_authorized: installed.grant_check.is_authorized(),
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Installed TUF-verified confined module:");
+        println!("  module           : {}@{}", out.module_id, out.version);
+        println!("  trust_root       : {}", out.trust_root_id);
+        println!("  artifact_sha256  : {}", out.artifact_digest);
+        println!("  activated        : {}", out.activated);
+        println!("  generation_dir   : {}", out.generation_dir.display());
+        println!("  entrypoint       : {}", out.entrypoint_path.display());
+        println!("  discovered_tools : [{}]", out.discovered_tools.join(", "));
+    }
+    Ok(())
+}
+
+// ============================================================================
 // Subcommand 5: `oms store verify`
 // ============================================================================
 
@@ -886,6 +1426,205 @@ fn cmd_profile_show(args: ProfileShowArgs, json_output: bool) -> CliResult<()> {
             );
         }
         println!("  context_grants   : {}", summary.context_grants.len());
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Subcommand 6b: `oms session {import-v3, export-v4, import-v4}` (Phase 2)
+// ============================================================================
+
+fn cmd_session_import_v3(args: SessionImportV3Args, json_output: bool) -> CliResult<()> {
+    if args.session_id == 0 {
+        return Err("--session-id must be >= 1".to_owned());
+    }
+    fs::create_dir_all(&args.data_dir).map_err(|e| {
+        format!(
+            "failed to create --data-dir `{}`: {e}",
+            args.data_dir.display()
+        )
+    })?;
+
+    let jsonl_text = fs::read_to_string(&args.jsonl)
+        .map_err(|e| format!("failed to read --jsonl `{}`: {e}", args.jsonl.display()))?;
+    let store = SqliteSessionStore::open(args.data_dir.join("sessions.sqlite"))
+        .map_err(|e| format!("failed to open sessions.sqlite: {e}"))?;
+
+    let writer_id = EngineId::new(u64::from(std::process::id()).max(1));
+    let report = store
+        .import_jsonl_v3(
+            &jsonl_text,
+            SessionId::new(args.session_id),
+            writer_id,
+            LeaseEpoch::initial(),
+        )
+        .map_err(|e| format!("JSONL v3 import failed: {e}"))?;
+
+    if json_output {
+        print_json(&report)?;
+    } else {
+        println!("Imported legacy JSONL v3 session:");
+        println!("  session_id         : {}", report.header.session_id.as_u64());
+        println!("  legacy_session_id  : {}", report.legacy_session_id);
+        println!("  legacy_cwd         : {}", report.legacy_cwd);
+        if let Some(ref title) = report.title {
+            println!("  title              : {title}");
+        }
+        println!("  total_v3_entries   : {}", report.total_v3_entries);
+        println!("  active_branch_len  : {}", report.active_branch_v3_entries);
+        println!("  imported_messages  : {}", report.imported_message_count);
+        println!("  paired_tool_calls  : {}", report.paired_tool_call_count);
+    }
+    Ok(())
+}
+
+fn cmd_session_export_v4(args: SessionExportV4Args, json_output: bool) -> CliResult<()> {
+    if args.session_id == 0 {
+        return Err("--session-id must be >= 1".to_owned());
+    }
+    let store = SqliteSessionStore::open(args.data_dir.join("sessions.sqlite"))
+        .map_err(|e| format!("failed to open sessions.sqlite: {e}"))?;
+    let exported = store
+        .export_jsonl_v4(SessionId::new(args.session_id))
+        .map_err(|e| format!("JSONL v4 export failed: {e}"))?;
+    let line_count = exported.lines().count();
+
+    if let Some(ref out_path) = args.out {
+        write_file_with_mode(out_path, exported.as_bytes(), 0o600)?;
+        let out = SessionExportV4Output {
+            session_id: args.session_id,
+            out_path: Some(out_path.clone()),
+            bytes_written: exported.len(),
+            line_count,
+            jsonl_v4: None,
+        };
+        if json_output {
+            print_json(&out)?;
+        } else {
+            println!("Exported OMS v2 JSONL v4 session:");
+            println!("  session_id    : {}", out.session_id);
+            println!("  out_path      : {}", out_path.display());
+            println!("  bytes_written : {}", out.bytes_written);
+            println!("  line_count    : {}", out.line_count);
+        }
+    } else if json_output {
+        let out = SessionExportV4Output {
+            session_id: args.session_id,
+            out_path: None,
+            bytes_written: exported.len(),
+            line_count,
+            jsonl_v4: Some(exported),
+        };
+        print_json(&out)?;
+    } else {
+        print!("{exported}");
+        let _ = std::io::stdout().flush();
+    }
+    Ok(())
+}
+
+fn cmd_session_import_v4(args: SessionImportV4Args, json_output: bool) -> CliResult<()> {
+    fs::create_dir_all(&args.data_dir).map_err(|e| {
+        format!(
+            "failed to create --data-dir `{}`: {e}",
+            args.data_dir.display()
+        )
+    })?;
+    let jsonl_v4 = fs::read_to_string(&args.jsonl)
+        .map_err(|e| format!("failed to read --jsonl `{}`: {e}", args.jsonl.display()))?;
+    let store = SqliteSessionStore::open(args.data_dir.join("sessions.sqlite"))
+        .map_err(|e| format!("failed to open sessions.sqlite: {e}"))?;
+
+    let writer_id = EngineId::new(u64::from(std::process::id()).max(1));
+    let header = store
+        .import_jsonl_v4(&jsonl_v4, writer_id, LeaseEpoch::initial())
+        .map_err(|e| format!("JSONL v4 import failed: {e}"))?;
+
+    let out = SessionImportV4Output {
+        session_id: header.session_id.as_u64(),
+        active_branch_id: header.active_branch_id.as_u64(),
+        revision: header.revision,
+        lease_holder: header.lease_holder.as_u64(),
+        lease_epoch: header.lease_epoch.as_u64(),
+        context_key: execution_context_key(&header.context_scope),
+        schema_version: header.schema_version.to_string(),
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Imported OMS v2 JSONL v4 session:");
+        println!("  session_id       : {}", out.session_id);
+        println!("  active_branch_id : {}", out.active_branch_id);
+        println!("  revision         : {}", out.revision);
+        println!("  context_key      : {}", out.context_key);
+        println!("  schema_version   : {}", out.schema_version);
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Subcommand 6c: `oms daemon {serve, ping}` (Phase 2)
+// ============================================================================
+
+async fn cmd_daemon_serve(args: DaemonServeArgs, json_output: bool) -> CliResult<()> {
+    let server = DaemonServer::bind(&args.socket, DaemonServices::new())
+        .map_err(|e| format!("failed to bind daemon socket `{}`: {e}", args.socket.display()))?;
+    let handle = server.spawn();
+
+    let ready = DaemonServeReadyOutput {
+        status: "listening",
+        socket: handle.socket_path().to_path_buf(),
+        daemon_pid: std::process::id(),
+    };
+    if json_output {
+        print_json(&ready)?;
+    } else {
+        println!(
+            "OMS coordination daemon listening on {} (pid={}, mode=0600)",
+            ready.socket.display(),
+            ready.daemon_pid
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("failed to install SIGTERM handler: {e}"))?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| format!("failed to install SIGINT handler: {e}"))?;
+
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = sigint.recv() => {}
+    }
+
+    handle.shutdown().await;
+    Ok(())
+}
+
+async fn cmd_daemon_ping(args: DaemonPingArgs, json_output: bool) -> CliResult<()> {
+    let mut client = DaemonClient::connect(&args.socket)
+        .await
+        .map_err(|e| format!("failed to connect to daemon socket `{}`: {e}", args.socket.display()))?;
+    let daemon_pid = client
+        .ping()
+        .await
+        .map_err(|e| format!("daemon ping failed: {e}"))?;
+
+    let out = DaemonPingOutput {
+        status: "pong",
+        socket: args.socket,
+        daemon_pid,
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!(
+            "pong (daemon_pid={}, socket={})",
+            out.daemon_pid,
+            out.socket.display()
+        );
     }
     Ok(())
 }

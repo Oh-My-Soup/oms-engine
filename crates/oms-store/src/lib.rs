@@ -22,7 +22,9 @@ mod fs_util;
 pub mod grants;
 pub mod installer;
 pub mod lockfile;
+pub mod multi_store;
 pub mod trust;
+pub mod tuf;
 
 pub use error::StoreError;
 pub use grants::{
@@ -34,6 +36,16 @@ pub use installer::{
     ProfileModuleEntry, ProfileSummary, StoreManager, VerifyReport,
 };
 pub use lockfile::{LockedModuleEntry, ProjectLockfile, LOCKFILE_SCHEMA_VERSION};
+pub use multi_store::{
+    build_kernel_grant_request, context_to_kernel_digest, project_host_grants_for_candidate,
+    store_cap_flags_from_spec, store_cap_flags_from_specs, ConfiguredStore,
+    ConfiguredStoreBackend, MultiStoreResolution, MultiStoreResolver, ProjectShadowingConfig,
+    StoreTier, UserScopeConfig,
+};
+pub use oms_store_kernel::{
+    ActivatedTarget, ArchiveBudget, CandidateOrigin, Digest256, ProjectModuleState, ScopeDecision,
+    ScopeDenyReason, StoreCapFlags, StoreKernelError, TufVerifierState,
+};
 pub use trust::{
     collect_manifest_capabilities, current_target_triple, decode_verifying_key,
     is_remote_store_uri, package_module_tar_gz, reject_remote_store_uri, sign_local_store,
@@ -41,4 +53,14 @@ pub use trust::{
     PackagedModuleArtifact, SignedTargetEntry, StoreConfig, StoreIndex, StoreKeypair, StoreKind,
     TrustedStoreRoot, VerifiedStoreIndex, STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION,
     STORE_INDEX_SIG_FILENAME,
+};
+pub use tuf::{
+    artifact_digest_to_kernel, canonical_tuf_json_bytes, content_digest_to_kernel,
+    sha256_bytes_to_kernel_digest, validate_archive_with_kernel,
+    validate_relative_path_with_kernel, PersistedTufRepoState, PublishedTufMetadata,
+    SignedTufRole, TufBootstrapRoot, TufRemoteClient, TufRemoteStoreConfig,
+    TufRepositoryPublisher, TufRoleKind, TufRootRole, TufSignature, TufSigningKey,
+    TufSnapshotRole, TufStateStore, TufTargetsRole, TufTimestampRole, VerifiedTufCatalog,
+    VerifiedTufTargetArtifact, DEFAULT_TUF_MAX_ARCHIVE_BYTES, DEFAULT_TUF_MAX_METADATA_BYTES,
+    DEFAULT_TUF_REQUEST_TIMEOUT_MS, MAX_TUF_ROOT_ROTATIONS, TUF_SCHEMA_VERSION,
 };

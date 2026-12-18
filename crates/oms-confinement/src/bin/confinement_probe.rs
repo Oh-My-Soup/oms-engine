@@ -113,6 +113,19 @@ fn main() {
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .expect("spawn grandchild");
+            // Take ownership of stdin BEFORE `grandchild.wait()` because `std::process::Child::wait`
+            // automatically drops `self.stdin`, which would immediately send EOF to `sleep-forever`!
+            let _held_stdin = grandchild.stdin.take().expect("grandchild piped stdin");
+            let mut g_stdout = io::BufReader::new(
+                grandchild.stdout.take().expect("grandchild piped stdout"),
+            );
+            let mut ready_line = String::new();
+            io::BufRead::read_line(&mut g_stdout, &mut ready_line)
+                .expect("read READY from grandchild");
+            assert!(
+                ready_line.starts_with("READY:"),
+                "unexpected grandchild banner: {ready_line:?}"
+            );
             let gpid = grandchild.id();
             #[cfg(target_os = "linux")]
             {
@@ -122,6 +135,7 @@ fn main() {
                 let _ = io::stdout().flush();
             }
             let _ = grandchild.wait();
+            drop(_held_stdin);
         }
         "fork" => {
             #[cfg(target_os = "linux")]

@@ -9,6 +9,7 @@ description = "Runtime security brokers (HTTP credential broker, confined FS cap
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
+oms-redaction-kernel = { path = "../oms-redaction-kernel" }
 
 async-trait = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }

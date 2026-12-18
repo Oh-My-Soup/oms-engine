@@ -49,4 +49,5 @@ pub use kernel_bridge::{
     to_kernel_scheduling_class, to_kernel_session_id, to_kernel_turn_id,
     unbounded_authority_layers, validate_json_schema,
 };
+pub use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError};
 pub use tool_host::{ConfinedRpcToolHandle, RegisteredTool, ToolBackend, ToolHost, ToolRegistry};

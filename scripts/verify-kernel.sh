@@ -43,7 +43,7 @@ verus --version
 echo "==> [3/4] Running full Verus verification (cargo-verus verify)..."
 cargo-verus verify --manifest-path "${KERNEL_MANIFEST}"
 
-echo "==> [4/4] Running executable Rust unit & integration tests (cargo test)..."
-cargo test --manifest-path "${KERNEL_MANIFEST}"
+echo "==> [4/4] Running executable Rust unit & integration tests (RUSTFLAGS=\"-D warnings\" cargo test)..."
+RUSTFLAGS="-D warnings" cargo test --manifest-path "${KERNEL_MANIFEST}"
 
 echo "==> SUCCESS: oms-kernel verified and tested with 0 errors."

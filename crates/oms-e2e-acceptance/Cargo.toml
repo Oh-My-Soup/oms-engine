@@ -35,8 +35,22 @@ oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }
 oms-security-runtime = { path = "../oms-security-runtime" }
 oms-store = { path = "../oms-store" }
+oms-wasm-host = { path = "../oms-wasm-host" }
+oms-daemon = { path = "../oms-daemon" }
 oms-runtime = { path = "../oms-runtime" }
 oms-provider-openai = { path = "../../../oms-provider-openai" }
+oms-provider-anthropic = { path = "../../../oms-provider-anthropic" }
+oms-provider-google = { path = "../../../oms-provider-google" }
+oms-memory-mnemopi = { path = "../../../oms-memory-mnemopi" }
+oms-observer-observational = { path = "../../../oms-observer-observational" }
+oms-tool-shell = { path = "../../../oms-tool-shell" }
+oms-tool-mcp-bridge = { path = "../../../oms-tool-mcp-bridge" }
+oms-middleware-core = { path = "../../../oms-middleware-core" }
+oms-frontend-tui = { path = "../../../oms-frontend-tui" }
+oms-frontend-acp = { path = "../../../oms-frontend-acp" }
 
+futures-util = "0.3"
 semver = "1"
 tempfile = "3"
+tokio-tungstenite = "0.26"
+uuid = { version = "1", features = ["serde"] }

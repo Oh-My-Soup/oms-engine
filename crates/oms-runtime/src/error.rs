@@ -6,6 +6,7 @@ use oms_kernel::KernelError;
 use oms_sdk::SdkError;
 use oms_security_runtime::RedactorError;
 use oms_store::StoreError;
+use oms_wasm_host::WasmHostError;
 use thiserror::Error;
 
 /// Deterministic crash-injection points for testing durable recovery (RFC-0001 Scenario 4).
@@ -92,6 +93,10 @@ pub enum RuntimeError {
     /// Underlying OS confinement error.
     #[error("confinement error: {0}")]
     Confinement(#[from] ConfinementError),
+
+    /// Underlying Wasmtime Component Model (`ConfinedComponent`) host error.
+    #[error("wasm host error: {0}")]
+    WasmHost(#[from] WasmHostError),
 
     /// Underlying contract validation error.
     #[error("contract error: {0}")]

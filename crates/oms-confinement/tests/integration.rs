@@ -473,7 +473,16 @@ async fn kill_tree_terminates_descendant_grandchild_in_process_group() {
     assert_ne!(grandchild_pid, child_pid);
 
     // Confirm grandchild is currently alive.
-    assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0);
+    let kill0 = unsafe { libc::kill(grandchild_pid, 0) };
+    if kill0 != 0 {
+        let err = std::io::Error::last_os_error();
+        let mut child_err = String::new();
+        if let Some(mut se) = child.take_stderr() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), se.read_to_string(&mut child_err)).await;
+        }
+        let c_status = child.try_wait();
+        panic!("grandchild {grandchild_pid} kill(0)={kill0} err={err:?} child_pid={child_pid} child_try_wait={c_status:?} child_stderr={child_err:?}");
+    }
 
     // kill_tree sends SIGKILL to -pgid, killing BOTH child and grandchild!
     let status = child.kill_tree().await.expect("kill_tree");

@@ -4,6 +4,7 @@ use oms_confinement::ConfinementError;
 use oms_contracts::{ContractError, ModuleTransport, TrustClass};
 use oms_platform_fs_safe::FsSafeError;
 use oms_sdk::SdkError;
+use oms_store_kernel::{ScopeDenyReason, StoreKernelError};
 use thiserror::Error;
 
 /// Unified fail-closed error type for signed store verification, context-bound
@@ -111,6 +112,29 @@ pub enum StoreError {
     #[error("invalid lockfile: {0}")]
     InvalidLockfile(String),
 
+    /// Verus-verified `oms-store-kernel` invariant or state-machine rejection
+    /// (TUF root rotation, rollback, freeze/expiry, mix-and-match, threshold quorum,
+    /// target digest, or lexical archive budget).
+    #[error("verified store kernel rejection: {0:?}")]
+    StoreKernel(StoreKernelError),
+
+    /// Malformed or missing TUF metadata document or offline cache entry.
+    #[error("invalid TUF metadata: {0}")]
+    TufMetadataInvalid(String),
+
+    /// TUF remote HTTP(S) transport, status, URL, or size-limit error.
+    #[error("TUF remote transport error for '{url}': {reason}")]
+    TufTransport { url: String, reason: String },
+
+    /// Multi-store priority or project shadowing policy denied module resolution
+    /// (`oms_store_kernel::resolve_project_shadowing`).
+    #[error("multi-store shadowing denied for module '{module_id}' ({reason:?}): {detail}")]
+    ShadowingDenied {
+        module_id: String,
+        reason: ScopeDenyReason,
+        detail: String,
+    },
+
     /// Underlying confined filesystem or archive extraction error.
     #[error("confined filesystem error: {0}")]
     FsSafe(#[from] FsSafeError),
@@ -150,5 +174,11 @@ impl StoreError {
             context: context.into(),
             source,
         }
+    }
+}
+
+impl From<StoreKernelError> for StoreError {
+    fn from(err: StoreKernelError) -> Self {
+        Self::StoreKernel(err)
     }
 }

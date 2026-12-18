@@ -2,12 +2,19 @@
 resolver = "2"
 members = [
     "crates/oms-kernel",
+    "crates/oms-redaction-kernel",
+    "crates/oms-store-kernel",
     "crates/oms-confinement",
     "crates/oms-storage-sqlite",
     "crates/oms-memory-local",
     "crates/oms-security-runtime",
     "crates/oms-store",
+    "crates/oms-wasm-host",
+    "crates/oms-daemon",
     "crates/oms-runtime",
     "crates/oms-cli",
     "crates/oms-e2e-acceptance",
+]
+exclude = [
+    "crates/oms-wasm-host/tests/guest-tool",
 ]

@@ -1,0 +1,407 @@
+use oms_contracts::{EngineId, LeaseEpoch, SessionId};
+use oms_daemon::{
+    format_lane_key, read_ipc_frame, redact_for_wire, AuthSnapshotResponse, DaemonClient,
+    DaemonError, DaemonServer, DaemonServices, LeaseHolder, MoveState, SessionLeaseService,
+    StoredCredentialInput, MAX_IPC_FRAME,
+};
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+
+fn holder(engine_id: u64, pid: u32) -> LeaseHolder {
+    LeaseHolder {
+        engine_id: EngineId::new(engine_id),
+        pid,
+        started_at_unix_ms: 1_700_000_000_000,
+    }
+}
+
+#[tokio::test]
+async fn uds_socket_enforces_0600_permissions_and_rejects_oversized_frame_before_allocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("oms-daemon.sock");
+
+    let server = DaemonServer::bind(&sock_path, DaemonServices::new()).unwrap();
+    // Verify socket file mode is strictly 0o600
+    let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "socket permissions must be strictly 0o600");
+
+    let handle = server.spawn();
+
+    // Normal ping succeeds
+    let mut client = DaemonClient::connect(&sock_path).await.unwrap();
+    let pid = client.ping().await.unwrap();
+    assert_eq!(pid, std::process::id());
+
+    // Hostile peer advertises a 500 MiB uint32_be length header without sending payload;
+    // daemon MUST reject BEFORE allocation and reply with FrameTooLarge error!
+    let mut raw_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let oversized_len: u32 = (MAX_IPC_FRAME as u32) + 1;
+    raw_stream
+        .write_all(&oversized_len.to_be_bytes())
+        .await
+        .unwrap();
+    raw_stream.flush().await.unwrap();
+
+    let resp_bytes = read_ipc_frame(&mut raw_stream)
+        .await
+        .unwrap()
+        .expect("daemon replies with error frame before closing");
+    let resp_str = String::from_utf8(resp_bytes).unwrap();
+    assert!(
+        resp_str.contains("frame_too_large"),
+        "expected frame_too_large error response, got: {resp_str}"
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn uds_exclusive_leases_takeover_and_2pc_freeze_gate_mutations_and_upgrade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("leases.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let mut client1 = DaemonClient::connect(&sock_path).await.unwrap();
+    let mut client2 = DaemonClient::connect(&sock_path).await.unwrap();
+    let sid = SessionId::new(77);
+
+    // 1. Client 1 claims exclusive lease (epoch = 1)
+    let lease1 = client1
+        .claim_lease(sid, holder(10, 1001), 60_000)
+        .await
+        .unwrap();
+    assert_eq!(lease1.lease_key, "session:77");
+    assert_eq!(lease1.lease_epoch, LeaseEpoch::new(1));
+    assert_eq!(lease1.move_state, MoveState::Active);
+
+    // 2. Client 2 is blocked by exclusive lease conflict
+    let conflict = client2
+        .claim_lease(sid, holder(20, 2002), 60_000)
+        .await
+        .expect_err("second client must be blocked while lease is active");
+    assert!(matches!(conflict, DaemonError::LeaseConflict(_)), "{conflict:?}");
+
+    // Client 1 heartbeat succeeds and mutation validates via oms-kernel::check_fenced_cas
+    let renewed = client1
+        .heartbeat_lease(sid, EngineId::new(10), LeaseEpoch::new(1), 60_000)
+        .await
+        .unwrap();
+    assert_eq!(renewed.lease_epoch, LeaseEpoch::new(1));
+    assert_eq!(
+        client1
+            .validate_mutation(sid, EngineId::new(10), LeaseEpoch::new(1))
+            .await
+            .unwrap(),
+        LeaseEpoch::new(1)
+    );
+
+    // 3. Explicit takeover by Client 2 strictly increments LeaseEpoch -> 2, fencing out Client 1!
+    let lease2 = client2
+        .takeover_lease(sid, holder(20, 2002), 60_000, "operator takeover")
+        .await
+        .unwrap();
+    assert_eq!(lease2.lease_epoch, LeaseEpoch::new(2));
+    assert_eq!(lease2.holder.as_ref().unwrap().engine_id, EngineId::new(20));
+
+    let stale_err = client1
+        .validate_mutation(sid, EngineId::new(10), LeaseEpoch::new(1))
+        .await
+        .expect_err("displaced writer with stale epoch 1 must be fenced out");
+    assert!(matches!(stale_err, DaemonError::StaleLeaseEpoch(_)), "{stale_err:?}");
+
+    // Daemon self-upgrade is allowed while all sessions are Active
+    client2.begin_self_upgrade().await.unwrap();
+
+    // 4. 2PC move `freeze` blocks mutations, lease transitions, AND daemon self-upgrade!
+    let state = client2.freeze_session(sid, "move-tx-01").await.unwrap();
+    assert_eq!(state, MoveState::Frozen);
+
+    let mut_blocked = client2
+        .validate_mutation(sid, EngineId::new(20), LeaseEpoch::new(2))
+        .await
+        .expect_err("frozen session must block mutations");
+    assert!(matches!(mut_blocked, DaemonError::SessionFrozen(_)), "{mut_blocked:?}");
+
+    let takeover_blocked = client1
+        .takeover_lease(sid, holder(10, 1001), 60_000, "attempt while frozen")
+        .await
+        .expect_err("frozen session must block takeover");
+    assert!(matches!(takeover_blocked, DaemonError::SessionFrozen(_)), "{takeover_blocked:?}");
+
+    let upgrade_blocked = client2
+        .begin_self_upgrade()
+        .await
+        .expect_err("frozen session must block daemon self-upgrade");
+    assert!(matches!(upgrade_blocked, DaemonError::UpgradeBlocked(_)), "{upgrade_blocked:?}");
+
+    // Wrong tx_id cannot thaw
+    let wrong_thaw = client2
+        .thaw_session(sid, "wrong-tx")
+        .await
+        .expect_err("wrong tx_id cannot thaw");
+    assert!(matches!(wrong_thaw, DaemonError::SessionFrozen(_)), "{wrong_thaw:?}");
+
+    // 5. Matching `thaw` restores MoveState::Active -> mutations and self-upgrade succeed again!
+    let thawed = client2.thaw_session(sid, "move-tx-01").await.unwrap();
+    assert_eq!(thawed, MoveState::Active);
+
+    assert_eq!(
+        client2
+            .validate_mutation(sid, EngineId::new(20), LeaseEpoch::new(2))
+            .await
+            .unwrap(),
+        LeaseEpoch::new(2)
+    );
+    client2.begin_self_upgrade().await.unwrap();
+
+    handle.shutdown().await;
+}
+
+#[test]
+fn lease_ttl_expiry_strictly_increments_epoch_via_checked_next() {
+    let svc = SessionLeaseService::new();
+    let sid = SessionId::new(5);
+
+    let first = svc.claim(sid, holder(1, 100), 1_000, 10_000).unwrap();
+    assert_eq!(first.lease_epoch, LeaseEpoch::new(1));
+
+    // Before expiry, second engine is blocked
+    assert!(matches!(
+        svc.claim(sid, holder(2, 200), 1_000, 10_500),
+        Err(DaemonError::LeaseConflict(_))
+    ));
+
+    // After expiry (now == 11_000), second engine claims and LeaseEpoch strictly advances to 2
+    let second = svc.claim(sid, holder(2, 200), 1_000, 11_000).unwrap();
+    assert_eq!(second.lease_epoch, LeaseEpoch::new(2));
+
+    // Release and reclaim strictly advances to 3 (never resets or reuses!)
+    svc.release(sid, EngineId::new(2), LeaseEpoch::new(2), 11_100)
+        .unwrap();
+    let third = svc.claim(sid, holder(1, 100), 1_000, 11_200).unwrap();
+    assert_eq!(third.lease_epoch, LeaseEpoch::new(3));
+}
+
+#[tokio::test]
+async fn uds_provider_slot_saturation_higher_limit_passthrough_and_disconnect_release() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("slots.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let lane = format_lane_key("openai", b"acct-secret-material").unwrap();
+    assert!(lane.starts_with("shared:openai:"));
+
+    // Client 1 grabs 1 slot on lane (active = 1)
+    let mut client1 = DaemonClient::connect(&sock_path).await.unwrap();
+    let grant1 = client1.acquire_slot(&lane, 1).await.unwrap();
+    assert_eq!(grant1.active_count, 1);
+
+    // Client 2 (lower limit = 1) blocks waiting on lane because active == 1
+    let sock2 = sock_path.clone();
+    let lane2 = lane.clone();
+    let waiter_low = tokio::spawn(async move {
+        let mut c2 = DaemonClient::connect(&sock2).await.unwrap();
+        let grant = c2.acquire_slot(&lane2, 1).await.unwrap();
+        (c2, grant)
+    });
+
+    // Wait briefly until Client 2 is queued in the broker
+    let mut observer = DaemonClient::connect(&sock_path).await.unwrap();
+    for _ in 0..50 {
+        let status = observer.slot_status(&lane).await.unwrap();
+        if status.queued_waiters == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(observer.slot_status(&lane).await.unwrap().queued_waiters, 1);
+
+    // Client 3 (higher limit = 2) PASSES lower-limit Client 2 immediately because active (1) < 2!
+    let mut client3 = DaemonClient::connect(&sock_path).await.unwrap();
+    let grant3 = tokio::time::timeout(Duration::from_secs(2), client3.acquire_slot(&lane, 2))
+        .await
+        .expect("higher-limit waiter must pass lower-limit waiter without blocking")
+        .unwrap();
+    assert_eq!(grant3.active_count, 2);
+
+    // Client 2 is STILL waiting because active == 2 (>= 1)
+    assert!(!waiter_low.is_finished());
+
+    // Release Client 3 explicitly (active drops 2 -> 1), Client 2 still waits (1 >= 1)
+    client3.release_slot(grant3.lease_id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiter_low.is_finished());
+
+    // Now DROP Client 1's UDS connection abruptly WITHOUT calling release_slot!
+    // Server MUST automatically release Client 1's slot on UDS disconnect, unblocking Client 2!
+    drop(client1);
+
+    let (_client2, grant2) = tokio::time::timeout(Duration::from_secs(2), waiter_low)
+        .await
+        .expect("disconnect of Client 1 must automatically unblock queued Client 2")
+        .unwrap();
+    assert_eq!(grant2.lane_key, lane);
+    assert_eq!(grant2.active_count, 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn uds_auth_broker_etag_snapshots_refresh_cooldown_and_zero_secret_leak_on_wire() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("auth.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let mut client = DaemonClient::connect(&sock_path).await.unwrap();
+
+    let secret_refresh = "rt_SUPER_SECRET_REFRESH_TOKEN_987654321";
+    let secret_client = "cs_ULTRA_SECRET_CLIENT_SECRET_555444333";
+    let secret_dpop = "-----BEGIN PRIVATE KEY-----DPOP_SECRET_KEY_XYZ-----END PRIVATE KEY-----";
+
+    // Register credential containing all three secret refresh fields (even duplicated inside metadata!)
+    let etag1 = client
+        .upsert_credential(StoredCredentialInput {
+            credential_id: "openai-acct-1".to_owned(),
+            provider: "openai".to_owned(),
+            account_label: Some("work@example.com".to_owned()),
+            access_token: Some("acc_initial_token".to_owned()),
+            expires_at_unix_ms: Some(9_999_999_999_000),
+            refresh_token: Some(secret_refresh.to_owned()),
+            client_secret: Some(secret_client.to_owned()),
+            dpop_private_key: Some(secret_dpop.to_owned()),
+            metadata: json!({
+                "tier": "pro",
+                "refresh_token": secret_refresh,
+                "clientSecret": secret_client,
+                "nested": {
+                    "dpop_private_key": secret_dpop,
+                    "region": "us-east"
+                }
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(etag1 >= 2);
+
+    // Fetch snapshot and inspect RAW wire bytes for ZERO secret leakage!
+    let (raw_wire, snap_resp) = client.auth_snapshot_with_wire_bytes(None).await.unwrap();
+    let wire_str = String::from_utf8(raw_wire).expect("valid UTF-8 JSON wire payload");
+
+    // STRICT ASSERTION (R1, RFC §3.2): ZERO bytes of refresh_token / client_secret / dpop_private_key!
+    for forbidden in [
+        secret_refresh,
+        secret_client,
+        secret_dpop,
+        "refresh_token",
+        "client_secret",
+        "dpop_private_key",
+        "clientSecret",
+    ] {
+        assert!(
+            !wire_str.contains(forbidden),
+            "FORBIDDEN secret material `{forbidden}` leaked into wire payload: {wire_str}"
+        );
+    }
+
+    let snap = match snap_resp {
+        AuthSnapshotResponse::Snapshot(s) => s,
+        other => panic!("expected full snapshot, got {other:?}"),
+    };
+    assert_eq!(snap.etag, etag1);
+    assert_eq!(snap.credentials.len(), 1);
+    assert_eq!(snap.credentials[0].access_token.as_deref(), Some("acc_initial_token"));
+    assert!(snap.credentials[0].has_refresh_credential);
+    assert_eq!(snap.credentials[0].metadata["tier"], json!("pro"));
+    assert_eq!(snap.credentials[0].metadata["nested"]["region"], json!("us-east"));
+
+    // ETag conditional request matches -> NotModified!
+    let not_mod = client.auth_snapshot(Some(etag1)).await.unwrap();
+    assert_eq!(not_mod, AuthSnapshotResponse::NotModified { etag: etag1 });
+
+    // Account cooldown block bumps ETag and surfaces `is_blocked = true`
+    let etag2 = client
+        .block_account("openai-acct-1", 60_000, "429 rate limited")
+        .await
+        .unwrap();
+    assert!(etag2 > etag1);
+    let after_block = client.auth_snapshot(Some(etag1)).await.unwrap();
+    match after_block {
+        AuthSnapshotResponse::Snapshot(s) => {
+            assert_eq!(s.etag, etag2);
+            assert!(s.credentials[0].is_blocked);
+            assert_eq!(
+                s.credentials[0].block_reason.as_deref(),
+                Some("429 rate limited")
+            );
+        }
+        other => panic!("expected updated snapshot after block, got {other:?}"),
+    }
+
+    // Server-side refresh runs strictly inside daemon, rotates access_token, clears block, bumps ETag!
+    let refreshed = client.request_refresh("openai-acct-1").await.unwrap();
+    assert_eq!(refreshed.refresh_count, 1);
+    assert_eq!(
+        refreshed.access_token.as_deref(),
+        Some("acc_openai-acct-1_rev1")
+    );
+    assert!(!refreshed.is_blocked);
+
+    // Direct redact_for_wire unit check
+    let scrubbed = redact_for_wire(&json!({
+        "ok": 1,
+        "refresh_token": "x",
+        "client_secret": "y",
+        "dpop_private_key": "z",
+        "arr": [{ "dpopPrivateKey": "w", "keep": true }]
+    }));
+    assert_eq!(scrubbed, json!({ "ok": 1, "arr": [{ "keep": true }] }));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_slot_broker_preserves_fifo_fairness_among_equal_limit_waiters() {
+    use oms_daemon::ProviderSlotBroker;
+
+    let broker = ProviderSlotBroker::new();
+    let lane = format_lane_key("anthropic", b"cred-fifo-test").unwrap();
+
+    // Connection 1 holds the sole slot at limit=1
+    let g1 = broker.acquire(&lane, 1, 1).await.unwrap();
+    assert_eq!(g1.active_count, 1);
+
+    // Enqueue 3 equal-limit waiters (conns 2, 3, 4) in strict FIFO order
+    let mut rx2 = broker.enqueue_acquire(&lane, 2, 1).unwrap();
+    let mut rx3 = broker.enqueue_acquire(&lane, 3, 1).unwrap();
+    let mut rx4 = broker.enqueue_acquire(&lane, 4, 1).unwrap();
+    assert!(rx2.try_recv().is_err());
+    assert!(rx3.try_recv().is_err());
+    assert!(rx4.try_recv().is_err());
+
+    // Release conn 1 -> conn 2 MUST wake first while 3 and 4 remain blocked
+    broker.release(g1.lease_id, 1).unwrap();
+    let g2 = rx2.await.unwrap().unwrap();
+    assert!(rx3.try_recv().is_err());
+    assert!(rx4.try_recv().is_err());
+
+    // Release conn 2 -> conn 3 MUST wake next while 4 remains blocked
+    broker.release(g2.lease_id, 2).unwrap();
+    let g3 = rx3.await.unwrap().unwrap();
+    assert!(rx4.try_recv().is_err());
+
+    // Release conn 3 -> conn 4 wakes last
+    broker.release(g3.lease_id, 3).unwrap();
+    let g4 = rx4.await.unwrap().unwrap();
+    assert_eq!(g4.active_count, 1);
+    broker.release(g4.lease_id, 4).unwrap();
+    assert_eq!(broker.lane_status(&lane).unwrap().active_count, 0);
+}

@@ -1,5 +1,5 @@
 //! `oms-storage-sqlite` — SQLite WAL fenced transactional storage backend for OMS v2
-//! (RFC-0001 §2.1, §4.4 Slot 4, Scenarios 4 & 10).
+//! (RFC-0001 §2.1, §4.4 Slot 4, §7 Phase 2, §8.2, Scenarios 4 & 10).
 //!
 //! # Guarantees
 //! - `#![forbid(unsafe_code)]`
@@ -9,12 +9,21 @@
 //!   and scope-authorized content-addressed `blobs`.
 //! - Every mutation executes an atomic Fenced CAS inside `BEGIN IMMEDIATE` verifying
 //!   `lease_valid == 1 && lease_holder == writer_id && lease_epoch == expected_lease_epoch && move_state == 'Active' && revision == expected_rev`.
+//! - Atomic legacy `oh-my-soup` JSONL v3 session importer (`SqliteSessionStore::import_jsonl_v3`)
+//!   and lossless versioned JSONL v4 interchange exporter/importer
+//!   (`SqliteSessionStore::export_jsonl_v4` / `SqliteSessionStore::import_jsonl_v4`).
 
 #![forbid(unsafe_code)]
 
+mod jsonl_migration;
 mod schema;
 mod store;
 
+pub use jsonl_migration::{
+    format_v3_title_slot, JsonlMigrationError, TranscriptArenaRow, V3ImportReport,
+    JSONL_V3_SESSION_VERSION, JSONL_V3_TITLE_SLOT_BYTES, JSONL_V4_HEADER_TYPE,
+    JSONL_V4_SCHEMA_VERSION,
+};
 pub use schema::{
     blob_ref_for_digest, context_blob_scope, session_blob_scope, MoveState, UNSCOPED_BLOB_SCOPE,
 };

@@ -1,6 +1,8 @@
-//! Bounded-literal streaming secret redactor (RFC-0001 §3.2, §7 Phase 1B/1D, R7, B5, Scenario 15).
+//! Bounded-literal streaming secret redactor (RFC-0001 §3.2, §7 Phase 1B/1D/2, R7, B5, Scenario 15).
 //!
-//! Guarantees three formal properties over any finite set of bounded non-empty byte literals:
+//! Core matching and bounded-delay streaming execution delegate directly to the Verus-verified
+//! [`oms_redaction_kernel`] (`VerifiedMultiLiteralRedactor` and `redact_multi_whole_exec`),
+//! guaranteeing three machine-checked properties over any finite set of bounded non-empty byte literals:
 //! 1. **Prefix Safety**: No byte emitted by [`StreamingLiteralRedactor::push_chunk`] can ever be
 //!    part of an unredacted secret or require revision under any future byte suffix.
 //! 2. **Bounded-Delay Progress**: Held-back bytes after every `push_chunk` call never exceed
@@ -8,7 +10,9 @@
 //! 3. **EOF Equivalence**: For every input and every arbitrary chunk partition,
 //!    `concat(push_chunk(...), finish()) == redact_whole(secrets, full_input)` byte-for-byte.
 
-use std::cmp::Reverse;
+use oms_redaction_kernel::{
+    redact_multi_whole_exec, LiteralRule, RedactionKernelError, VerifiedMultiLiteralRedactor,
+};
 use std::fmt;
 use thiserror::Error;
 
@@ -69,74 +73,58 @@ impl fmt::Debug for ProtectedSecret {
     }
 }
 
-/// Canonical whole-input reference redactor (RFC-0001 R7 / B5).
+/// Canonical whole-input reference redactor (RFC-0001 R7 / B5), delegating directly to the
+/// Verus-verified [`oms_redaction_kernel::redact_multi_whole_exec`].
 ///
 /// Semantics: greedy left-to-right scan. At the earliest match position, the longest matching
 /// literal wins (tie-broken by earliest index in `secrets`), emitting `replacement` and advancing
 /// past the matched literal. Non-matching positions emit the input byte verbatim and advance by 1.
 pub fn redact_whole(secrets: &[ProtectedSecret], input: &[u8]) -> Result<Vec<u8>, RedactorError> {
+    let mut rules = Vec::with_capacity(secrets.len());
     for secret in secrets {
         if secret.literal.is_empty() {
             return Err(RedactorError::EmptyLiteral {
                 secret_id: secret.id.clone(),
             });
         }
+        rules.push(LiteralRule::new(
+            secret.literal.clone(),
+            secret.replacement.clone(),
+        ));
     }
 
-    if secrets.is_empty() || input.is_empty() {
-        return Ok(input.to_vec());
-    }
-
-    let mut out = Vec::with_capacity(input.len());
-    let mut pos = 0;
-
-    while pos < input.len() {
-        let rem = &input[pos..];
-        let mut best: Option<(usize, usize)> = None; // (secret_index, literal_len)
-
-        for (idx, secret) in secrets.iter().enumerate() {
-            let lit = &secret.literal;
-            if rem.starts_with(lit) {
-                match best {
-                    None => best = Some((idx, lit.len())),
-                    Some((_, best_len)) if lit.len() > best_len => best = Some((idx, lit.len())),
-                    // Equal length keeps the earlier secret index (tie-break rule).
-                    Some(_) => {}
-                }
+    redact_multi_whole_exec(&rules, input).map_err(|err| match err {
+        RedactionKernelError::EmptyPattern => RedactorError::EmptyLiteral {
+            secret_id: secrets
+                .iter()
+                .find(|s| s.literal.is_empty())
+                .map(|s| s.id.clone())
+                .unwrap_or_default(),
+        },
+        RedactionKernelError::PatternTooLong | RedactionKernelError::InvalidMaxPatternLen => {
+            RedactorError::PatternTooLong {
+                secret_id: String::new(),
+                len: rules.iter().map(|r| r.pattern.len()).max().unwrap_or(0),
+                max_pattern_bytes: usize::MAX,
             }
         }
-
-        if let Some((idx, matched_len)) = best {
-            out.extend_from_slice(&secrets[idx].replacement);
-            pos += matched_len;
-        } else {
-            out.push(rem[0]);
-            pos += 1;
-        }
-    }
-
-    Ok(out)
+    })
 }
 
-/// Streaming bounded-literal secret redactor with provable prefix safety, bounded decision delay,
-/// and exact byte-for-byte EOF equivalence with [`redact_whole`].
+/// Streaming bounded-literal secret redactor with Verus-verified prefix safety, bounded decision
+/// delay, and exact byte-for-byte EOF equivalence with [`redact_whole`].
 #[derive(Clone)]
 pub struct StreamingLiteralRedactor {
-    secrets: Vec<ProtectedSecret>,
-    /// Secret indices grouped by first byte, pre-sorted by `(Reverse(literal.len()), secret_idx)`.
-    by_first_byte: Box<[Vec<usize>; 256]>,
-    max_pattern_bytes: usize,
-    max_literal_len: usize,
-    buffer: Vec<u8>,
+    kernel: VerifiedMultiLiteralRedactor,
 }
 
 impl fmt::Debug for StreamingLiteralRedactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamingLiteralRedactor")
-            .field("secret_count", &self.secrets.len())
-            .field("max_pattern_bytes", &self.max_pattern_bytes)
+            .field("secret_count", &self.kernel.rule_count())
+            .field("max_pattern_bytes", &self.kernel.max_pattern_len())
             .field("max_holdback_bytes", &self.max_holdback_bytes())
-            .field("buffered_len", &self.buffer.len())
+            .field("buffered_len", &self.buffered_len())
             .field("buffer", &"<REDACTED>")
             .finish()
     }
@@ -150,41 +138,39 @@ impl StreamingLiteralRedactor {
         secrets: Vec<ProtectedSecret>,
         max_pattern_bytes: usize,
     ) -> Result<Self, RedactorError> {
-        let mut max_literal_len = 0usize;
-        let mut by_first_byte: Box<[Vec<usize>; 256]> =
-            Box::new(std::array::from_fn(|_| Vec::new()));
-
-        for (idx, secret) in secrets.iter().enumerate() {
+        let mut rules = Vec::with_capacity(secrets.len());
+        for secret in secrets {
             let len = secret.literal.len();
             if len == 0 {
                 return Err(RedactorError::EmptyLiteral {
-                    secret_id: secret.id.clone(),
+                    secret_id: secret.id,
                 });
             }
             if len > max_pattern_bytes {
                 return Err(RedactorError::PatternTooLong {
-                    secret_id: secret.id.clone(),
+                    secret_id: secret.id,
                     len,
                     max_pattern_bytes,
                 });
             }
-            if len > max_literal_len {
-                max_literal_len = len;
-            }
-            by_first_byte[secret.literal[0] as usize].push(idx);
+            rules.push(LiteralRule::new(secret.literal, secret.replacement));
         }
 
-        for bucket in by_first_byte.iter_mut() {
-            bucket.sort_unstable_by_key(|&idx| (Reverse(secrets[idx].literal.len()), idx));
-        }
+        let kernel = VerifiedMultiLiteralRedactor::new(rules, max_pattern_bytes).map_err(
+            |err| match err {
+                RedactionKernelError::EmptyPattern => RedactorError::EmptyLiteral {
+                    secret_id: String::new(),
+                },
+                RedactionKernelError::PatternTooLong
+                | RedactionKernelError::InvalidMaxPatternLen => RedactorError::PatternTooLong {
+                    secret_id: String::new(),
+                    len: max_pattern_bytes.saturating_add(1),
+                    max_pattern_bytes,
+                },
+            },
+        )?;
 
-        Ok(Self {
-            secrets,
-            by_first_byte,
-            max_pattern_bytes,
-            max_literal_len,
-            buffer: Vec::with_capacity(max_literal_len),
-        })
+        Ok(Self { kernel })
     }
 
     /// Construct a new streaming redactor using [`DEFAULT_MAX_PATTERN_BYTES`].
@@ -194,38 +180,28 @@ impl StreamingLiteralRedactor {
 
     /// Configured maximum literal length bound.
     pub fn max_pattern_bytes(&self) -> usize {
-        self.max_pattern_bytes
+        self.kernel.max_pattern_len()
     }
 
     /// Maximum number of bytes that can ever remain held back between chunks
     /// (`max_literal_len - 1`, or `0` when no secrets are registered).
     pub fn max_holdback_bytes(&self) -> usize {
-        self.max_literal_len.saturating_sub(1)
+        self.kernel.max_holdback_bytes()
     }
 
     /// Number of undecided bytes currently held in the streaming lookahead buffer.
     pub fn buffered_len(&self) -> usize {
-        self.buffer.len()
+        self.kernel.buffered_len()
     }
 
     /// Push the next input chunk and return ONLY the provably safe prefix whose redaction
     /// cannot change under any future byte suffix.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
-        if !chunk.is_empty() {
-            self.buffer.extend_from_slice(chunk);
-        }
-        if self.buffer.is_empty() {
-            return Vec::new();
-        }
-
-        let (out, consumed) = self.scan_slice(&self.buffer, false);
-        if consumed > 0 {
-            self.buffer.drain(0..consumed);
-        }
+        let out = self.kernel.push_chunk(chunk);
         debug_assert!(
-            self.buffer.len() <= self.max_holdback_bytes(),
+            self.buffered_len() <= self.max_holdback_bytes(),
             "held-back tail {} exceeded max_holdback_bytes {}",
-            self.buffer.len(),
+            self.buffered_len(),
             self.max_holdback_bytes()
         );
         out
@@ -233,83 +209,52 @@ impl StreamingLiteralRedactor {
 
     /// Signal EOF, flushing all remaining buffered bytes cleanly according to [`redact_whole`]
     /// semantics.
-    pub fn finish(mut self) -> Vec<u8> {
-        if self.buffer.is_empty() {
-            return Vec::new();
-        }
-        let (out, consumed) = self.scan_slice(&self.buffer, true);
-        debug_assert_eq!(consumed, self.buffer.len());
-        self.buffer.clear();
-        out
+    pub fn finish(self) -> Vec<u8> {
+        self.kernel.finish()
     }
 
     /// One-shot redaction helper using this redactor's compiled secret set without mutating its
     /// internal streaming buffer.
     pub fn redact_bytes(&self, input: &[u8]) -> Vec<u8> {
-        if self.secrets.is_empty() || input.is_empty() {
-            return input.to_vec();
-        }
-        let (out, consumed) = self.scan_slice(input, true);
-        debug_assert_eq!(consumed, input.len());
-        out
+        self.kernel.redact_bytes(input)
     }
+}
 
-    /// Core prefix-safe scanner.
-    ///
-    /// At each cursor position `pos` in `data`:
-    /// - `candidates = by_first_byte[data[pos]]` is sorted by `(Reverse(lit.len()), secret_idx)`.
-    /// - All candidates with `lit.len() > rem.len()` appear before all candidates with
-    ///   `lit.len() <= rem.len()`.
-    /// - If `!is_eof` and ANY candidate with `lit.len() > rem.len()` starts with `rem`, then
-    ///   `rem` is a strict prefix of a longer candidate whose match outcome depends on future
-    ///   bytes; we MUST stop and hold `rem` (whose length is strictly `< max_literal_len`, so
-    ///   `<= max_holdback_bytes()`).
-    /// - Otherwise, NO candidate with `lit.len() > rem.len()` can ever match at `pos`, so the
-    ///   first candidate with `lit.len() <= rem.len()` matching `rem` is provably the longest
-    ///   earliest-index winner under ANY future suffix. If none match, `rem[0]` is provably
-    ///   safe to emit literally.
-    fn scan_slice(&self, data: &[u8], is_eof: bool) -> (Vec<u8>, usize) {
-        let mut out = Vec::with_capacity(data.len());
-        let mut pos = 0usize;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        while pos < data.len() {
-            let rem = &data[pos..];
-            let candidates = &self.by_first_byte[rem[0] as usize];
-            if candidates.is_empty() {
-                out.push(rem[0]);
-                pos += 1;
-                continue;
-            }
+    #[test]
+    fn streaming_redactor_delegates_step_for_step_to_verified_kernel() {
+        let secrets = vec![
+            ProtectedSecret::new("short", b"ab".to_vec(), b"[AB]".to_vec()),
+            ProtectedSecret::new("long", b"abcde".to_vec(), b"[ABCDE]".to_vec()),
+        ];
+        let rules = vec![
+            LiteralRule::new(b"ab".to_vec(), b"[AB]".to_vec()),
+            LiteralRule::new(b"abcde".to_vec(), b"[ABCDE]".to_vec()),
+        ];
 
-            let mut hold = false;
-            let mut matched: Option<usize> = None;
+        let payload = b"xxabcdexxabcdXxxab";
+        assert_eq!(
+            redact_whole(&secrets, payload).unwrap(),
+            redact_multi_whole_exec(&rules, payload).unwrap()
+        );
 
-            for &idx in candidates {
-                let lit = &self.secrets[idx].literal;
-                if lit.len() > rem.len() {
-                    if !is_eof && lit.starts_with(rem) {
-                        hold = true;
-                        break;
-                    }
-                } else if rem.starts_with(lit) {
-                    matched = Some(idx);
-                    break;
-                }
-            }
+        let mut runtime_redactor = StreamingLiteralRedactor::new(secrets, 32).unwrap();
+        let mut kernel_redactor = VerifiedMultiLiteralRedactor::new(rules, 32).unwrap();
 
-            if hold {
-                break;
-            }
-
-            if let Some(idx) = matched {
-                out.extend_from_slice(&self.secrets[idx].replacement);
-                pos += self.secrets[idx].literal.len();
-            } else {
-                out.push(rem[0]);
-                pos += 1;
-            }
+        for chunk in payload.chunks(2) {
+            assert_eq!(
+                runtime_redactor.push_chunk(chunk),
+                kernel_redactor.push_chunk(chunk)
+            );
+            assert_eq!(
+                runtime_redactor.buffered_len(),
+                kernel_redactor.buffered_len()
+            );
         }
 
-        (out, pos)
+        assert_eq!(runtime_redactor.finish(), kernel_redactor.finish());
     }
 }

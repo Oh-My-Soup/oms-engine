@@ -25,6 +25,7 @@ use crate::trust::{
     collect_manifest_capabilities, current_target_triple, SignedTargetEntry, StoreConfig,
     TrustedStoreRoot,
 };
+use crate::tuf::{TufRemoteClient, TufRemoteStoreConfig, TufStateStore};
 use async_trait::async_trait;
 use oms_confinement::{spawn_confined, ConfinementPolicy};
 use oms_contracts::{
@@ -314,10 +315,97 @@ impl StoreManager {
         Ok(removed)
     }
 
+    /// Path to the default SQLite WAL TUF state store (`tuf_state.sqlite`) under `data_root`.
+    pub fn tuf_state_path(&self) -> PathBuf {
+        self.data_root.join("tuf_state.sqlite")
+    }
+
+    /// Open or initialize the default [`TufStateStore`] at `<data_root>/tuf_state.sqlite`.
+    pub fn open_tuf_state_store(&self) -> Result<TufStateStore, StoreError> {
+        TufStateStore::open(self.tuf_state_path())
+    }
+
     /// Remove `data_root` cleanly even when immutable read-only generations (`0o500` / `0o400`)
     /// have been published inside it. Useful for clean teardown in tests and uninstall workflows.
     pub fn remove_all_managed_data(&self) -> Result<(), StoreError> {
         remove_tree_best_effort(&self.data_root)
+    }
+
+    /// Phase 2 Transactional Confined Installation from an HTTP(S) or offline TUF remote store
+    /// backed by `oms_store_kernel::TufVerifierState`, `oms_store_kernel::ArchiveBudget`, and
+    /// [`TufStateStore`] (RFC-0001 v5 §3.2, §5.1–§5.3, R20–R22, B5).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_from_tuf_remote(
+        &self,
+        config: &TufRemoteStoreConfig,
+        tuf_state: &TufStateStore,
+        module_id: &str,
+        version: Option<&str>,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+    ) -> Result<InstalledModule, StoreError> {
+        self.install_from_tuf_remote_at(
+            config,
+            tuf_state,
+            module_id,
+            version,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+            now_unix_secs(),
+        )
+        .await
+    }
+
+    /// Same as [`Self::install_from_tuf_remote`], evaluating TUF metadata expiry/freshness
+    /// (`now < expires_at`) against an explicit `now_unix_secs` timestamp.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_from_tuf_remote_at(
+        &self,
+        config: &TufRemoteStoreConfig,
+        tuf_state: &TufStateStore,
+        module_id: &str,
+        version: Option<&str>,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+        now_unix_secs: u64,
+    ) -> Result<InstalledModule, StoreError> {
+        // ── Step 1: Full Verus-verified TUF update chain + bounded download + digest + ArchiveBudget ──
+        let host_target = current_target_triple();
+        let client = TufRemoteClient::new(config.clone(), tuf_state.clone())?
+            .with_max_archive_bytes(self.max_archive_bytes)
+            .with_extract_limits(self.extract_limits.clone());
+
+        let verified_artifact = client
+            .fetch_and_verify_target_at(module_id, version, &host_target, now_unix_secs)
+            .await?;
+        let target = verified_artifact.target;
+
+        // ── Step 2: Trust-class & transport admission check ──
+        enforce_phase1_trust_and_transport(target.trust_class, target.transport)?;
+
+        // ── Step 3: Evaluate context-bound local Host Grant Store (R21, B5) ──
+        let identity = target.module_identity();
+        let (grant_check, should_activate) = self.evaluate_context_grant_for_install(
+            &identity,
+            &target.requested_capabilities,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+        )?;
+
+        // ── Steps 5–8: Confined openat2 extraction + manifest verify + Landlock/seccomp handshake + atomic activation ──
+        self.install_verified_target_archive(
+            target,
+            &verified_artifact.archive_bytes,
+            context,
+            policy_epoch,
+            grant_check,
+            should_activate,
+        )
+        .await
     }
 
     /// Install a module from a [`StoreConfig`], enforcing Phase 1 policy (`R20`) first so
@@ -370,10 +458,60 @@ impl StoreManager {
         let identity = target.module_identity();
 
         // ── Step 3: Evaluate context-bound local Host Grant Store (R21, B5, Scenario 14) ──
-        let grant_check = self.grant_store.is_authorized(
+        let (grant_check, should_activate) = self.evaluate_context_grant_for_install(
             &identity,
-            context,
             &target.requested_capabilities,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+        )?;
+
+        // ── Step 4: Read `.tar.gz` via ConfinedRoot & verify SHA-256 BEFORE extraction ──
+        let confined_store = ConfinedRoot::open(&root.root_path)?;
+        let archive_read = confined_store
+            .read_file_bounded(target.archive_rel_path.as_str(), self.max_archive_bytes)?;
+        if archive_read.truncated {
+            return Err(StoreError::InvalidStoreIndex(format!(
+                "artifact '{}' exceeds maximum allowed archive size of {} bytes",
+                target.archive_rel_path, self.max_archive_bytes
+            )));
+        }
+
+        let actual_digest = ArtifactDigest::sha256_of(&archive_read.bytes);
+        if actual_digest != target.artifact_digest {
+            return Err(StoreError::DigestMismatch {
+                subject: format!(
+                    "archive '{}' for module '{}'",
+                    target.archive_rel_path, target.module_id
+                ),
+                expected: target.artifact_digest.as_hex().to_owned(),
+                actual: actual_digest.as_hex().to_owned(),
+            });
+        }
+
+        self.install_verified_target_archive(
+            target,
+            &archive_read.bytes,
+            context,
+            policy_epoch,
+            grant_check,
+            should_activate,
+        )
+        .await
+    }
+
+    fn evaluate_context_grant_for_install(
+        &self,
+        identity: &ModuleIdentity,
+        requested_capabilities: &[CapabilitySpec],
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+    ) -> Result<(GrantCheck, bool), StoreError> {
+        let grant_check = self.grant_store.is_authorized(
+            identity,
+            context,
+            requested_capabilities,
             policy_epoch,
         )?;
 
@@ -406,28 +544,19 @@ impl StoreManager {
             }
         };
 
-        // ── Step 4: Read `.tar.gz` via ConfinedRoot & verify SHA-256 BEFORE extraction ──
-        let confined_store = ConfinedRoot::open(&root.root_path)?;
-        let archive_read = confined_store
-            .read_file_bounded(target.archive_rel_path.as_str(), self.max_archive_bytes)?;
-        if archive_read.truncated {
-            return Err(StoreError::InvalidStoreIndex(format!(
-                "artifact '{}' exceeds maximum allowed archive size of {} bytes",
-                target.archive_rel_path, self.max_archive_bytes
-            )));
-        }
+        Ok((grant_check, should_activate))
+    }
 
-        let actual_digest = ArtifactDigest::sha256_of(&archive_read.bytes);
-        if actual_digest != target.artifact_digest {
-            return Err(StoreError::DigestMismatch {
-                subject: format!(
-                    "archive '{}' for module '{}'",
-                    target.archive_rel_path, target.module_id
-                ),
-                expected: target.artifact_digest.as_hex().to_owned(),
-                actual: actual_digest.as_hex().to_owned(),
-            });
-        }
+    async fn install_verified_target_archive(
+        &self,
+        target: SignedTargetEntry,
+        archive_bytes: &[u8],
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        grant_check: GrantCheck,
+        should_activate: bool,
+    ) -> Result<InstalledModule, StoreError> {
+        let identity = target.module_identity();
 
         // ── Step 5: Extract into isolated staging directory via `oms-platform-fs-safe` ──
         ensure_private_dir(&self.data_root)?;
@@ -442,7 +571,7 @@ impl StoreManager {
         let mut stage_guard = StagingGuard::new(stage_dir.clone());
 
         let _extract_report = extract_tar_gz_confined(
-            &archive_read.bytes,
+            archive_bytes,
             &stage_dir,
             self.extract_limits.clone(),
         )?;

@@ -85,7 +85,7 @@ impl SqliteSessionStore {
         })
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, SdkError> {
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, SdkError> {
         self.conn
             .lock()
             .map_err(|_| SdkError::Internal("sqlite connection mutex poisoned".to_owned()))
@@ -1647,7 +1647,7 @@ fn check_and_bump_fence_tx(
     Ok(new_rev)
 }
 
-fn insert_journal_entry_tx(tx: &Transaction<'_>, mut entry: JournalEntry) -> Result<(), SdkError> {
+pub(crate) fn insert_journal_entry_tx(tx: &Transaction<'_>, mut entry: JournalEntry) -> Result<(), SdkError> {
     let session_id_i64 = u64_to_i64(entry.session_id.as_u64(), "session_id")?;
     let branch_id_i64 = u64_to_i64(entry.branch_id.as_u64(), "branch_id")?;
 
@@ -1708,7 +1708,7 @@ fn insert_journal_entry_tx(tx: &Transaction<'_>, mut entry: JournalEntry) -> Res
     Ok(())
 }
 
-fn persist_verified_blob_tx(
+pub(crate) fn persist_verified_blob_tx(
     tx: &Transaction<'_>,
     blob_ref: &BlobRef,
     session_scope: &str,
@@ -1751,7 +1751,7 @@ fn persist_verified_blob_tx(
     Ok(())
 }
 
-fn verify_blob_persisted_tx(
+pub(crate) fn verify_blob_persisted_tx(
     tx: &Transaction<'_>,
     blob_ref: &BlobRef,
     expected_sha256_hex: &str,
@@ -1825,7 +1825,7 @@ fn load_blob_scoped_conn(
     Ok(bytes)
 }
 
-fn insert_injection_receipt_tx(
+pub(crate) fn insert_injection_receipt_tx(
     tx: &Transaction<'_>,
     session_id: SessionId,
     branch_id: BranchId,
