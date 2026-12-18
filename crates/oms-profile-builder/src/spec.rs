@@ -1,0 +1,454 @@
+//! Declarative static profile specification (`ProfileSpec`, parsed from `oms-profile.toml`)
+//! across all OMS v2 modular slots (RFC-0001 v5 §4.3, §4.4, §7 Phase 3).
+
+use crate::error::ProfileBuildError;
+use oms_contracts::{ArtifactDigest, ContractSlot, ModuleId, ModuleTransport, TrustClass};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Supported schema version for `oms-profile.toml`.
+pub const PROFILE_SCHEMA_VERSION: &str = "0.1.0";
+
+/// Maximum byte length for `profile_name` and `binary_name`.
+pub const MAX_PROFILE_NAME_LEN: usize = 128;
+
+fn default_profile_schema_version() -> String {
+    PROFILE_SCHEMA_VERSION.to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Execution boundary and packaging transport declared for a profile module entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileTransport {
+    /// Statically linked Rust crate inside the runtime TCB (requires explicit `tcb-opt-in.toml` entry).
+    #[serde(alias = "TrustedStatic")]
+    TrustedStatic,
+    /// Bundled out-of-process native RPC executable supervised under mandatory OS confinement.
+    #[serde(alias = "ConfinedNative")]
+    ConfinedNative,
+    /// Bundled WebAssembly Component Model (`.wasm`) artifact executed in Wasmtime with resource caps.
+    #[serde(alias = "ConfinedComponent")]
+    ConfinedComponent,
+}
+
+impl ProfileTransport {
+    /// Map this profile transport onto its enforceable [`oms_contracts::TrustClass`].
+    pub const fn trust_class(self) -> TrustClass {
+        match self {
+            Self::TrustedStatic => TrustClass::TrustedStatic,
+            Self::ConfinedNative => TrustClass::ConfinedNative,
+            Self::ConfinedComponent => TrustClass::ConfinedComponent,
+        }
+    }
+
+    /// Map this profile transport onto its [`oms_contracts::ModuleTransport`].
+    pub const fn module_transport(self) -> ModuleTransport {
+        match self {
+            Self::TrustedStatic => ModuleTransport::StaticRust,
+            Self::ConfinedNative => ModuleTransport::NativeRpcStdio,
+            Self::ConfinedComponent => ModuleTransport::WasmComponent,
+        }
+    }
+
+    /// Canonical snake_case identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TrustedStatic => "trusted_static",
+            Self::ConfinedNative => "confined_native",
+            Self::ConfinedComponent => "confined_component",
+        }
+    }
+}
+
+/// Registration adapter strategy used when wiring a module into the generated static profile binary.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationAdapterKind {
+    /// Verify crate linkage (`use <crate> as _;`) and register descriptor metadata.
+    #[default]
+    CrateLink,
+    /// Slot 1 (`oms_sdk::Provider`) trait constructor / adapter.
+    ProviderTrait,
+    /// Slot 2 (`oms_sdk::MemorySystem`) trait constructor / adapter.
+    MemoryTrait,
+    /// Slot 2 companion (`oms_sdk::TrajectoryObserver`) trait constructor / adapter.
+    ObserverTrait,
+    /// Slot 3 (`oms_sdk::Tool`) static Rust trait constructor / adapter.
+    ToolTrait,
+    /// Slot 5 (`oms_sdk::Middleware`) trait constructor / adapter.
+    MiddlewareTrait,
+    /// Slot 6 (`oms.frontend`) port constructor / adapter.
+    FrontendPort,
+    /// Bundled `ConfinedComponent` (`.wasm`) artifact descriptor.
+    ConfinedComponentBundle,
+    /// Bundled `ConfinedNative` RPC executable descriptor.
+    ConfinedNativeBundle,
+}
+
+/// Logical slot category within [`ProfileSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSlotKind {
+    Provider,
+    Memory,
+    Observer,
+    Tool,
+    Middleware,
+    Frontend,
+}
+
+impl ProfileSlotKind {
+    /// Underlying OMS v2 [`ContractSlot`] (note: `Observer` is the RFC-0001 §4.4 Slot 2 companion).
+    pub const fn contract_slot(self) -> ContractSlot {
+        match self {
+            Self::Provider => ContractSlot::Provider,
+            Self::Memory | Self::Observer => ContractSlot::Memory,
+            Self::Tool => ContractSlot::Tool,
+            Self::Middleware => ContractSlot::Middleware,
+            Self::Frontend => ContractSlot::Frontend,
+        }
+    }
+
+    /// Stable snake_case label for generated descriptors and attestations.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Provider => "provider",
+            Self::Memory => "memory",
+            Self::Observer => "observer",
+            Self::Tool => "tool",
+            Self::Middleware => "middleware",
+            Self::Frontend => "frontend",
+        }
+    }
+}
+
+/// Specification for a single module selected into a slot of [`ProfileSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileModuleSpec {
+    /// Canonical OMS module identifier (e.g. `"oms/provider-openai"`).
+    pub module_id: String,
+    /// Cargo package/crate name (required when `transport == TrustedStatic`, e.g. `"oms-provider-openai"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crate_name: Option<String>,
+    /// Optional Rust constructor or symbol probe expression type-checked under `#![forbid(unsafe_code)]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_constructor_expr: Option<String>,
+    /// Registration adapter kind for static registry generation.
+    #[serde(default)]
+    pub registration_adapter: RegistrationAdapterKind,
+    /// Path to the crate directory (`TrustedStatic`) or immutable binary/`.wasm` file (`Confined*`).
+    pub source_path: PathBuf,
+    /// Execution boundary (`trusted_static`, `confined_native`, or `confined_component`).
+    pub transport: ProfileTransport,
+    /// Expected 64-char lowercase hex SHA-256 (Merkle source-tree SHA-256 for `TrustedStatic`, file SHA-256 for `Confined*`).
+    pub expected_tree_sha256: String,
+}
+
+impl ProfileModuleSpec {
+    /// Convert `crate_name` (e.g. `"oms-provider-openai"`) into its valid Rust extern crate identifier
+    /// (`"oms_provider_openai"`).
+    pub fn rust_crate_ident(&self) -> Result<String, ProfileBuildError> {
+        let raw = self.crate_name.as_deref().ok_or_else(|| {
+            ProfileBuildError::InvalidProfileSpec(format!(
+                "module `{}` with transport `{}` must specify `crate_name`",
+                self.module_id,
+                self.transport.as_str()
+            ))
+        })?;
+        validate_crate_name(raw)?;
+        Ok(raw.replace('-', "_"))
+    }
+}
+
+/// Complete declarative static profile specification (`oms-profile.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSpec {
+    /// Schema version (`"0.1.0"`).
+    #[serde(default = "default_profile_schema_version")]
+    pub profile_schema_version: String,
+    /// Validated profile identifier (`[a-z0-9_-]+`).
+    pub profile_name: String,
+    /// Output binary crate & executable name (`[a-z0-9_][a-z0-9_-]*`).
+    pub binary_name: String,
+    /// Path to the `oms-engine` workspace root containing `crates/oms-kernel` and `crates/oms-runtime`.
+    pub engine_workspace_path: PathBuf,
+    /// Path to the `oms-contracts` workspace root containing `crates/oms-contracts` and `crates/oms-sdk`.
+    pub contracts_workspace_path: PathBuf,
+    /// Link `oms-runtime` into the generated binary crate (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub link_oms_runtime: bool,
+
+    /// Slot 1 (`oms.provider`): selected model providers.
+    #[serde(default)]
+    pub providers: Vec<ProfileModuleSpec>,
+    /// Slot 2 (`oms.memory`): optional retrieval/retention memory backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<ProfileModuleSpec>,
+    /// Slot 2 companion: selected trajectory observers.
+    #[serde(default)]
+    pub observers: Vec<ProfileModuleSpec>,
+    /// Slot 3 (`oms.tool`): selected tools (`TrustedStatic`, `ConfinedNative`, or `ConfinedComponent`).
+    #[serde(default)]
+    pub tools: Vec<ProfileModuleSpec>,
+    /// Slot 5 (`oms.middleware`): selected middlewares and compaction/mode gates.
+    #[serde(default)]
+    pub middlewares: Vec<ProfileModuleSpec>,
+    /// Slot 6 (`oms.frontend`): selected frontends.
+    #[serde(default)]
+    pub frontends: Vec<ProfileModuleSpec>,
+}
+
+impl ProfileSpec {
+    /// Parse and validate an `oms-profile.toml` string.
+    pub fn from_toml_str(input: &str) -> Result<Self, ProfileBuildError> {
+        let spec: Self =
+            toml::from_str(input).map_err(|e| ProfileBuildError::TomlError(e.to_string()))?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Read, parse, and validate an `oms-profile.toml` file from disk (rejecting symlinks).
+    pub fn from_toml_file(path: &Path) -> Result<Self, ProfileBuildError> {
+        let meta =
+            fs::symlink_metadata(path).map_err(|e| ProfileBuildError::io(path, e))?;
+        if meta.file_type().is_symlink() {
+            return Err(ProfileBuildError::SymlinkRejected {
+                path: path.to_path_buf(),
+            });
+        }
+        let raw = fs::read_to_string(path).map_err(|e| ProfileBuildError::io(path, e))?;
+        Self::from_toml_str(&raw)
+    }
+
+    /// Serialize this validated `ProfileSpec` to deterministic pretty TOML.
+    pub fn to_toml_string(&self) -> Result<String, ProfileBuildError> {
+        self.validate()?;
+        toml::to_string_pretty(self).map_err(|e| ProfileBuildError::TomlError(e.to_string()))
+    }
+
+    /// Return all `(ProfileSlotKind, &ProfileModuleSpec)` entries in canonical slot declaration order.
+    pub fn all_modules(&self) -> Vec<(ProfileSlotKind, &ProfileModuleSpec)> {
+        let mut out = Vec::new();
+        for m in &self.providers {
+            out.push((ProfileSlotKind::Provider, m));
+        }
+        if let Some(m) = &self.memory {
+            out.push((ProfileSlotKind::Memory, m));
+        }
+        for m in &self.observers {
+            out.push((ProfileSlotKind::Observer, m));
+        }
+        for m in &self.tools {
+            out.push((ProfileSlotKind::Tool, m));
+        }
+        for m in &self.middlewares {
+            out.push((ProfileSlotKind::Middleware, m));
+        }
+        for m in &self.frontends {
+            out.push((ProfileSlotKind::Frontend, m));
+        }
+        out
+    }
+
+    /// Validate schema version, naming rules, SHA-256 syntax, and module uniqueness invariants.
+    pub fn validate(&self) -> Result<(), ProfileBuildError> {
+        if self.profile_schema_version != PROFILE_SCHEMA_VERSION {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "unsupported profile_schema_version `{}` (expected `{PROFILE_SCHEMA_VERSION}`)",
+                self.profile_schema_version
+            )));
+        }
+        validate_slug_identifier("profile_name", &self.profile_name, false)?;
+        validate_slug_identifier("binary_name", &self.binary_name, true)?;
+
+        if self.engine_workspace_path.as_os_str().is_empty() {
+            return Err(ProfileBuildError::InvalidProfileSpec(
+                "`engine_workspace_path` must not be empty".to_owned(),
+            ));
+        }
+        if self.contracts_workspace_path.as_os_str().is_empty() {
+            return Err(ProfileBuildError::InvalidProfileSpec(
+                "`contracts_workspace_path` must not be empty".to_owned(),
+            ));
+        }
+
+        let mut seen_module_ids = BTreeSet::new();
+        let mut seen_crates: BTreeMap<String, (&Path, &str)> = BTreeMap::new();
+
+        for (slot_kind, module) in self.all_modules() {
+            ModuleId::new(&module.module_id).map_err(|e| {
+                ProfileBuildError::InvalidProfileSpec(format!(
+                    "invalid module_id `{}` in slot `{}`: {e}",
+                    module.module_id,
+                    slot_kind.as_str()
+                ))
+            })?;
+
+            if !seen_module_ids.insert(module.module_id.clone()) {
+                return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                    "duplicate module_id `{}` in profile `{}`",
+                    module.module_id, self.profile_name
+                )));
+            }
+
+            ArtifactDigest::from_hex(&module.expected_tree_sha256).map_err(|e| {
+                ProfileBuildError::InvalidProfileSpec(format!(
+                    "invalid expected_tree_sha256 for module `{}`: {e}",
+                    module.module_id
+                ))
+            })?;
+
+            if module.source_path.as_os_str().is_empty() {
+                return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                    "empty source_path for module `{}`",
+                    module.module_id
+                )));
+            }
+
+            match module.transport {
+                ProfileTransport::TrustedStatic => {
+                    let crate_name = module.crate_name.as_deref().ok_or_else(|| {
+                        ProfileBuildError::InvalidProfileSpec(format!(
+                            "TrustedStatic module `{}` must declare `crate_name`",
+                            module.module_id
+                        ))
+                    })?;
+                    validate_crate_name(crate_name)?;
+
+                    if let Some((prev_path, prev_digest)) = seen_crates.get(crate_name) {
+                        if *prev_path != module.source_path.as_path()
+                            || *prev_digest != module.expected_tree_sha256.as_str()
+                        {
+                            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                                "conflicting definitions for static crate `{crate_name}` across slots"
+                            )));
+                        }
+                    } else {
+                        seen_crates.insert(
+                            crate_name.to_owned(),
+                            (
+                                module.source_path.as_path(),
+                                module.expected_tree_sha256.as_str(),
+                            ),
+                        );
+                    }
+                }
+                ProfileTransport::ConfinedNative | ProfileTransport::ConfinedComponent => {
+                    if module.rust_constructor_expr.is_some() {
+                        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                            "confined module `{}` (`{}`) cannot specify `rust_constructor_expr`",
+                            module.module_id,
+                            module.transport.as_str()
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Validate `[a-z0-9_-]+` (and if ` disallow_leading_hyphen_or_digit_for_cargo` is set, prevent leading `-`).
+pub(crate) fn validate_slug_identifier(
+    field: &str,
+    value: &str,
+    is_binary_name: bool,
+) -> Result<(), ProfileBuildError> {
+    if value.is_empty() {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "`{field}` must not be empty"
+        )));
+    }
+    if value.len() > MAX_PROFILE_NAME_LEN {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "`{field}` length {} exceeds maximum {MAX_PROFILE_NAME_LEN}",
+            value.len()
+        )));
+    }
+    if !value
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "`{field}` (`{value}`) must match `[a-z0-9_-]+`"
+        )));
+    }
+    if is_binary_name && (value.starts_with('-') || value.bytes().next().is_some_and(|b| b.is_ascii_digit())) {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "`{field}` (`{value}`) must start with `[a-z_]` for Cargo package/binary compatibility"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a Cargo crate name (`[a-zA-Z_][a-zA-Z0-9_-]*`).
+pub(crate) fn validate_crate_name(name: &str) -> Result<(), ProfileBuildError> {
+    if name.is_empty() || name.len() > MAX_PROFILE_NAME_LEN {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "invalid crate_name `{name}`: must be 1..={MAX_PROFILE_NAME_LEN} chars"
+        )));
+    }
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(ProfileBuildError::InvalidProfileSpec(
+            "crate_name must not be empty".to_owned(),
+        ));
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "invalid crate_name `{name}`: must start with ASCII letter or `_`"
+        )));
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "invalid crate_name `{name}`: only `[a-zA-Z0-9_-]` are permitted"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_profile_name_regex_and_pascal_case_transport_aliases() {
+        let bad_toml = r#"
+profile_schema_version = "0.1.0"
+profile_name = "Invalid_Upper"
+binary_name = "oms-bin"
+engine_workspace_path = "/tmp/engine"
+contracts_workspace_path = "/tmp/contracts"
+"#;
+        let err = ProfileSpec::from_toml_str(bad_toml).expect_err("uppercase profile_name rejected");
+        assert!(matches!(err, ProfileBuildError::InvalidProfileSpec(_)));
+
+        let pascal_toml = format!(
+            r#"
+profile_schema_version = "0.1.0"
+profile_name = "valid_profile-01"
+binary_name = "oms_valid_bin"
+engine_workspace_path = "/tmp/engine"
+contracts_workspace_path = "/tmp/contracts"
+
+[[tools]]
+module_id = "oms/tool-wasm"
+source_path = "/tmp/tool.wasm"
+transport = "ConfinedComponent"
+expected_tree_sha256 = "{}"
+"#,
+            "a".repeat(64)
+        );
+        let parsed = ProfileSpec::from_toml_str(&pascal_toml).expect("PascalCase transport alias");
+        assert_eq!(parsed.tools[0].transport, ProfileTransport::ConfinedComponent);
+    }
+}

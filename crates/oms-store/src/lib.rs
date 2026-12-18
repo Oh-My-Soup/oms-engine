@@ -22,7 +22,9 @@ mod fs_util;
 pub mod grants;
 pub mod installer;
 pub mod lockfile;
+pub mod marketplace;
 pub mod multi_store;
+pub mod oci;
 pub mod trust;
 pub mod tuf;
 
@@ -36,11 +38,29 @@ pub use installer::{
     ProfileModuleEntry, ProfileSummary, StoreManager, VerifyReport,
 };
 pub use lockfile::{LockedModuleEntry, ProjectLockfile, LOCKFILE_SCHEMA_VERSION};
+pub use marketplace::{
+    import_all_from_marketplace_registry, import_legacy_marketplace_plugin,
+    import_legacy_marketplace_plugin_tar_gz, import_legacy_marketplace_plugin_with_options,
+    package_quarantined_plugin_to_store, parse_marketplace_registry_index,
+    substitute_plugin_root_in_text, LegacyPluginFormat, MarketplaceRegistryPluginEntry,
+    ParsedMarketplaceRegistry, QuarantinedAssetFile, QuarantinedBundleDocument,
+    QuarantinedMarketplacePackage, QuarantinedMcpServer, QuarantinedMcpTransport,
+    QUARANTINE_BUNDLE_ENTRYPOINT,
+};
 pub use multi_store::{
     build_kernel_grant_request, context_to_kernel_digest, project_host_grants_for_candidate,
     store_cap_flags_from_spec, store_cap_flags_from_specs, ConfiguredStore,
     ConfiguredStoreBackend, MultiStoreResolution, MultiStoreResolver, ProjectShadowingConfig,
     StoreTier, UserScopeConfig,
+};
+pub use oci::{
+    build_oci_module_bundle, OciArtifactRef, OciAttestationEnvelope, OciAuthAnchor, OciDescriptor,
+    OciHttpScheme, OciImageManifest, OciModuleBundle, OciModuleConfig, OciStoreClient,
+    OciTrustRoot, VerifiedOciModuleArtifact, ANNOTATION_OMS_MANIFEST_SHA256,
+    ANNOTATION_OMS_MODULE_ID, ANNOTATION_OMS_MODULE_VERSION, ANNOTATION_OMS_TARGET_TRIPLE,
+    OCI_ATTESTATION_SCHEMA_VERSION, OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
+    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_MANIFEST_SCHEMA_VERSION, OMS_MODULE_CONFIG_MEDIA_TYPE,
+    OMS_MODULE_LAYER_MEDIA_TYPE, OMS_MODULE_MANIFEST_MEDIA_TYPE,
 };
 pub use oms_store_kernel::{
     ActivatedTarget, ArchiveBudget, CandidateOrigin, Digest256, ProjectModuleState, ScopeDecision,

@@ -17,13 +17,19 @@
 #![forbid(unsafe_code)]
 
 use clap::{Args, Parser, Subcommand};
+use ed25519_dalek::SigningKey;
 use oms_contracts::{
     AuthorizationDomain, BranchId, EngineEvent, EngineId, ExecutionContextScope, InjectionReceipt,
-    LeaseEpoch, ModuleManifest, ProviderAccountAffinity, RedirectPolicy, ResourceHandleId,
-    SecretHandleId, SessionId, StoreTrustRootId,
+    LeaseEpoch, ModuleManifest, ModuleTransport, ProviderAccountAffinity, PublisherId,
+    RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId, StoreTrustRootId, TrustClass,
 };
 use oms_daemon::{DaemonClient, DaemonServer, DaemonServices};
 use oms_memory_local::LocalMemorySystem;
+use oms_move_kernel::{MoveTxId, NodeId};
+use oms_profile_builder::{
+    assemble_profile_bundle, audit_crate_tcb, AssembleOptions, ProfileSpec, TcbOptInManifest,
+    TCB_OPT_IN_SCHEMA_VERSION,
+};
 use oms_provider_openai::{
     ContributionResolver, EpochProvider, EpochSnapshot, OpenAiResponsesConfig,
     OpenAiResponsesProvider, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
@@ -38,13 +44,19 @@ use oms_security_runtime::{
     LiveEpochs, ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
     DEFAULT_MAX_PATTERN_BYTES,
 };
-use oms_storage_sqlite::SqliteSessionStore;
+use oms_storage_sqlite::{
+    execute_two_phase_session_move, recover_two_phase_session_move, MoveRecoveryOutcome,
+    SqliteSessionStore, TwoPhaseMoveCoordinator,
+};
 use oms_store::{
-    current_target_triple, execution_context_key, package_module_tar_gz, project_context_scope,
-    sign_local_store, write_packaged_artifact_to_store, HostGrantStore, SignedTufRole, StoreConfig,
-    StoreKeypair, StoreManager, TrustedStoreRoot, TufBootstrapRoot, TufRemoteClient,
-    TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufTargetsRole,
-    STORE_INDEX_SIG_FILENAME,
+    current_target_triple, execution_context_key, import_legacy_marketplace_plugin,
+    import_legacy_marketplace_plugin_with_options, package_module_tar_gz,
+    package_quarantined_plugin_to_store, project_context_scope, sign_local_store,
+    write_packaged_artifact_to_store, HostGrantStore, LegacyPluginFormat, OciArtifactRef,
+    OciAttestationEnvelope, OciAuthAnchor, OciStoreClient, OciTrustRoot, SignedTufRole,
+    StoreConfig, StoreIndex, StoreKeypair, StoreManager, TrustedStoreRoot, TufBootstrapRoot,
+    TufRemoteClient, TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufTargetsRole,
+    STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -96,6 +108,8 @@ enum Commands {
         #[command(subcommand)]
         command: DaemonCommands,
     },
+    /// Assemble (and optionally compile) a deterministic custom static profile single-binary crate with TCB attestation.
+    Build(BuildProfileArgs),
     /// Run or resume a durable OMS v2 session turn against an OpenAI Responses endpoint.
     Run(RunArgs),
 }
@@ -114,6 +128,10 @@ enum StoreCommands {
     Install(InstallArgs),
     /// Verify, extract, confined-handshake, and install a module from an HTTP(S) or offline TUF remote repository.
     InstallTuf(InstallTufArgs),
+    /// Verify, extract, confined-handshake, and install a digest-pinned & attested OCI Distribution v2 module.
+    InstallOci(InstallOciArgs),
+    /// Quarantine and package a legacy `oh-my-soup` or Claude Code marketplace plugin into a signed local store.
+    ImportMarketplace(ImportMarketplaceArgs),
     /// Re-hash every file in an installed module generation and verify grant + lockfile integrity.
     Verify(VerifyArgs),
 }
@@ -126,6 +144,10 @@ enum SessionCommands {
     ExportV4(SessionExportV4Args),
     /// Atomically validate and import an OMS v2 JSONL v4 session into SQLite WAL.
     ImportV4(SessionImportV4Args),
+    /// Atomically transfer a live durable session from `--source-db` to `--dest-db` via Verus-verified 2PC.
+    Move(SessionMoveArgs),
+    /// Reconcile an interrupted 2PC session move transaction (`Commit` roll-forward or conservative `Abort`).
+    RecoverMove(SessionRecoverMoveArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -417,6 +439,155 @@ struct RunArgs {
     auto_approve: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum BuildSubcommands {
+    /// Audit a Rust crate source directory and compute its canonical RFC 6962 Merkle SHA-256 TCB digest.
+    ComputeTcbDigest(ComputeTcbDigestArgs),
+}
+
+#[derive(Debug, Args)]
+struct ComputeTcbDigestArgs {
+    /// Rust crate source directory containing `Cargo.toml` and `src/`.
+    #[arg(long)]
+    crate_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct BuildProfileArgs {
+    #[command(subcommand)]
+    subcommand: Option<BuildSubcommands>,
+
+    /// Audit a Rust crate source directory and compute its canonical RFC 6962 Merkle SHA-256 TCB digest.
+    #[arg(long)]
+    compute_tcb_digest: Option<PathBuf>,
+
+    /// Path to declarative static profile specification (`oms-profile.toml`).
+    #[arg(long)]
+    profile: Option<PathBuf>,
+
+    /// Path to mandatory explicit operator TCB approval manifest (`tcb-opt-in.toml`).
+    #[arg(long)]
+    tcb_opt_in: Option<PathBuf>,
+
+    /// Destination directory for generated Cargo crate and `TCB_BUILD_ATTESTATION.json`.
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+
+    /// Invoke `cargo build` on the generated profile crate and verify runtime `--print-attestation` & `--list-modules`.
+    #[arg(long)]
+    compile: bool,
+
+    /// Compile with `--release` when `--compile` is enabled.
+    #[arg(long)]
+    release: bool,
+
+    /// Optional explicit `CARGO_TARGET_DIR` used when `--compile` is enabled.
+    #[arg(long)]
+    cargo_target_dir: Option<PathBuf>,
+
+    /// Optional path to a 32-byte hex Ed25519 secret signing key file to sign `TCB_BUILD_ATTESTATION.json`.
+    #[arg(long)]
+    signing_key_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct SessionMoveArgs {
+    /// Source node SQLite WAL session database path (`source.sqlite`).
+    #[arg(long)]
+    source_db: PathBuf,
+    /// Destination node SQLite WAL session database path (`dest.sqlite`).
+    #[arg(long)]
+    dest_db: PathBuf,
+    /// Durable 2PC coordinator SQLite WAL database path (`coordinator.sqlite`).
+    #[arg(long)]
+    coordinator_db: PathBuf,
+    /// Non-zero numeric OMS v2 session ID to move.
+    #[arg(long)]
+    session_id: u64,
+    /// Optional explicit non-zero 2PC move transaction ID (auto-assigned monotonically when omitted).
+    #[arg(long)]
+    tx_id: Option<u64>,
+    /// Non-zero numeric source storage node ID (must differ from `--dest-node-id`).
+    #[arg(long, default_value_t = 1)]
+    source_node_id: u64,
+    /// Non-zero numeric destination storage node ID (must differ from `--source-node-id`).
+    #[arg(long, default_value_t = 2)]
+    dest_node_id: u64,
+    /// Optional non-zero numeric writer/engine ID assigned the active lease on destination.
+    #[arg(long)]
+    new_writer_id: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct SessionRecoverMoveArgs {
+    /// Source node SQLite WAL session database path (`source.sqlite`).
+    #[arg(long)]
+    source_db: PathBuf,
+    /// Destination node SQLite WAL session database path (`dest.sqlite`).
+    #[arg(long)]
+    dest_db: PathBuf,
+    /// Durable 2PC coordinator SQLite WAL database path (`coordinator.sqlite`).
+    #[arg(long)]
+    coordinator_db: PathBuf,
+    /// Non-zero 2PC move transaction ID to recover.
+    #[arg(long)]
+    tx_id: u64,
+    /// Optional non-zero writer/engine ID restored on `--source-db` if conservative abort is required.
+    #[arg(long)]
+    fallback_writer_id: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct InstallOciArgs {
+    /// Digest-pinned OCI module URI (`oci://<host[:port]>/<namespace>/<repo>@sha256:<64-hex>`).
+    #[arg(long)]
+    oci_ref: String,
+    /// Path to the Ed25519-signed OCI attestation envelope JSON (`OciAttestationEnvelope`).
+    #[arg(long)]
+    attestation_file: PathBuf,
+    /// Independently bootstrapped trust root identifier expected on the attestation.
+    #[arg(long, visible_alias = "trust-root")]
+    trust_root_id: String,
+    /// Independently bootstrapped 64-char hex Ed25519 verifying public key.
+    #[arg(long, visible_alias = "pubkey")]
+    public_key_hex: String,
+    /// Local OMS host data directory (must reside outside project repositories).
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Optional project directory binding installation to `project:<DIR>` context scope.
+    #[arg(long)]
+    project_dir: Option<PathBuf>,
+    /// Optional explicit execution context scope (`user` or `project:/path`) when `--project-dir` is omitted.
+    #[arg(long)]
+    context: Option<String>,
+    /// Stage & publish immutable generation without activating if no host grant exists.
+    #[arg(long)]
+    allow_ungranted: bool,
+}
+
+#[derive(Debug, Args)]
+struct ImportMarketplaceArgs {
+    /// Path to the untrusted legacy `oh-my-soup` or Claude Code plugin directory.
+    #[arg(long)]
+    plugin_dir: PathBuf,
+    /// Destination local OMS v2 signed store directory.
+    #[arg(long)]
+    store_dir: PathBuf,
+    /// Path to the Ed25519 secret signing key hex file used to sign `store-index.json`.
+    #[arg(long)]
+    secret_key_file: PathBuf,
+    /// Optional publisher identifier override for the quarantined package.
+    #[arg(long)]
+    publisher_id: Option<String>,
+    /// Optional store trust root ID (reuses existing `store-index.json` trust root or defaults to `oms-quarantine-store`).
+    #[arg(long, visible_alias = "trust-root")]
+    trust_root_id: Option<String>,
+    /// Optional plugin name selector when `--plugin-dir` contains a multi-plugin `registry.json` / `marketplace.json`.
+    #[arg(long)]
+    plugin_name: Option<String>,
+}
+
 struct LiveFenceEpochAdapter {
     fence: LiveEpochFence,
 }
@@ -583,6 +754,115 @@ struct RunSummaryOutput {
     loaded_modules: Vec<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct ComputeTcbDigestOutput {
+    crate_name: String,
+    crate_version: String,
+    source_dir: PathBuf,
+    tree_sha256: String,
+    audited_files: Vec<String>,
+    has_build_rs: bool,
+    build_script_rel_path: Option<String>,
+    build_script_sha256: Option<String>,
+    is_proc_macro: bool,
+    forbids_unsafe: bool,
+    allows_unsafe_attr: bool,
+    has_unsafe_token: bool,
+    is_strictly_safe_rust: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct BuildProfileOutput {
+    profile_name: String,
+    binary_name: String,
+    output_dir: PathBuf,
+    cargo_toml_path: PathBuf,
+    main_rs_path: PathBuf,
+    attestation_path: PathBuf,
+    attestation_sha256: String,
+    verus_kernel_tree_sha256: String,
+    signed: bool,
+    signer_public_key_hex: Option<String>,
+    signature_hex: Option<String>,
+    static_tcb_crates_count: usize,
+    bundled_confined_artifacts_count: usize,
+    bundled_artifact_paths: Vec<PathBuf>,
+    compiled_binary_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionMoveOutput {
+    tx_id: u64,
+    session_id: u64,
+    source_node_id: u64,
+    dest_node_id: u64,
+    committed_revision: u64,
+    snapshot_digest_hex: String,
+    source_final_epoch: u64,
+    staged_dest_prepare_epoch: u64,
+    dest_active_epoch: u64,
+    dest_lease_holder: u64,
+    coordinator_decision: String,
+    source_move_state: String,
+    dest_move_state: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionRecoverMoveOutput {
+    tx_id: u64,
+    outcome: &'static str,
+    session_id: u64,
+    revision: u64,
+    active_lease_holder: u64,
+    active_lease_epoch: u64,
+    snapshot_digest_hex: Option<String>,
+    source_move_state: String,
+    dest_move_state: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct InstallOciOutput {
+    oci_ref: String,
+    module_id: String,
+    version: String,
+    target_triple: String,
+    trust_root_id: String,
+    artifact_digest: String,
+    activated: bool,
+    generation_dir: PathBuf,
+    entrypoint_path: PathBuf,
+    discovered_tools: Vec<String>,
+    grant_authorized: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ImportMarketplaceOutput {
+    trust_root_id: String,
+    public_key_hex: String,
+    store_dir: PathBuf,
+    index_path: PathBuf,
+    signature_path: PathBuf,
+    source_format: LegacyPluginFormat,
+    legacy_plugin_name: String,
+    marketplace_name: Option<String>,
+    module_id: String,
+    publisher_id: String,
+    version: String,
+    target_triple: String,
+    trust_class: TrustClass,
+    transport: ModuleTransport,
+    artifact_digest: String,
+    manifest_sha256: String,
+    archive_rel_path: String,
+    entrypoint_rel_path: String,
+    skills_count: usize,
+    commands_count: usize,
+    rules_count: usize,
+    prompts_count: usize,
+    mcp_servers_count: usize,
+    required_capabilities_count: usize,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -622,6 +902,10 @@ async fn dispatch(cli: Cli) -> CliResult<()> {
             StoreCommands::Grant(args) => cmd_store_grant(args, json_output).await,
             StoreCommands::Install(args) => cmd_store_install(args, json_output).await,
             StoreCommands::InstallTuf(args) => cmd_store_install_tuf(args, json_output).await,
+            StoreCommands::InstallOci(args) => cmd_store_install_oci(args, json_output).await,
+            StoreCommands::ImportMarketplace(args) => {
+                cmd_store_import_marketplace(args, json_output)
+            }
             StoreCommands::Verify(args) => cmd_store_verify(args, json_output),
         },
         Commands::Profile { command } => match command {
@@ -631,11 +915,14 @@ async fn dispatch(cli: Cli) -> CliResult<()> {
             SessionCommands::ImportV3(args) => cmd_session_import_v3(args, json_output),
             SessionCommands::ExportV4(args) => cmd_session_export_v4(args, json_output),
             SessionCommands::ImportV4(args) => cmd_session_import_v4(args, json_output),
+            SessionCommands::Move(args) => cmd_session_move(args, json_output),
+            SessionCommands::RecoverMove(args) => cmd_session_recover_move(args, json_output),
         },
         Commands::Daemon { command } => match command {
             DaemonCommands::Serve(args) => cmd_daemon_serve(args, json_output).await,
             DaemonCommands::Ping(args) => cmd_daemon_ping(args, json_output).await,
         },
+        Commands::Build(args) => cmd_build(args, json_output),
         Commands::Run(args) => cmd_run(args, json_output).await,
     }
 }
@@ -2007,5 +2294,627 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         eprintln!("{summary_json}");
     }
 
+    Ok(())
+}
+
+// ============================================================================
+// Phase 3 Subcommand 8: `oms build` & `oms build compute-tcb-digest`
+// ============================================================================
+
+fn run_compute_tcb_digest(crate_dir: &Path, json_output: bool) -> CliResult<()> {
+    let audit = audit_crate_tcb(crate_dir)
+        .map_err(|e| format!("TCB source-tree audit failed for `{}`: {e}", crate_dir.display()))?;
+    let strictly_safe = audit.is_strictly_safe_rust();
+    let out = ComputeTcbDigestOutput {
+        crate_name: audit.crate_name,
+        crate_version: audit.crate_version,
+        source_dir: audit.source_dir,
+        tree_sha256: audit.tree_sha256,
+        audited_files: audit.audited_files,
+        has_build_rs: audit.has_build_rs,
+        build_script_rel_path: audit.build_script_rel_path,
+        build_script_sha256: audit.build_script_sha256,
+        is_proc_macro: audit.is_proc_macro,
+        forbids_unsafe: audit.forbids_unsafe,
+        allows_unsafe_attr: audit.allows_unsafe_attr,
+        has_unsafe_token: audit.has_unsafe_token,
+        is_strictly_safe_rust: strictly_safe,
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Crate TCB Merkle SHA-256 Audit:");
+        println!("  crate            : {}@{}", out.crate_name, out.crate_version);
+        println!("  source_dir       : {}", out.source_dir.display());
+        println!("  tree_sha256      : {}", out.tree_sha256);
+        println!("  audited_files    : {}", out.audited_files.len());
+        println!("  forbids_unsafe   : {}", out.forbids_unsafe);
+        println!("  strictly_safe    : {}", out.is_strictly_safe_rust);
+        println!("  has_build_rs     : {}", out.has_build_rs);
+        if let Some(ref bs_sha) = out.build_script_sha256 {
+            println!("  build_rs_sha256  : {bs_sha}");
+        }
+        println!("  is_proc_macro    : {}", out.is_proc_macro);
+    }
+    Ok(())
+}
+
+fn load_ed25519_signing_key_file(path: &Path) -> CliResult<SigningKey> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat --signing-key-file `{}`: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "--signing-key-file `{}` must not be a symlink",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "--signing-key-file `{}` must be a regular file",
+            path.display()
+        ));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read --signing-key-file `{}`: {e}", path.display()))?;
+    let trimmed = raw.trim();
+    let decoded = hex::decode(trimmed).map_err(|e| {
+        format!(
+            "invalid hex in --signing-key-file `{}` (expected 64-char hex Ed25519 secret key): {e}",
+            path.display()
+        )
+    })?;
+    let secret_bytes: [u8; 32] = decoded.try_into().map_err(|_| {
+        format!(
+            "invalid Ed25519 secret key length in `{}` (expected 32 bytes / 64 hex chars)",
+            path.display()
+        )
+    })?;
+    Ok(SigningKey::from_bytes(&secret_bytes))
+}
+
+fn cmd_build(args: BuildProfileArgs, json_output: bool) -> CliResult<()> {
+    if let Some(BuildSubcommands::ComputeTcbDigest(sub)) = args.subcommand {
+        return run_compute_tcb_digest(&sub.crate_dir, json_output);
+    }
+    if let Some(ref crate_dir) = args.compute_tcb_digest {
+        return run_compute_tcb_digest(crate_dir, json_output);
+    }
+
+    let profile_path = args.profile.ok_or_else(|| {
+        "missing required `--profile <PATH>` (or run `oms build compute-tcb-digest --crate-dir <DIR>`)".to_owned()
+    })?;
+    let output_dir = args
+        .output_dir
+        .ok_or_else(|| "missing required `--output-dir <DIR>` for `oms build --profile`".to_owned())?;
+
+    let profile_spec = ProfileSpec::from_toml_file(&profile_path)
+        .map_err(|e| format!("invalid profile specification `{}`: {e}", profile_path.display()))?;
+
+    let opt_in_manifest = match args.tcb_opt_in {
+        Some(ref opt_in_path) => TcbOptInManifest::from_toml_file(opt_in_path).map_err(|e| {
+            format!(
+                "invalid TCB opt-in manifest `{}`: {e}",
+                opt_in_path.display()
+            )
+        })?,
+        None => TcbOptInManifest {
+            opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+            profile_name: profile_spec.profile_name.clone(),
+            approved_by: String::new(),
+            approved_modules: Vec::new(),
+        },
+    };
+
+    let signing_key = match args.signing_key_file {
+        Some(ref sk_path) => Some(load_ed25519_signing_key_file(sk_path)?),
+        None => None,
+    };
+
+    let options = AssembleOptions {
+        signing_key,
+        compile_binary: args.compile,
+        release_mode: args.release,
+        cargo_target_dir: args.cargo_target_dir,
+        cargo_bin: None,
+        rustc_bin: None,
+    };
+
+    let report = assemble_profile_bundle(&profile_spec, &opt_in_manifest, &output_dir, &options)
+        .map_err(|e| format!("profile assembly failed: {e}"))?;
+
+    let (signed, signer_public_key_hex, signature_hex) = match report.attestation.signature {
+        Some(ref sig) => (
+            true,
+            Some(sig.public_key_hex.clone()),
+            Some(sig.signature_hex.clone()),
+        ),
+        None => (false, None, None),
+    };
+
+    let out = BuildProfileOutput {
+        profile_name: report.attestation.profile_name,
+        binary_name: report.attestation.binary_name,
+        output_dir: report.output_dir,
+        cargo_toml_path: report.cargo_toml_path,
+        main_rs_path: report.main_rs_path,
+        attestation_path: report.attestation_path,
+        attestation_sha256: report.attestation.attestation_sha256,
+        verus_kernel_tree_sha256: report.attestation.verus_kernel_tree_sha256,
+        signed,
+        signer_public_key_hex,
+        signature_hex,
+        static_tcb_crates_count: report.attestation.static_tcb_crates.len(),
+        bundled_confined_artifacts_count: report.attestation.bundled_confined_artifacts.len(),
+        bundled_artifact_paths: report.bundled_artifact_paths,
+        compiled_binary_path: report.compiled_binary_path,
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Assembled OMS static profile bundle:");
+        println!("  profile_name       : {}", out.profile_name);
+        println!("  binary_name        : {}", out.binary_name);
+        println!("  output_dir         : {}", out.output_dir.display());
+        println!("  cargo_toml         : {}", out.cargo_toml_path.display());
+        println!("  main_rs            : {}", out.main_rs_path.display());
+        println!("  attestation        : {}", out.attestation_path.display());
+        println!("  attestation_sha256 : {}", out.attestation_sha256);
+        println!("  verus_kernel_sha   : {}", out.verus_kernel_tree_sha256);
+        println!("  ed25519_signed     : {}", out.signed);
+        println!("  static_tcb_crates  : {}", out.static_tcb_crates_count);
+        println!(
+            "  bundled_confined   : {}",
+            out.bundled_confined_artifacts_count
+        );
+        if let Some(ref bin) = out.compiled_binary_path {
+            println!("  compiled_binary    : {}", bin.display());
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Phase 3 Subcommand 9: `oms session {move, recover-move}`
+// ============================================================================
+
+fn cmd_session_move(args: SessionMoveArgs, json_output: bool) -> CliResult<()> {
+    if args.session_id == 0 {
+        return Err("--session-id must be >= 1".to_owned());
+    }
+    if args.source_node_id == 0 || args.dest_node_id == 0 {
+        return Err("--source-node-id and --dest-node-id must be >= 1".to_owned());
+    }
+    if args.source_node_id == args.dest_node_id {
+        return Err("--source-node-id and --dest-node-id must be distinct".to_owned());
+    }
+
+    let new_writer_raw = args
+        .new_writer_id
+        .unwrap_or_else(|| u64::from(std::process::id()).max(1));
+    if new_writer_raw == 0 {
+        return Err("--new-writer-id must be >= 1".to_owned());
+    }
+
+    let coordinator = TwoPhaseMoveCoordinator::open(&args.coordinator_db).map_err(|e| {
+        format!(
+            "failed to open 2PC coordinator database `{}`: {e}",
+            args.coordinator_db.display()
+        )
+    })?;
+    let source = SqliteSessionStore::open(&args.source_db).map_err(|e| {
+        format!(
+            "failed to open source session database `{}`: {e}",
+            args.source_db.display()
+        )
+    })?;
+    let dest = SqliteSessionStore::open(&args.dest_db).map_err(|e| {
+        format!(
+            "failed to open destination session database `{}`: {e}",
+            args.dest_db.display()
+        )
+    })?;
+
+    let tx_id_raw = match args.tx_id {
+        Some(0) => return Err("--tx-id must be >= 1".to_owned()),
+        Some(explicit) => explicit,
+        None => {
+            let mut candidate = 1u64;
+            loop {
+                let exists = coordinator
+                    .load_transaction(MoveTxId::new(candidate))
+                    .map_err(|e| format!("failed probing coordinator tx_id {candidate}: {e}"))?
+                    .is_some();
+                if !exists {
+                    break candidate;
+                }
+                candidate = candidate
+                    .checked_add(1)
+                    .ok_or_else(|| "exhausted 2PC move transaction IDs".to_owned())?;
+            }
+        }
+    };
+
+    let report = execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        MoveTxId::new(tx_id_raw),
+        SessionId::new(args.session_id),
+        NodeId::new(args.source_node_id),
+        NodeId::new(args.dest_node_id),
+        EngineId::new(new_writer_raw),
+    )
+    .map_err(|e| format!("2PC session move failed: {e}"))?;
+
+    let source_ms = source
+        .move_state(report.session_id)
+        .map(|ms| format!("{ms:?}"))
+        .unwrap_or_else(|_| "MovedOut".to_owned());
+    let dest_ms = dest
+        .move_state(report.session_id)
+        .map(|ms| format!("{ms:?}"))
+        .unwrap_or_else(|_| "Active".to_owned());
+
+    let out = SessionMoveOutput {
+        tx_id: report.tx_id,
+        session_id: report.session_id.as_u64(),
+        source_node_id: report.source_node_id,
+        dest_node_id: report.dest_node_id,
+        committed_revision: report.committed_revision,
+        snapshot_digest_hex: report.snapshot_digest_hex,
+        source_final_epoch: report.source_final_epoch.as_u64(),
+        staged_dest_prepare_epoch: report.staged_dest_prepare_epoch.as_u64(),
+        dest_active_epoch: report.dest_active_epoch.as_u64(),
+        dest_lease_holder: report.dest_lease_holder.as_u64(),
+        coordinator_decision: format!("{:?}", report.coordinator_decision),
+        source_move_state: source_ms,
+        dest_move_state: dest_ms,
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Completed Verus-verified 2PC session move:");
+        println!("  tx_id               : {}", out.tx_id);
+        println!("  session_id          : {}", out.session_id);
+        println!(
+            "  nodes               : {} -> {}",
+            out.source_node_id, out.dest_node_id
+        );
+        println!("  committed_revision  : {}", out.committed_revision);
+        println!("  snapshot_sha256     : {}", out.snapshot_digest_hex);
+        println!("  source_move_state   : {}", out.source_move_state);
+        println!("  dest_move_state     : {}", out.dest_move_state);
+        println!("  dest_lease_holder   : {}", out.dest_lease_holder);
+        println!("  dest_active_epoch   : {}", out.dest_active_epoch);
+    }
+    Ok(())
+}
+
+fn cmd_session_recover_move(args: SessionRecoverMoveArgs, json_output: bool) -> CliResult<()> {
+    if args.tx_id == 0 {
+        return Err("--tx-id must be >= 1".to_owned());
+    }
+    let fallback_writer_raw = args
+        .fallback_writer_id
+        .unwrap_or_else(|| u64::from(std::process::id()).max(1));
+    if fallback_writer_raw == 0 {
+        return Err("--fallback-writer-id must be >= 1".to_owned());
+    }
+
+    let coordinator = TwoPhaseMoveCoordinator::open(&args.coordinator_db).map_err(|e| {
+        format!(
+            "failed to open 2PC coordinator database `{}`: {e}",
+            args.coordinator_db.display()
+        )
+    })?;
+    let source = SqliteSessionStore::open(&args.source_db).map_err(|e| {
+        format!(
+            "failed to open source session database `{}`: {e}",
+            args.source_db.display()
+        )
+    })?;
+    let dest = SqliteSessionStore::open(&args.dest_db).map_err(|e| {
+        format!(
+            "failed to open destination session database `{}`: {e}",
+            args.dest_db.display()
+        )
+    })?;
+
+    let outcome = recover_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        MoveTxId::new(args.tx_id),
+        EngineId::new(fallback_writer_raw),
+    )
+    .map_err(|e| format!("2PC session move recovery failed: {e}"))?;
+
+    let out = match outcome {
+        MoveRecoveryOutcome::RolledForwardCommit(rep) => {
+            let source_ms = source
+                .move_state(rep.session_id)
+                .map(|ms| format!("{ms:?}"))
+                .unwrap_or_else(|_| "MovedOut".to_owned());
+            let dest_ms = dest
+                .move_state(rep.session_id)
+                .ok()
+                .map(|ms| format!("{ms:?}"));
+            SessionRecoverMoveOutput {
+                tx_id: rep.tx_id,
+                outcome: "rolled_forward_commit",
+                session_id: rep.session_id.as_u64(),
+                revision: rep.committed_revision,
+                active_lease_holder: rep.dest_lease_holder.as_u64(),
+                active_lease_epoch: rep.dest_active_epoch.as_u64(),
+                snapshot_digest_hex: Some(rep.snapshot_digest_hex),
+                source_move_state: source_ms,
+                dest_move_state: dest_ms,
+            }
+        }
+        MoveRecoveryOutcome::AbortedBackToSource {
+            tx_id,
+            session_id,
+            restored_source_header,
+            dest_move_state,
+        } => {
+            let source_ms = source
+                .move_state(session_id)
+                .map(|ms| format!("{ms:?}"))
+                .unwrap_or_else(|_| "Active".to_owned());
+            SessionRecoverMoveOutput {
+                tx_id,
+                outcome: "aborted_back_to_source",
+                session_id: session_id.as_u64(),
+                revision: restored_source_header.revision,
+                active_lease_holder: restored_source_header.lease_holder.as_u64(),
+                active_lease_epoch: restored_source_header.lease_epoch.as_u64(),
+                snapshot_digest_hex: None,
+                source_move_state: source_ms,
+                dest_move_state: dest_move_state.map(|ms| format!("{ms:?}")),
+            }
+        }
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Recovered 2PC session move:");
+        println!("  tx_id               : {}", out.tx_id);
+        println!("  outcome             : {}", out.outcome);
+        println!("  session_id          : {}", out.session_id);
+        println!("  revision            : {}", out.revision);
+        println!("  source_move_state   : {}", out.source_move_state);
+        if let Some(ref dms) = out.dest_move_state {
+            println!("  dest_move_state     : {dms}");
+        }
+        println!("  active_lease_holder : {}", out.active_lease_holder);
+        println!("  active_lease_epoch  : {}", out.active_lease_epoch);
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Phase 3 Subcommand 10: `oms store {install-oci, import-marketplace}`
+// ============================================================================
+
+async fn cmd_store_install_oci(args: InstallOciArgs, json_output: bool) -> CliResult<()> {
+    // Reject mutable tags (`:latest`, `:0.1.0`, unpinned repos) immediately fail-closed (`R20`, `R21`).
+    let parsed_oci_ref = OciArtifactRef::parse(args.oci_ref.trim())
+        .map_err(|e| format!("OCI reference rejected: {e}"))?;
+
+    let trust_root_id = StoreTrustRootId::new(args.trust_root_id.trim())
+        .map_err(|e| format!("invalid --trust-root-id: {e}"))?;
+    let trusted_root = OciTrustRoot::new(trust_root_id, args.public_key_hex.trim())
+        .map_err(|e| format!("invalid OCI trust root / --public-key-hex: {e}"))?;
+
+    let (context, project_path) = match (&args.project_dir, &args.context) {
+        (Some(_), Some(_)) => {
+            return Err("specify either --project-dir or --context, not both".to_owned());
+        }
+        (Some(proj), None) => (project_context_scope(proj), Some(proj.clone())),
+        (None, Some(raw_ctx)) => parse_context_scope(raw_ctx)?,
+        (None, None) => (ExecutionContextScope::UserGlobal, None),
+    };
+
+    let att_bytes = fs::read(&args.attestation_file).map_err(|e| {
+        format!(
+            "failed to read --attestation-file `{}`: {e}",
+            args.attestation_file.display()
+        )
+    })?;
+    let signed_entry: OciAttestationEnvelope = serde_json::from_slice(&att_bytes).map_err(|e| {
+        format!(
+            "invalid OCI attestation JSON in `{}`: {e}",
+            args.attestation_file.display()
+        )
+    })?;
+    let auth_anchor = OciAuthAnchor::SignedTargetAttestation {
+        trusted_root,
+        signed_entry,
+    };
+
+    let grant_store = HostGrantStore::open(args.data_dir.join("grants.sqlite"))
+        .map_err(|e| format!("failed to open HostGrantStore: {e}"))?;
+    if let Some(ref proj) = project_path {
+        grant_store
+            .assert_outside_project(proj)
+            .map_err(|e| format!("unsafe grant store location: {e}"))?;
+    }
+    let policy_epoch = grant_store
+        .current_policy_epoch()
+        .map_err(|e| format!("failed to read current policy_epoch: {e}"))?;
+
+    let oci_client = OciStoreClient::new();
+    let store_mgr = StoreManager::new(args.data_dir, grant_store);
+    let installed = store_mgr
+        .install_from_oci_with_client(
+            &oci_client,
+            args.oci_ref.trim(),
+            &auth_anchor,
+            &context,
+            policy_epoch,
+            args.allow_ungranted,
+        )
+        .await
+        .map_err(|e| format!("OCI module install failed: {e}"))?;
+
+    let discovered_tools: Vec<String> = installed
+        .discovered_tools
+        .iter()
+        .map(|t| t.tool_id.clone())
+        .collect();
+
+    let out = InstallOciOutput {
+        oci_ref: parsed_oci_ref.to_uri(),
+        module_id: installed.identity.module_id.as_str().to_owned(),
+        version: installed.identity.version.to_string(),
+        target_triple: installed.identity.target_triple.as_str().to_owned(),
+        trust_root_id: installed.identity.store_trust_root_id.as_str().to_owned(),
+        artifact_digest: installed.identity.artifact_digest.as_hex().to_owned(),
+        activated: installed.activated,
+        generation_dir: installed.generation_dir,
+        entrypoint_path: installed.entrypoint_path,
+        discovered_tools,
+        grant_authorized: installed.grant_check.is_authorized(),
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Installed pinned & attested OCI v2 module:");
+        println!("  oci_ref          : {}", out.oci_ref);
+        println!("  module           : {}@{}", out.module_id, out.version);
+        println!("  trust_root       : {}", out.trust_root_id);
+        println!("  artifact_sha256  : {}", out.artifact_digest);
+        println!("  activated        : {}", out.activated);
+        println!("  generation_dir   : {}", out.generation_dir.display());
+        println!("  entrypoint       : {}", out.entrypoint_path.display());
+        println!("  discovered_tools : [{}]", out.discovered_tools.join(", "));
+    }
+    Ok(())
+}
+
+fn cmd_store_import_marketplace(
+    args: ImportMarketplaceArgs,
+    json_output: bool,
+) -> CliResult<()> {
+    let secret_hex = fs::read_to_string(&args.secret_key_file).map_err(|e| {
+        format!(
+            "failed to read --secret-key-file `{}`: {e}",
+            args.secret_key_file.display()
+        )
+    })?;
+    let keypair = StoreKeypair::from_secret_hex(&secret_hex).map_err(|e| {
+        format!(
+            "invalid Ed25519 secret key in `{}`: {e}",
+            args.secret_key_file.display()
+        )
+    })?;
+
+    let publisher_override = match args.publisher_id {
+        Some(ref raw_pub) => Some(
+            PublisherId::new(raw_pub.trim())
+                .map_err(|e| format!("invalid --publisher-id: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let trust_root_id = match args.trust_root_id {
+        Some(ref raw_root) => StoreTrustRootId::new(raw_root.trim())
+            .map_err(|e| format!("invalid --trust-root-id: {e}"))?,
+        None => {
+            let existing_index_path = args.store_dir.join(STORE_INDEX_FILENAME);
+            if existing_index_path.exists() {
+                let raw_idx = fs::read(&existing_index_path).map_err(|e| {
+                    format!(
+                        "failed to read existing `{}`: {e}",
+                        existing_index_path.display()
+                    )
+                })?;
+                let parsed_idx: StoreIndex = serde_json::from_slice(&raw_idx).map_err(|e| {
+                    format!(
+                        "failed to parse existing `{}`: {e}",
+                        existing_index_path.display()
+                    )
+                })?;
+                parsed_idx.store_trust_root_id
+            } else {
+                StoreTrustRootId::new("oms-quarantine-store")
+                    .map_err(|e| format!("internal trust root ID error: {e}"))?
+            }
+        }
+    };
+
+    let quarantined = if args.plugin_name.is_none() && publisher_override.is_none() {
+        import_legacy_marketplace_plugin(&args.plugin_dir)
+    } else {
+        import_legacy_marketplace_plugin_with_options(
+            &args.plugin_dir,
+            args.plugin_name.as_deref(),
+            publisher_override.as_ref(),
+        )
+    }
+    .map_err(|e| format!("legacy marketplace plugin quarantine failed: {e}"))?;
+
+    let (trusted_root, signed_target) = package_quarantined_plugin_to_store(
+        &quarantined,
+        &args.store_dir,
+        trust_root_id.clone(),
+        &keypair,
+        now_unix_secs(),
+    )
+    .map_err(|e| format!("failed to package quarantined plugin into signed store: {e}"))?;
+
+    let out = ImportMarketplaceOutput {
+        trust_root_id: trust_root_id.as_str().to_owned(),
+        public_key_hex: keypair.public_key_hex(),
+        store_dir: args.store_dir,
+        index_path: trusted_root.index_path(),
+        signature_path: trusted_root.signature_path(),
+        source_format: quarantined.source_format,
+        legacy_plugin_name: quarantined.legacy_plugin_name,
+        marketplace_name: quarantined.marketplace_name,
+        module_id: signed_target.module_id.as_str().to_owned(),
+        publisher_id: signed_target.publisher_id.as_str().to_owned(),
+        version: signed_target.version.to_string(),
+        target_triple: signed_target.target_triple.as_str().to_owned(),
+        trust_class: signed_target.trust_class,
+        transport: signed_target.transport,
+        artifact_digest: signed_target.artifact_digest.as_hex().to_owned(),
+        manifest_sha256: signed_target.manifest_sha256.as_hex().to_owned(),
+        archive_rel_path: signed_target.archive_rel_path.as_str().to_owned(),
+        entrypoint_rel_path: signed_target.entrypoint_rel_path.as_str().to_owned(),
+        skills_count: quarantined.skills.len(),
+        commands_count: quarantined.commands.len(),
+        rules_count: quarantined.rules.len(),
+        prompts_count: quarantined.prompts.len(),
+        mcp_servers_count: quarantined.mcp_servers.len(),
+        required_capabilities_count: quarantined.required_capabilities.len(),
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Imported & quarantined legacy marketplace plugin:");
+        println!("  legacy_plugin    : {} ({:?})", out.legacy_plugin_name, out.source_format);
+        println!("  module           : {}@{}", out.module_id, out.version);
+        println!("  publisher_id     : {}", out.publisher_id);
+        println!("  trust_class      : {:?}", out.trust_class);
+        println!("  trust_root       : {}", out.trust_root_id);
+        println!("  artifact_sha256  : {}", out.artifact_digest);
+        println!("  manifest_sha256  : {}", out.manifest_sha256);
+        println!(
+            "  assets           : skills={}, commands={}, rules={}, prompts={}, mcp_servers={}",
+            out.skills_count,
+            out.commands_count,
+            out.rules_count,
+            out.prompts_count,
+            out.mcp_servers_count
+        );
+        println!("  index_path       : {}", out.index_path.display());
+    }
     Ok(())
 }

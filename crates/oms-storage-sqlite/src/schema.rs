@@ -20,8 +20,16 @@ pub const UNSCOPED_BLOB_SCOPE: &str = "unscoped";
 pub enum MoveState {
     /// Normal active session permitting fenced mutations.
     Active,
-    /// Session is frozen for migration/export; all normal mutations are rejected.
+    /// Session is locally frozen for migration/export; all normal mutations are rejected.
     Frozen,
+    /// Source node is fenced for outbound 2PC move preparation; all mutations are blocked.
+    PreparingMove,
+    /// Source node has permanently transferred authority to destination; all mutations are blocked.
+    MovedOut,
+    /// Destination node holds staged inbound snapshot awaiting coordinator commit; all mutations are blocked.
+    PreparedInbound,
+    /// Destination node aborted inbound staging during 2PC rollback; all mutations are blocked.
+    AbortedInbound,
 }
 
 impl MoveState {
@@ -29,6 +37,10 @@ impl MoveState {
         match self {
             Self::Active => "Active",
             Self::Frozen => "Frozen",
+            Self::PreparingMove => "PreparingMove",
+            Self::MovedOut => "MovedOut",
+            Self::PreparedInbound => "PreparedInbound",
+            Self::AbortedInbound => "AbortedInbound",
         }
     }
 
@@ -36,6 +48,10 @@ impl MoveState {
         match raw {
             "Active" => Ok(Self::Active),
             "Frozen" => Ok(Self::Frozen),
+            "PreparingMove" => Ok(Self::PreparingMove),
+            "MovedOut" => Ok(Self::MovedOut),
+            "PreparedInbound" => Ok(Self::PreparedInbound),
+            "AbortedInbound" => Ok(Self::AbortedInbound),
             other => Err(SdkError::Internal(format!(
                 "corrupt move_state in sessions table: `{other}`"
             ))),
@@ -44,6 +60,17 @@ impl MoveState {
 
     pub const fn permits_mutation(self) -> bool {
         matches!(self, Self::Active)
+    }
+
+    /// Map [`MoveState`] onto the Verus-verified [`oms_move_kernel::NodeMoveMode`].
+    pub const fn to_kernel_node_mode(self) -> oms_move_kernel::NodeMoveMode {
+        match self {
+            Self::Active => oms_move_kernel::NodeMoveMode::Active,
+            Self::Frozen | Self::PreparingMove => oms_move_kernel::NodeMoveMode::PreparingMove,
+            Self::MovedOut => oms_move_kernel::NodeMoveMode::MovedOut,
+            Self::PreparedInbound => oms_move_kernel::NodeMoveMode::PreparedInbound,
+            Self::AbortedInbound => oms_move_kernel::NodeMoveMode::AbortedInbound,
+        }
     }
 }
 
@@ -83,7 +110,16 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             lease_holder    INTEGER NOT NULL,
             lease_epoch     INTEGER NOT NULL CHECK (lease_epoch >= 1),
             lease_valid     INTEGER NOT NULL CHECK (lease_valid IN (0, 1)),
-            move_state      TEXT NOT NULL CHECK (move_state IN ('Active', 'Frozen'))
+            move_state      TEXT NOT NULL CHECK (
+                move_state IN (
+                    'Active',
+                    'Frozen',
+                    'PreparingMove',
+                    'MovedOut',
+                    'PreparedInbound',
+                    'AbortedInbound'
+                )
+            )
         );
 
         -- 2. History #1: Durable Execution Journal (crash recovery, MayHaveDispatched, outcomes).
@@ -196,6 +232,18 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             session_scope   TEXT NOT NULL,
             PRIMARY KEY (blob_ref, session_scope),
             FOREIGN KEY (blob_ref) REFERENCES blobs(blob_ref) ON DELETE CASCADE
+        );
+
+        -- 7. Per-session local 2PC move participation metadata (RFC-0001 §4.4 Slot 4).
+        CREATE TABLE IF NOT EXISTS session_move_node_state (
+            session_id          INTEGER PRIMARY KEY,
+            local_node_id       INTEGER NOT NULL CHECK (local_node_id >= 1),
+            role                TEXT NOT NULL CHECK (role IN ('Source', 'Destination')),
+            active_tx_id        INTEGER CHECK (active_tx_id IS NULL OR active_tx_id >= 1),
+            peer_node_id        INTEGER CHECK (peer_node_id IS NULL OR peer_node_id >= 1),
+            snapshot_revision   INTEGER NOT NULL CHECK (snapshot_revision >= 0),
+            snapshot_digest_hex TEXT NOT NULL CHECK (length(snapshot_digest_hex) = 64),
+            updated_at          INTEGER NOT NULL
         );
 
         COMMIT;",

@@ -1,12 +1,12 @@
-# Trusted Computing Base (`TCB.md`) — OMS v2 Verified Kernels & Runtime Boundaries (Phases 1 & 2)
+# Trusted Computing Base (`TCB.md`) — OMS v2 Verified Kernels & Runtime Boundaries (Phases 1, 2 & 3)
 
-This document defines the exact **Trusted Computing Base (TCB)**, **environmental assumptions (`R1`)**, **machine-checked conditional guarantees across all 3 Verus-verified kernels (`771` total verified items)**, **Phase 2 confinement/coordination trust boundaries**, and **Kernel ↔ Runtime Refinement Obligations** for OMS v2 (`oms-next`), strictly per [RFC-0001 (v5)](./docs/RFC-0001.md).
+This document defines the exact **Trusted Computing Base (TCB)**, **environmental assumptions (`R1`)**, **machine-checked conditional guarantees across all 4 Verus-verified kernels (`863` total verified items, `0` errors)**, **Phases 2 & 3 confinement, coordination, profile-assembly, and distribution trust boundaries**, and **Kernel ↔ Runtime Refinement Obligations** for OMS v2 (`oms-next`), strictly per [RFC-0001 (v5)](./docs/RFC-0001.md).
 
 ---
 
 ## 1. Pinned Verification Toolchain & Proof Hygiene
 
-All three executable verification kernels (`oms-kernel`, `oms-redaction-kernel`, and `oms-store-kernel`) are verified under a pinned, deterministic Linux verification toolchain independent of ambient host toolchains:
+All four executable verification kernels (`oms-kernel`, `oms-redaction-kernel`, `oms-store-kernel`, and `oms-move-kernel`) are verified under a pinned, deterministic Linux verification toolchain independent of ambient host toolchains:
 
 | Component | Pinned Version |
 |---|---|
@@ -15,17 +15,18 @@ All three executable verification kernels (`oms-kernel`, `oms-redaction-kernel`,
 | `vstd` standard proof library | `=0.0.0-2026-12-13-1030` |
 | SMT solver (`z3`) | `4.16.0` (manylinux) |
 
-### Verified Kernel Inventory (`771` Verified Items, `0` Errors)
+### Verified Kernel Inventory (`863` Verified Items, `0` Errors)
 
 | Verified Kernel Crate | Verified Items | Verification Script | Primary Domain |
 |---|---:|---|---|
 | `crates/oms-kernel` | **585** | `scripts/verify-kernel.sh` | Turn lifecycle, batch ordering, steering queue, frontier scheduler, 6-layer capability semilattice, TOCTOU-free `ApprovalBinding`, fenced session DAG & compaction |
 | `crates/oms-redaction-kernel` | **62** | `scripts/verify-phase2-kernels.sh` | Single- and multi-literal bounded streaming secret redaction (Prefix Safety + Byte-for-Byte EOF Equivalence) |
 | `crates/oms-store-kernel` | **124** | `scripts/verify-phase2-kernels.sh` | TUF threshold root rotation & monotonic rollback/mix-and-match defense, archive path containment & byte/entry/collision budgets, project shadowing & context-bound grant admission |
-| **Total** | **771** | `/home/oms/oms-next/scripts/verify-all.sh` | **100% machine-checked executable Rust reducers** |
+| `crates/oms-move-kernel` | **92** | `scripts/verify-phase3-kernels.sh` | Distributed Two-Phase Session Move (`2PC`) state machine: Split-Brain Impossibility, Lossless Snapshot Preservation, Monotonic Lease Fencing, Idempotency across all 6 transitions, and Non-Vacuity witnesses |
+| **Total** | **863** | `/home/oms/oms-next/scripts/verify-all.sh` | **100% machine-checked executable Rust reducers** |
 
-### Proof Hygiene Rules (CI-Enforced by `scripts/verify-kernel.sh` & `scripts/verify-phase2-kernels.sh`)
-1. `#![forbid(unsafe_code)]` is enforced at crate root in `oms-kernel`, `oms-redaction-kernel`, and `oms-store-kernel`.
+### Proof Hygiene Rules (CI-Enforced by `scripts/verify-kernel.sh`, `scripts/verify-phase2-kernels.sh` & `scripts/verify-phase3-kernels.sh`)
+1. `#![forbid(unsafe_code)]` is enforced at crate root in `oms-kernel`, `oms-redaction-kernel`, `oms-store-kernel`, and `oms-move-kernel`.
 2. **Zero** `assume(...)`, **zero** `admit()`, **zero** `#[verifier::external_body]`, **zero** `#[verifier::external]`, **zero** `external_fn_specification` / `external_type_specification`, and **zero** `unsafe` blocks exist anywhere in any verified kernel crate.
 3. **Executable Correspondence**: Production builds (`cargo build` / `cargo test`) and verified builds (`cargo-verus verify`) execute the **exact same Rust reducer code**. `#[cfg(verus_only)]` is permitted *only* for ghost trait specifications or ghost spec re-exports, and `cfg(not(verus_only))` is banned by CI.
 
@@ -60,11 +61,21 @@ All three executable verification kernels (`oms-kernel`, `oms-redaction-kernel`,
 | `archive` | `validate_relative_components` and `ArchiveBudget` prove every admitted tar entry is strictly relative, non-empty, bounded in depth (`<= MAX_DEPTH`) and component length (`<= MAX_COMPONENT_LEN`), free of `.`, `..`, `/`, `\`, NUL, and Windows/POSIX reserved device names (case-insensitive), free of case/normalization path collisions (`normalized_path_hash`), and within checked non-overflowing file-count and decompressed-byte budgets. | `proof::{verified_archive_containment_and_budget_trace}` |
 | `shadowing` | `resolve_project_shadowing` and `evaluate_grant_store_admission` prove untrusted project candidates cannot shadow user/admin modules unless `ProjectModuleState::ExplicitlyEnabled` holds, and host grant admission succeeds **iff** exact `(trust_root_id, publisher_id, module_id, artifact_digest, context_scope_digest)` match, `grant.policy_epoch == current_policy_epoch`, and `requested_caps ⊆ granted_caps` (zero cross-project or cross-digest grant inheritance). | `proof::{verified_shadowing_and_grant_isolation_trace}` |
 
+### 2D. Distributed Two-Phase Session Move Kernel — `oms-move-kernel` (`92` Verified Items)
+
+| Theorem / Module | Machine-Checked Guarantees | Non-Vacuity & Proof Module |
+|---|---|---|
+| **Theorem 1 — Split-Brain Impossibility** (`protocol`, `proof::invariants`) | `NodeMoveMode::permits_mutation` returns `true` **iff** `NodeMoveMode::Active` (blocking `PreparingMove`, `MovedOut`, `Unallocated`, `PreparedInbound`, and `AbortedInbound`). Across `init_move` (`Init ==> Inv`) and every `MoveTransitionStep` (`Inv && Step ==> Inv`), `Move2pcMachine::inv` guarantees `!(source.mode.permits_mutation_spec() && dest.mode.permits_mutation_spec())`, `!(source.lease_valid && dest.lease_valid)`, and proves no pair of writer CAS requests can simultaneously pass `fenced_write_admitted_spec` on `source` and `dest`. | `proof::invariants::{theorem_1_inv_implies_mutual_exclusion, theorem_1_no_dual_fenced_writes, theorem_1_init_establishes_inv_and_mutual_exclusion, theorem_1_step_preserves_inv_and_mutual_exclusion}` |
+| **Theorem 2 — Lossless Snapshot Preservation** (`protocol`, `proof::invariants`) | Whenever `m.inv()` holds and `m.dest.mode == NodeMoveMode::Active`, destination holds the exact frozen revision and 256-bit snapshot digest (`dest.rev == expected_rev`, `dest.snapshot_digest == expected_digest`), coordinator decision is `CoordinatorDecision::Commit`, and `source` is barred from mutation (`!source.mode.permits_mutation_spec() && !source.lease_valid`). | `proof::invariants::theorem_2_lossless_snapshot_preservation_on_commit` |
+| **Theorem 3 — Monotonic Lease Fencing** (`types`, `protocol`, `proof::invariants`) | Checked non-wrapping `LeaseEpoch::checked_next` increments (`Err(CounterOverflow)` at `u64::MAX`) guarantee that every fresh `prepare_source`, `commit_dest`, and conservative `decide_and_abort` strictly increases the affected node's `LeaseEpoch`. After `decide_and_abort` restores `source` to `Active`, any pre-move writer presenting `stale_epoch <= pre_abort_epoch` is rejected with `MoveKernelError::StaleSourceFence`. | `proof::invariants::{verified_theorem_3_monotonic_fencing_prepare_source, verified_theorem_3_monotonic_fencing_commit_dest, verified_theorem_3_monotonic_fencing_decide_and_abort}` |
+| **Theorem 4 — Idempotency** (`protocol`, `proof::invariants`) | Repeating any of the 6 mutating transitions (`prepare_source`, `prepare_dest`, `decide_commit`, `commit_dest`, `finalize_source_moved_out`, `decide_and_abort`) after `Ok` returns the identical result and leaves full `Move2pcMachine` state (`mode`, `rev`, `snapshot_digest`, `lease_epoch`, `decision`) unchanged. | `proof::invariants::{verified_theorem_4_idempotency_prepare_source, verified_theorem_4_idempotency_prepare_dest, verified_theorem_4_idempotency_decide_commit, verified_theorem_4_idempotency_commit_dest, verified_theorem_4_idempotency_finalize_source_moved_out, verified_theorem_4_idempotency_decide_and_abort}` |
+| **Theorem 5 — Non-Vacuity** (`proof::invariants`) | Machine-checked end-to-end witness traces exercising complete `Active/Unallocated -> PreparingMove/PreparedInbound -> Commit -> MovedOut/Active` (including refusal to abort with `CommitAlreadyDecided` once `Commit` is recorded) and conservative pre-commit `Abort -> Active/AbortedInbound` recovery. | `proof::invariants::{verified_theorem_5_non_vacuity_complete_2pc_move, verified_theorem_5_non_vacuity_conservative_2pc_abort}` |
+
 ---
 
-## 3. Explicit Environmental Assumptions & Phase 2 Trust Boundaries (`R1`)
+## 3. Explicit Environmental Assumptions & Phases 2 & 3 Trust Boundaries (`R1`)
 
-In accordance with RFC-0001 §1 (`R1`), §3.2, §4.3, and §5, Verus proves **conditional** theorems over the three kernel crates' executable reducers. The surrounding enforcement mechanisms form the audited runtime TCB outside Verus:
+In accordance with RFC-0001 §1 (`R1`), §3.2, §4.3, §4.4, §5, and §7, Verus proves **conditional** theorems over the four kernel crates' executable reducers. The surrounding enforcement mechanisms form the audited runtime TCB outside Verus:
 
 1. **Toolchain & Verifier Soundness**: Correctness of `rustc 1.100.1`, LLVM code generation, Verus `0.2026.12.13.c2ee748` VIR lowering, `vstd`, and `z3 4.16.0`.
 2. **`ConfinedNative` OS Confinement (`oms-confinement`, `oms-platform-fs-safe`)**: Linux Landlock ABI v1+, seccomp-BPF syscall filtering, `PR_SET_NO_NEW_PRIVS`, process-group isolation (`kill_tree(-pgid)`), and `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` filesystem traversal confinement.
@@ -72,23 +83,30 @@ In accordance with RFC-0001 §1 (`R1`), §3.2, §4.3, and §5, Verus proves **co
    - Correctness of Wasmtime `51.0` Cranelift code generation, linear memory sandboxing, fuel accounting, `StoreLimits` enforcement, and epoch interruption.
    - Guests execute against WIT world `oms:plugin@0.1.0/tool-plugin` with **zero ambient WASI p2 authority** (no preopened directories, no env/args, no network/sockets, fixed zero clocks) inside a fresh per-invocation `wasmtime::Store` (`B5`).
    - All host filesystem access traverses `oms:plugin/host-caps` -> `ConfinedFsCapBroker` stamped with `(lease_epoch, policy_epoch, capability_epoch)` and bounded by per-invocation `max_host_calls` and `max_output_bytes`.
-4. **TUF Remote Multi-Store & Durable State (`oms-store`)**:
+4. **TUF Remote Multi-Store, OCI v1.1 Raw-Manifest Verification & Legacy Marketplace Quarantine (`oms-store`)**:
    - Collision/preimage resistance of SHA-256 and unforgeability of Ed25519 (`ed25519-dalek`) threshold signature verification.
-   - `TufStateStore` (`tuf_state.sqlite` in SQLite WAL `0o600` outside project directories) durably persists rotated roots and monotonic high-water marks `(high_water_root, high_water_timestamp, high_water_snapshot, high_water_targets)` across restarts so `TufVerifierState` cannot be rolled back by process restarts.
-   - `TufRemoteClient` enforces `reqwest::redirect::Policy::none()` (`RedirectPolicy::DenyAll`), bounded response body reads, and non-TUF remote URL fail-closed rejection (`R20`).
+   - `TufStateStore` (`tuf_state.sqlite` in SQLite WAL `0o600` outside project directories) durably persists rotated roots and monotonic high-water marks `(high_water_root, high_water_timestamp, high_water_snapshot, high_water_targets)` across restarts so `TufVerifierState` cannot be rolled back by process restarts; `TufRemoteClient` enforces `reqwest::redirect::Policy::none()` (`RedirectPolicy::DenyAll`), bounded response body reads, and non-TUF remote URL fail-closed rejection (`R20`).
+   - **OCI v1.1 Distribution Adapter (`oms-store::oci`)**: `OciStoreClient` verifies raw OCI v1.1 image manifest bytes against the pinned SHA-256 digest *prior* to JSON deserialization, enforces `RedirectPolicy::DenyAll` and `OciTrustRoot` Ed25519 `OciAttestationEnvelope` verification, and validates extracted layer archives through `oms_store_kernel::ArchiveBudget`.
+   - **Legacy Marketplace Zero-Ambient-Authority Quarantine (`oms-store::marketplace`)**: `import_legacy_marketplace_plugin` and `import_all_from_marketplace_registry` convert legacy `.claude-plugin`, `.cursor-plugin`, `.codex-plugin`, `.omp-plugin`, and `.gemini-extension` bundles into quarantined data-only `QuarantinedMarketplacePackage` artifacts (`required_capabilities = []`), stripping ambient executable hooks/scripts and requiring explicit context-bound `HostGrantStore` admission before activating any declared MCP server.
 5. **Per-User Coordination Daemon (`oms-daemon`)**:
    - Bound exclusively to a per-user `0o600` Unix Domain Socket enforcing pre-allocation `MAX_IPC_FRAME = 1 MiB` frame caps.
    - `SessionLeaseService` issues machine-wide monotonic `LeaseEpoch`s and gates mutations during 2PC `MoveState::Frozen`; `ProviderSlotBroker` releases cross-process concurrency slots automatically on UDS disconnect via RAII connection guards; `AuthBrokerService` enforces `redact_for_wire` so `refresh_token`, `client_secret`, and `dpop_private_key` never cross the UDS wire.
 6. **Storage Transactionality, Credential Brokers & Frontend Channel Separation (`R16`, `R19`)**:
-   - SQLite WAL (`PRAGMA synchronous = FULL`) atomic fenced CAS commits and all-or-nothing JSONL v3 / JSONL v4 migration transactions (`oms-storage-sqlite`).
+   - SQLite WAL (`PRAGMA synchronous = FULL`) atomic fenced CAS commits, distributed 2PC coordinator & participant logs, and all-or-nothing JSONL v3 / JSONL v4 migration transactions (`oms-storage-sqlite`).
    - `ScopedHttpCredentialBroker` origin/path binding and `RedirectPolicy::DenyAll` across OpenAI Responses, Anthropic Messages, and Google Gemini providers.
    - Physical separation of `TrustedTuiApprovalChannel` (`TrustedInputToken` in `oms-frontend-tui`) from unprivileged UI views/TSP frames, and `oms_kernel::delegate_capabilities` attenuation (`G_bridge ⊆ G_session`) + fail-closed `AcpPermissionGate` on `oms-frontend-acp` and `oms-tool-mcp-bridge`.
+7. **Deterministic Custom Profile Assembler & Mandatory TCB Opt-In (`oms-profile-builder` / `oms build --profile`)**:
+   - `compute_crate_tcb_digest` computes a deterministic RFC 6962 binary Merkle SHA-256 over sorted relative crate source paths (`Cargo.toml`, build scripts, and `src/**/*.{rs,wit,proto}`) while rejecting symlinks and untrusted store archives.
+   - `audit_crate_tcb` and `verify_static_module_against_opt_in` refuse to link any `TrustedStatic` module into a generated `#![forbid(unsafe_code)]` profile binary unless operator-owned `tcb-opt-in.toml` (`TcbOptInManifest`) explicitly approves `(profile_name, module_id, crate_name, approved_tree_sha256)` and explicitly opts into any `build.rs`, `proc-macro = true`, or `unsafe` compile-time/TCB expansion.
+   - `assemble_profile_bundle` emits canonical SHA-256 self-hashed and Ed25519-signed `TCB_BUILD_ATTESTATION.json` (`TcbBuildAttestation`) binding `rustc_version`, `verus_kernel_tree_sha256`, every static TCB crate digest, and every bundled `ConfinedComponent` / `ConfinedNative` artifact digest.
+8. **Confined High-Privilege Phase 3 Store Packs**:
+   - Specialized high-privilege Phase 3 store packs (`lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`, and `board`/`beads`) remain strictly outside the static core engine TCB and execute exclusively inside `ConfinedNative` (length-prefixed Protobuf RPC under Landlock, seccomp-BPF, `PR_SET_NO_NEW_PRIVS`, `openat2`, and `-pgid` `kill_tree` teardown) or `ConfinedComponent` (Wasmtime 51 zero-ambient-WASI Component Model) gated by context-bound `HostGrantStore` capability intersections and 10-field `ApprovalBinding` checks.
 
 ---
 
 ## 4. Kernel ↔ Runtime Refinement Boundary
 
-Runtime crates (`oms-runtime`, `oms-security-runtime`, `oms-store`, `oms-storage-sqlite`, `oms-wasm-host`, `oms-daemon`, providers, memory, middleware, and frontends) uphold the following audited refinement obligations when driving the three verified kernels:
+Runtime crates (`oms-runtime`, `oms-security-runtime`, `oms-store`, `oms-storage-sqlite`, `oms-profile-builder`, `oms-wasm-host`, `oms-daemon`, providers, memory, middleware, and frontends) uphold the following audited refinement obligations when driving the four verified kernels:
 
 1. **Serialized Session Mutation Authority (`oms-runtime`)**: Each session has a single `SessionCoordinator` owning mutable `oms-kernel` state (`TurnBatch`, `FrontierScheduler`, `AuthorityLayers`, `ApprovalBinding`, `ContributionRecord`) across `TrustedStatic`, `ConfinedRpc`, and `ConfinedWasm` tool backends. Concurrent I/O executes strictly outside the reducer and feeds outcomes back serially.
 2. **Exact `MayHaveDispatched` Linearization (`B1`)**:
@@ -98,3 +116,7 @@ Runtime crates (`oms-runtime`, `oms-security-runtime`, `oms-store`, `oms-storage
 4. **Honest TUF Signature Counting & Archive Pre-Validation (`oms-store` ↔ `oms-store-kernel`)**:
    - `SignedTufRole::count_valid_signatures` deduplicates signers by both `key_id` and normalized 32-byte Ed25519 public key before passing `valid_sigs` into `TufVerifierState`, preventing duplicate-key signature inflation.
    - `validate_archive_with_kernel` feeds every tar entry's raw path components, actual decompressed byte count, and `normalized_path_hash` through `oms_store_kernel::ArchiveBudget::admit_entry` *before* `openat2`-confined extraction.
+5. **Durable Distributed Two-Phase Session Moves (`oms-storage-sqlite::move_2pc` ↔ `oms-move-kernel`)**:
+   - `SqliteSessionStore` wires fenced transactional CAS (`check_and_bump_fence_tx` and `validate_fenced_mutation`) directly onto `oms_move_kernel::validate_fenced_write_on_node`, admitting mutations **iff** `move_state == MoveState::Active` (`NodeMoveMode::Active`), `lease_valid == 1`, `lease_holder == writer_id`, `lease_epoch == expected_lease_epoch`, and `revision == expected_rev`.
+   - `prepare_source_move_out`, `prepare_dest_move_in`, `TwoPhaseMoveCoordinator::record_commit_decision` (`move_2pc_transactions` in SQLite WAL with `PRAGMA synchronous = FULL`), `commit_dest_move_in`, `finalize_source_moved_out`, `abort_two_phase_move`, and `recover_two_phase_session_move` drive `oms_move_kernel::Move2pcMachine` inside `BEGIN IMMEDIATE` transactions while asserting `Move2pcMachine::check_inv()` before and after every phase.
+   - `SessionMoveBundle` deterministically hashes the complete session snapshot (`sessions` metadata, `canonical_transcript` arena DAG, `execution_journal`, `injection_receipts`, `retention_outbox`, and scoped `blobs`), persists and SHA-256-verifies every referenced blob on destination *prior* to staging rows (`PreparedInbound`, `lease_valid = 0`), and recomputes `staged_digest` directly from destination's staged SQLite rows so any tampered payload or blob fails closed with `SessionMoveError::DigestMismatch` and full transaction rollback before activation.

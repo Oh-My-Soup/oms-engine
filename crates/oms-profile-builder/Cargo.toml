@@ -1,0 +1,22 @@
+[package]
+name = "oms-profile-builder"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+description = "Deterministic OMS v2 static profile bundle assembler (`oms build --profile`) with Merkle TCB auditing, mandatory operator TCB opt-in, and signed build attestations (RFC-0001 v5 §4.3, §5.2, §7 Phase 3)"
+
+[dependencies]
+oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
+tempfile = "3"

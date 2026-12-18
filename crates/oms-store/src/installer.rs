@@ -21,6 +21,7 @@ use crate::fs_util::{
 };
 use crate::grants::{execution_context_key, GrantCheck, HostGrantRecord, HostGrantStore};
 use crate::lockfile::{LockedModuleEntry, ProjectLockfile};
+use crate::oci::{OciArtifactRef, OciAuthAnchor, OciStoreClient};
 use crate::trust::{
     collect_manifest_capabilities, current_target_triple, SignedTargetEntry, StoreConfig,
     TrustedStoreRoot,
@@ -384,7 +385,7 @@ impl StoreManager {
         let target = verified_artifact.target;
 
         // ── Step 2: Trust-class & transport admission check ──
-        enforce_phase1_trust_and_transport(target.trust_class, target.transport)?;
+        enforce_store_trust_and_transport(target.trust_class, target.transport)?;
 
         // ── Step 3: Evaluate context-bound local Host Grant Store (R21, B5) ──
         let identity = target.module_identity();
@@ -400,6 +401,77 @@ impl StoreManager {
         self.install_verified_target_archive(
             target,
             &verified_artifact.archive_bytes,
+            context,
+            policy_epoch,
+            grant_check,
+            should_activate,
+        )
+        .await
+    }
+
+    /// Phase 3 Transactional Confined Installation from a digest-pinned & attested OCI Registry v2
+    /// (`oci://<host[:port]>/<namespace>/<repo>@sha256:<64-hex>`)
+    /// (RFC-0001 v5 §5.1–§5.3, §7 Phase 3, R20–R22, B5).
+    pub async fn install_from_oci(
+        &self,
+        oci_uri: &str,
+        auth_anchor: &OciAuthAnchor,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+    ) -> Result<InstalledModule, StoreError> {
+        let client = OciStoreClient::new()
+            .with_max_blob_bytes(self.max_archive_bytes)
+            .with_extract_limits(self.extract_limits.clone());
+        self.install_from_oci_with_client(
+            &client,
+            oci_uri,
+            auth_anchor,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+        )
+        .await
+    }
+
+    /// Same as [`Self::install_from_oci`], using an explicitly configured [`OciStoreClient`].
+    pub async fn install_from_oci_with_client(
+        &self,
+        client: &OciStoreClient,
+        oci_uri: &str,
+        auth_anchor: &OciAuthAnchor,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+    ) -> Result<InstalledModule, StoreError> {
+        // Step 1: Reject mutable OCI tags immediately and authenticate the trust anchor.
+        let oci_ref = OciArtifactRef::parse(oci_uri)?;
+        let pre_target = auth_anchor.verify_for_ref(&oci_ref)?;
+        enforce_store_trust_and_transport(pre_target.trust_class, pre_target.transport)?;
+
+        // Step 2: Fetch & cryptographically verify OCI manifest + layer blob + kernel ArchiveBudget
+        // BEFORE extraction!
+        let host_target = current_target_triple();
+        let verified_oci = client
+            .fetch_and_verify(oci_uri, auth_anchor, &host_target)
+            .await?;
+        let target = verified_oci.target;
+        enforce_store_trust_and_transport(target.trust_class, target.transport)?;
+
+        // Step 3: Enforce context-bound local HostGrantStore check (R21, B5).
+        let identity = target.module_identity();
+        let (grant_check, should_activate) = self.evaluate_context_grant_for_install(
+            &identity,
+            &target.requested_capabilities,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+        )?;
+
+        // Steps 5–8: Confined openat2 extraction + manifest verify + confined handshake / component verify + atomic activation.
+        self.install_verified_target_archive(
+            target,
+            &verified_oci.archive_bytes,
             context,
             policy_epoch,
             grant_check,
@@ -453,7 +525,7 @@ impl StoreManager {
             .resolve_target(module_id, version, &host_target)?
             .clone();
 
-        enforce_phase1_trust_and_transport(target.trust_class, target.transport)?;
+        enforce_store_trust_and_transport(target.trust_class, target.transport)?;
 
         let identity = target.module_identity();
 
@@ -601,7 +673,7 @@ impl StoreManager {
         let manifest = ModuleManifest::from_toml_str(manifest_str)?;
         validate_manifest_against_target(&manifest, &target)?;
 
-        // Verify entrypoint exists cleanly as a regular executable file inside staging.
+        // Verify entrypoint exists cleanly as a regular non-symlink file inside staging.
         let entry_stat = confined_stage.stat_entry(target.entrypoint_rel_path.as_str())?;
         if entry_stat.kind != EntryKind::File {
             return Err(StoreError::InvalidStoreIndex(format!(
@@ -616,9 +688,17 @@ impl StoreManager {
                 e,
             )
         })?;
-        if entry_fs_meta.file_type().is_symlink() || (entry_fs_meta.permissions().mode() & 0o100) == 0 {
+        if entry_fs_meta.file_type().is_symlink() {
             return Err(StoreError::InvalidStoreIndex(format!(
-                "staged entrypoint '{}' must be an executable regular file",
+                "staged entrypoint '{}' must not be a symlink",
+                target.entrypoint_rel_path
+            )));
+        }
+        if target.trust_class == TrustClass::ConfinedNative
+            && (entry_fs_meta.permissions().mode() & 0o100) == 0
+        {
+            return Err(StoreError::InvalidStoreIndex(format!(
+                "staged ConfinedNative entrypoint '{}' must be an executable regular file",
                 target.entrypoint_rel_path
             )));
         }
@@ -626,10 +706,13 @@ impl StoreManager {
         // Hash every extracted file in staging so post-install verification can detect ANY tamper.
         let file_hashes = hash_confined_tree(&confined_stage)?;
 
-        // ── Step 7: Confined zero-capability handshake smoke-test (R18, R22) ──
-        let discovered_tools = self
-            .run_confined_handshake_smoke_test(&staged_entrypoint_path, &target)
-            .await?;
+        // ── Step 7: Confined zero-capability handshake smoke-test (ConfinedNative) or component manifest check ──
+        let discovered_tools = if target.trust_class == TrustClass::ConfinedNative {
+            self.run_confined_handshake_smoke_test(&staged_entrypoint_path, &target)
+                .await?
+        } else {
+            Vec::new()
+        };
 
         // ── Step 8: Publish immutable content-addressed generation + receipt + lockfile + pointer ──
         let receipt = GenerationReceipt {
@@ -1157,17 +1240,17 @@ impl HostCapProxy for DenyAllHostCapProxy {
 
 /// RAII staging directory cleaner: deletes temporary staging trees on error or panic unless
 /// explicitly disarmed after atomic publication into `generations/<digest>/`.
-struct StagingGuard {
+pub(crate) struct StagingGuard {
     dir: PathBuf,
     armed: bool,
 }
 
 impl StagingGuard {
-    fn new(dir: PathBuf) -> Self {
+    pub(crate) fn new(dir: PathBuf) -> Self {
         Self { dir, armed: true }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -1180,51 +1263,47 @@ impl Drop for StagingGuard {
     }
 }
 
-fn enforce_phase1_trust_and_transport(
+fn enforce_store_trust_and_transport(
     trust_class: TrustClass,
     transport: ModuleTransport,
 ) -> Result<(), StoreError> {
     match trust_class {
-        TrustClass::ConfinedNative => {}
-        TrustClass::TrustedStatic => {
-            return Err(StoreError::UnsupportedTrustClass {
-                trust_class,
-                reason: "untrusted store packages cannot claim TrustedStatic (runtime TCB)"
+        TrustClass::ConfinedNative => match transport {
+            ModuleTransport::NativeRpcStdio => Ok(()),
+            ModuleTransport::StaticRust => Err(StoreError::UnsupportedTransport {
+                transport,
+                reason: "store packages cannot install static_rust binaries".to_owned(),
+            }),
+            ModuleTransport::NativeRpcSocket => Err(StoreError::UnsupportedTransport {
+                transport,
+                reason: "native_rpc_socket transport is not supported for store installation"
                     .to_owned(),
-            });
-        }
-        TrustClass::ConfinedComponent => {
-            return Err(StoreError::UnsupportedTrustClass {
-                trust_class,
-                reason: "ConfinedComponent (Wasmtime WIT) is scheduled for Phase 2".to_owned(),
-            });
-        }
-        TrustClass::PrivilegedService => {
-            return Err(StoreError::UnsupportedTrustClass {
-                trust_class,
-                reason: "PrivilegedService endpoints are configured via trusted local config only"
+            }),
+            ModuleTransport::WasmComponent => Err(StoreError::UnsupportedTransport {
+                transport,
+                reason: "ConfinedNative modules cannot declare wasm_component transport".to_owned(),
+            }),
+            ModuleTransport::ServiceEndpoint => Err(StoreError::UnsupportedTransport {
+                transport,
+                reason: "service_endpoint is configured via trusted local config only".to_owned(),
+            }),
+        },
+        TrustClass::ConfinedComponent => match transport {
+            ModuleTransport::WasmComponent => Ok(()),
+            other => Err(StoreError::UnsupportedTransport {
+                transport: other,
+                reason: "ConfinedComponent store packages must declare wasm_component transport"
                     .to_owned(),
-            });
-        }
-    }
-
-    match transport {
-        ModuleTransport::NativeRpcStdio => Ok(()),
-        ModuleTransport::StaticRust => Err(StoreError::UnsupportedTransport {
-            transport,
-            reason: "store packages cannot install static_rust binaries".to_owned(),
+            }),
+        },
+        TrustClass::TrustedStatic => Err(StoreError::UnsupportedTrustClass {
+            trust_class,
+            reason: "untrusted store packages cannot claim TrustedStatic (runtime TCB)".to_owned(),
         }),
-        ModuleTransport::NativeRpcSocket => Err(StoreError::UnsupportedTransport {
-            transport,
-            reason: "native_rpc_socket transport is scheduled for Phase 2".to_owned(),
-        }),
-        ModuleTransport::WasmComponent => Err(StoreError::UnsupportedTransport {
-            transport,
-            reason: "wasm_component transport is scheduled for Phase 2".to_owned(),
-        }),
-        ModuleTransport::ServiceEndpoint => Err(StoreError::UnsupportedTransport {
-            transport,
-            reason: "service_endpoint is configured via trusted local config only".to_owned(),
+        TrustClass::PrivilegedService => Err(StoreError::UnsupportedTrustClass {
+            trust_class,
+            reason: "PrivilegedService endpoints are configured via trusted local config only"
+                .to_owned(),
         }),
     }
 }

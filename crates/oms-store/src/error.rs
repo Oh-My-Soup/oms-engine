@@ -135,6 +135,32 @@ pub enum StoreError {
         detail: String,
     },
 
+    /// Phase 3 Policy (R20, R21): Mutable OCI tag references (`:latest`, `:0.1.0` without
+    /// `@sha256:<64-hex>`) fail closed unless resolved to an immutable digest via TUF.
+    #[error("mutable or unpinned OCI reference rejected fail-closed ('{reference}'): {reason}")]
+    OciMutableTagRejected { reference: String, reason: String },
+
+    /// Malformed `oci://<host[:port]>/<namespace>/<repo>@sha256:<64-hex>` artifact reference.
+    #[error("invalid OCI artifact reference '{reference}': {reason}")]
+    OciInvalidReference { reference: String, reason: String },
+
+    /// Malformed or unverified OCI Distribution v1.1 manifest, media type, or attestation.
+    #[error("invalid OCI manifest or attestation: {0}")]
+    OciManifestInvalid(String),
+
+    /// OCI Registry v2 HTTP(S) transport, status, redirect, or bounded-size error.
+    #[error("OCI registry transport error for '{url}': {reason}")]
+    OciTransport { url: String, reason: String },
+
+    /// Legacy marketplace plugin violated quarantine containment, placeholder safety,
+    /// symlink restriction, or zero-ambient-authority rules (RFC-0001 §4.3, §5.2, R18, R21).
+    #[error("legacy marketplace plugin quarantine violation ('{plugin}'): {reason}")]
+    MarketplaceQuarantineViolation { plugin: String, reason: String },
+
+    /// Malformed legacy `oh-my-soup` or Claude Code marketplace manifest / registry JSON.
+    #[error("invalid legacy marketplace manifest: {0}")]
+    MarketplaceManifestInvalid(String),
+
     /// Underlying confined filesystem or archive extraction error.
     #[error("confined filesystem error: {0}")]
     FsSafe(#[from] FsSafeError),

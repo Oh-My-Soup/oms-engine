@@ -2987,7 +2987,7 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
 // Shared SQLite, Serialization, Timestamp & Base64 Helpers
 // ============================================================================
 
-fn load_transcript_arena_conn(
+pub(crate) fn load_transcript_arena_conn(
     conn: &rusqlite::Connection,
     session_id_i64: i64,
 ) -> Result<Vec<TranscriptArenaRow>, SdkError> {
@@ -3046,7 +3046,7 @@ fn load_transcript_arena_conn(
     Ok(out)
 }
 
-fn collect_message_blob_refs(msg: &CanonicalMessage, out: &mut BTreeSet<String>) {
+pub(crate) fn collect_message_blob_refs(msg: &CanonicalMessage, out: &mut BTreeSet<String>) {
     for receipt in &msg.injection_receipts {
         out.insert(receipt.rendered_content_ref.as_str().to_owned());
     }

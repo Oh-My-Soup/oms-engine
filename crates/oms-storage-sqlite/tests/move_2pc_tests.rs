@@ -1,0 +1,1196 @@
+//! Comprehensive integration & crash-recovery tests for Distributed Two-Phase Session Moves (`2PC`)
+//! in `oms-storage-sqlite` wired onto `oms-move-kernel` (RFC-0001 v5 §3.2, §4.4 Slot 4, §7 Phase 3).
+
+use oms_contracts::{
+    ArtifactDigest, BranchId, CanonicalMessage, ContentBlock, ContentDigest, DeliveryState,
+    EffectId, EffectLifecycleState, EngineId, ExecutionContextScope, IdempotencyKey,
+    InjectionReceipt, JournalEntry, LeaseEpoch, LogicalCallId, MessageRole, ModuleId, PromptRegion,
+    RetentionRecord, RetentionStatus, SessionHeader, SessionId, StorageFence, TurnId,
+};
+use oms_sdk::{SdkError, SessionStore};
+use oms_storage_sqlite::{
+    abort_two_phase_move, blob_ref_for_digest, commit_dest_move_in,
+    execute_two_phase_session_move, finalize_source_moved_out, prepare_dest_move_in,
+    prepare_source_move_out, recover_two_phase_session_move, session_blob_scope,
+    CoordinatorDecision, MoveKernelError, MoveRecoveryOutcome, MoveState, MoveTxId, NodeId,
+    SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator,
+};
+use semver::Version;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+struct Temp2pcCluster {
+    dir: PathBuf,
+    source_path: PathBuf,
+    dest_path: PathBuf,
+    third_path: PathBuf,
+    coord_path: PathBuf,
+}
+
+impl Temp2pcCluster {
+    fn new(prefix: &str) -> Self {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "oms_2pc_sqlite_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp cluster dir");
+        Self {
+            source_path: dir.join("source.sqlite"),
+            dest_path: dir.join("dest.sqlite"),
+            third_path: dir.join("node3.sqlite"),
+            coord_path: dir.join("coordinator.sqlite"),
+            dir,
+        }
+    }
+}
+
+impl Drop for Temp2pcCluster {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sample_header(
+    session_id: SessionId,
+    branch_id: BranchId,
+    writer: EngineId,
+    epoch: LeaseEpoch,
+) -> SessionHeader {
+    SessionHeader {
+        session_id,
+        active_branch_id: branch_id,
+        revision: 0,
+        lease_holder: writer,
+        lease_epoch: epoch,
+        context_scope: ExecutionContextScope::Session {
+            session_id,
+            branch_id,
+        },
+        schema_version: Version::new(0, 1, 0),
+        created_at_unix_ms: 1_700_100_000_000,
+        updated_at_unix_ms: 1_700_100_000_000,
+    }
+}
+
+fn sample_journal_entry(
+    session_id: SessionId,
+    branch_id: BranchId,
+    seq: u64,
+    effect_id: Option<EffectId>,
+    logical_call_id: Option<LogicalCallId>,
+    state: EffectLifecycleState,
+) -> JournalEntry {
+    let payload = serde_json::json!({ "op": "exec_tool", "seq": seq });
+    let digest = ContentDigest::sha256_of(payload.to_string().as_bytes());
+    JournalEntry {
+        journal_seq: seq,
+        session_id,
+        branch_id,
+        turn_id: TurnId::new(seq),
+        effect_id,
+        logical_call_id,
+        state,
+        payload_digest: digest,
+        payload_json: payload,
+        recorded_at_unix_ms: 1_700_100_000_100 + seq,
+    }
+}
+
+fn sample_text_message(
+    entry_id: u64,
+    parent_entry_id: Option<u64>,
+    role: MessageRole,
+    text: &str,
+    extra_blocks: Vec<ContentBlock>,
+    receipts: Vec<InjectionReceipt>,
+) -> CanonicalMessage {
+    let mut content = vec![ContentBlock::Text {
+        text: text.to_owned(),
+    }];
+    content.extend(extra_blocks);
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id,
+        turn_id: TurnId::new(entry_id),
+        role,
+        content,
+        created_at_unix_ms: 1_700_100_001_000 + entry_id,
+        injection_receipts: receipts,
+    }
+}
+
+fn sample_receipt(
+    injection_id: &str,
+    bytes: &[u8],
+    scope: ExecutionContextScope,
+    state: DeliveryState,
+    delivered_at: Option<u64>,
+) -> InjectionReceipt {
+    let digest = ContentDigest::sha256_of(bytes);
+    let blob_ref = blob_ref_for_digest(&digest).expect("valid blob ref");
+    InjectionReceipt {
+        injection_id: injection_id.to_owned(),
+        module_digest: ArtifactDigest::sha256_of(b"oms-memory-local-v0.1.0"),
+        config_digest: ContentDigest::sha256_of(b"2pc-config-v1"),
+        renderer_version: Version::new(0, 1, 0),
+        placement: PromptRegion::SessionStartMemory,
+        ordering_key: format!("02:2147483647:oms-memory-local:{injection_id}"),
+        rendered_content_ref: blob_ref,
+        rendered_content_digest: digest,
+        visibility_scope: scope,
+        delivery_state: state,
+        delivered_at_unix_ms: delivered_at,
+    }
+}
+
+struct SeededSessionArtifacts {
+    artifact_bytes: Vec<u8>,
+    artifact_blob_ref: oms_contracts::BlobRef,
+    adopted_receipt_bytes: Vec<u8>,
+    submitted_receipt_bytes: Vec<u8>,
+    retention_acked_key: IdempotencyKey,
+    retention_pending_key: IdempotencyKey,
+    retention_payload_ref: oms_contracts::BlobRef,
+    retention_payload_bytes: Vec<u8>,
+    final_source_revision: u64,
+}
+
+/// Populate `source` with a comprehensive multi-table session covering title, canonical transcript
+/// DAG, execution journal, scoped & unscoped blobs, injection receipts (`CanonicallyAdopted` +
+/// `Submitted`), and retention outbox records (`BackendAcknowledged` + `RetentionRequested`).
+async fn seed_rich_session(
+    source: &SqliteSessionStore,
+    sid: SessionId,
+    bid: BranchId,
+    writer: EngineId,
+    epoch: LeaseEpoch,
+) -> SeededSessionArtifacts {
+    source
+        .create_session(sample_header(sid, bid, writer, epoch), writer, epoch)
+        .expect("create session on source");
+
+    let fence = |rev: u64| StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer,
+        expected_rev: rev,
+        expected_lease_epoch: epoch,
+    };
+
+    let rev = source
+        .update_title(&fence(0), "Distributed 2PC Research Session")
+        .expect("set session title");
+
+    // Scoped artifact blob referenced from canonical transcript entry 1.
+    let artifact_bytes = b"verified-binary-artifact-payload-v1".to_vec();
+    let artifact_digest = ContentDigest::sha256_of(&artifact_bytes);
+    let artifact_blob_ref = source
+        .store_blob_scoped(&session_blob_scope(sid), &artifact_digest, &artifact_bytes)
+        .expect("store scoped artifact blob");
+
+    // Receipt 1: Frozen -> Submitted -> Acknowledged -> adopted in commit_exchange_atomic.
+    let scope = ExecutionContextScope::Session {
+        session_id: sid,
+        branch_id: bid,
+    };
+    let adopted_id = format!("inj-2pc-adopted-{}", sid.as_u64());
+    let submitted_id = format!("inj-2pc-submitted-{}", sid.as_u64());
+
+    let adopted_receipt_bytes = b"<memory>Prefer Verus-verified state machines</memory>".to_vec();
+    let frozen_r1 = sample_receipt(
+        &adopted_id,
+        &adopted_receipt_bytes,
+        scope.clone(),
+        DeliveryState::Frozen,
+        None,
+    );
+    let rev = source
+        .store_frozen_receipt(&fence(rev), &frozen_r1, &adopted_receipt_bytes)
+        .expect("store frozen receipt 1");
+    let (rev, _) = source
+        .transition_injection_receipt(&fence(rev), &adopted_id, DeliveryState::Submitted, None)
+        .expect("receipt 1 -> Submitted");
+    let (rev, acked_r1) = source
+        .transition_injection_receipt(
+            &fence(rev),
+            &adopted_id,
+            DeliveryState::Acknowledged,
+            Some(1_700_100_000_777),
+        )
+        .expect("receipt 1 -> Acknowledged");
+
+    // Receipt 2: Frozen -> Submitted (not yet acknowledged; must also survive 2PC move!).
+    let submitted_receipt_bytes = b"<memory>In-flight submitted memory block</memory>".to_vec();
+    let frozen_r2 = sample_receipt(
+        &submitted_id,
+        &submitted_receipt_bytes,
+        scope,
+        DeliveryState::Frozen,
+        None,
+    );
+    let rev = source
+        .store_frozen_receipt(&fence(rev), &frozen_r2, &submitted_receipt_bytes)
+        .expect("store frozen receipt 2");
+    let (rev, _) = source
+        .transition_injection_receipt(
+            &fence(rev),
+            &submitted_id,
+            DeliveryState::Submitted,
+            None,
+        )
+        .expect("receipt 2 -> Submitted");
+
+    // Unscoped blob referenced by retention outbox records.
+    let retention_payload_bytes = b"retention-outbox-summary-payload".to_vec();
+    let retention_digest = ContentDigest::sha256_of(&retention_payload_bytes);
+    let retention_payload_ref = source
+        .store_blob(&retention_digest, &retention_payload_bytes)
+        .await
+        .expect("store retention payload blob");
+
+    let retention_acked_key =
+        IdempotencyKey::new(format!("exchange:1:{}:oms-memory-local", sid.as_u64())).unwrap();
+    let retention_pending_key =
+        IdempotencyKey::new(format!("exchange:2:{}:oms-memory-local", sid.as_u64())).unwrap();
+
+    let ret1 = RetentionRecord {
+        idempotency_key: retention_acked_key.clone(),
+        exchange_entry_id: 1,
+        module_id: ModuleId::new("oms-memory-local").unwrap(),
+        session_id: sid,
+        branch_id: bid,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: retention_payload_ref.clone(),
+        created_at_unix_ms: 1_700_100_001_100,
+        acknowledged_at_unix_ms: None,
+    };
+
+    // Exchange 1 (User/Assistant root entry_id = 1 with ArtifactRef + adopted receipt + ret1).
+    let rev = source
+        .commit_exchange_atomic(
+            &fence(rev),
+            sample_text_message(
+                1,
+                None,
+                MessageRole::User,
+                "Analyze distributed 2PC split-brain invariants",
+                vec![ContentBlock::ArtifactRef {
+                    blob_ref: artifact_blob_ref.clone(),
+                    media_type: "text/plain".to_owned(),
+                    label: Some("proof-spec.txt".to_owned()),
+                }],
+                vec![acked_r1],
+            ),
+            sample_journal_entry(
+                sid,
+                bid,
+                1,
+                Some(EffectId::new(1)),
+                Some(LogicalCallId::new(10)),
+                EffectLifecycleState::Recorded,
+            ),
+            vec![ret1],
+        )
+        .await
+        .expect("commit exchange 1");
+
+    assert!(source
+        .ack_retention_at(&retention_acked_key, 1_700_100_001_500)
+        .expect("ack retention 1"));
+
+    // Exchange 2 (child entry_id = 2, parent_entry_id = Some(1), plus pending ret2).
+    let ret2 = RetentionRecord {
+        idempotency_key: retention_pending_key.clone(),
+        exchange_entry_id: 2,
+        module_id: ModuleId::new("oms-memory-local").unwrap(),
+        session_id: sid,
+        branch_id: bid,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: retention_payload_ref.clone(),
+        created_at_unix_ms: 1_700_100_002_100,
+        acknowledged_at_unix_ms: None,
+    };
+
+    let rev = source
+        .commit_exchange_atomic(
+            &fence(rev),
+            sample_text_message(
+                2,
+                Some(1),
+                MessageRole::Assistant,
+                "Theorem 1 proves mutual exclusion across source and destination.",
+                vec![],
+                vec![],
+            ),
+            sample_journal_entry(
+                sid,
+                bid,
+                2,
+                Some(EffectId::new(2)),
+                Some(LogicalCallId::new(20)),
+                EffectLifecycleState::Recorded,
+            ),
+            vec![ret2],
+        )
+        .await
+        .expect("commit exchange 2");
+
+    SeededSessionArtifacts {
+        artifact_bytes,
+        artifact_blob_ref,
+        adopted_receipt_bytes,
+        submitted_receipt_bytes,
+        retention_acked_key,
+        retention_pending_key,
+        retention_payload_ref,
+        retention_payload_bytes,
+        final_source_revision: rev,
+    }
+}
+
+/// Test 1: End-to-end distributed 2PC move from `source.sqlite` to `dest.sqlite` (including
+/// transcript entries, blobs, injection receipts, and retention outbox): verifies lossless state
+/// on `dest` (`Active`, bumped `lease_epoch`, new writer can append next turn!) and permanent
+/// `MovedOut` fence on `source`.
+#[tokio::test]
+async fn test_1_end_to_end_distributed_2pc_move_lossless_state_and_next_turn_append() {
+    let cluster = Temp2pcCluster::new("e2e_move");
+    let sid = SessionId::new(101);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+
+    let source = SqliteSessionStore::open(&cluster.source_path).expect("open source.sqlite");
+    let dest = SqliteSessionStore::open(&cluster.dest_path).expect("open dest.sqlite");
+    let coordinator =
+        TwoPhaseMoveCoordinator::open(&cluster.coord_path).expect("open coordinator.sqlite");
+
+    let seeded = seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+
+    let report = execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        MoveTxId::new(1001),
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_dst,
+    )
+    .expect("execute end-to-end 2PC session move");
+
+    assert_eq!(report.tx_id, 1001);
+    assert_eq!(report.session_id, sid);
+    assert_eq!(report.committed_revision, seeded.final_source_revision);
+    assert_eq!(report.coordinator_decision, CoordinatorDecision::Commit);
+    assert_eq!(report.source_final_epoch, LeaseEpoch::new(2));
+    assert_eq!(report.staged_dest_prepare_epoch, LeaseEpoch::new(1));
+    assert_eq!(report.dest_active_epoch, LeaseEpoch::new(2));
+    assert_eq!(report.dest_lease_holder, writer_dst);
+
+    // Source is permanently fenced in `MovedOut`.
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+
+    // Destination is `Active` with lossless state across ALL tables.
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(
+        dest.get_title(sid).unwrap().as_deref(),
+        Some("Distributed 2PC Research Session")
+    );
+
+    let dst_arena = dest.load_transcript_arena(sid).unwrap();
+    let src_arena = source.load_transcript_arena(sid).unwrap();
+    assert_eq!(dst_arena.len(), 2);
+    assert_eq!(dst_arena, src_arena);
+    assert!(dst_arena[1].parent_seq.unwrap() < dst_arena[1].seq);
+
+    let dst_journal = dest.load_journal(sid).await.unwrap();
+    let src_journal = source.load_journal(sid).await.unwrap();
+    assert_eq!(dst_journal.len(), 2);
+    assert_eq!(dst_journal, src_journal);
+
+    // Both CanonicallyAdopted and Submitted injection receipts + frozen content blobs survived!
+    let adopted = dest.load_adopted_receipts(sid, bid).unwrap();
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0].injection_id, "inj-2pc-adopted-101");
+    assert_eq!(
+        dest.load_receipt_content("inj-2pc-adopted-101", sid)
+            .unwrap(),
+        seeded.adopted_receipt_bytes
+    );
+
+    let submitted = dest
+        .load_injection_receipt("inj-2pc-submitted-101")
+        .unwrap()
+        .expect("submitted receipt preserved");
+    assert_eq!(submitted.delivery_state, DeliveryState::Submitted);
+    assert_eq!(
+        dest.load_receipt_content("inj-2pc-submitted-101", sid)
+            .unwrap(),
+        seeded.submitted_receipt_bytes
+    );
+
+    // Scoped & unscoped blobs survived with exact scope isolation!
+    assert_eq!(
+        dest.load_blob_scoped(&seeded.artifact_blob_ref, &session_blob_scope(sid))
+            .unwrap(),
+        seeded.artifact_bytes
+    );
+    assert!(matches!(
+        dest.load_blob_scoped(
+            &seeded.artifact_blob_ref,
+            &session_blob_scope(SessionId::new(999))
+        ),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert_eq!(
+        dest.load_blob(&seeded.retention_payload_ref).await.unwrap(),
+        seeded.retention_payload_bytes
+    );
+
+    // Retention outbox preserved both Acknowledged and Pending records!
+    let pending_ret = dest.load_pending_retention(sid).unwrap();
+    assert_eq!(pending_ret.len(), 1);
+    assert_eq!(pending_ret[0].idempotency_key, seeded.retention_pending_key);
+    let all_ret = dest.load_all_retention(sid).unwrap();
+    assert_eq!(all_ret.len(), 2);
+    assert!(all_ret.iter().any(|r| {
+        r.idempotency_key == seeded.retention_acked_key
+            && r.status == RetentionStatus::BackendAcknowledged
+    }));
+
+    // New writer on `dest` appends Turn 3 (`entry_id = 3`, `parent_entry_id = Some(2)`) cleanly!
+    let dest_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_dst,
+        expected_rev: report.committed_revision,
+        expected_lease_epoch: report.dest_active_epoch,
+    };
+    let next_rev = dest
+        .commit_exchange_atomic(
+            &dest_fence,
+            sample_text_message(
+                3,
+                Some(2),
+                MessageRole::User,
+                "Appended directly on destination node after 2PC commit!",
+                vec![],
+                vec![],
+            ),
+            sample_journal_entry(
+                sid,
+                bid,
+                3,
+                Some(EffectId::new(3)),
+                Some(LogicalCallId::new(30)),
+                EffectLifecycleState::Recorded,
+            ),
+            vec![],
+        )
+        .await
+        .expect("new writer on dest appends turn 3");
+    assert_eq!(next_rev, report.committed_revision + 1);
+
+    // Reopen all 3 SQLite WAL databases from disk and confirm durability!
+    drop(source);
+    drop(dest);
+    drop(coordinator);
+
+    let reopened_src = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let reopened_dst = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let reopened_coord = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+    assert_eq!(reopened_src.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(reopened_dst.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(
+        reopened_dst.load_transcript(sid, bid).await.unwrap().len(),
+        3
+    );
+    assert_eq!(
+        reopened_coord
+            .load_transaction(MoveTxId::new(1001))
+            .unwrap()
+            .unwrap()
+            .decision,
+        CoordinatorDecision::Commit
+    );
+}
+
+/// Test 2: Split-Brain & Stale Writer Fencing — during `PreparingMove`, writes to BOTH `source`
+/// and `dest` (`PreparedInbound`) fail closed (`SessionMoveBlocksMutation` / `StaleLeaseFence`);
+/// after commit, stale writer on `source` fails closed forever while `dest` accepts fenced writes.
+#[tokio::test]
+async fn test_2_split_brain_and_stale_writer_fencing_across_all_phases() {
+    let cluster = Temp2pcCluster::new("split_brain");
+    let sid = SessionId::new(202);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(100);
+    let writer_dst = EngineId::new(200);
+    let tx_id = MoveTxId::new(2002);
+
+    let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    let seeded = seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+
+    // Phase 1a + Phase 1b: source -> `PreparingMove`, dest -> `PreparedInbound`.
+    let prep_src =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep_src).unwrap();
+    let prep_dst = prepare_dest_move_in(&dest, tx_id, &prep_src.bundle).unwrap();
+
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::PreparingMove);
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::PreparedInbound);
+
+    // 1. Both `source` and `dest` reject mutations with `SessionMoveBlocksMutation`!
+    let src_old_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_src,
+        expected_rev: seeded.final_source_revision,
+        expected_lease_epoch: LeaseEpoch::new(1),
+    };
+    let src_bumped_fence = StorageFence {
+        expected_lease_epoch: prep_src.source_lease_epoch,
+        ..src_old_fence.clone()
+    };
+    let dst_staged_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_dst,
+        expected_rev: seeded.final_source_revision,
+        expected_lease_epoch: prep_dst.dest_lease_epoch,
+    };
+
+    assert!(matches!(
+        source.validate_fenced_mutation(&src_old_fence),
+        Err(SessionMoveError::SessionMoveBlocksMutation {
+            session_id,
+            move_state: MoveState::PreparingMove
+        }) if session_id == sid
+    ));
+    assert!(matches!(
+        source.validate_fenced_mutation(&src_bumped_fence),
+        Err(SessionMoveError::SessionMoveBlocksMutation {
+            session_id,
+            move_state: MoveState::PreparingMove
+        }) if session_id == sid
+    ));
+    assert!(matches!(
+        dest.validate_fenced_mutation(&dst_staged_fence),
+        Err(SessionMoveError::SessionMoveBlocksMutation {
+            session_id,
+            move_state: MoveState::PreparedInbound
+        }) if session_id == sid
+    ));
+
+    // Direct `SqliteSessionStore` mutations on BOTH `source` and `dest` fail closed!
+    assert!(source
+        .append_journal_entry(
+            &src_old_fence,
+            sample_journal_entry(sid, bid, 99, None, None, EffectLifecycleState::Prepared),
+        )
+        .await
+        .is_err());
+    assert!(source
+        .update_title(&src_bumped_fence, "illegal write during PreparingMove")
+        .is_err());
+    assert!(source
+        .replace_lease(sid, writer_src, LeaseEpoch::new(99))
+        .is_err());
+    assert!(source.set_move_state(sid, &src_bumped_fence, false).is_err());
+
+    assert!(dest
+        .append_journal_entry(
+            &dst_staged_fence,
+            sample_journal_entry(sid, bid, 99, None, None, EffectLifecycleState::Prepared),
+        )
+        .await
+        .is_err());
+    assert!(dest
+        .update_title(&dst_staged_fence, "illegal write during PreparedInbound")
+        .is_err());
+    assert!(dest
+        .replace_lease(sid, writer_dst, LeaseEpoch::new(99))
+        .is_err());
+    assert!(dest.set_move_state(sid, &dst_staged_fence, false).is_err());
+
+    // Out-of-order commit_dest before coordinator Commit decision fails closed!
+    assert!(matches!(
+        commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_dst),
+        Err(SessionMoveError::Kernel(
+            MoveKernelError::InvalidPhaseTransition
+        ))
+    ));
+
+    // 2. Decide Commit -> Commit Dest -> Finalize Source MovedOut.
+    coordinator
+        .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+        .unwrap();
+    let dst_header = commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_dst).unwrap();
+    finalize_source_moved_out(&coordinator, &source, &dest, tx_id, sid).unwrap();
+
+    // 3. Stale writer on `source` fails closed FOREVER (`MovedOut`)!
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert!(matches!(
+        source.validate_fenced_mutation(&src_old_fence),
+        Err(SessionMoveError::SessionMoveBlocksMutation {
+            session_id,
+            move_state: MoveState::MovedOut
+        }) if session_id == sid
+    ));
+    assert!(source
+        .commit_exchange_atomic(
+            &src_old_fence,
+            sample_text_message(3, Some(2), MessageRole::User, "split-brain attempt", vec![], vec![]),
+            sample_journal_entry(sid, bid, 3, None, None, EffectLifecycleState::Recorded),
+            vec![],
+        )
+        .await
+        .is_err());
+    assert!(source
+        .replace_lease(sid, writer_src, LeaseEpoch::new(500))
+        .is_err());
+
+    // 4. Stale epoch on `dest` fails with `StaleLeaseFence` / `StaleEpoch`, while active epoch succeeds!
+    assert!(matches!(
+        dest.validate_fenced_mutation(&dst_staged_fence),
+        Err(SessionMoveError::StaleLeaseFence { session_id, .. }) if session_id == sid
+    ));
+
+    let dst_valid_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_dst,
+        expected_rev: dst_header.revision,
+        expected_lease_epoch: dst_header.lease_epoch,
+    };
+    assert_eq!(
+        dest.validate_fenced_mutation(&dst_valid_fence).unwrap(),
+        dst_header.revision + 1
+    );
+    let new_rev = dest
+        .update_title(&dst_valid_fence, "Committed & Active on Destination")
+        .expect("fenced write on Active destination succeeds");
+    assert_eq!(new_rev, dst_header.revision + 1);
+}
+
+/// Test 3: Crash Recovery — Post-Commit Roll-Forward: simulate coordinator crashing right after
+/// recording `Commit` (both before `commit_dest` AND after `commit_dest` before
+/// `finalize_source_moved_out`); calling `recover_two_phase_session_move` idempotently completes
+/// `dest -> Active` and `source -> MovedOut` with zero duplicate rows!
+#[tokio::test]
+async fn test_3_crash_recovery_post_commit_roll_forward_zero_duplicates() {
+    // Subcase 3A: Crash right after `record_commit_decision` (before `commit_dest_move_in`).
+    let cluster_a = Temp2pcCluster::new("crash_post_commit_a");
+    let sid_a = SessionId::new(301);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+    let tx_a = MoveTxId::new(3001);
+
+    let expected_rev_a = {
+        let source = SqliteSessionStore::open(&cluster_a.source_path).unwrap();
+        let dest = SqliteSessionStore::open(&cluster_a.dest_path).unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open(&cluster_a.coord_path).unwrap();
+
+        let seeded = seed_rich_session(&source, sid_a, bid, writer_src, LeaseEpoch::new(1)).await;
+        let prep_src =
+            prepare_source_move_out(&source, tx_a, sid_a, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep_src).unwrap();
+        prepare_dest_move_in(&dest, tx_a, &prep_src.bundle).unwrap();
+        coordinator
+            .record_commit_decision(&source, &dest, tx_a, sid_a, writer_dst)
+            .unwrap();
+
+        // Simulate abrupt process crash here before `commit_dest_move_in` or `finalize_source`!
+        assert_eq!(dest.move_state(sid_a).unwrap(), MoveState::PreparedInbound);
+        assert_eq!(source.move_state(sid_a).unwrap(), MoveState::PreparingMove);
+        seeded.final_source_revision
+    };
+
+    {
+        let source = SqliteSessionStore::open(&cluster_a.source_path).unwrap();
+        let dest = SqliteSessionStore::open(&cluster_a.dest_path).unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open(&cluster_a.coord_path).unwrap();
+
+        let outcome =
+            recover_two_phase_session_move(&coordinator, &source, &dest, tx_a, writer_src)
+                .expect("recover post-commit crash A");
+        let MoveRecoveryOutcome::RolledForwardCommit(report) = outcome else {
+            panic!("expected RolledForwardCommit, got {outcome:?}");
+        };
+        assert_eq!(report.committed_revision, expected_rev_a);
+        assert_eq!(report.dest_lease_holder, writer_dst);
+        assert_eq!(dest.move_state(sid_a).unwrap(), MoveState::Active);
+        assert_eq!(source.move_state(sid_a).unwrap(), MoveState::MovedOut);
+
+        // Zero duplicate rows across transcript, journal, receipts, or retention!
+        assert_eq!(dest.load_transcript(sid_a, bid).await.unwrap().len(), 2);
+        assert_eq!(dest.load_journal(sid_a).await.unwrap().len(), 2);
+        assert_eq!(dest.load_adopted_receipts(sid_a, bid).unwrap().len(), 1);
+        assert_eq!(dest.load_all_retention(sid_a).unwrap().len(), 2);
+    }
+
+    // Subcase 3B: Crash AFTER `commit_dest_move_in`, BEFORE `finalize_source_moved_out`.
+    let cluster_b = Temp2pcCluster::new("crash_post_commit_b");
+    let sid_b = SessionId::new(302);
+    let tx_b = MoveTxId::new(3002);
+
+    let dest_epoch_before_crash = {
+        let source = SqliteSessionStore::open(&cluster_b.source_path).unwrap();
+        let dest = SqliteSessionStore::open(&cluster_b.dest_path).unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open(&cluster_b.coord_path).unwrap();
+
+        seed_rich_session(&source, sid_b, bid, writer_src, LeaseEpoch::new(1)).await;
+        let prep_src =
+            prepare_source_move_out(&source, tx_b, sid_b, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep_src).unwrap();
+        prepare_dest_move_in(&dest, tx_b, &prep_src.bundle).unwrap();
+        coordinator
+            .record_commit_decision(&source, &dest, tx_b, sid_b, writer_dst)
+            .unwrap();
+        let dst_hdr = commit_dest_move_in(&coordinator, &dest, tx_b, sid_b, writer_dst).unwrap();
+
+        // Simulate crash before `finalize_source_moved_out`!
+        assert_eq!(dest.move_state(sid_b).unwrap(), MoveState::Active);
+        assert_eq!(source.move_state(sid_b).unwrap(), MoveState::PreparingMove);
+        dst_hdr.lease_epoch
+    };
+
+    {
+        let source = SqliteSessionStore::open(&cluster_b.source_path).unwrap();
+        let dest = SqliteSessionStore::open(&cluster_b.dest_path).unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open(&cluster_b.coord_path).unwrap();
+
+        let outcome =
+            recover_two_phase_session_move(&coordinator, &source, &dest, tx_b, writer_src)
+                .expect("recover post-commit crash B");
+        let MoveRecoveryOutcome::RolledForwardCommit(report) = outcome else {
+            panic!("expected RolledForwardCommit, got {outcome:?}");
+        };
+        // Idempotent roll-forward must NOT double-bump `dest_active_epoch` or duplicate rows!
+        assert_eq!(report.dest_active_epoch, dest_epoch_before_crash);
+        assert_eq!(dest.move_state(sid_b).unwrap(), MoveState::Active);
+        assert_eq!(source.move_state(sid_b).unwrap(), MoveState::MovedOut);
+        assert_eq!(dest.load_transcript(sid_b, bid).await.unwrap().len(), 2);
+        assert_eq!(dest.load_journal(sid_b).await.unwrap().len(), 2);
+    }
+}
+
+/// Test 4: Crash Recovery — Pre-Commit Conservative Abort: simulate crash after `prepare_source` +
+/// `prepare_dest` while coordinator decision is still `Pending`; calling
+/// `recover_two_phase_session_move` aborts inbound staging on `dest` (`dest` cannot mutate),
+/// restores `source -> Active` with a strictly higher `lease_epoch` (fencing pre-move writers!),
+/// and refuses to abort once `Commit` is decided!
+#[tokio::test]
+async fn test_4_crash_recovery_pre_commit_conservative_abort_and_refusal_after_commit() {
+    let cluster = Temp2pcCluster::new("crash_pre_commit");
+    let sid = SessionId::new(401);
+    let bid = BranchId::new(1);
+    let writer_old = EngineId::new(11);
+    let writer_restored = EngineId::new(33);
+    let tx_id = MoveTxId::new(4001);
+
+    let (frozen_rev, prep_src_epoch, prep_dst_epoch) = {
+        let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+        let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+        let seeded = seed_rich_session(&source, sid, bid, writer_old, LeaseEpoch::new(1)).await;
+        let prep_src =
+            prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep_src).unwrap();
+        let prep_dst = prepare_dest_move_in(&dest, tx_id, &prep_src.bundle).unwrap();
+
+        assert_eq!(
+            coordinator
+                .load_transaction(tx_id)
+                .unwrap()
+                .unwrap()
+                .decision,
+            CoordinatorDecision::Pending
+        );
+        // Simulate crash before `record_commit_decision`!
+        (
+            seeded.final_source_revision,
+            prep_src.source_lease_epoch,
+            prep_dst.dest_lease_epoch,
+        )
+    };
+
+    // Reopen from disk and run conservative pre-commit recovery.
+    let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    let outcome =
+        recover_two_phase_session_move(&coordinator, &source, &dest, tx_id, writer_restored)
+            .expect("recover pre-commit crash via conservative abort");
+
+    let MoveRecoveryOutcome::AbortedBackToSource {
+        tx_id: recovered_tx,
+        session_id: recovered_sid,
+        restored_source_header,
+        dest_move_state,
+    } = outcome
+    else {
+        panic!("expected AbortedBackToSource, got {outcome:?}");
+    };
+
+    assert_eq!(recovered_tx, 4001);
+    assert_eq!(recovered_sid, sid);
+    assert_eq!(dest_move_state, Some(MoveState::AbortedInbound));
+    assert_eq!(
+        coordinator
+            .load_transaction(tx_id)
+            .unwrap()
+            .unwrap()
+            .decision,
+        CoordinatorDecision::Abort
+    );
+
+    // 1. Destination is `AbortedInbound`, staged child rows were purged, and mutations fail closed!
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::AbortedInbound);
+    assert!(dest.load_transcript(sid, bid).await.unwrap().is_empty());
+    assert!(dest.load_journal(sid).await.unwrap().is_empty());
+    assert!(dest.load_adopted_receipts(sid, bid).unwrap().is_empty());
+    assert!(dest.load_all_retention(sid).unwrap().is_empty());
+
+    let dst_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_restored,
+        expected_rev: frozen_rev,
+        expected_lease_epoch: prep_dst_epoch,
+    };
+    assert!(matches!(
+        dest.validate_fenced_mutation(&dst_fence),
+        Err(SessionMoveError::SessionMoveBlocksMutation {
+            move_state: MoveState::AbortedInbound,
+            ..
+        })
+    ));
+    assert!(dest.update_title(&dst_fence, "blocked on AbortedInbound").is_err());
+
+    // 2. Source is restored to `Active` with a strictly higher `lease_epoch` (epoch 3 > 2 > 1)!
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
+    assert!(restored_source_header.lease_epoch > prep_src_epoch);
+    assert_eq!(restored_source_header.lease_epoch, LeaseEpoch::new(3));
+    assert_eq!(restored_source_header.lease_holder, writer_restored);
+
+    // Pre-move writer at epoch 1 AND mid-prepare epoch 2 are BOTH fenced out on `source`!
+    let stale_ep1_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_old,
+        expected_rev: frozen_rev,
+        expected_lease_epoch: LeaseEpoch::new(1),
+    };
+    let stale_ep2_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_restored,
+        expected_rev: frozen_rev,
+        expected_lease_epoch: prep_src_epoch,
+    };
+    assert!(matches!(
+        source.validate_fenced_mutation(&stale_ep1_fence),
+        Err(SessionMoveError::StaleLeaseFence { .. })
+    ));
+    assert!(matches!(
+        source.validate_fenced_mutation(&stale_ep2_fence),
+        Err(SessionMoveError::StaleLeaseFence { .. })
+    ));
+    assert!(matches!(
+        source.update_title(&stale_ep1_fence, "stale pre-move writer"),
+        Err(SdkError::StaleEpoch(_))
+    ));
+
+    // Restored writer at epoch 3 succeeds on `source`!
+    let restored_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_restored,
+        expected_rev: frozen_rev,
+        expected_lease_epoch: restored_source_header.lease_epoch,
+    };
+    let bumped_rev = source
+        .update_title(&restored_fence, "Resumed Safely on Source After Abort")
+        .expect("restored writer mutates source");
+    assert_eq!(bumped_rev, frozen_rev + 1);
+
+    // 3. Refusal to abort once `Commit` is decided (even on the same pair of nodes with a new tx_id)!
+    let tx_commit = MoveTxId::new(4002);
+    let writer_dst = EngineId::new(44);
+    let prep_src_2 =
+        prepare_source_move_out(&source, tx_commit, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep_src_2).unwrap();
+    prepare_dest_move_in(&dest, tx_commit, &prep_src_2.bundle).unwrap();
+    coordinator
+        .record_commit_decision(&source, &dest, tx_commit, sid, writer_dst)
+        .unwrap();
+
+    let refused = abort_two_phase_move(&coordinator, &source, &dest, tx_commit, writer_restored)
+        .expect_err("abort MUST be refused after coordinator decides Commit");
+    assert!(matches!(
+        refused,
+        SessionMoveError::CommitAlreadyDecided { tx_id: 4002 }
+    ));
+}
+
+/// Test 5: Idempotent Retry Safety — invoking `prepare_source_move_out`, `prepare_dest_move_in`,
+/// `record_commit_decision`, `commit_dest_move_in`, and `finalize_source_moved_out` (plus
+/// `abort_two_phase_move` on an aborted move) twice with identical `(tx_id, snapshot)` succeeds
+/// idempotently without double-bumping epochs or duplicating rows.
+#[tokio::test]
+async fn test_5_idempotent_retry_safety_across_every_phase() {
+    let cluster = Temp2pcCluster::new("idempotency");
+    let sid = SessionId::new(501);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+    let tx_id = MoveTxId::new(5001);
+
+    let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+
+    // 1. `prepare_source_move_out` x2
+    let p_src_1 =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    let p_src_2 =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    assert_eq!(p_src_1.source_lease_epoch, p_src_2.source_lease_epoch);
+    assert_eq!(p_src_1.snapshot_digest_hex, p_src_2.snapshot_digest_hex);
+    assert_eq!(p_src_1.bundle, p_src_2.bundle);
+
+    // 2. `register_pending_move` x2
+    let reg_1 = coordinator.register_pending_move(&p_src_1).unwrap();
+    let reg_2 = coordinator.register_pending_move(&p_src_2).unwrap();
+    assert_eq!(reg_1, reg_2);
+
+    // 3. `prepare_dest_move_in` x2
+    let p_dst_1 = prepare_dest_move_in(&dest, tx_id, &p_src_1.bundle).unwrap();
+    let p_dst_2 = prepare_dest_move_in(&dest, tx_id, &p_src_2.bundle).unwrap();
+    assert_eq!(p_dst_1, p_dst_2);
+    assert_eq!(dest.load_transcript(sid, bid).await.unwrap().len(), 2);
+    assert_eq!(dest.load_journal(sid).await.unwrap().len(), 2);
+
+    // 4. `record_commit_decision` x2
+    let dec_1 = coordinator
+        .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+        .unwrap();
+    let dec_2 = coordinator
+        .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+        .unwrap();
+    assert_eq!(dec_1, dec_2);
+
+    // 5. `commit_dest_move_in` x2
+    let c_dst_1 = commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_dst).unwrap();
+    let c_dst_2 = commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_dst).unwrap();
+    assert_eq!(c_dst_1.lease_epoch, c_dst_2.lease_epoch);
+    assert_eq!(c_dst_1.revision, c_dst_2.revision);
+    assert_eq!(c_dst_1.lease_holder, c_dst_2.lease_holder);
+
+    // 6. `finalize_source_moved_out` x2
+    finalize_source_moved_out(&coordinator, &source, &dest, tx_id, sid).unwrap();
+    finalize_source_moved_out(&coordinator, &source, &dest, tx_id, sid).unwrap();
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+
+    // 7. Also verify `abort_two_phase_move` x2 idempotency on a second session!
+    let sid_abort = SessionId::new(502);
+    let tx_abort = MoveTxId::new(5002);
+    seed_rich_session(&source, sid_abort, bid, writer_src, LeaseEpoch::new(1)).await;
+    let p_abort_src =
+        prepare_source_move_out(&source, tx_abort, sid_abort, NodeId::new(1), NodeId::new(2))
+            .unwrap();
+    prepare_dest_move_in(&dest, tx_abort, &p_abort_src.bundle).unwrap();
+
+    let ab_1 = abort_two_phase_move(&coordinator, &source, &dest, tx_abort, writer_src).unwrap();
+    let ab_2 = abort_two_phase_move(&coordinator, &source, &dest, tx_abort, writer_src).unwrap();
+    assert_eq!(ab_1.lease_epoch, ab_2.lease_epoch);
+    assert_eq!(ab_1.revision, ab_2.revision);
+}
+
+/// Test 6: Tampered Bundle Digest Rejection — modifying 1 byte of a transcript payload or blob
+/// between `prepare_source_move_out` and `prepare_dest_move_in` fails closed with
+/// `SessionMoveError::DigestMismatch` and rolls back destination completely before activation!
+#[tokio::test]
+async fn test_6_tampered_bundle_digest_rejection_fails_closed_before_activation() {
+    let cluster = Temp2pcCluster::new("tamper_digest");
+    let sid = SessionId::new(601);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+    let tx_id = MoveTxId::new(6001);
+
+    let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    let seeded = seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+    let prep_src =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep_src).unwrap();
+
+    // Tamper A: Modify 1 byte of a canonical transcript message payload!
+    let mut bad_transcript_bundle = prep_src.bundle.clone();
+    if let ContentBlock::Text { text } = &mut bad_transcript_bundle.transcript_arena[0].message.content[0] {
+        let mut bytes = text.clone().into_bytes();
+        bytes[0] ^= 0x01;
+        *text = String::from_utf8(bytes).expect("valid utf8 1-byte flip");
+    } else {
+        panic!("expected Text block in transcript_arena[0]");
+    }
+
+    let err_transcript = prepare_dest_move_in(&dest, tx_id, &bad_transcript_bundle)
+        .expect_err("1-byte transcript tamper must fail closed");
+    assert!(
+        matches!(err_transcript, SessionMoveError::DigestMismatch { .. }),
+        "expected DigestMismatch, got {err_transcript:?}"
+    );
+    // Destination rolled back 100%: zero session row, zero transcript rows, zero leaked blobs!
+    assert!(matches!(dest.move_state(sid), Err(SdkError::NotFound(_))));
+    assert!(dest.load_transcript(sid, bid).await.unwrap().is_empty());
+    assert!(matches!(
+        dest.load_blob_scoped(&seeded.artifact_blob_ref, &session_blob_scope(sid)),
+        Err(SdkError::NotFound(_))
+    ));
+
+    // Tamper B: Modify 1 byte of a scoped blob's raw bytes!
+    let mut bad_blob_bundle = prep_src.bundle.clone();
+    bad_blob_bundle.blobs[0].bytes[0] ^= 0xFF;
+
+    let err_blob = prepare_dest_move_in(&dest, tx_id, &bad_blob_bundle)
+        .expect_err("1-byte blob tamper must fail closed");
+    assert!(
+        matches!(err_blob, SessionMoveError::DigestMismatch { .. }),
+        "expected DigestMismatch, got {err_blob:?}"
+    );
+    assert!(matches!(dest.move_state(sid), Err(SdkError::NotFound(_))));
+    assert!(matches!(
+        dest.load_blob_scoped(&seeded.artifact_blob_ref, &session_blob_scope(sid)),
+        Err(SdkError::NotFound(_))
+    ));
+
+    // Tamper C: Attacker tampers transcript AND recomputes `bundle.snapshot_digest` to match the
+    // tampered payload; `coordinator.record_commit_decision` catches the mismatch against `source`
+    // BEFORE deciding `Commit` or activating `dest`!
+    let mut spoofed_digest_bundle = bad_transcript_bundle;
+    let forged_digest = spoofed_digest_bundle.compute_canonical_digest().unwrap();
+    spoofed_digest_bundle.snapshot_digest_bytes = *forged_digest.as_bytes();
+    spoofed_digest_bundle.snapshot_digest_hex = hex::encode(forged_digest.as_bytes());
+
+    prepare_dest_move_in(&dest, tx_id, &spoofed_digest_bundle)
+        .expect("dest stages under forged bundle digest but stays locked in PreparedInbound");
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::PreparedInbound);
+
+    let err_coord = coordinator
+        .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+        .expect_err("coordinator must reject forged dest digest against frozen source");
+    assert!(
+        matches!(err_coord, SessionMoveError::DigestMismatch { .. }),
+        "expected DigestMismatch at coordinator, got {err_coord:?}"
+    );
+
+    // Destination was NEVER activated; conservative abort cleanly rolls back to `source`!
+    let restored = abort_two_phase_move(&coordinator, &source, &dest, tx_id, writer_src)
+        .expect("conservative abort after rejected tamper");
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::AbortedInbound);
+    assert_eq!(restored.revision, seeded.final_source_revision);
+}
+
+/// Test 7: Multi-Hop Chained 2PC Moves (`Node 1 -> Node 2 -> Node 3 -> Node 1`) exercising
+/// `DestNodeState::into_active_source()` promotion and `MovedOut` tombstone replacement under
+/// strictly increasing transaction IDs and lease epochs.
+#[tokio::test]
+async fn test_7_multi_hop_2pc_chaining_node1_to_node2_to_node3_and_back() {
+    let cluster = Temp2pcCluster::new("multi_hop");
+    let sid = SessionId::new(701);
+    let bid = BranchId::new(1);
+    let writer_1 = EngineId::new(1);
+    let writer_2 = EngineId::new(2);
+    let writer_3 = EngineId::new(3);
+
+    let node1 = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let node2 = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let node3 = SqliteSessionStore::open(&cluster.third_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    seed_rich_session(&node1, sid, bid, writer_1, LeaseEpoch::new(1)).await;
+
+    // Hop 1: Node 1 -> Node 2 (`tx_id = 7001`).
+    let hop1 = execute_two_phase_session_move(
+        &coordinator,
+        &node1,
+        &node2,
+        MoveTxId::new(7001),
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_2,
+    )
+    .expect("hop 1: node1 -> node2");
+    assert_eq!(node1.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node2.move_state(sid).unwrap(), MoveState::Active);
+
+    // Append a new turn on Node 2 before migrating to Node 3!
+    let rev_on_node2 = node2
+        .commit_exchange_atomic(
+            &StorageFence {
+                session_id: sid,
+                branch_id: bid,
+                writer_id: writer_2,
+                expected_rev: hop1.committed_revision,
+                expected_lease_epoch: hop1.dest_active_epoch,
+            },
+            sample_text_message(3, Some(2), MessageRole::User, "Turn on Node 2", vec![], vec![]),
+            sample_journal_entry(sid, bid, 3, None, None, EffectLifecycleState::Recorded),
+            vec![],
+        )
+        .await
+        .expect("append turn 3 on node2");
+
+    // Hop 2: Node 2 -> Node 3 (`tx_id = 7002`).
+    let hop2 = execute_two_phase_session_move(
+        &coordinator,
+        &node2,
+        &node3,
+        MoveTxId::new(7002),
+        sid,
+        NodeId::new(2),
+        NodeId::new(3),
+        writer_3,
+    )
+    .expect("hop 2: node2 -> node3");
+    assert_eq!(hop2.committed_revision, rev_on_node2);
+    assert_eq!(node2.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node3.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(node3.load_transcript(sid, bid).await.unwrap().len(), 3);
+
+    // Hop 3: Node 3 -> Node 1 (`tx_id = 7003`, returning to Node 1 with higher monotonic epoch!).
+    let hop3 = execute_two_phase_session_move(
+        &coordinator,
+        &node3,
+        &node1,
+        MoveTxId::new(7003),
+        sid,
+        NodeId::new(3),
+        NodeId::new(1),
+        writer_1,
+    )
+    .expect("hop 3: node3 -> node1");
+    assert_eq!(node3.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node1.move_state(sid).unwrap(), MoveState::Active);
+    assert!(hop3.dest_active_epoch > LeaseEpoch::new(2));
+    assert_eq!(node1.load_transcript(sid, bid).await.unwrap().len(), 3);
+}

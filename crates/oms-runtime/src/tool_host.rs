@@ -425,6 +425,46 @@ impl ToolHost {
         fs_broker: Arc<ConfinedFsCapBroker>,
         registry: &mut ToolRegistry,
     ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError> {
+        self.load_active_from_store_with_policy_and_args(
+            store,
+            module_id,
+            context,
+            policy_epoch,
+            auth_domain,
+            |policy| {
+                debug_assert!(policy.read_only_paths.is_empty());
+                debug_assert!(policy.read_write_paths.is_empty());
+                policy
+            },
+            std::iter::empty::<&str>(),
+            fs_broker,
+            registry,
+        )
+        .await
+    }
+
+    /// Same pre-spawn cryptographic generation hash verification + context-bound local grant
+    /// verification as [`Self::load_active_from_store`], while allowing the caller to configure
+    /// scoped OS confinement rules (e.g. workspace-bound Landlock paths) and explicit CLI flags
+    /// for Phase 3 confined tool packs (`oms/tool-re-disasm`, `oms/tool-board`, etc.).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_active_from_store_with_policy_and_args<F, I, S>(
+        &mut self,
+        store: &StoreManager,
+        module_id: &str,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        auth_domain: &AuthorizationDomain,
+        configure_policy: F,
+        args: I,
+        fs_broker: Arc<ConfinedFsCapBroker>,
+        registry: &mut ToolRegistry,
+    ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError>
+    where
+        F: FnOnce(ConfinementPolicy) -> ConfinementPolicy,
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
         // 1. Re-hash every file in the immutable generation & verify context-bound grant FIRST.
         let report = store.verify_installed_at_epoch(module_id, context, policy_epoch)?;
 
@@ -461,10 +501,12 @@ impl ToolHost {
         }
 
         let host_caps: Arc<dyn HostCapProxy> = fs_broker;
-        self.spawn_confined_binary(
+        self.spawn_confined_binary_with_policy(
             &report.entrypoint_path,
             report.identity,
             auth_domain,
+            configure_policy,
+            args,
             host_caps,
             registry,
         )
@@ -482,6 +524,42 @@ impl ToolHost {
         host_caps: Arc<dyn HostCapProxy>,
         registry: &mut ToolRegistry,
     ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError> {
+        self.spawn_confined_binary_with_policy(
+            entrypoint_path,
+            identity,
+            auth_domain,
+            |policy| {
+                debug_assert!(policy.read_only_paths.is_empty());
+                debug_assert!(policy.read_write_paths.is_empty());
+                policy
+            },
+            std::iter::empty::<&str>(),
+            host_caps,
+            registry,
+        )
+        .await
+    }
+
+    /// Spawn (or reuse within the EXACT same `(module_id, artifact_digest, authorization_domain)`)
+    /// a `ConfinedNative` RPC tool binary under mandatory Linux Landlock + seccomp-BPF OS
+    /// confinement (`oms-confinement`) with `configure_policy` applied to the default-deny
+    /// [`ConfinementPolicy`] (`allow_network = false`, `allow_subprocess = false`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_confined_binary_with_policy<F, I, S>(
+        &mut self,
+        entrypoint_path: &Path,
+        identity: ModuleIdentity,
+        auth_domain: &AuthorizationDomain,
+        configure_policy: F,
+        args: I,
+        host_caps: Arc<dyn HostCapProxy>,
+        registry: &mut ToolRegistry,
+    ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError>
+    where
+        F: FnOnce(ConfinementPolicy) -> ConfinementPolicy,
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
         let pool_key = DomainProcessKey {
             module_id: identity.module_id.as_str().to_owned(),
             artifact_digest: identity.artifact_digest.as_hex().to_owned(),
@@ -501,14 +579,13 @@ impl ToolHost {
             self.processes.remove(&pool_key);
         }
 
-        // Strict fail-closed zero-FS confinement policy (RFC-0001 §4.3).
-        let policy = ConfinementPolicy::new(entrypoint_path, auth_domain.as_str())
+        // Strict fail-closed OS confinement policy (RFC-0001 §4.3).
+        let base_policy = ConfinementPolicy::new(entrypoint_path, auth_domain.as_str())
             .with_allow_network(false)
             .with_allow_subprocess(false);
-        debug_assert!(policy.read_only_paths.is_empty());
-        debug_assert!(policy.read_write_paths.is_empty());
+        let policy = configure_policy(base_policy);
 
-        let mut child = spawn_confined(&policy, std::iter::empty::<&str>())?;
+        let mut child = spawn_confined(&policy, args)?;
         let applied_confinement = child.applied_confinement().clone();
 
         let instance_id = self.allocate_instance_id()?;

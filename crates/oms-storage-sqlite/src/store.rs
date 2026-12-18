@@ -189,7 +189,8 @@ impl SqliteSessionStore {
         let move_state = MoveState::from_db_str(&move_state_str)?;
         if !move_state.permits_mutation() {
             return Err(SdkError::FenceConflict(format!(
-                "cannot replace lease for session {session_id}: move_state is Frozen"
+                "cannot replace lease for session {session_id}: move_state is {}",
+                move_state.as_str()
             )));
         }
 
@@ -1049,8 +1050,9 @@ impl SqliteSessionStore {
                 let move_state = MoveState::from_db_str(&move_state_str)?;
                 if !move_state.permits_mutation() {
                     return Err(SdkError::FenceConflict(format!(
-                        "session {} move_state is Frozen",
-                        header.session_id
+                        "session {} move_state is {}",
+                        header.session_id,
+                        move_state.as_str()
                     )));
                 }
                 if revision_i64 < obs_rev {
@@ -1548,7 +1550,35 @@ fn check_and_bump_fence_tx(
     let observed_epoch = LeaseEpoch::new(i64_to_u64(epoch_i64, "lease_epoch")?);
     let move_state = MoveState::from_db_str(&move_state_str)?;
 
-    // Check lease validity & epoch fencing FIRST so replaced-lease writers receive StaleEpoch.
+    if !require_active_move_state
+        && !matches!(move_state, MoveState::Active | MoveState::Frozen)
+    {
+        return Err(SdkError::FenceConflict(format!(
+            "fence rejected for session {}: cannot toggle 2PC move_state `{}` via set_move_state",
+            fence.session_id,
+            move_state.as_str()
+        )));
+    }
+
+    let effective_kernel_mode = if require_active_move_state {
+        move_state.to_kernel_node_mode()
+    } else {
+        oms_move_kernel::NodeMoveMode::Active
+    };
+
+    let kernel_res = oms_move_kernel::validate_fenced_write_on_node(
+        effective_kernel_mode,
+        oms_move_kernel::SessionRev::new(observed_rev),
+        oms_move_kernel::WriterId::new(observed_holder.as_u64()),
+        oms_move_kernel::LeaseEpoch::new(observed_epoch.as_u64()),
+        lease_valid == 1,
+        oms_move_kernel::SessionRev::new(fence.expected_rev),
+        oms_move_kernel::WriterId::new(fence.writer_id.as_u64()),
+        oms_move_kernel::LeaseEpoch::new(fence.expected_lease_epoch.as_u64()),
+    );
+
+    // Check lease validity & epoch fencing FIRST so replaced-lease writers receive StaleEpoch,
+    // while driving admission strictly through `oms_move_kernel::validate_fenced_write_on_node`.
     if lease_valid != 1 {
         return Err(SdkError::StaleEpoch(format!(
             "fence rejected for session {}: lease is invalidated",
@@ -1570,23 +1600,31 @@ fn check_and_bump_fence_tx(
         )));
     }
 
-    if require_active_move_state && !move_state.permits_mutation() {
-        return Err(SdkError::FenceConflict(format!(
-            "fence rejected for session {}: move_state is Frozen",
-            fence.session_id
-        )));
-    }
-
-    if observed_rev != fence.expected_rev {
-        return Err(SdkError::FenceConflict(format!(
-            "fence rejected for session {}: revision CAS mismatch (expected {}, observed {})",
-            fence.session_id, fence.expected_rev, observed_rev
-        )));
-    }
-
-    let new_rev = observed_rev
-        .checked_add(1)
-        .ok_or(SdkError::Contract(ContractError::IdOverflow("revision")))?;
+    let new_rev = match kernel_res {
+        Ok(next_rev) => next_rev.as_u64(),
+        Err(oms_move_kernel::MoveKernelError::SplitBrainBlocked) => {
+            return Err(SdkError::FenceConflict(format!(
+                "fence rejected for session {}: move_state is {}",
+                fence.session_id,
+                move_state.as_str()
+            )));
+        }
+        Err(oms_move_kernel::MoveKernelError::RevisionMismatch) => {
+            return Err(SdkError::FenceConflict(format!(
+                "fence rejected for session {}: revision CAS mismatch (expected {}, observed {})",
+                fence.session_id, fence.expected_rev, observed_rev
+            )));
+        }
+        Err(oms_move_kernel::MoveKernelError::CounterOverflow) => {
+            return Err(SdkError::Contract(ContractError::IdOverflow("revision")));
+        }
+        Err(other) => {
+            return Err(SdkError::StaleEpoch(format!(
+                "fence rejected for session {} by verified move kernel: {other:?}",
+                fence.session_id
+            )));
+        }
+    };
     let new_rev_i64 = u64_to_i64(new_rev, "revision")?;
 
     let mut header: SessionHeader = serde_json::from_str(&header_json)
@@ -1624,7 +1662,8 @@ fn check_and_bump_fence_tx(
                AND revision = ?4
                AND lease_holder = ?5
                AND lease_epoch = ?6
-               AND lease_valid = 1",
+               AND lease_valid = 1
+               AND move_state IN ('Active', 'Frozen')",
             params![
                 new_rev_i64,
                 updated_header_json,
