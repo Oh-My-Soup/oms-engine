@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oms-kernel",
+    "crates/oms-confinement",
+    "crates/oms-storage-sqlite",
+    "crates/oms-memory-local",
+    "crates/oms-security-runtime",
+    "crates/oms-store",
+    "crates/oms-runtime",
+    "crates/oms-cli",
+    "crates/oms-e2e-acceptance",
+]

@@ -1,0 +1,24 @@
+[package]
+name = "oms-confinement"
+version = "0.1.0"
+edition = "2021"
+description = "Fail-closed OS confinement (Landlock, seccomp-BPF, rlimits, FD/env hygiene, process-group cleanup) for OMS ConfinedNative modules"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = [
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "sync",
+    "time",
+] }
+
+[[bin]]
+name = "confinement_probe"
+path = "src/bin/confinement_probe.rs"

@@ -1,0 +1,32 @@
+//! OMS v2 Runtime Security Brokers, Live Epoch Fence, and Bounded-Literal Streaming Redactor
+//! (RFC-0001 §§3.2, 4.3, 7 Phases 1B/1C/1D, R7, R13, R19, B3, B5, Scenarios 7, 10, 15).
+//!
+//! All modules forbid `unsafe` code and enforce fail-closed security boundaries:
+//! - [`redactor`]: Bounded-literal streaming secret redactor guaranteeing Prefix Safety,
+//!   Bounded-Delay Progress, and exact byte-for-byte EOF Equivalence with [`redact_whole`].
+//! - [`epochs`]: Shared monotonic [`LiveEpochFence`] fencing stale writers at broker pre-I/O.
+//! - [`http_broker`]: [`ScopedHttpCredentialBroker`] injecting credentials at the transport
+//!   boundary with explicit per-hop [`oms_contracts::RedirectPolicy`] reauthorization.
+//! - [`fs_broker`]: [`ConfinedFsCapBroker`] enforcing dispatch-time epoch + handle revalidation
+//!   over [`oms_platform_fs_safe::ConfinedRoot`] (`openat2` `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`).
+
+#![forbid(unsafe_code)]
+
+pub mod epochs;
+pub mod fs_broker;
+pub mod http_broker;
+pub mod redactor;
+
+pub use epochs::{LiveEpochFence, LiveEpochs};
+pub use fs_broker::{
+    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES,
+};
+pub use http_broker::{
+    canonical_origin, parse_canonical_origin, BrokerSecretEntry, ScopedHttpCredentialBroker,
+    DEFAULT_CREDENTIAL_HEADER, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
+    DEFAULT_TIMEOUT_MS,
+};
+pub use redactor::{
+    redact_whole, ProtectedSecret, RedactorError, StreamingLiteralRedactor,
+    DEFAULT_MAX_PATTERN_BYTES,
+};

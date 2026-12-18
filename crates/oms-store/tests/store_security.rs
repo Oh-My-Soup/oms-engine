@@ -1,0 +1,879 @@
+//! Security and end-to-end integration tests for `oms-store`
+//! (RFC-0001 §5, §7 Phase 1E, R18, R20–R22, B5, Scenarios 13 & 14).
+
+#![forbid(unsafe_code)]
+
+use oms_contracts::{
+    ArtifactDigest, CapabilitySpec, ContractSlot, ExecutionContextScope, FsConstraints,
+    InterfaceDeclaration, ModuleId, ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId,
+    RelativeResourcePath, ResourceHandleId, StoreTrustRootId, TrustClass, MANIFEST_SCHEMA_VERSION,
+    RUST_SDK_VERSION,
+};
+use oms_store::{
+    current_target_triple, package_module_tar_gz, project_context_scope, sign_local_store,
+    write_packaged_artifact_to_store, GrantCheck, HostGrantStore, LockedModuleEntry,
+    ProjectLockfile, StoreConfig, StoreError, StoreIndex, StoreKeypair, StoreManager,
+    TrustedStoreRoot, STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION,
+};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+/// Guard that cleans up read-only immutable generations (`0o500` / `0o400`) inside a
+/// `StoreManager` before the backing `TempDir` drops so `/tmp` stays spotless.
+struct ManagedTestEnv {
+    _root: TempDir,
+    store_dir: PathBuf,
+    data_root: PathBuf,
+    grant_db_path: PathBuf,
+    manager: StoreManager,
+}
+
+impl ManagedTestEnv {
+    fn new() -> Self {
+        let root = TempDir::new().expect("create temp test workspace");
+        let store_dir = root.path().join("local-signed-store");
+        let data_root = root.path().join("user-data-root");
+        let grant_db_path = data_root.join("grants.sqlite");
+        fs::create_dir_all(&store_dir).expect("create store dir");
+        let grant_store = HostGrantStore::open(&grant_db_path).expect("open HostGrantStore");
+        let manager = StoreManager::new(data_root.clone(), grant_store);
+        Self {
+            _root: root,
+            store_dir,
+            data_root,
+            grant_db_path,
+            manager,
+        }
+    }
+}
+
+impl Drop for ManagedTestEnv {
+    fn drop(&mut self) {
+        let _ = self.manager.remove_all_managed_data();
+    }
+}
+
+fn test_tool_binary_bytes() -> Vec<u8> {
+    let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_oms-store-test-tool"));
+    fs::read(&bin_path).expect("read compiled oms-store-test-tool binary")
+}
+
+fn sample_fs_read_capability() -> CapabilitySpec {
+    CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(1024 * 1024),
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }
+}
+
+fn build_test_manifest(
+    module_id: &str,
+    publisher_id: &str,
+    version: &str,
+    capabilities: Vec<CapabilitySpec>,
+) -> ModuleManifest {
+    ModuleManifest {
+        manifest_schema_version: semver::Version::parse(MANIFEST_SCHEMA_VERSION).unwrap(),
+        module_id: ModuleId::new(module_id).unwrap(),
+        publisher_id: PublisherId::new(publisher_id).unwrap(),
+        module_package_version: semver::Version::parse(version).unwrap(),
+        rust_sdk_version: Some(semver::Version::parse(RUST_SDK_VERSION).unwrap()),
+        target_triple: current_target_triple(),
+        transport: ModuleTransport::NativeRpcStdio,
+        trust_class: TrustClass::ConfinedNative,
+        entrypoint: Some(RelativeResourcePath::parse("bin/oms-store-test-tool").unwrap()),
+        description: "Test confined RPC tool module".to_owned(),
+        interfaces: vec![InterfaceDeclaration {
+            slot: ContractSlot::Tool,
+            version_range: semver::VersionReq::parse("^0.1").unwrap(),
+            protocol_range: Some(semver::VersionReq::parse("^0.1").unwrap()),
+            capabilities,
+            negotiated_features: vec!["streaming".to_owned()],
+        }],
+        verification_claim: None,
+    }
+}
+
+fn flip_one_byte(path: &Path) {
+    let mut bytes = fs::read(path).expect("read file to tamper");
+    assert!(!bytes.is_empty(), "cannot flip byte in empty file");
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    fs::write(path, bytes).expect("write tampered file");
+}
+
+// ============================================================================
+// Test 1 (Scenario 13): Tampering `.tar.gz`, `store-index.json`, or extracted binary
+// ============================================================================
+
+#[tokio::test]
+async fn test_1_scenario_13_tampering_rejected_and_active_generation_untouched() {
+    let env = ManagedTestEnv::new();
+    let keypair = StoreKeypair::generate();
+    let trust_root_id = StoreTrustRootId::new("oms-store-dev-test").unwrap();
+    let bin_bytes = test_tool_binary_bytes();
+    let caps = vec![sample_fs_read_capability()];
+    let policy_epoch = PolicyEpoch::initial();
+    let ctx = ExecutionContextScope::UserGlobal;
+
+    // 1. Package & sign valid v0.1.0, grant it, install & activate as generation G1.
+    let manifest_v1 = build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", caps.clone());
+    let pkg_v1 = package_module_tar_gz(&manifest_v1, &bin_bytes, &[]).expect("package v1");
+    let target_v1 = write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &pkg_v1)
+        .expect("write v1 artifact");
+    let (trusted_root, _idx, _sig) = sign_local_store(
+        &env.store_dir,
+        trust_root_id.clone(),
+        &keypair,
+        vec![target_v1.clone()],
+        1_760_000_000,
+    )
+    .expect("sign v1 store");
+
+    env.manager
+        .grant_store()
+        .grant(&target_v1.module_identity(), &ctx, caps.clone(), policy_epoch, None)
+        .expect("grant v1");
+
+    let installed_v1 = env
+        .manager
+        .install_from_local_store(
+            &trusted_root,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &ctx,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect("v1 install must succeed");
+    assert!(installed_v1.activated);
+    assert_eq!(installed_v1.identity.artifact_digest, pkg_v1.artifact_digest);
+
+    // 2. Publish v0.2.0 to store, sign it, grant it, then TAMPER 1 BYTE of v0.2.0's `.tar.gz`!
+    let manifest_v2 = build_test_manifest("oms-store-test-tool", "oms-dev", "0.2.0", caps.clone());
+    let pkg_v2 = package_module_tar_gz(
+        &manifest_v2,
+        &bin_bytes,
+        &[("notes.txt", b"release 0.2.0", false)],
+    )
+    .expect("package v2");
+    let target_v2 = write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &pkg_v2)
+        .expect("write v2 artifact");
+    let (trusted_root_v2, _idx2, _sig2) = sign_local_store(
+        &env.store_dir,
+        trust_root_id.clone(),
+        &keypair,
+        vec![target_v1.clone(), target_v2.clone()],
+        1_760_000_100,
+    )
+    .expect("sign v2 store");
+
+    env.manager
+        .grant_store()
+        .grant(&target_v2.module_identity(), &ctx, caps.clone(), policy_epoch, None)
+        .expect("grant v2");
+
+    // Flip 1 byte in v0.2.0 `.tar.gz` AFTER signing/resolution.
+    let v2_archive_path = env.store_dir.join(target_v2.archive_rel_path.as_str());
+    flip_one_byte(&v2_archive_path);
+
+    let err = env
+        .manager
+        .install_from_local_store(
+            &trusted_root_v2,
+            "oms-store-test-tool",
+            Some("0.2.0"),
+            &ctx,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect_err("tampered .tar.gz must be rejected BEFORE extraction");
+    assert!(
+        matches!(err, StoreError::DigestMismatch { .. }),
+        "expected DigestMismatch for 1-byte tampered .tar.gz, got: {err:?}"
+    );
+
+    // Active generation MUST still be G1 (v0.1.0), completely untouched!
+    let active_after_tar_tamper = env
+        .manager
+        .active_module("oms-store-test-tool", &ctx)
+        .expect("G1 must still be active");
+    assert_eq!(
+        active_after_tar_tamper.identity.artifact_digest,
+        pkg_v1.artifact_digest
+    );
+    assert!(
+        !env.manager.generation_dir(&pkg_v2.artifact_digest).exists(),
+        "tampered v2 generation must never be published"
+    );
+
+    // 3. TAMPER 1 BYTE of `store-index.json` without updating `store-index.sig`!
+    let index_path = env.store_dir.join(STORE_INDEX_FILENAME);
+    let original_index_bytes = fs::read(&index_path).expect("read original index");
+    let mut tampered_index_bytes = original_index_bytes.clone();
+    // Flip a byte inside a comment/string/whitespace while keeping file non-empty.
+    tampered_index_bytes[0] ^= 0x20;
+    fs::write(&index_path, &tampered_index_bytes).expect("write tampered store-index.json");
+
+    let sig_err = env
+        .manager
+        .install_from_local_store(
+            &trusted_root_v2,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &ctx,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect_err("tampered store-index.json must fail Ed25519 signature check");
+    assert!(
+        matches!(sig_err, StoreError::InvalidSignature { .. }),
+        "expected InvalidSignature for tampered store-index.json, got: {sig_err:?}"
+    );
+
+    // Restore index and confirm G1 verifies cleanly before post-install binary tamper.
+    fs::write(&index_path, &original_index_bytes).expect("restore index");
+    let clean_report = env
+        .manager
+        .verify_installed("oms-store-test-tool", &ctx)
+        .expect("G1 must verify cleanly before tamper");
+    assert!(clean_report.grant_check.is_authorized());
+    assert_eq!(clean_report.verified_file_count, 2);
+
+    // 4. TAMPER 1 BYTE of the extracted binary inside `generations/<G1>/bin/oms-store-test-tool`!
+    let gen_bin_dir = installed_v1.generation_dir.join("bin");
+    let gen_bin_path = installed_v1.entrypoint_path.clone();
+    // Temporarily lift read-only bits to simulate an external disk tamper attack.
+    fs::set_permissions(&installed_v1.generation_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&gen_bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&gen_bin_path, fs::Permissions::from_mode(0o700)).unwrap();
+    flip_one_byte(&gen_bin_path);
+
+    let tamper_err = env
+        .manager
+        .verify_installed("oms-store-test-tool", &ctx)
+        .expect_err("post-install binary tamper must be rejected by verify_installed");
+    assert!(
+        matches!(tamper_err, StoreError::DigestMismatch { .. }),
+        "expected DigestMismatch for post-install binary tamper, got: {tamper_err:?}"
+    );
+}
+
+// ============================================================================
+// Test 2 (Scenario 14): Untrusted lockfile zero authority & cross-context grant denial
+// ============================================================================
+
+#[tokio::test]
+async fn test_2_scenario_14_untrusted_lockfile_and_cross_context_grant_denied() {
+    let env = ManagedTestEnv::new();
+    let keypair = StoreKeypair::generate();
+    let trust_root_id = StoreTrustRootId::new("oms-store-dev-test").unwrap();
+    let bin_bytes = test_tool_binary_bytes();
+    let caps = vec![sample_fs_read_capability()];
+    let policy_epoch = PolicyEpoch::initial();
+
+    let manifest = build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", caps.clone());
+    let pkg = package_module_tar_gz(&manifest, &bin_bytes, &[]).expect("package module");
+    let target = write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &pkg)
+        .expect("write artifact");
+    let (trusted_root, _idx, _sig) = sign_local_store(
+        &env.store_dir,
+        trust_root_id.clone(),
+        &keypair,
+        vec![target.clone()],
+        1_760_000_000,
+    )
+    .expect("sign store");
+    let identity = target.module_identity();
+
+    // 1. Untrusted `.oms/oms.lock` attempting to inject authority fields MUST be rejected!
+    let mut valid_lock = ProjectLockfile::new();
+    valid_lock.upsert_entry(LockedModuleEntry::from_signed_target(&target));
+    let valid_toml = valid_lock.to_toml_string().expect("serialize valid lockfile");
+
+    let malicious_lock_top_level = format!(
+        "{valid_toml}\n[grants]\nallow_all = true\n"
+    );
+    let err1 = ProjectLockfile::from_toml_str(&malicious_lock_top_level)
+        .expect_err("top-level [grants] in oms.lock must fail closed");
+    assert!(
+        matches!(err1, StoreError::UntrustedLockfileCannotGrantAuthority { .. }),
+        "expected UntrustedLockfileCannotGrantAuthority, got: {err1:?}"
+    );
+
+    let malicious_lock_module_field = format!(
+        "{valid_toml}\ngranted_capabilities = [\"fs_read\"]\n"
+    );
+    let err2 = ProjectLockfile::from_toml_str(&malicious_lock_module_field)
+        .expect_err("granted_capabilities in oms.lock must fail closed");
+    assert!(
+        matches!(err2, StoreError::UntrustedLockfileCannotGrantAuthority { .. }),
+        "expected UntrustedLockfileCannotGrantAuthority, got: {err2:?}"
+    );
+
+    let malicious_lock_trust_roots = format!(
+        "{valid_toml}\n[trust_roots]\nevil = \"0000\"\n"
+    );
+    let err3 = ProjectLockfile::from_toml_str(&malicious_lock_trust_roots)
+        .expect_err("trust_roots in oms.lock must fail closed");
+    assert!(
+        matches!(err3, StoreError::UntrustedLockfileCannotGrantAuthority { .. }),
+        "expected UntrustedLockfileCannotGrantAuthority, got: {err3:?}"
+    );
+
+    // 2. Even a VALID resolution-only `.oms/oms.lock` confers ZERO permissions!
+    let proj_a = project_context_scope("/tmp/oms-test-proj-a");
+    let proj_b = project_context_scope("/tmp/oms-test-proj-b");
+    let parsed_valid = ProjectLockfile::from_toml_str(&valid_toml).expect("valid lockfile parses");
+    let audit_before_grant = env
+        .manager
+        .audit_project_lockfile(&parsed_valid, &proj_b, policy_epoch)
+        .expect("audit lockfile");
+    assert_eq!(audit_before_grant.len(), 1);
+    assert!(
+        matches!(audit_before_grant[0].grant_check, GrantCheck::Denied { .. }),
+        "valid oms.lock alone must confer zero grants"
+    );
+
+    // 3. Granting in `UserGlobal` MUST NOT authorize `Project("/tmp/oms-test-proj-b")`!
+    env.manager
+        .grant_store()
+        .grant(
+            &identity,
+            &ExecutionContextScope::UserGlobal,
+            caps.clone(),
+            policy_epoch,
+            None,
+        )
+        .expect("grant in UserGlobal");
+
+    assert!(env
+        .manager
+        .grant_store()
+        .is_authorized(&identity, &ExecutionContextScope::UserGlobal, &caps, policy_epoch)
+        .unwrap()
+        .is_authorized());
+
+    let user_to_proj_b = env
+        .manager
+        .grant_store()
+        .is_authorized(&identity, &proj_b, &caps, policy_epoch)
+        .expect("check UserGlobal -> proj_b");
+    assert!(
+        matches!(user_to_proj_b, GrantCheck::CrossContextGrantDenied { .. }),
+        "UserGlobal grant MUST NOT transfer to Project B, got: {user_to_proj_b:?}"
+    );
+
+    // 4. Granting & installing in `Project("/tmp/oms-test-proj-a")` MUST NOT authorize `Project("/tmp/oms-test-proj-b")`!
+    env.manager
+        .grant_store()
+        .grant(&identity, &proj_a, caps.clone(), policy_epoch, None)
+        .expect("grant in proj_a");
+
+    let installed_a = env
+        .manager
+        .install_from_local_store(
+            &trusted_root,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &proj_a,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect("install in granted proj_a must succeed");
+    assert!(installed_a.activated);
+
+    // Attempt to install & activate in proj_b MUST fail with CrossContextGrantDenied!
+    let cross_err = env
+        .manager
+        .install_from_local_store(
+            &trusted_root,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &proj_b,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect_err("Project A + UserGlobal grants must NOT authorize Project B");
+    assert!(
+        matches!(cross_err, StoreError::CrossContextGrantDenied { .. }),
+        "expected CrossContextGrantDenied for Project B, got: {cross_err:?}"
+    );
+
+    // Auditing the project lockfile in proj_b also explicitly reports CrossContextGrantDenied!
+    let audit_proj_b = env
+        .manager
+        .audit_project_lockfile(&parsed_valid, &proj_b, policy_epoch)
+        .expect("audit lockfile in proj_b");
+    assert!(
+        matches!(
+            audit_proj_b[0].grant_check,
+            GrantCheck::CrossContextGrantDenied { .. }
+        ),
+        "audit must surface CrossContextGrantDenied in proj_b"
+    );
+    assert!(!audit_proj_b[0].activated_in_context);
+
+    // Installing with `allow_ungranted_install_without_activation = true` MUST NOT activate proj_b.
+    let unactivated_b = env
+        .manager
+        .install_from_local_store(
+            &trusted_root,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &proj_b,
+            policy_epoch,
+            true,
+        )
+        .await
+        .expect("ungranted staged install without activation allowed");
+    assert!(!unactivated_b.activated);
+    assert!(matches!(
+        unactivated_b.grant_check,
+        GrantCheck::CrossContextGrantDenied { .. }
+    ));
+    assert!(matches!(
+        env.manager.active_module("oms-store-test-tool", &proj_b),
+        Err(StoreError::ModuleNotInstalled { .. })
+    ));
+
+    // 5. Cryptographic identity non-inheritance: changing trust_root_id, publisher_id,
+    //    OR artifact_digest in the SAME context `proj_a` MUST NEVER inherit grants!
+    let mut diff_root_id = identity.clone();
+    diff_root_id.store_trust_root_id = StoreTrustRootId::new("other-store-root").unwrap();
+    assert!(matches!(
+        env.manager
+            .grant_store()
+            .is_authorized(&diff_root_id, &proj_a, &caps, policy_epoch)
+            .unwrap(),
+        GrantCheck::Denied { .. }
+    ));
+
+    let mut diff_pub_id = identity.clone();
+    diff_pub_id.publisher_id = PublisherId::new("other-publisher").unwrap();
+    assert!(matches!(
+        env.manager
+            .grant_store()
+            .is_authorized(&diff_pub_id, &proj_a, &caps, policy_epoch)
+            .unwrap(),
+        GrantCheck::Denied { .. }
+    ));
+
+    let mut diff_digest_id = identity.clone();
+    diff_digest_id.artifact_digest = ArtifactDigest::sha256_of(b"different-artifact-bytes");
+    assert!(matches!(
+        env.manager
+            .grant_store()
+            .is_authorized(&diff_digest_id, &proj_a, &caps, policy_epoch)
+            .unwrap(),
+        GrantCheck::Denied { .. }
+    ));
+
+    // 6. Advancing policy_epoch invalidates grants bound to the previous policy epoch!
+    let next_epoch = env.manager.grant_store().advance_policy_epoch().unwrap();
+    assert!(matches!(
+        env.manager
+            .grant_store()
+            .is_authorized(&identity, &proj_a, &caps, next_epoch)
+            .unwrap(),
+        GrantCheck::Denied { .. }
+    ));
+
+    // 7. Grant store refuses being placed inside a project repo directory.
+    assert!(env
+        .manager
+        .grant_store()
+        .assert_outside_project(&env.data_root)
+        .is_err());
+    assert!(env
+        .manager
+        .grant_store()
+        .assert_outside_project(Path::new("/tmp/some-other-project-repo"))
+        .is_ok());
+    assert!(env.grant_db_path.exists());
+}
+
+// ============================================================================
+// Test 3 (R20): Remote mutable stores disabled until TUF verification is active
+// ============================================================================
+
+#[tokio::test]
+async fn test_3_remote_mutable_stores_disabled_until_tuf() {
+    let env = ManagedTestEnv::new();
+    let keypair = StoreKeypair::generate();
+    let root_id = StoreTrustRootId::new("remote-store").unwrap();
+    let pub_hex = keypair.public_key_hex();
+
+    let remote_uris = [
+        "https://store.oms.dev/index",
+        "http://insecure.example.com/oms-store",
+        "git://github.com/org/oms-store.git",
+        "ssh://git@github.com/org/oms-store.git",
+        "git+https://github.com/org/oms-store.git",
+        "git@github.com:org/oms-store.git",
+        "oci://ghcr.io/oms/store",
+    ];
+
+    for uri in remote_uris {
+        let cfg = StoreConfig::from_source(root_id.clone(), pub_hex.clone(), uri);
+        let admit_err = cfg
+            .admit_phase1()
+            .expect_err("remote mutable store must be rejected in Phase 1");
+        assert!(
+            matches!(admit_err, StoreError::RemoteMutableStoreDisabledUntilTuf { .. }),
+            "expected RemoteMutableStoreDisabledUntilTuf for '{uri}', got: {admit_err:?}"
+        );
+
+        let install_err = env
+            .manager
+            .install_from_store_config(
+                &cfg,
+                "oms-store-test-tool",
+                None,
+                &ExecutionContextScope::UserGlobal,
+                PolicyEpoch::initial(),
+                true,
+            )
+            .await
+            .expect_err("install_from_store_config must reject remote store");
+        assert!(
+            matches!(
+                install_err,
+                StoreError::RemoteMutableStoreDisabledUntilTuf { .. }
+            ),
+            "expected RemoteMutableStoreDisabledUntilTuf on install for '{uri}', got: {install_err:?}"
+        );
+
+        let direct_root_err = TrustedStoreRoot::new(root_id.clone(), pub_hex.clone(), uri)
+            .expect_err("TrustedStoreRoot::new must also reject remote URLs");
+        assert!(
+            matches!(
+                direct_root_err,
+                StoreError::RemoteMutableStoreDisabledUntilTuf { .. }
+            ),
+            "expected RemoteMutableStoreDisabledUntilTuf on TrustedStoreRoot::new for '{uri}', got: {direct_root_err:?}"
+        );
+    }
+
+    // Explicit `StoreConfig::remote_tuf` is also rejected.
+    let explicit_remote =
+        StoreConfig::remote_tuf(root_id, pub_hex, "https://official.oms.example/tuf");
+    assert!(matches!(
+        explicit_remote.admit_phase1(),
+        Err(StoreError::RemoteMutableStoreDisabledUntilTuf { .. })
+    ));
+}
+
+// ============================================================================
+// Test 4: Full end-to-end packaging, Ed25519 signing, confined handshake,
+//         immutable generation activation, verification, and profile inspection
+// ============================================================================
+
+#[tokio::test]
+async fn test_4_end_to_end_package_sign_install_confined_handshake_activate_verify() {
+    let env = ManagedTestEnv::new();
+    let keypair = StoreKeypair::generate();
+    let trust_root_id = StoreTrustRootId::new("oms-store-dev-e2e").unwrap();
+    let bin_bytes = test_tool_binary_bytes();
+    let caps = vec![sample_fs_read_capability()];
+    let policy_epoch = PolicyEpoch::initial();
+    let project_ctx = project_context_scope("/tmp/oms-e2e-demo-workspace");
+
+    // 1. Package binary + oms-module.toml into deterministic `.tar.gz`.
+    let manifest = build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", caps.clone());
+    let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).expect("package module");
+    let target = write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &packaged)
+        .expect("write artifact to local store");
+
+    // 2. Sign local store with Ed25519 keypair (`store-index.json` + `store-index.sig`).
+    let (trusted_root, signed_index, sig_hex) = sign_local_store(
+        &env.store_dir,
+        trust_root_id.clone(),
+        &keypair,
+        vec![target.clone()],
+        1_760_000_000,
+    )
+    .expect("sign local store");
+    assert_eq!(signed_index.targets.len(), 1);
+    assert_eq!(sig_hex.len(), 128);
+
+    // 3. Grant exact capabilities in local SQLite WAL `HostGrantStore` for `project_ctx`.
+    let grant_record = env
+        .manager
+        .grant_store()
+        .grant(&target.module_identity(), &project_ctx, caps.clone(), policy_epoch, None)
+        .expect("record local context-bound host grant");
+    assert_eq!(grant_record.identity, target.module_identity());
+
+    // 4. Transactional confined install:
+    //    Ed25519 verify -> SHA-256 verify -> openat2 extract -> manifest verify ->
+    //    OS-confined (Landlock + seccomp + 0 FS paths + deny-all HostCapProxy) RPC handshake
+    //    + list_tools() -> immutable read-only generation -> atomic pointer flip -> oms.lock!
+    let installed = env
+        .manager
+        .install_from_local_store(
+            &trusted_root,
+            "oms-store-test-tool",
+            None, // resolve latest version automatically
+            &project_ctx,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect("end-to-end confined install must succeed");
+
+    assert!(installed.activated);
+    assert!(installed.grant_check.is_authorized());
+    assert_eq!(installed.discovered_tools.len(), 1);
+    assert_eq!(installed.discovered_tools[0].tool_id, "store_echo");
+    assert!(installed.entrypoint_path.exists());
+
+    // Verify published generation directory & files are strictly read-only (no write bits).
+    let gen_dir_mode = fs::metadata(&installed.generation_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(gen_dir_mode, 0o500, "generation dir must be 0o500 read-only");
+    let bin_mode = fs::metadata(&installed.entrypoint_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(bin_mode, 0o500, "generation executable must be 0o500 read-only");
+    let manifest_mode = fs::metadata(installed.generation_dir.join("oms-module.toml"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(manifest_mode, 0o400, "generation manifest must be 0o400 read-only");
+
+    // Verify resolution-only oms.lock was written cleanly and parses with zero authority fields.
+    let lock_path = env.manager.lockfile_path_for_context(&project_ctx);
+    let parsed_lock = ProjectLockfile::load_from_path(&lock_path).expect("load context oms.lock");
+    let locked_entry = parsed_lock
+        .find("oms-store-test-tool", &current_target_triple())
+        .expect("module must be pinned in oms.lock");
+    assert_eq!(locked_entry.artifact_digest, packaged.artifact_digest);
+
+    // 5. `verify_installed` re-hashes all generation files + checks lockfile + checks HostGrantStore!
+    let report = env
+        .manager
+        .verify_installed("oms-store-test-tool", &project_ctx)
+        .expect("verify_installed must succeed");
+    assert_eq!(report.identity, target.module_identity());
+    assert_eq!(report.verified_file_count, 2);
+    assert!(report.lockfile_verified);
+    assert!(report.grant_check.is_authorized());
+    assert_eq!(report.discovered_tools.len(), 1);
+
+    // 6. `show_profile` reports active module, tools, and context-bound grants.
+    let profile = env
+        .manager
+        .show_profile(&project_ctx)
+        .expect("show_profile must succeed");
+    assert_eq!(profile.active_modules.len(), 1);
+    assert_eq!(profile.active_modules[0].identity, target.module_identity());
+    assert!(profile.active_modules[0].grant_check.is_authorized());
+    assert_eq!(profile.context_grants.len(), 1);
+
+    // 7. Confined handshake MUST reject a spoofed module binary advertising a different module_id!
+    let spoofed_manifest = build_test_manifest("spoofed-module", "oms-dev", "0.1.0", Vec::new());
+    let spoofed_pkg =
+        package_module_tar_gz(&spoofed_manifest, &bin_bytes, &[]).expect("package spoofed");
+    let spoofed_target =
+        write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &spoofed_pkg)
+            .expect("write spoofed artifact");
+    let (spoof_root, _, _) = sign_local_store(
+        &env.store_dir,
+        trust_root_id.clone(),
+        &keypair,
+        vec![target.clone(), spoofed_target.clone()],
+        1_760_000_200,
+    )
+    .expect("sign store with spoofed module");
+    env.manager
+        .grant_store()
+        .grant(
+            &spoofed_target.module_identity(),
+            &project_ctx,
+            Vec::new(),
+            policy_epoch,
+            None,
+        )
+        .expect("grant spoofed");
+
+    let spoof_err = env
+        .manager
+        .install_from_local_store(
+            &spoof_root,
+            "spoofed-module",
+            Some("0.1.0"),
+            &project_ctx,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect_err("binary advertising wrong module_id must fail confined handshake");
+    assert!(
+        matches!(spoof_err, StoreError::ConfinementHandshakeFailed(_)),
+        "expected ConfinementHandshakeFailed, got: {spoof_err:?}"
+    );
+    assert!(
+        !env.manager
+            .generation_dir(&spoofed_pkg.artifact_digest)
+            .exists(),
+        "failed handshake must not publish a generation"
+    );
+
+    // 8. Index rejects case-insensitive module_id collisions (e.g. `oms-tool` vs `OMS-Tool`).
+    let mut colliding_target = target.clone();
+    colliding_target.module_id = ModuleId::new("OMS-Store-Test-Tool").unwrap();
+    let colliding_index = StoreIndex {
+        schema_version: STORE_INDEX_SCHEMA_VERSION,
+        store_trust_root_id: trust_root_id,
+        published_at_unix_secs: 1_760_000_300,
+        targets: vec![target, colliding_target],
+    };
+    let collision_err = colliding_index
+        .validate()
+        .expect_err("case-insensitive module_id collision in index must fail closed");
+    assert!(
+        matches!(collision_err, StoreError::InvalidStoreIndex(_)),
+        "expected InvalidStoreIndex on case collision, got: {collision_err:?}"
+    );
+}
+
+// ============================================================================
+// Test 5: Deferred activation after grant, revocation, staging GC, & trust-class enforcement
+// ============================================================================
+
+#[tokio::test]
+async fn test_5_deferred_activation_revocation_gc_and_trust_class_enforcement() {
+    let env = ManagedTestEnv::new();
+    let keypair = StoreKeypair::generate();
+    let trust_root_id = StoreTrustRootId::new("oms-store-dev-t5").unwrap();
+    let bin_bytes = test_tool_binary_bytes();
+    let caps = vec![sample_fs_read_capability()];
+    let policy_epoch = PolicyEpoch::initial();
+    let ctx = project_context_scope("/tmp/oms-t5-workspace");
+
+    // 1. Package ConfinedNative module + install WITHOUT grant (`allow_ungranted = true`).
+    let manifest = build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", caps.clone());
+    let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).expect("package module");
+    let target = write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &packaged)
+        .expect("write artifact");
+
+    // Also include a disallowed `TrustedStatic` package in the index to verify RFC §4.3 rejection.
+    let mut static_manifest =
+        build_test_manifest("static-tcb-attempt", "oms-dev", "0.1.0", Vec::new());
+    static_manifest.trust_class = TrustClass::TrustedStatic;
+    static_manifest.transport = ModuleTransport::StaticRust;
+    let static_pkg =
+        package_module_tar_gz(&static_manifest, b"not-allowed", &[]).expect("package static");
+    let static_target =
+        write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &static_pkg)
+            .expect("write static artifact");
+
+    let (trusted_root, _, _) = sign_local_store(
+        &env.store_dir,
+        trust_root_id,
+        &keypair,
+        vec![target.clone(), static_target],
+        1_760_000_500,
+    )
+    .expect("sign store");
+
+    // Untrusted store package claiming TrustedStatic/StaticRust MUST fail closed!
+    let static_err = env
+        .manager
+        .install_from_local_store(
+            &trusted_root,
+            "static-tcb-attempt",
+            Some("0.1.0"),
+            &ctx,
+            policy_epoch,
+            true,
+        )
+        .await
+        .expect_err("store package claiming TrustedStatic must be rejected");
+    assert!(
+        matches!(static_err, StoreError::UnsupportedTrustClass { .. }),
+        "expected UnsupportedTrustClass, got: {static_err:?}"
+    );
+
+    // Install ungranted without activation -> generation published, NOT activated.
+    let staged = env
+        .manager
+        .install_from_local_store(
+            &trusted_root,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &ctx,
+            policy_epoch,
+            true,
+        )
+        .await
+        .expect("ungranted install without activation must succeed");
+    assert!(!staged.activated);
+    assert!(matches!(staged.grant_check, GrantCheck::Denied { .. }));
+    assert!(matches!(
+        env.manager.active_module("oms-store-test-tool", &ctx),
+        Err(StoreError::ModuleNotInstalled { .. })
+    ));
+
+    // Trying to activate BEFORE granting MUST fail with GrantDenied.
+    let pre_grant_act = env
+        .manager
+        .activate_installed(&packaged.artifact_digest, &ctx, policy_epoch)
+        .expect_err("activate_installed without grant must fail");
+    assert!(matches!(pre_grant_act, StoreError::GrantDenied { .. }));
+
+    // Grant in HostGrantStore -> activate_installed succeeds without re-extracting!
+    env.manager
+        .grant_store()
+        .grant(&target.module_identity(), &ctx, caps, policy_epoch, None)
+        .expect("grant in ctx");
+    let activated = env
+        .manager
+        .activate_installed(&packaged.artifact_digest, &ctx, policy_epoch)
+        .expect("activate_installed after grant must succeed");
+    assert!(activated.activated);
+    assert!(activated.grant_check.is_authorized());
+
+    // Revoke grant -> verify_installed still passes cryptographic hash check and reports Denied.
+    assert!(env
+        .manager
+        .grant_store()
+        .revoke(&target.module_identity(), &ctx)
+        .expect("revoke grant"));
+    let post_revoke = env
+        .manager
+        .verify_installed("oms-store-test-tool", &ctx)
+        .expect("verify_installed integrity still valid after revoke");
+    assert!(
+        matches!(post_revoke.grant_check, GrantCheck::Denied { .. }),
+        "revoked grant must report Denied, got: {:?}",
+        post_revoke.grant_check
+    );
+
+    // Crash-recovery staging GC removes abandoned staging directories cleanly.
+    let abandoned = env.manager.staging_dir().join("stage-crashed-9999");
+    fs::create_dir_all(&abandoned).unwrap();
+    fs::write(abandoned.join("partial.bin"), b"incomplete").unwrap();
+    let cleaned = env.manager.gc_staging().expect("gc_staging");
+    assert_eq!(cleaned, 1);
+    assert!(!abandoned.exists());
+}

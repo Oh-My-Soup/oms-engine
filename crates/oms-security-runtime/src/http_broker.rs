@@ -1,0 +1,677 @@
+//! Scoped Host HTTP & Credential Broker with redirect reauthorization
+//! (RFC-0001 §4.3, R13, R19, B3, B5).
+//!
+//! Security guarantees enforced prior to any network I/O and on every redirect hop:
+//! - Live epoch fencing (`lease_epoch`, `policy_epoch`, `capability_epoch`) via [`LiveEpochFence`].
+//! - Scheme allow-list (`http`/`https` only) and rejection of embedded URL userinfo (`user:pass@host`).
+//! - Anti-header-smuggling checks rejecting caller-supplied `Host` and credential headers when a
+//!   [`SecretHandleId`] is in use.
+//! - Transport-boundary credential injection strictly scoped to canonical `scheme://host:port`
+//!   origins and segment-bounded path prefixes.
+//! - Implicit redirects disabled (`reqwest::redirect::Policy::none()`) with explicit per-hop
+//!   [`RedirectPolicy`] enforcement and secret-scope reauthorization.
+//! - Diagnostic scrubbing through [`StreamingLiteralRedactor`] and registered secret literals so
+//!   credentials never leak in error strings.
+
+use crate::epochs::LiveEpochFence;
+use crate::redactor::{redact_whole, ProtectedSecret, StreamingLiteralRedactor};
+use async_trait::async_trait;
+use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId};
+use oms_sdk::{HttpCredentialBroker, SdkError};
+use reqwest::header::{HeaderName, HeaderValue, LOCATION};
+use reqwest::Method;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use url::Url;
+
+/// Maximum redirect hops followed when permitted by [`RedirectPolicy`].
+pub const DEFAULT_MAX_REDIRECTS: u8 = 3;
+
+/// Default response body size cap (16 MiB) preventing unbounded memory growth.
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default request timeout when `req.timeout_ms == 0` (30 seconds).
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
+/// Default header name used when `req.secret_handle` is `Some(_)` and `req.credential_header` is `None`.
+pub const DEFAULT_CREDENTIAL_HEADER: &str = "authorization";
+
+/// Registered broker secret entry binding an opaque [`SecretHandleId`] to its raw secret value
+/// and authorized destination origins / path prefixes.
+///
+/// Implements a custom [`fmt::Debug`] that **never** prints `secret_value`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BrokerSecretEntry {
+    pub handle: SecretHandleId,
+    pub secret_value: String,
+    /// Canonical `scheme://host:port` origins authorized to receive this credential.
+    pub allowed_origins: Vec<String>,
+    /// Allowed URL path prefixes on the authorized origins (empty means any path on allowed origins).
+    pub allowed_path_prefixes: Vec<String>,
+}
+
+impl BrokerSecretEntry {
+    /// Construct and validate a [`BrokerSecretEntry`], normalizing all `allowed_origins` to
+    /// canonical `scheme://host:port` form.
+    pub fn new(
+        handle: SecretHandleId,
+        secret_value: impl Into<String>,
+        allowed_origins: Vec<String>,
+        allowed_path_prefixes: Vec<String>,
+    ) -> Result<Self, SdkError> {
+        let normalized_origins = allowed_origins
+            .iter()
+            .map(|origin| parse_canonical_origin(origin))
+            .collect::<Result<Vec<_>, _>>()?;
+        validate_path_prefixes(&allowed_path_prefixes)?;
+        Ok(Self {
+            handle,
+            secret_value: secret_value.into(),
+            allowed_origins: normalized_origins,
+            allowed_path_prefixes,
+        })
+    }
+}
+
+impl fmt::Debug for BrokerSecretEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrokerSecretEntry")
+            .field("handle", &self.handle)
+            .field("secret_value", &"<REDACTED>")
+            .field("secret_len", &self.secret_value.len())
+            .field("allowed_origins", &self.allowed_origins)
+            .field("allowed_path_prefixes", &self.allowed_path_prefixes)
+            .finish()
+    }
+}
+
+/// Extract and validate the canonical `scheme://host:port` origin of a parsed HTTP(S) [`Url`].
+///
+/// Rejects non-HTTP(S) schemes and any embedded userinfo (`user:pass@host`).
+pub fn canonical_origin(url: &Url) -> Result<String, SdkError> {
+    match url.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(SdkError::CapabilityDenied(format!(
+                "unsupported URL scheme '{other}'; only http and https are permitted"
+            )));
+        }
+    }
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(SdkError::CapabilityDenied(
+            "embedded URL userinfo (user:pass@host) is forbidden".to_owned(),
+        ));
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| SdkError::InvalidArgument("URL is missing a host".to_owned()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| SdkError::InvalidArgument("URL is missing a resolvable port".to_owned()))?;
+
+    Ok(format!("{}://{}:{}", url.scheme(), host, port))
+}
+
+/// Parse and canonicalize an origin string into exact `scheme://host:port` form.
+///
+/// Rejects non-HTTP(S) schemes, embedded userinfo, non-root paths, queries, and fragments.
+pub fn parse_canonical_origin(raw: &str) -> Result<String, SdkError> {
+    let url = Url::parse(raw)
+        .map_err(|err| SdkError::InvalidArgument(format!("invalid origin '{raw}': {err}")))?;
+    let origin = canonical_origin(&url)?;
+    if (url.path() != "" && url.path() != "/") || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err(SdkError::InvalidArgument(format!(
+            "origin '{raw}' must not include a path, query, or fragment"
+        )));
+    }
+    Ok(origin)
+}
+
+fn validate_path_prefixes(prefixes: &[String]) -> Result<(), SdkError> {
+    for prefix in prefixes {
+        if !prefix.starts_with('/') {
+            return Err(SdkError::InvalidArgument(format!(
+                "allowed path prefix '{prefix}' must start with '/'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn contains_encoded_path_traversal(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
+}
+
+fn path_matches_prefixes(path: &str, allowed_prefixes: &[String]) -> bool {
+    if allowed_prefixes.is_empty() {
+        return true;
+    }
+    if contains_encoded_path_traversal(path) || path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+
+    allowed_prefixes.iter().any(|prefix| {
+        if !prefix.starts_with('/') {
+            return false;
+        }
+        if prefix == "/" || prefix.ends_with('/') {
+            path.starts_with(prefix.as_str())
+        } else {
+            path == prefix.as_str()
+                || (path.starts_with(prefix.as_str())
+                    && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+        }
+    })
+}
+
+fn authorize_url_for_secret(
+    url: &Url,
+    target_origin: &str,
+    entry: &BrokerSecretEntry,
+) -> Result<(), SdkError> {
+    let origin_allowed = entry.allowed_origins.iter().any(|allowed| {
+        parse_canonical_origin(allowed)
+            .map(|canonical| canonical == target_origin)
+            .unwrap_or(false)
+    });
+
+    if !origin_allowed {
+        return Err(SdkError::CapabilityDenied(format!(
+            "secret handle '{}' is not authorized for origin '{}'",
+            entry.handle, target_origin
+        )));
+    }
+
+    if !path_matches_prefixes(url.path(), &entry.allowed_path_prefixes) {
+        return Err(SdkError::CapabilityDenied(format!(
+            "secret handle '{}' is not authorized for path '{}' on origin '{}'",
+            entry.handle,
+            url.path(),
+            target_origin
+        )));
+    }
+
+    Ok(())
+}
+
+/// Scoped Host HTTP Credential Broker implementing [`oms_sdk::HttpCredentialBroker`].
+///
+/// Never follows HTTP redirects automatically (`reqwest::redirect::Policy::none()`) and enforces
+/// live epoch fencing, anti-header-smuggling checks, origin/path allow-lists, and per-hop
+/// redirect reauthorization.
+#[derive(Clone)]
+pub struct ScopedHttpCredentialBroker {
+    client: reqwest::Client,
+    epochs: LiveEpochFence,
+    secrets: Arc<RwLock<HashMap<SecretHandleId, BrokerSecretEntry>>>,
+    redactor: Arc<RwLock<Option<StreamingLiteralRedactor>>>,
+    max_redirects: u8,
+    max_response_bytes: usize,
+}
+
+impl fmt::Debug for ScopedHttpCredentialBroker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let secret_count = self
+            .secrets
+            .read()
+            .map(|g| g.len())
+            .unwrap_or_default();
+        let has_redactor = self
+            .redactor
+            .read()
+            .map(|g| g.is_some())
+            .unwrap_or_default();
+        f.debug_struct("ScopedHttpCredentialBroker")
+            .field("epochs", &self.epochs)
+            .field("secret_count", &secret_count)
+            .field("has_redactor", &has_redactor)
+            .field("max_redirects", &self.max_redirects)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
+}
+
+impl ScopedHttpCredentialBroker {
+    /// Create a new [`ScopedHttpCredentialBroker`] backed by a `reqwest::Client` that strictly
+    /// disables implicit redirect following (`Policy::none()`) and ambient env proxy hijacking.
+    pub fn new(epochs: LiveEpochFence) -> Result<Self, SdkError> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|err| {
+                SdkError::Internal(format!("failed to construct HTTP broker client: {err}"))
+            })?;
+
+        Ok(Self {
+            client,
+            epochs,
+            secrets: Arc::new(RwLock::new(HashMap::new())),
+            redactor: Arc::new(RwLock::new(None)),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        })
+    }
+
+    /// Attach an optional [`StreamingLiteralRedactor`] for scrubbing diagnostic error excerpts.
+    pub fn with_redactor(self, redactor: StreamingLiteralRedactor) -> Self {
+        self.set_redactor(Some(redactor));
+        self
+    }
+
+    /// Override the maximum number of authorized redirect hops (default: [`DEFAULT_MAX_REDIRECTS`]).
+    pub fn with_max_redirects(mut self, max_redirects: u8) -> Self {
+        self.max_redirects = max_redirects;
+        self
+    }
+
+    /// Override the maximum response body size in bytes (default: [`DEFAULT_MAX_RESPONSE_BYTES`]).
+    pub fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
+        self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    /// Update or clear the diagnostic [`StreamingLiteralRedactor`] at runtime.
+    pub fn set_redactor(&self, redactor: Option<StreamingLiteralRedactor>) {
+        let mut guard = self
+            .redactor
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = redactor;
+    }
+
+    /// Register (or replace) a scoped secret entry in the broker registry.
+    ///
+    /// All `allowed_origins` are validated and normalized to canonical `scheme://host:port` form.
+    pub fn register_secret(&self, mut entry: BrokerSecretEntry) -> Result<(), SdkError> {
+        entry.allowed_origins = entry
+            .allowed_origins
+            .iter()
+            .map(|origin| parse_canonical_origin(origin))
+            .collect::<Result<Vec<_>, _>>()?;
+        validate_path_prefixes(&entry.allowed_path_prefixes)?;
+
+        let mut guard = self
+            .secrets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(entry.handle.clone(), entry);
+        Ok(())
+    }
+
+    /// Revoke a previously registered secret handle. Returns `true` if the handle existed.
+    pub fn revoke_secret(&self, handle: &SecretHandleId) -> bool {
+        let mut guard = self
+            .secrets
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(handle).is_some()
+    }
+
+    /// Borrow the shared [`LiveEpochFence`] enforced by this broker.
+    pub fn epochs(&self) -> &LiveEpochFence {
+        &self.epochs
+    }
+
+    /// Scrub a response body and return a bounded UTF-8 diagnostic excerpt guaranteed not to
+    /// contain registered broker secrets or configured [`StreamingLiteralRedactor`] literals,
+    /// even if a secret straddles the `max_bytes` truncation boundary.
+    pub fn scrubbed_error_excerpt(&self, resp: &HttpBrokerResponse, max_bytes: usize) -> String {
+        let mut bytes = resp.body.clone();
+
+        if let Some(ref redactor) = *self
+            .redactor
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            bytes = redactor.redact_bytes(&bytes);
+        }
+
+        let registered_secrets = self.registered_protected_secrets();
+        if !registered_secrets.is_empty() {
+            if let Ok(scrubbed) = redact_whole(&registered_secrets, &bytes) {
+                bytes = scrubbed;
+            }
+        }
+
+        if bytes.len() > max_bytes {
+            bytes.truncate(max_bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn registered_protected_secrets(&self) -> Vec<ProtectedSecret> {
+        let guard = self
+            .secrets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .values()
+            .filter(|entry| !entry.secret_value.is_empty())
+            .map(|entry| {
+                ProtectedSecret::new(
+                    entry.handle.as_str(),
+                    entry.secret_value.as_bytes().to_vec(),
+                    b"[REDACTED]".to_vec(),
+                )
+            })
+            .collect()
+    }
+
+    /// Scrub a diagnostic string through both the configured [`StreamingLiteralRedactor`] (if any)
+    /// and all currently registered secret values so secrets never leak into error logs.
+    pub fn scrub_diagnostic(&self, text: &str) -> String {
+        let mut bytes = text.as_bytes().to_vec();
+
+        if let Some(ref redactor) = *self
+            .redactor
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            bytes = redactor.redact_bytes(&bytes);
+        }
+
+        let registered_secrets = self.registered_protected_secrets();
+        if !registered_secrets.is_empty() {
+            if let Ok(scrubbed) = redact_whole(&registered_secrets, &bytes) {
+                bytes = scrubbed;
+            }
+        }
+
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn lookup_secret(&self, handle: &SecretHandleId) -> Option<BrokerSecretEntry> {
+        let guard = self
+            .secrets
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(handle).cloned()
+    }
+}
+
+fn validate_caller_headers(
+    headers: &BTreeMap<String, String>,
+    injected_cred_header: Option<&HeaderName>,
+) -> Result<Vec<(HeaderName, HeaderValue)>, SdkError> {
+    let mut validated = Vec::with_capacity(headers.len());
+
+    for (raw_name, raw_value) in headers {
+        let header_name = HeaderName::from_bytes(raw_name.as_bytes()).map_err(|err| {
+            SdkError::InvalidArgument(format!("invalid HTTP header name '{raw_name}': {err}"))
+        })?;
+        let lower = header_name.as_str();
+
+        if lower == "host" {
+            return Err(SdkError::CapabilityDenied(
+                "caller-supplied Host header is forbidden by HTTP broker".to_owned(),
+            ));
+        }
+
+        if let Some(cred_header) = injected_cred_header {
+            if lower == "authorization"
+                || lower == "proxy-authorization"
+                || lower == "x-api-key"
+                || lower == cred_header.as_str()
+            {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "caller-supplied credential header '{lower}' is forbidden when secret_handle is used"
+                )));
+            }
+        }
+
+        let header_value = HeaderValue::from_str(raw_value).map_err(|err| {
+            SdkError::InvalidArgument(format!(
+                "invalid HTTP header value for '{lower}': {err}"
+            ))
+        })?;
+        validated.push((header_name, header_value));
+    }
+
+    Ok(validated)
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ScopedHttpCredentialBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        // 1. Validate live epoch fence BEFORE any URL parsing or network I/O (R13, B3).
+        self.epochs
+            .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
+
+        // 2. Validate HTTP method.
+        if req.method.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "HTTP method must not be empty".to_owned(),
+            ));
+        }
+        let initial_method = Method::from_bytes(req.method.as_bytes()).map_err(|err| {
+            SdkError::InvalidArgument(format!("invalid HTTP method '{}': {err}", req.method))
+        })?;
+
+        // 3. Parse and validate URL (HTTP/HTTPS only, zero embedded userinfo).
+        let initial_url = Url::parse(&req.url).map_err(|err| {
+            SdkError::InvalidArgument(self.scrub_diagnostic(&format!(
+                "invalid HTTP request URL: {err}"
+            )))
+        })?;
+        let initial_origin = canonical_origin(&initial_url)?;
+
+        // 4. Determine credential header & enforce anti-header-smuggling checks.
+        let cred_header_name: Option<HeaderName> = if req.secret_handle.is_some() {
+            let cred_header_raw = req
+                .credential_header
+                .as_deref()
+                .unwrap_or(DEFAULT_CREDENTIAL_HEADER);
+            if cred_header_raw.is_empty() {
+                return Err(SdkError::InvalidArgument(
+                    "credential_header must not be empty when secret_handle is set".to_owned(),
+                ));
+            }
+            let header_name =
+                HeaderName::from_bytes(cred_header_raw.as_bytes()).map_err(|err| {
+                    SdkError::InvalidArgument(format!(
+                        "invalid credential_header '{cred_header_raw}': {err}"
+                    ))
+                })?;
+            Some(header_name)
+        } else {
+            None
+        };
+
+        let caller_headers = validate_caller_headers(&req.headers, cred_header_name.as_ref())?;
+
+        let injected_cred: Option<(BrokerSecretEntry, HeaderName, HeaderValue)> =
+            if let (Some(ref handle), Some(cred_name)) = (&req.secret_handle, cred_header_name) {
+                let entry = self.lookup_secret(handle).ok_or_else(|| {
+                    SdkError::CapabilityDenied(format!(
+                        "unknown or revoked secret handle '{handle}'"
+                    ))
+                })?;
+
+                authorize_url_for_secret(&initial_url, &initial_origin, &entry)?;
+
+                let prefix = req.credential_prefix.as_deref().unwrap_or("");
+                let combined = format!("{prefix}{}", entry.secret_value);
+                let cred_header_value = HeaderValue::from_str(&combined).map_err(|_| {
+                    SdkError::InvalidArgument(
+                        "injected credential header value contains invalid HTTP header bytes"
+                            .to_owned(),
+                    )
+                })?;
+
+                Some((entry, cred_name, cred_header_value))
+            } else {
+                None
+            };
+
+        let timeout = Duration::from_millis(if req.timeout_ms == 0 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            req.timeout_ms
+        });
+
+        let mut current_url = initial_url;
+        let mut current_method = initial_method;
+        let mut current_body = req.body;
+        let mut dropped_body_headers = false;
+        let mut redirect_count: u8 = 0;
+
+        loop {
+            // Revalidate live epochs prior to every network hop.
+            self.epochs
+                .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
+
+            let mut builder = self
+                .client
+                .request(current_method.clone(), current_url.clone())
+                .timeout(timeout);
+
+            for (name, value) in &caller_headers {
+                if dropped_body_headers
+                    && matches!(name.as_str(), "content-length" | "content-type")
+                {
+                    continue;
+                }
+                builder = builder.header(name, value);
+            }
+
+            if let Some((_, ref cred_name, ref cred_value)) = injected_cred {
+                builder = builder.header(cred_name, cred_value);
+            }
+
+            if !current_body.is_empty() {
+                builder = builder.body(current_body.clone());
+            }
+
+            let mut response = builder.send().await.map_err(|err| {
+                SdkError::Internal(self.scrub_diagnostic(&format!(
+                    "HTTP broker transport error for {}: {err}",
+                    current_url.origin().ascii_serialization()
+                )))
+            })?;
+
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                match &req.redirect_policy {
+                    RedirectPolicy::DenyAll => {
+                        return Err(SdkError::CapabilityDenied(
+                            "HTTP redirect denied by RedirectPolicy::DenyAll".to_owned(),
+                        ));
+                    }
+                    RedirectPolicy::SameOriginOnly | RedirectPolicy::AllowListedOrigins { .. } => {
+                        if redirect_count >= self.max_redirects {
+                            return Err(SdkError::CapabilityDenied(format!(
+                                "HTTP redirect limit ({}) exceeded",
+                                self.max_redirects
+                            )));
+                        }
+
+                        let location_raw = response
+                            .headers()
+                            .get(LOCATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                SdkError::CapabilityDenied(
+                                    "HTTP redirect missing valid Location header".to_owned(),
+                                )
+                            })?;
+
+                        let next_url = current_url.join(location_raw).map_err(|err| {
+                            SdkError::CapabilityDenied(self.scrub_diagnostic(&format!(
+                                "HTTP redirect Location URL could not be resolved: {err}"
+                            )))
+                        })?;
+
+                        let current_origin = canonical_origin(&current_url)?;
+                        let next_origin = canonical_origin(&next_url)?;
+
+                        match &req.redirect_policy {
+                            RedirectPolicy::SameOriginOnly => {
+                                if next_origin != current_origin {
+                                    return Err(SdkError::CapabilityDenied(format!(
+                                        "cross-origin redirect denied: '{current_origin}' -> '{next_origin}'"
+                                    )));
+                                }
+                            }
+                            RedirectPolicy::AllowListedOrigins { origins } => {
+                                let allowed_by_policy = origins.iter().any(|allowed| {
+                                    parse_canonical_origin(allowed)
+                                        .map(|canonical| canonical == next_origin)
+                                        .unwrap_or(false)
+                                });
+                                if !allowed_by_policy {
+                                    return Err(SdkError::CapabilityDenied(format!(
+                                        "redirect to unauthorized origin '{next_origin}' denied by RedirectPolicy::AllowListedOrigins"
+                                    )));
+                                }
+                            }
+                            RedirectPolicy::DenyAll => unreachable!(),
+                        }
+
+                        // Reauthorize redirect target against the secret handle's origin & path scope.
+                        if let Some((ref entry, _, _)) = injected_cred {
+                            authorize_url_for_secret(&next_url, &next_origin, entry)?;
+                        }
+
+                        // Standard HTTP redirect method/body handling.
+                        if status == 303
+                            || ((status == 301 || status == 302) && current_method == Method::POST)
+                        {
+                            current_method = Method::GET;
+                            current_body.clear();
+                            dropped_body_headers = true;
+                        }
+
+                        current_url = next_url;
+                        redirect_count = redirect_count.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+
+            let mut resp_headers = BTreeMap::new();
+            for (name, value) in response.headers() {
+                let key = name.as_str().to_owned();
+                let val = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                resp_headers
+                    .entry(key)
+                    .and_modify(|existing: &mut String| {
+                        existing.push_str(", ");
+                        existing.push_str(&val);
+                    })
+                    .or_insert(val);
+            }
+
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|err| {
+                SdkError::Internal(self.scrub_diagnostic(&format!(
+                    "HTTP broker failed reading response body: {err}"
+                )))
+            })? {
+                if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "HTTP response body exceeded broker limit of {} bytes",
+                        self.max_response_bytes
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+
+            return Ok(HttpBrokerResponse {
+                status,
+                headers: resp_headers,
+                body,
+                final_url: current_url.to_string(),
+                redirect_count,
+            });
+        }
+    }
+}

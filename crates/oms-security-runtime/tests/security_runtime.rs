@@ -1,0 +1,1391 @@
+//! Comprehensive integration and adversarial security test suite for `oms-security-runtime`
+//! covering RFC-0001 Scenarios 7, 10, 15 and requirements R7, R13, R19, B3, B5.
+
+use oms_contracts::{
+    CapabilityEpoch, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy,
+    RelativeResourcePath, ResourceHandleId, SecretHandleId,
+};
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
+use oms_sdk::{
+    HostCapProxy, HostFsListRequest, HostFsReadRequest, HttpCredentialBroker, SdkError,
+};
+use oms_security_runtime::{
+    canonical_origin, parse_canonical_origin, redact_whole, BrokerSecretEntry, BrokeredRoot,
+    ConfinedFsCapBroker, LiveEpochFence, LiveEpochs, ProtectedSecret, RedactorError,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, DEFAULT_MAX_PATTERN_BYTES,
+};
+use std::collections::BTreeMap;
+use std::os::unix::fs::symlink;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Verify all three R7/B5 properties (Prefix Safety, Bounded-Delay Progress, EOF Equivalence)
+/// for a given secret set, input, and explicit chunk partition.
+fn assert_streaming_properties(
+    secrets: &[ProtectedSecret],
+    max_pattern_bytes: usize,
+    input: &[u8],
+    chunk_sizes: &[usize],
+) {
+    let expected = redact_whole(secrets, input).expect("redact_whole must succeed");
+    let mut redactor = StreamingLiteralRedactor::new(secrets.to_vec(), max_pattern_bytes)
+        .expect("StreamingLiteralRedactor::new must succeed");
+
+    let expected_holdback = secrets
+        .iter()
+        .map(|s| s.literal.len())
+        .max()
+        .map_or(0, |m| m - 1);
+    assert_eq!(redactor.max_holdback_bytes(), expected_holdback);
+    assert!(redactor.max_holdback_bytes() <= max_pattern_bytes.saturating_sub(1));
+
+    let mut emitted = Vec::new();
+    let mut offset = 0usize;
+    let mut chunk_idx = 0usize;
+
+    while offset < input.len() {
+        let size = chunk_sizes[chunk_idx % chunk_sizes.len()];
+        chunk_idx += 1;
+        let end = (offset + size).min(input.len());
+        let chunk = &input[offset..end];
+        offset = end;
+
+        let out = redactor.push_chunk(chunk);
+        emitted.extend_from_slice(&out);
+
+        // Property 2: Bounded-Delay Progress
+        assert!(
+            redactor.buffered_len() <= redactor.max_holdback_bytes(),
+            "buffered_len {} exceeded max_holdback_bytes {} at offset {offset}",
+            redactor.buffered_len(),
+            redactor.max_holdback_bytes()
+        );
+
+        // Property 1: Prefix Safety (emitted bytes NEVER require revision under any future suffix)
+        assert!(
+            expected.starts_with(&emitted),
+            "prefix safety violated at offset {offset}: emitted {:?} is not a prefix of expected {:?}",
+            String::from_utf8_lossy(&emitted),
+            String::from_utf8_lossy(&expected)
+        );
+    }
+
+    let tail = redactor.finish();
+    emitted.extend_from_slice(&tail);
+
+    // Property 3: Exact byte-for-byte EOF Equivalence
+    assert_eq!(
+        emitted, expected,
+        "EOF equivalence failed for chunk_sizes={chunk_sizes:?}"
+    );
+
+    // Verify no secret literal appears anywhere in the redacted output (for secrets whose
+    // literals are not themselves substrings of any replacement).
+    for s in secrets {
+        let literal_in_any_replacement = secrets
+            .iter()
+            .any(|other| contains_subslice(&other.replacement, &s.literal));
+        if !literal_in_any_replacement {
+            assert!(
+                !contains_subslice(&emitted, &s.literal),
+                "unredacted secret '{}' leaked in output",
+                s.id
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedHttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct MockHttpResponse {
+    status: u16,
+    reason: &'static str,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl MockHttpResponse {
+    fn ok(body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: 200,
+            reason: "OK",
+            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+            body: body.into(),
+        }
+    }
+
+    fn redirect(status: u16, location: impl Into<String>) -> Self {
+        Self {
+            status,
+            reason: match status {
+                301 => "Moved Permanently",
+                302 => "Found",
+                303 => "See Other",
+                307 => "Temporary Redirect",
+                308 => "Permanent Redirect",
+                _ => "Redirect",
+            },
+            headers: vec![("location".to_owned(), location.into())],
+            body: Vec::new(),
+        }
+    }
+}
+
+struct MockHttpServer {
+    origin: String,
+    hits: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<RecordedHttpRequest>>>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl MockHttpServer {
+    async fn start<F>(handler: F) -> Self
+    where
+        F: Fn(&RecordedHttpRequest) -> MockHttpResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback TcpListener");
+        let addr = listener.local_addr().expect("local_addr");
+        let origin = format!("http://{addr}");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let hits_bg = Arc::clone(&hits);
+        let reqs_bg = Arc::clone(&requests);
+        let handler = Arc::new(handler);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = Arc::clone(&hits_bg);
+                let reqs_conn = Arc::clone(&reqs_bg);
+                let handler_conn = Arc::clone(&handler);
+
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+
+                    let header_text = String::from_utf8_lossy(&raw[..header_end]);
+                    let mut lines = header_text.split("\r\n");
+                    let request_line = lines.next().unwrap_or_default();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let path = parts.next().unwrap_or_default().to_owned();
+
+                    let mut headers = BTreeMap::new();
+                    let mut content_length = 0usize;
+                    for line in lines {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            let key = k.trim().to_ascii_lowercase();
+                            let val = v.trim().to_owned();
+                            if key == "content-length" {
+                                content_length = val.parse().unwrap_or(0);
+                            }
+                            headers.insert(key, val);
+                        }
+                    }
+
+                    let mut body = raw[header_end..].to_vec();
+                    while body.len() < content_length {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(content_length);
+
+                    let recorded = RecordedHttpRequest {
+                        method,
+                        path,
+                        headers,
+                        body,
+                    };
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    reqs_conn.lock().unwrap().push(recorded.clone());
+
+                    let resp = handler_conn(&recorded);
+                    let mut wire = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        resp.status,
+                        resp.reason,
+                        resp.body.len()
+                    );
+                    for (k, v) in resp.headers {
+                        wire.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    wire.push_str("\r\n");
+
+                    let _ = socket.write_all(wire.as_bytes()).await;
+                    let _ = socket.write_all(&resp.body).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        Self {
+            origin,
+            hits,
+            requests,
+            _task: task,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.origin, path)
+    }
+
+    fn hit_count(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+
+    fn recorded_requests(&self) -> Vec<RecordedHttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+fn base_http_request(
+    url: String,
+    secret_handle: Option<SecretHandleId>,
+    redirect_policy: RedirectPolicy,
+    epochs: LiveEpochs,
+) -> HttpBrokerRequest {
+    HttpBrokerRequest {
+        method: "GET".to_owned(),
+        url,
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        secret_handle,
+        credential_header: Some("authorization".to_owned()),
+        credential_prefix: Some("Bearer ".to_owned()),
+        redirect_policy,
+        timeout_ms: 5_000,
+        lease_epoch: epochs.lease_epoch,
+        policy_epoch: epochs.policy_epoch,
+        capability_epoch: epochs.capability_epoch,
+    }
+}
+
+// ============================================================================
+// Scenario 15 / R7 / B5: Bounded-Literal Streaming Secret Redactor Tests
+// ============================================================================
+
+#[test]
+fn scenario_15_debug_never_prints_secret_literal_or_buffer() {
+    let secret = ProtectedSecret::new(
+        "openai_key",
+        b"sk-proj-ULTRA-SECRET-DO-NOT-PRINT-987654".to_vec(),
+        b"[REDACTED]".to_vec(),
+    );
+    let debug_secret = format!("{secret:?}");
+    assert!(!debug_secret.contains("ULTRA-SECRET"));
+    assert!(!debug_secret.contains("sk-proj-"));
+    assert!(debug_secret.contains("openai_key"));
+    assert!(debug_secret.contains("<REDACTED>"));
+
+    let mut redactor =
+        StreamingLiteralRedactor::with_default_limit(vec![secret]).expect("valid redactor");
+    // Hold a partial prefix of the secret inside the internal buffer.
+    let emitted = redactor.push_chunk(b"sk-proj-ULTRA-SEC");
+    assert!(emitted.is_empty());
+    assert!(redactor.buffered_len() > 0);
+
+    let debug_redactor = format!("{redactor:?}");
+    assert!(!debug_redactor.contains("ULTRA-SEC"));
+    assert!(!debug_redactor.contains("sk-proj-"));
+    assert!(debug_redactor.contains("<REDACTED>"));
+}
+
+#[test]
+fn scenario_15_redactor_rejects_empty_and_oversized_patterns() {
+    let empty = ProtectedSecret::new("empty", b"".to_vec(), b"[X]".to_vec());
+    assert_eq!(
+        redact_whole(std::slice::from_ref(&empty), b"abc"),
+        Err(RedactorError::EmptyLiteral {
+            secret_id: "empty".to_owned()
+        })
+    );
+    assert_eq!(
+        StreamingLiteralRedactor::new(vec![empty], DEFAULT_MAX_PATTERN_BYTES).unwrap_err(),
+        RedactorError::EmptyLiteral {
+            secret_id: "empty".to_owned()
+        }
+    );
+
+    let long = ProtectedSecret::new("too_long", vec![b'A'; 17], b"[X]".to_vec());
+    assert_eq!(
+        StreamingLiteralRedactor::new(vec![long], 16).unwrap_err(),
+        RedactorError::PatternTooLong {
+            secret_id: "too_long".to_owned(),
+            len: 17,
+            max_pattern_bytes: 16,
+        }
+    );
+
+    // Exact boundary length == max_pattern_bytes is accepted.
+    let exact = ProtectedSecret::new("exact", vec![b'B'; 16], b"[EXACT]".to_vec());
+    let redactor = StreamingLiteralRedactor::new(vec![exact], 16).expect("exact limit accepted");
+    assert_eq!(redactor.max_holdback_bytes(), 15);
+    assert_eq!(redactor.max_pattern_bytes(), 16);
+
+    // Empty secret set has zero holdback and passes through immediately.
+    let mut noop = StreamingLiteralRedactor::new(vec![], 0).expect("empty set allowed");
+    assert_eq!(noop.max_holdback_bytes(), 0);
+    assert_eq!(noop.push_chunk(b"hello world"), b"hello world");
+    assert_eq!(noop.buffered_len(), 0);
+    assert!(noop.finish().is_empty());
+}
+
+#[test]
+fn scenario_15_single_secret_arbitrary_chunk_splits() {
+    let secrets = vec![ProtectedSecret::new(
+        "api_token",
+        b"sk-live-0123456789abcdef".to_vec(),
+        b"[REDACTED:api_token]".to_vec(),
+    )];
+
+    let input = concat!(
+        "sk-live-0123456789abcdef",
+        " prefix sk-live-0123456789abcdeX near-miss ",
+        "middle sk-live-0123456789abcdefsk-live-0123456789abcdef back-to-back ",
+        "tail sk-live-0123456789abcdef"
+    )
+    .as_bytes();
+
+    let whole = redact_whole(&secrets, input).unwrap();
+    assert!(!contains_subslice(&whole, b"sk-live-0123456789abcdef"));
+    assert!(contains_subslice(&whole, b"sk-live-0123456789abcdeX"));
+    assert_eq!(
+        whole
+            .windows(b"[REDACTED:api_token]".len())
+            .filter(|w| *w == b"[REDACTED:api_token]")
+            .count(),
+        4
+    );
+
+    // Test 1-byte, 2-byte, 3-byte, prime-sized, and pseudo-random chunk partitions (with 0-len chunks).
+    for pattern in [
+        vec![1],
+        vec![2],
+        vec![3],
+        vec![5],
+        vec![7],
+        vec![11],
+        vec![13],
+        vec![17],
+        vec![23],
+        vec![24],
+        vec![25],
+        vec![0, 1, 0, 2, 3, 1, 7, 0, 4, 11],
+        vec![19, 1, 1, 2, 13, 3, 5, 2, 1],
+    ] {
+        assert_streaming_properties(&secrets, DEFAULT_MAX_PATTERN_BYTES, input, &pattern);
+    }
+}
+
+#[test]
+fn scenario_15_overlapping_shared_prefix_and_tiebreak_exhaustive() {
+    // Deliberately adversarial overlapping set:
+    // - shared prefixes ("ab", "abcd", "abcde")
+    // - overlapping suffixes ("bc", "bcde", "cde")
+    // - duplicate literal ("abcd" at index 1 and index 6 — index 1 MUST win!)
+    let secrets = vec![
+        ProtectedSecret::new("s0_ab", b"ab".to_vec(), b"[AB]".to_vec()),
+        ProtectedSecret::new("s1_abcd_first", b"abcd".to_vec(), b"[ABCD_1]".to_vec()),
+        ProtectedSecret::new("s2_abcde", b"abcde".to_vec(), b"[ABCDE]".to_vec()),
+        ProtectedSecret::new("s3_bc", b"bc".to_vec(), b"[BC]".to_vec()),
+        ProtectedSecret::new("s4_bcde", b"bcde".to_vec(), b"[BCDE]".to_vec()),
+        ProtectedSecret::new("s5_cde", b"cde".to_vec(), b"[CDE]".to_vec()),
+        ProtectedSecret::new("s6_abcd_dup", b"abcd".to_vec(), b"[ABCD_DUP]".to_vec()),
+        ProtectedSecret::new("s7_xbc", b"xbc".to_vec(), b"[XBC]".to_vec()),
+    ];
+
+    let corpus: &[&[u8]] = &[
+        b"",
+        b"a",
+        b"ab",
+        b"abc",
+        b"abcd",
+        b"abcde",
+        b"abcdef",
+        b"abcdX",
+        b"abcX",
+        b"abX",
+        b"aabbcdeabcdabcabxbcde",
+        b"xabcdeabcabcdabcbcab",
+        b"abcdeabcdeabcdabcdabcabcababbcdebcdecde",
+    ];
+
+    for &input in corpus {
+        for pattern in [
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4],
+            vec![5],
+            vec![7],
+            vec![1, 2, 3, 1, 0, 4],
+        ] {
+            assert_streaming_properties(&secrets, 16, input, &pattern);
+        }
+
+        // Exhaustive all 2-chunk splits (0..=len).
+        for split in 0..=input.len() {
+            let expected = redact_whole(&secrets, input).unwrap();
+            let mut r = StreamingLiteralRedactor::new(secrets.clone(), 16).unwrap();
+            let mut out = r.push_chunk(&input[..split]);
+            assert!(r.buffered_len() <= r.max_holdback_bytes());
+            assert!(expected.starts_with(&out));
+            out.extend_from_slice(&r.push_chunk(&input[split..]));
+            assert!(r.buffered_len() <= r.max_holdback_bytes());
+            assert!(expected.starts_with(&out));
+            out.extend_from_slice(&r.finish());
+            assert_eq!(out, expected);
+        }
+    }
+
+    // Verify exact longest-match & earliest-index tiebreak semantics directly.
+    assert_eq!(redact_whole(&secrets, b"abcd").unwrap(), b"[ABCD_1]");
+    assert_eq!(redact_whole(&secrets, b"abcde").unwrap(), b"[ABCDE]");
+    assert_eq!(redact_whole(&secrets, b"abcX").unwrap(), b"[AB]cX");
+    assert_eq!(redact_whole(&secrets, b"abcdX").unwrap(), b"[ABCD_1]X");
+
+    // Verify earlier-position longer-prefix interaction ("abcde" vs "bc"):
+    // If input is "abcdX", 'a' fails "abcde" -> emits 'a', then "bc" matches!
+    let overlap_pair = vec![
+        ProtectedSecret::new("long", b"abcde".to_vec(), b"[LONG]".to_vec()),
+        ProtectedSecret::new("mid", b"bc".to_vec(), b"[MID]".to_vec()),
+    ];
+    assert_eq!(redact_whole(&overlap_pair, b"abcde").unwrap(), b"[LONG]");
+    assert_eq!(redact_whole(&overlap_pair, b"abcdX").unwrap(), b"a[MID]dX");
+    for &case in &[b"abcde".as_slice(), b"abcdX".as_slice(), b"abcd".as_slice()] {
+        for chunk in [vec![1], vec![2], vec![3], vec![4]] {
+            assert_streaming_properties(&overlap_pair, 16, case, &chunk);
+        }
+    }
+}
+
+#[test]
+fn scenario_15_utf8_multibyte_and_binary_streams() {
+    let secrets = vec![
+        ProtectedSecret::new(
+            "utf8_secret",
+            "秘密🔑トークン-99".as_bytes().to_vec(),
+            "[伏字]".as_bytes().to_vec(),
+        ),
+        ProtectedSecret::new(
+            "ascii_in_utf8",
+            b"tok_cafe_1234".to_vec(),
+            b"[REDACTED]".to_vec(),
+        ),
+        ProtectedSecret::new(
+            "binary_sig",
+            vec![0x00, 0xFF, 0x10, 0xAB, 0xCD],
+            vec![0x2A, 0x2A],
+        ),
+    ];
+
+    let mut payload = "🚀 café 秘密🔑トークン-99 middle tok_cafe_1234 秘密🔑トー near-miss 🌍"
+        .as_bytes()
+        .to_vec();
+    payload.extend_from_slice(&[0x01, 0x00, 0xFF, 0x10, 0xAB, 0xCD, 0xFE, 0x00, 0xFF]);
+
+    // Splitting at 1, 2, 3, 5, 7 bytes splits right across multi-byte UTF-8 characters.
+    for pattern in [
+        vec![1],
+        vec![2],
+        vec![3],
+        vec![5],
+        vec![7],
+        vec![11],
+        vec![1, 3, 2, 5, 1, 7],
+    ] {
+        assert_streaming_properties(&secrets, DEFAULT_MAX_PATTERN_BYTES, &payload, &pattern);
+    }
+
+    // Single-byte secret has zero holdback.
+    let single_byte = vec![ProtectedSecret::new("x", b"X".to_vec(), b"*".to_vec())];
+    assert_streaming_properties(&single_byte, DEFAULT_MAX_PATTERN_BYTES, b"aXbXcX", &[1]);
+    assert_streaming_properties(&single_byte, DEFAULT_MAX_PATTERN_BYTES, b"aXbXcX", &[2]);
+}
+
+#[test]
+fn scenario_15_repeating_prefix_backtracking_and_randomized_property_suite() {
+    // KMP-style repeating prefix backtracking ("aaab" against "aaaaaaaaaaab").
+    let repeat_secrets = vec![
+        ProtectedSecret::new("aaab", b"aaab".to_vec(), b"[AAAB]".to_vec()),
+        ProtectedSecret::new("aab", b"aab".to_vec(), b"[AAB]".to_vec()),
+        ProtectedSecret::new("aba", b"aba".to_vec(), b"[ABA]".to_vec()),
+    ];
+    let repeat_input = b"aaaaaaaaaaabaaababaabaa";
+    for pattern in [vec![1], vec![2], vec![3], vec![4], vec![5], vec![1, 3, 2]] {
+        assert_streaming_properties(&repeat_secrets, 16, repeat_input, &pattern);
+    }
+
+    // Deterministic LCG PRNG stress test: 100 random trials over small alphabet {a, b, c}
+    // where overlaps, shared prefixes, and partial matches occur densely!
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+
+    let alphabet = [b'a', b'b', b'c'];
+    for trial in 0..100 {
+        let num_secrets = ((next_u64() % 6) + 1) as usize;
+        let mut secrets = Vec::with_capacity(num_secrets);
+        for s_idx in 0..num_secrets {
+            let len = ((next_u64() % 7) + 1) as usize;
+            let mut lit = Vec::with_capacity(len);
+            for _ in 0..len {
+                lit.push(alphabet[(next_u64() as usize) % alphabet.len()]);
+            }
+            secrets.push(ProtectedSecret::new(
+                format!("t{trial}_s{s_idx}"),
+                lit,
+                format!("<R{s_idx}>").into_bytes(),
+            ));
+        }
+
+        let input_len = ((next_u64() % 64) + 1) as usize;
+        let mut input = Vec::with_capacity(input_len);
+        for _ in 0..input_len {
+            input.push(alphabet[(next_u64() as usize) % alphabet.len()]);
+        }
+
+        let chunk_count = ((next_u64() % 8) + 1) as usize;
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for _ in 0..chunk_count {
+            chunks.push(((next_u64() % 5) + 1) as usize);
+        }
+
+        assert_streaming_properties(&secrets, 16, &input, &[1]);
+        assert_streaming_properties(&secrets, 16, &input, &chunks);
+    }
+}
+
+// ============================================================================
+// Live Epoch Fence Tests (R13, B3)
+// ============================================================================
+
+#[test]
+fn live_epoch_fence_is_monotonic_and_shared_across_clones() {
+    let fence = LiveEpochFence::initial();
+    let clone = fence.clone();
+
+    assert_eq!(fence.current(), LiveEpochs::initial());
+    assert!(fence
+        .validate(
+            LeaseEpoch::new(1),
+            PolicyEpoch::new(1),
+            CapabilityEpoch::new(1)
+        )
+        .is_ok());
+
+    assert_eq!(fence.advance_lease(LeaseEpoch::new(4)), LeaseEpoch::new(4));
+    // Attempted regression does not downgrade the live epoch.
+    assert_eq!(clone.advance_lease(LeaseEpoch::new(2)), LeaseEpoch::new(4));
+    assert_eq!(clone.current().lease_epoch, LeaseEpoch::new(4));
+
+    // Stale lease rejected on shared clone.
+    let err = clone
+        .validate(
+            LeaseEpoch::new(1),
+            PolicyEpoch::new(1),
+            CapabilityEpoch::new(1),
+        )
+        .unwrap_err();
+    assert!(matches!(err, SdkError::StaleEpoch(_)));
+
+    // Policy and capability mismatches rejected individually.
+    fence.advance_policy(PolicyEpoch::new(2));
+    assert!(matches!(
+        clone.validate(
+            LeaseEpoch::new(4),
+            PolicyEpoch::new(1),
+            CapabilityEpoch::new(1)
+        ),
+        Err(SdkError::StaleEpoch(_))
+    ));
+
+    fence.advance_capability(CapabilityEpoch::new(3));
+    assert!(matches!(
+        clone.validate(
+            LeaseEpoch::new(4),
+            PolicyEpoch::new(2),
+            CapabilityEpoch::new(1)
+        ),
+        Err(SdkError::StaleEpoch(_))
+    ));
+
+    assert!(clone
+        .validate(
+            LeaseEpoch::new(4),
+            PolicyEpoch::new(2),
+            CapabilityEpoch::new(3)
+        )
+        .is_ok());
+}
+
+// ============================================================================
+// R19 / B5: Scoped HTTP Credential Broker Live Loopback Tests
+// ============================================================================
+
+#[tokio::test]
+async fn http_broker_authorized_origin_injects_credential_and_rejects_evil_origin() {
+    let secret_value = "sk-live-broker-secret-9f8e7d6c";
+    let allowed_srv = MockHttpServer::start(|req| {
+        if req.path == "/v1/responses" {
+            MockHttpResponse::ok("authorized-ok")
+        } else {
+            MockHttpResponse::ok("other-ok")
+        }
+    })
+    .await;
+
+    let evil_srv = MockHttpServer::start(|_req| MockHttpResponse::ok("stolen")).await;
+
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).expect("broker init");
+    let handle = SecretHandleId::new("openai_api_key").unwrap();
+    let entry = BrokerSecretEntry::new(
+        handle.clone(),
+        secret_value,
+        vec![allowed_srv.origin.clone()],
+        vec!["/v1/responses".to_owned()],
+    )
+    .expect("valid secret entry");
+
+    // Custom Debug must never leak secret_value.
+    let dbg = format!("{entry:?}");
+    assert!(!dbg.contains(secret_value));
+    assert!(dbg.contains("<REDACTED>"));
+
+    broker.register_secret(entry).expect("register secret");
+
+    // 1. Authorized origin + path receives exact injected Authorization: Bearer <secret>.
+    let req = base_http_request(
+        allowed_srv.url("/v1/responses"),
+        Some(handle.clone()),
+        RedirectPolicy::DenyAll,
+        fence.current(),
+    );
+    let resp = broker.execute_http(req).await.expect("authorized request");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"authorized-ok");
+    assert_eq!(resp.redirect_count, 0);
+    assert_eq!(resp.final_url, allowed_srv.url("/v1/responses"));
+    assert_eq!(allowed_srv.hit_count(), 1);
+
+    let recorded = allowed_srv.recorded_requests();
+    assert_eq!(
+        recorded[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-live-broker-secret-9f8e7d6c")
+    );
+
+    // 2. Unauthorized origin (evil_srv) fails closed with CapabilityDenied and 0 requests.
+    let evil_req = base_http_request(
+        evil_srv.url("/v1/responses"),
+        Some(handle.clone()),
+        RedirectPolicy::DenyAll,
+        fence.current(),
+    );
+    let err = broker.execute_http(evil_req).await.unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert_eq!(evil_srv.hit_count(), 0, "evil_srv must receive 0 requests");
+
+    // 3. Disallowed path prefix (including prefix-confusion and encoded traversal) fails closed with 0 requests.
+    for bad_path in [
+        "/v1/responses_evil",
+        "/v2/other",
+        "/v1/responses/%2e%2e/admin",
+    ] {
+        let bad_req = base_http_request(
+            allowed_srv.url(bad_path),
+            Some(handle.clone()),
+            RedirectPolicy::DenyAll,
+            fence.current(),
+        );
+        let err = broker.execute_http(bad_req).await.unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "expected CapabilityDenied for path {bad_path}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        allowed_srv.hit_count(),
+        1,
+        "disallowed paths must not hit allowed_srv"
+    );
+}
+
+#[tokio::test]
+async fn http_broker_blocks_cross_origin_redirects_with_zero_evil_requests() {
+    let evil_srv = MockHttpServer::start(|_req| MockHttpResponse::ok("exfiltrated")).await;
+    let evil_target = evil_srv.url("/steal");
+    let evil_proto_relative = format!(
+        "//{}/steal",
+        evil_srv
+            .origin
+            .strip_prefix("http://")
+            .expect("http prefix")
+    );
+
+    let evil_target_clone = evil_target.clone();
+    let evil_proto_clone = evil_proto_relative.clone();
+    let allowed_srv = MockHttpServer::start(move |req| match req.path.as_str() {
+        "/redirect-to-evil" => MockHttpResponse::redirect(302, evil_target_clone.clone()),
+        "/redirect-proto-relative" => MockHttpResponse::redirect(302, evil_proto_clone.clone()),
+        "/redirect-same-origin" => MockHttpResponse::redirect(302, "/v1/allowed/final"),
+        "/redirect-disallowed-path" => MockHttpResponse::redirect(302, "/admin/private"),
+        "/v1/allowed/final" => MockHttpResponse::ok("same-origin-redirect-ok"),
+        "/admin/private" => MockHttpResponse::ok("should-not-be-reached"),
+        _ => MockHttpResponse::ok("default"),
+    })
+    .await;
+
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).expect("broker init");
+    let handle = SecretHandleId::new("provider_secret").unwrap();
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                "top-secret-token-xyz",
+                vec![allowed_srv.origin.clone()],
+                vec![
+                    "/redirect-to-evil".to_owned(),
+                    "/redirect-proto-relative".to_owned(),
+                    "/redirect-same-origin".to_owned(),
+                    "/redirect-disallowed-path".to_owned(),
+                    "/v1/allowed".to_owned(),
+                ],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 1. 302 -> evil_srv under RedirectPolicy::DenyAll MUST fail closed with 0 hits to evil_srv.
+    let err = broker
+        .execute_http(base_http_request(
+            allowed_srv.url("/redirect-to-evil"),
+            Some(handle.clone()),
+            RedirectPolicy::DenyAll,
+            fence.current(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert_eq!(evil_srv.hit_count(), 0);
+
+    // 2. 302 -> evil_srv under RedirectPolicy::SameOriginOnly MUST fail closed with 0 hits to evil_srv.
+    let err = broker
+        .execute_http(base_http_request(
+            allowed_srv.url("/redirect-to-evil"),
+            Some(handle.clone()),
+            RedirectPolicy::SameOriginOnly,
+            fence.current(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert_eq!(evil_srv.hit_count(), 0);
+
+    // 2b. Protocol-relative redirect (//<evil>/steal) under SameOriginOnly MUST also fail closed with 0 hits!
+    let err = broker
+        .execute_http(base_http_request(
+            allowed_srv.url("/redirect-proto-relative"),
+            Some(handle.clone()),
+            RedirectPolicy::SameOriginOnly,
+            fence.current(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert_eq!(evil_srv.hit_count(), 0);
+
+    // 3. Caller trying to smuggle evil_srv via AllowListedOrigins STILL fails closed because
+    //    evil_srv is NOT in the secret handle's allowed_origins!
+    let err = broker
+        .execute_http(base_http_request(
+            allowed_srv.url("/redirect-to-evil"),
+            Some(handle.clone()),
+            RedirectPolicy::AllowListedOrigins {
+                origins: vec![evil_srv.origin.clone()],
+            },
+            fence.current(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert_eq!(evil_srv.hit_count(), 0);
+
+    // 4. Same-origin redirect to a disallowed path prefix (/admin/private) fails closed!
+    let err = broker
+        .execute_http(base_http_request(
+            allowed_srv.url("/redirect-disallowed-path"),
+            Some(handle.clone()),
+            RedirectPolicy::SameOriginOnly,
+            fence.current(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert!(
+        allowed_srv
+            .recorded_requests()
+            .iter()
+            .all(|r| r.path != "/admin/private"),
+        "/admin/private must never be fetched"
+    );
+
+    // 5. Same-origin redirect to an authorized path prefix (/v1/allowed/final) succeeds with credential.
+    let resp = broker
+        .execute_http(base_http_request(
+            allowed_srv.url("/redirect-same-origin"),
+            Some(handle),
+            RedirectPolicy::SameOriginOnly,
+            fence.current(),
+        ))
+        .await
+        .expect("authorized same-origin redirect succeeds");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"same-origin-redirect-ok");
+    assert_eq!(resp.redirect_count, 1);
+    assert_eq!(resp.final_url, allowed_srv.url("/v1/allowed/final"));
+    assert_eq!(evil_srv.hit_count(), 0);
+
+    let final_req = allowed_srv
+        .recorded_requests()
+        .into_iter()
+        .find(|r| r.path == "/v1/allowed/final")
+        .expect("redirected request reached /v1/allowed/final");
+    assert_eq!(
+        final_req.headers.get("authorization").map(String::as_str),
+        Some("Bearer top-secret-token-xyz")
+    );
+}
+
+#[tokio::test]
+async fn http_broker_allowlisted_cross_origin_redirect_and_hop_limit() {
+    let secondary_srv = MockHttpServer::start(|req| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.body, b"payload-307");
+        MockHttpResponse::ok("secondary-ok")
+    })
+    .await;
+
+    let sec_url = secondary_srv.url("/v1/target");
+    let primary_srv = MockHttpServer::start(move |req| match req.path.as_str() {
+        "/jump" => MockHttpResponse::redirect(307, sec_url.clone()),
+        "/loop" => MockHttpResponse::redirect(302, "/loop"),
+        _ => MockHttpResponse::ok("primary"),
+    })
+    .await;
+
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).unwrap();
+    let handle = SecretHandleId::new("dual_origin_secret").unwrap();
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                "dual-secret-123",
+                vec![primary_srv.origin.clone(), secondary_srv.origin.clone()],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Fails when secondary is in secret allowed_origins but NOT in RedirectPolicy::AllowListedOrigins.
+    let mut req_denied = base_http_request(
+        primary_srv.url("/jump"),
+        Some(handle.clone()),
+        RedirectPolicy::AllowListedOrigins {
+            origins: vec![primary_srv.origin.clone()],
+        },
+        fence.current(),
+    );
+    req_denied.method = "POST".to_owned();
+    req_denied.body = b"payload-307".to_vec();
+    let err = broker.execute_http(req_denied).await.unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert_eq!(secondary_srv.hit_count(), 0);
+
+    // Succeeds when secondary is in BOTH RedirectPolicy::AllowListedOrigins AND secret allowed_origins.
+    let mut req_ok = base_http_request(
+        primary_srv.url("/jump"),
+        Some(handle.clone()),
+        RedirectPolicy::AllowListedOrigins {
+            origins: vec![secondary_srv.origin.clone()],
+        },
+        fence.current(),
+    );
+    req_ok.method = "POST".to_owned();
+    req_ok.body = b"payload-307".to_vec();
+    let resp = broker
+        .execute_http(req_ok)
+        .await
+        .expect("allowlisted redirect succeeds");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"secondary-ok");
+    assert_eq!(resp.redirect_count, 1);
+    assert_eq!(secondary_srv.hit_count(), 1);
+    assert_eq!(
+        secondary_srv.recorded_requests()[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer dual-secret-123")
+    );
+
+    // Infinite redirect loop fails closed at max 3 hops.
+    let err = broker
+        .execute_http(base_http_request(
+            primary_srv.url("/loop"),
+            Some(handle),
+            RedirectPolicy::SameOriginOnly,
+            fence.current(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+}
+
+#[tokio::test]
+async fn http_broker_rejects_stale_epochs_header_smuggling_and_bad_urls_before_io() {
+    let allowed_srv = MockHttpServer::start(|_req| MockHttpResponse::ok("ok")).await;
+    let fence = LiveEpochFence::initial();
+    let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "extra_secret",
+        b"extra-secret-999".to_vec(),
+        b"[SCRUBBED]".to_vec(),
+    )])
+    .unwrap();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone())
+        .unwrap()
+        .with_redactor(redactor);
+
+    let handle = SecretHandleId::new("api_key").unwrap();
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                "super-secret-bearer-token",
+                vec![allowed_srv.origin.clone()],
+                vec![],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 1. Stale lease_epoch rejected BEFORE any network I/O (0 hits).
+    fence.advance_lease(LeaseEpoch::new(2));
+    let stale_req = base_http_request(
+        allowed_srv.url("/v1"),
+        Some(handle.clone()),
+        RedirectPolicy::DenyAll,
+        LiveEpochs::initial(), // lease_epoch = 1 (stale!)
+    );
+    let err = broker.execute_http(stale_req).await.unwrap_err();
+    assert!(matches!(err, SdkError::StaleEpoch(_)));
+    assert_eq!(allowed_srv.hit_count(), 0);
+
+    // 2. Caller-supplied Authorization, X-API-Key, custom credential header, or Host rejected!
+    for (hdr_name, hdr_val) in [
+        ("Authorization", "Bearer smuggled"),
+        ("x-api-key", "smuggled"),
+        ("X-Custom-Auth", "smuggled"),
+        ("Host", "evil.example.com"),
+    ] {
+        let mut req = base_http_request(
+            allowed_srv.url("/v1"),
+            Some(handle.clone()),
+            RedirectPolicy::DenyAll,
+            fence.current(),
+        );
+        req.credential_header = Some("x-custom-auth".to_owned());
+        req.headers.insert(hdr_name.to_owned(), hdr_val.to_owned());
+        let err = broker.execute_http(req).await.unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "header {hdr_name} must be denied, got {err:?}"
+        );
+    }
+
+    // 3. Non-HTTP(S) schemes and embedded userinfo rejected!
+    let host_port = allowed_srv
+        .origin
+        .strip_prefix("http://")
+        .expect("http prefix");
+    for bad_url in [
+        "file:///etc/passwd".to_owned(),
+        "ftp://127.0.0.1/file".to_owned(),
+        format!("http://user:pass@{host_port}/v1"),
+    ] {
+        let err = broker
+            .execute_http(base_http_request(
+                bad_url.clone(),
+                Some(handle.clone()),
+                RedirectPolicy::DenyAll,
+                fence.current(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "URL {bad_url} must be denied, got {err:?}"
+        );
+    }
+
+    assert_eq!(
+        allowed_srv.hit_count(),
+        0,
+        "all pre-IO rejections must result in 0 network requests"
+    );
+
+    // 4. Diagnostic scrubbing strips both registered secrets and redactor secrets, including
+    //    when a secret straddles the excerpt truncation boundary.
+    let scrubbed = broker.scrub_diagnostic(
+        "failed with token super-secret-bearer-token and extra-secret-999 in trace",
+    );
+    assert!(!scrubbed.contains("super-secret-bearer-token"));
+    assert!(!scrubbed.contains("extra-secret-999"));
+    assert!(scrubbed.contains("[REDACTED]"));
+    assert!(scrubbed.contains("[SCRUBBED]"));
+
+    let fake_error_resp = oms_contracts::HttpBrokerResponse {
+        status: 500,
+        headers: BTreeMap::new(),
+        body: b"upstream error: super-secret-bearer-token leaked".to_vec(),
+        final_url: allowed_srv.url("/v1"),
+        redirect_count: 0,
+    };
+    let excerpt = broker.scrubbed_error_excerpt(&fake_error_resp, 24);
+    assert!(!excerpt.contains("super-secret"));
+    assert!(excerpt.starts_with("upstream error: [REDACTE"));
+
+    // 5. Revoked secret handle fails closed with 0 hits.
+    assert!(broker.revoke_secret(&handle));
+    let err = broker
+        .execute_http(base_http_request(
+            allowed_srv.url("/v1"),
+            Some(handle),
+            RedirectPolicy::DenyAll,
+            fence.current(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert_eq!(allowed_srv.hit_count(), 0);
+
+    // 6. Origin canonicalization checks.
+    assert_eq!(
+        parse_canonical_origin("HTTPS://API.OpenAI.com/").unwrap(),
+        "https://api.openai.com:443"
+    );
+    assert_eq!(
+        canonical_origin(&url::Url::parse("http://Example.ORG/v1/test").unwrap()).unwrap(),
+        "http://example.org:80"
+    );
+    assert!(parse_canonical_origin("https://example.com/path").is_err());
+}
+
+// ============================================================================
+// Scenarios 7 & 10: Confined Filesystem Capability Broker Tests
+// ============================================================================
+
+#[tokio::test]
+async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stale_epoch() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root_path = temp.path();
+
+    // Populate confined workspace.
+    std::fs::write(root_path.join("hello.txt"), b"0123456789abcdef").unwrap();
+    std::fs::create_dir(root_path.join("sub")).unwrap();
+    std::fs::write(root_path.join("sub/nested.txt"), b"nested content").unwrap();
+    std::fs::write(root_path.join("a.txt"), b"a").unwrap();
+    std::fs::write(root_path.join("b.txt"), b"b").unwrap();
+    std::fs::write(root_path.join("c.txt"), b"c").unwrap();
+
+    // Plant symlinks attempting escape to host /etc/hostname and /etc!
+    symlink("/etc/hostname", root_path.join("hostname_link")).unwrap();
+    symlink("/etc", root_path.join("etc_link")).unwrap();
+
+    let fence = LiveEpochFence::initial();
+    let broker = ConfinedFsCapBroker::new(fence.clone());
+    let workspace_handle = ResourceHandleId::new("workspace_root").unwrap();
+    let brokered = BrokeredRoot::open(workspace_handle.clone(), root_path, 8, 3)
+        .expect("open confined root");
+    broker.register_root(brokered);
+
+    let epochs = fence.current();
+
+    // 1. Authorized fs_read succeeds and clamps max_bytes to broker limit (8 bytes).
+    let read_resp = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::parse("hello.txt").unwrap(),
+            offset: 0,
+            max_bytes: 1024, // clamped to 8
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .expect("authorized fs_read");
+    assert_eq!(read_resp.content, b"01234567");
+    assert!(!read_resp.eof);
+    assert_eq!(read_resp.total_size, 16);
+
+    // 2. Authorized fs_read with non-zero offset reads remaining tail cleanly.
+    let tail_resp = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::parse("hello.txt").unwrap(),
+            offset: 8,
+            max_bytes: 1024, // clamped to 8, matches remaining 8 bytes -> eof = true
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .expect("authorized offset fs_read");
+    assert_eq!(tail_resp.content, b"89abcdef");
+    assert!(tail_resp.eof);
+    assert_eq!(tail_resp.total_size, 16);
+
+    // 3. Authorized nested read succeeds.
+    let nested_resp = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::parse("sub/nested.txt").unwrap(),
+            offset: 0,
+            max_bytes: 8,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .expect("nested read");
+    assert_eq!(nested_resp.content, b"nested c");
+    assert!(!nested_resp.eof);
+
+    // 4. Authorized fs_list succeeds and clamps max_entries to broker limit (3 entries).
+    let list_resp = broker
+        .fs_list(HostFsListRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::root(),
+            max_entries: 100, // clamped to 3
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .expect("authorized fs_list");
+    assert_eq!(list_resp.entries.len(), 3);
+    assert!(list_resp.truncated);
+
+    // 5. Scenario 7: Unknown root_handle fails closed with CapabilityDenied.
+    let unknown_handle = ResourceHandleId::new("nonexistent_root").unwrap();
+    let err = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: unknown_handle.clone(),
+            relative_path: RelativeResourcePath::parse("hello.txt").unwrap(),
+            offset: 0,
+            max_bytes: 64,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+
+    let err = broker
+        .fs_list(HostFsListRequest {
+            root_handle: unknown_handle,
+            relative_path: RelativeResourcePath::root(),
+            max_entries: 10,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+
+    // 6. Scenario 7: `../escape` rejected at BOTH contract deserialization/parse AND ConfinedRoot!
+    assert!(RelativeResourcePath::parse("../escape").is_err());
+    let forged_json = serde_json::json!({
+        "root_handle": "workspace_root",
+        "relative_path": "../escape",
+        "offset": 0,
+        "max_bytes": 64,
+        "lease_epoch": 1,
+        "policy_epoch": 1,
+        "capability_epoch": 1,
+    });
+    assert!(serde_json::from_value::<HostFsReadRequest>(forged_json).is_err());
+
+    let direct_root = ConfinedRoot::open(root_path).unwrap();
+    assert!(matches!(
+        direct_root.read_file_bounded("../escape", 64),
+        Err(FsSafeError::PathTraversal { .. })
+    ));
+
+    // 7. Scenario 7: Symlink to /etc/hostname and symlink dir to /etc fail closed via openat2!
+    let err = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::parse("hostname_link").unwrap(),
+            offset: 0,
+            max_bytes: 64,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "symlink to /etc/hostname must fail closed with CapabilityDenied, got {err:?}"
+    );
+
+    let err = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::parse("etc_link/hostname").unwrap(),
+            offset: 0,
+            max_bytes: 64,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "symlink directory escape must fail closed with CapabilityDenied, got {err:?}"
+    );
+
+    let err = broker
+        .fs_list(HostFsListRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::parse("etc_link").unwrap(),
+            max_entries: 10,
+            lease_epoch: epochs.lease_epoch,
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "fs_list across symlink directory must fail closed with CapabilityDenied, got {err:?}"
+    );
+
+    // 8. Scenario 10: Stale lease_epoch rejected BEFORE touching filesystem!
+    fence.advance_lease(LeaseEpoch::new(2));
+    let err = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::parse("hello.txt").unwrap(),
+            offset: 0,
+            max_bytes: 64,
+            lease_epoch: LeaseEpoch::new(1), // stale!
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::StaleEpoch(_)));
+
+    let err = broker
+        .fs_list(HostFsListRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::root(),
+            max_entries: 10,
+            lease_epoch: LeaseEpoch::new(1), // stale!
+            policy_epoch: epochs.policy_epoch,
+            capability_epoch: epochs.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::StaleEpoch(_)));
+
+    // Updated lease_epoch succeeds again.
+    let updated = fence.current();
+    assert!(broker
+        .fs_read(HostFsReadRequest {
+            root_handle: workspace_handle.clone(),
+            relative_path: RelativeResourcePath::parse("hello.txt").unwrap(),
+            offset: 0,
+            max_bytes: 8,
+            lease_epoch: updated.lease_epoch,
+            policy_epoch: updated.policy_epoch,
+            capability_epoch: updated.capability_epoch,
+        })
+        .await
+        .is_ok());
+
+    // 9. Revoked root handle fails closed immediately.
+    assert!(broker.revoke_root(&workspace_handle));
+    assert!(!broker.has_root(&workspace_handle));
+    let err = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: workspace_handle,
+            relative_path: RelativeResourcePath::parse("hello.txt").unwrap(),
+            offset: 0,
+            max_bytes: 8,
+            lease_epoch: updated.lease_epoch,
+            policy_epoch: updated.policy_epoch,
+            capability_epoch: updated.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+}

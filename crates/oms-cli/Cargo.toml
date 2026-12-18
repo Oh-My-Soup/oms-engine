@@ -1,0 +1,40 @@
+[package]
+name = "oms-cli"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Command-line interface (`oms`) for OMS v2 signed module store, profiles, and durable session execution (RFC-0001 Phase 1E)"
+
+[[bin]]
+name = "oms"
+path = "src/main.rs"
+
+[dependencies]
+oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
+oms-wire = { path = "../../../oms-contracts/crates/oms-wire" }
+oms-confinement = { path = "../oms-confinement" }
+oms-kernel = { path = "../oms-kernel" }
+oms-storage-sqlite = { path = "../oms-storage-sqlite" }
+oms-memory-local = { path = "../oms-memory-local" }
+oms-security-runtime = { path = "../oms-security-runtime" }
+oms-store = { path = "../oms-store" }
+oms-runtime = { path = "../oms-runtime" }
+oms-provider-openai = { path = "../../../oms-provider-openai" }
+
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+url = "2"

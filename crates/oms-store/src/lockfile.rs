@@ -1,0 +1,268 @@
+//! Resolution-only `oms.lock` parser and writer (RFC-0001 §5.2, R21, B5, Scenario 14).
+//!
+//! `oms.lock` records resolved immutable artifact digests and informational
+//! `requested_capabilities` ONLY. It **NEVER** grants capabilities, configures
+//! trust roots, or confers authority of any kind.
+//!
+//! Any untrusted lockfile attempting to inject authority fields (`grants`,
+//! `granted_capabilities`, `trust_roots`, `authority`, etc.) is rejected with
+//! [`StoreError::UntrustedLockfileCannotGrantAuthority`].
+
+use crate::error::StoreError;
+use crate::fs_util::atomic_write_file;
+use crate::trust::SignedTargetEntry;
+use oms_contracts::{
+    ArtifactDigest, CapabilitySpec, ContentDigest, ModuleId, ModuleIdentity, ModuleTransport,
+    PublisherId, RelativeResourcePath, StoreTrustRootId, TargetTriple, TrustClass,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+/// Current schema version of `oms.lock`.
+pub const LOCKFILE_SCHEMA_VERSION: u32 = 1;
+
+/// Forbidden authority / trust-bootstrapping keys that MUST NEVER appear anywhere
+/// in an untrusted `oms.lock` file (matched case-insensitively).
+const FORBIDDEN_AUTHORITY_KEYS: &[&str] = &[
+    "grants",
+    "grant",
+    "capability_grants",
+    "granted_capabilities",
+    "approved_capabilities",
+    "approved_grants",
+    "authority",
+    "host_grants",
+    "trust_roots",
+    "trusted_roots",
+    "public_keys",
+    "dev_trust",
+    "allow_untrusted",
+    "auto_approve",
+    "approval_ui",
+    "brokers",
+    "skip_verification",
+];
+
+/// Single resolved immutable module record inside `oms.lock`.
+///
+/// Strictly resolution-only: `requested_capabilities` is informational metadata
+/// mirrored from the signed manifest and confers ZERO authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedModuleEntry {
+    pub store_trust_root_id: StoreTrustRootId,
+    pub publisher_id: PublisherId,
+    pub module_id: ModuleId,
+    pub version: semver::Version,
+    pub target_triple: TargetTriple,
+    pub transport: ModuleTransport,
+    pub trust_class: TrustClass,
+    pub artifact_digest: ArtifactDigest,
+    pub manifest_sha256: ContentDigest,
+    pub entrypoint_rel_path: RelativeResourcePath,
+    /// Informational capabilities requested by the module manifest.
+    /// NEVER grants permissions; local approval in `HostGrantStore` is required.
+    #[serde(default)]
+    pub requested_capabilities: Vec<CapabilitySpec>,
+}
+
+impl LockedModuleEntry {
+    /// Construct a resolution-only lock entry from a verified [`SignedTargetEntry`].
+    pub fn from_signed_target(target: &SignedTargetEntry) -> Self {
+        Self {
+            store_trust_root_id: target.store_trust_root_id.clone(),
+            publisher_id: target.publisher_id.clone(),
+            module_id: target.module_id.clone(),
+            version: target.version.clone(),
+            target_triple: target.target_triple.clone(),
+            transport: target.transport,
+            trust_class: target.trust_class,
+            artifact_digest: target.artifact_digest.clone(),
+            manifest_sha256: target.manifest_sha256.clone(),
+            entrypoint_rel_path: target.entrypoint_rel_path.clone(),
+            requested_capabilities: target.requested_capabilities.clone(),
+        }
+    }
+
+    /// Derive the cryptographically bound [`ModuleIdentity`] pinned by this lock entry.
+    pub fn module_identity(&self) -> ModuleIdentity {
+        ModuleIdentity {
+            store_trust_root_id: self.store_trust_root_id.clone(),
+            publisher_id: self.publisher_id.clone(),
+            module_id: self.module_id.clone(),
+            version: self.version.clone(),
+            target_triple: self.target_triple.clone(),
+            transport: self.transport,
+            artifact_digest: self.artifact_digest.clone(),
+        }
+    }
+}
+
+/// Resolution-only `oms.lock` document (RFC-0001 §5.2, R21, B5).
+///
+/// Structurally incapable of representing or conferring capability grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectLockfile {
+    pub lockfile_version: u32,
+    #[serde(default)]
+    pub modules: Vec<LockedModuleEntry>,
+}
+
+impl Default for ProjectLockfile {
+    fn default() -> Self {
+        Self {
+            lockfile_version: LOCKFILE_SCHEMA_VERSION,
+            modules: Vec::new(),
+        }
+    }
+}
+
+impl ProjectLockfile {
+    /// Create an empty v1 lockfile.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Parse and strictly validate an `oms.lock` TOML document.
+    ///
+    /// Rejects any injected authority/grant/trust-root field anywhere in the document
+    /// with [`StoreError::UntrustedLockfileCannotGrantAuthority`].
+    pub fn from_toml_str(input: &str) -> Result<Self, StoreError> {
+        let raw_value: toml::Value = toml::from_str(input)
+            .map_err(|e| StoreError::InvalidLockfile(format!("TOML parse error: {e}")))?;
+
+        // Pass 1: Explicitly scan the entire TOML tree for any authority/grant spoofing fields
+        // BEFORE typed deserialization so callers get the dedicated security error.
+        scan_forbidden_authority_fields(&raw_value, "")?;
+
+        // Pass 2: Strict typed deserialization (`deny_unknown_fields`).
+        let lockfile: Self = raw_value.try_into().map_err(|e: toml::de::Error| {
+            StoreError::InvalidLockfile(format!("invalid lockfile schema: {e}"))
+        })?;
+
+        lockfile.validate()?;
+        Ok(lockfile)
+    }
+
+    /// Load and strictly validate an `oms.lock` file from disk.
+    pub fn load_from_path(path: &Path) -> Result<Self, StoreError> {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| StoreError::io(format!("lstat lockfile '{}'", path.display()), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::InvalidLockfile(format!(
+                "refusing symlink lockfile '{}'",
+                path.display()
+            )));
+        }
+        let content = fs::read_to_string(path)
+            .map_err(|e| StoreError::io(format!("read lockfile '{}'", path.display()), e))?;
+        Self::from_toml_str(&content)
+    }
+
+    /// Validate schema version and reject duplicate or case-colliding module entries.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.lockfile_version != LOCKFILE_SCHEMA_VERSION {
+            return Err(StoreError::InvalidLockfile(format!(
+                "unsupported lockfile_version {}, expected {}",
+                self.lockfile_version, LOCKFILE_SCHEMA_VERSION
+            )));
+        }
+
+        let mut casing: HashMap<String, String> = HashMap::new();
+        let mut seen: HashMap<(String, String), ()> = HashMap::new();
+        for entry in &self.modules {
+            let lower_mod = entry.module_id.as_str().to_lowercase();
+            if let Some(prev) = casing.get(&lower_mod) {
+                if prev != entry.module_id.as_str() {
+                    return Err(StoreError::InvalidLockfile(format!(
+                        "case-insensitive module_id collision in lockfile: '{}' vs '{}'",
+                        entry.module_id, prev
+                    )));
+                }
+            } else {
+                casing.insert(lower_mod.clone(), entry.module_id.as_str().to_owned());
+            }
+
+            let key = (lower_mod, entry.target_triple.as_str().to_lowercase());
+            if seen.insert(key, ()).is_some() {
+                return Err(StoreError::InvalidLockfile(format!(
+                    "duplicate lockfile entry for ({}, {})",
+                    entry.module_id, entry.target_triple
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Upsert a resolved module entry (replacing any previous lock entry for the same
+    /// `(module_id, target_triple)`) and maintain deterministic ordering.
+    pub fn upsert_entry(&mut self, entry: LockedModuleEntry) {
+        self.modules.retain(|e| {
+            !(e.module_id == entry.module_id && e.target_triple == entry.target_triple)
+        });
+        self.modules.push(entry);
+        self.modules.sort_by(|a, b| {
+            (a.module_id.as_str(), a.target_triple.as_str(), &a.version).cmp(&(
+                b.module_id.as_str(),
+                b.target_triple.as_str(),
+                &b.version,
+            ))
+        });
+    }
+
+    /// Look up the pinned entry for `(module_id, target_triple)`.
+    pub fn find(
+        &self,
+        module_id: &str,
+        target_triple: &TargetTriple,
+    ) -> Option<&LockedModuleEntry> {
+        self.modules
+            .iter()
+            .find(|e| e.module_id.as_str() == module_id && &e.target_triple == target_triple)
+    }
+
+    /// Serialize to canonical TOML text.
+    pub fn to_toml_string(&self) -> Result<String, StoreError> {
+        self.validate()?;
+        toml::to_string_pretty(self)
+            .map_err(|e| StoreError::InvalidLockfile(format!("TOML serialize error: {e}")))
+    }
+
+    /// Atomically persist this resolution-only lockfile (temp file + fsync + rename).
+    pub fn save_atomic(&self, path: &Path) -> Result<(), StoreError> {
+        let toml_text = self.to_toml_string()?;
+        atomic_write_file(path, toml_text.as_bytes(), 0o600)
+    }
+}
+
+fn scan_forbidden_authority_fields(value: &toml::Value, prefix: &str) -> Result<(), StoreError> {
+    match value {
+        toml::Value::Table(table) => {
+            for (k, v) in table {
+                let lower = k.to_ascii_lowercase();
+                let full_path = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                if FORBIDDEN_AUTHORITY_KEYS.iter().any(|&bad| bad == lower) {
+                    return Err(StoreError::UntrustedLockfileCannotGrantAuthority {
+                        field: full_path,
+                    });
+                }
+                scan_forbidden_authority_fields(v, &full_path)?;
+            }
+        }
+        toml::Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                let item_prefix = format!("{prefix}[{idx}]");
+                scan_forbidden_authority_fields(item, &item_prefix)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}

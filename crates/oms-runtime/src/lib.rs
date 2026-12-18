@@ -1,0 +1,52 @@
+//! `oms-runtime` — Durable async runtime orchestrator, audited `oms-kernel` refinement
+//! bridge, and confined RPC tool supervisor for OMS v2 (RFC-0001 v5 §§2–4, §7 Phases 1B–1E).
+//!
+//! # Architectural Guarantees
+//! - `#![forbid(unsafe_code)]`
+//! - **Verified Kernel Execution**: Every state transition, tool-call batch ordering,
+//!   scheduling barrier, capability admission, delegation non-amplification check,
+//!   TOCTOU-free `ApprovalBinding` revalidation, and contribution delivery lifecycle
+//!   executes directly on the Verus-verified `oms-kernel` reducer.
+//! - **Durable `MayHaveDispatched` Linearization**: Freezes prompt plans and rendered
+//!   contributions before dispatch, commits `DispatchCommitted` to SQLite WAL before
+//!   external I/O, reconciles crashed pending dispatches conservatively to
+//!   `OutcomeUnknown` without blind replay, and commits canonical exchanges + terminal
+//!   journal + retention outbox + adopted receipts atomically.
+//! - **Confined RPC Tool Supervision**: Verifies installed store artifacts & context-bound
+//!   local grants prior to spawning, enforces zero-FS fail-closed Linux confinement
+//!   (`oms-confinement`) with strict authorization-domain isolation (`B5`), and mediates
+//!   all host filesystem/network I/O through dispatch-time revalidating capability brokers.
+//! - **Bounded-Literal Streaming Redaction**: Pipes provider streaming deltas and final
+//!   text through [`oms_security_runtime::StreamingLiteralRedactor`] so chunk-split secrets
+//!   never leak on public event streams or transcripts.
+
+#![forbid(unsafe_code)]
+
+pub mod coordinator;
+pub mod error;
+pub mod kernel_bridge;
+pub mod tool_host;
+
+pub use coordinator::{
+    mint_kernel_approval, revalidate_approval_for_args, static_module_digest,
+    ApprovalPolicyConfig, AutoApproveTrustedChannel, ContributionBlobLoader,
+    DenyAllApprovalChannel, InMemoryBlobLoader, PreToolIoHook, RecoveredEffect, RecoveryReport,
+    SessionCoordinator, SessionCoordinatorBuilder, SessionCoordinatorConfig, TurnSummary,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_MAX_TURN_STEPS, DEFAULT_PROMPT_BUDGET_BYTES,
+};
+pub use error::{CrashFaultPoint, RuntimeError};
+pub use kernel_bridge::{
+    approval_context_from_binding, canonical_json_bytes, canonical_native_call_id,
+    canonical_op_content_digest, canonical_op_digest, canonical_resource_id,
+    canonical_resource_id_for_invocation, canonical_tool_id, capability_set_from_spec,
+    capability_sets_from_specs, checked_error_payload, content_digest_from_json,
+    delegate_subagent_authority, delegate_subagent_layers, delegate_subagent_strict_attenuate,
+    digest256_from_artifact_digest, digest256_from_bytes, digest256_from_content_digest,
+    from_kernel_contribution_state, from_kernel_effect_state, from_kernel_logical_call_id,
+    non_empty_error_payload, readonly_workspace_authority_layers, sha256_bytes,
+    to_kernel_batch_id, to_kernel_branch_id, to_kernel_capability_epoch, to_kernel_effect_id,
+    to_kernel_execution_owner, to_kernel_lease_epoch, to_kernel_policy_epoch,
+    to_kernel_scheduling_class, to_kernel_session_id, to_kernel_turn_id,
+    unbounded_authority_layers, validate_json_schema,
+};
+pub use tool_host::{ConfinedRpcToolHandle, RegisteredTool, ToolBackend, ToolHost, ToolRegistry};

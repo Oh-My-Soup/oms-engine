@@ -1,0 +1,534 @@
+//! Confined RPC tool supervisor, store-verified loader, and runtime tool registry
+//! (RFC-0001 §4.2, §4.3, §5.3, Phases 1C & 1E, Scenarios 3, 7, 8, 9, 13, 14).
+//!
+//! Enforces:
+//! - Mandatory fail-closed Linux confinement (`oms-confinement`) with zero direct
+//!   filesystem paths, `allow_network = false`, and `allow_subprocess = false`.
+//! - Strict authorization-domain isolation: confined processes are tagged with
+//!   `authorization_domain_id` and are NEVER reused across incompatible domains (`B5`).
+//! - Pre-spawn artifact & context-bound grant verification via
+//!   `StoreManager::verify_installed_at_epoch`.
+//! - Clean shutdown + process-group `kill_tree()` cleanup on teardown or drop.
+
+use crate::error::RuntimeError;
+use oms_confinement::{spawn_confined, AppliedConfinement, ConfinedChild, ConfinementPolicy};
+use oms_contracts::{
+    ArtifactDigest, AuthorizationDomain, ConnectionEpoch, ContractSlot, EngineEvent,
+    ExecutionContextScope, ModuleIdentity, ModuleInstanceId, PolicyEpoch, ToolDescriptor,
+    ToolInvocation, ToolOutput, TrustClass,
+};
+use oms_sdk::{
+    default_handshake_info, HostCapProxy, RpcToolClient, SdkError, Tool, ToolStreamEvent,
+};
+use oms_security_runtime::ConfinedFsCapBroker;
+use oms_store::{execution_context_key, GrantCheck, StoreError, StoreManager};
+use oms_wire::{WireDeadlines, WireLimits};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex};
+
+/// Backing execution mechanism for a registered Slot 3 tool.
+#[derive(Clone)]
+pub enum ToolBackend {
+    /// Trusted in-process Rust tool explicitly part of the runtime TCB.
+    TrustedStatic(Arc<dyn Tool>),
+    /// Out-of-process OS-confined Protobuf RPC tool mediated by the Host Capability Broker.
+    ConfinedRpc(Arc<ConfinedRpcToolHandle>),
+}
+
+impl std::fmt::Debug for ToolBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TrustedStatic(t) => f
+                .debug_tuple("TrustedStatic")
+                .field(&t.descriptor().tool_id)
+                .finish(),
+            Self::ConfinedRpc(h) => f.debug_tuple("ConfinedRpc").field(h).finish(),
+        }
+    }
+}
+
+/// Running OS-confined Protobuf RPC tool subprocess tagged with its [`AuthorizationDomain`].
+///
+/// Dropping the final `Arc<ConfinedRpcToolHandle>` shuts down the RPC endpoint and kills
+/// the entire confined process group (`-pgid`) via `ConfinedChild::drop`.
+pub struct ConfinedRpcToolHandle {
+    instance_id: ModuleInstanceId,
+    identity: ModuleIdentity,
+    authorization_domain: AuthorizationDomain,
+    client: Arc<RpcToolClient>,
+    child: Mutex<ConfinedChild>,
+    discovered_tools: Vec<ToolDescriptor>,
+    applied_confinement: AppliedConfinement,
+}
+
+impl std::fmt::Debug for ConfinedRpcToolHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfinedRpcToolHandle")
+            .field("instance_id", &self.instance_id)
+            .field("module_id", &self.identity.module_id)
+            .field("artifact_digest", &self.identity.artifact_digest)
+            .field("authorization_domain", &self.authorization_domain)
+            .field("pid", &self.applied_confinement.pid)
+            .field("pgid", &self.applied_confinement.pgid)
+            .field("tool_count", &self.discovered_tools.len())
+            .finish()
+    }
+}
+
+impl ConfinedRpcToolHandle {
+    /// Checked unique monotonic [`ModuleInstanceId`] assigned to this spawned subprocess.
+    pub fn instance_id(&self) -> ModuleInstanceId {
+        self.instance_id
+    }
+
+    /// Cryptographic identity of the confined module binary.
+    pub fn module_identity(&self) -> &ModuleIdentity {
+        &self.identity
+    }
+
+    /// Authorization domain bound to this confined subprocess (`B5`).
+    pub fn authorization_domain(&self) -> &AuthorizationDomain {
+        &self.authorization_domain
+    }
+
+    /// Returns `true` iff this process belongs strictly to `domain`.
+    ///
+    /// Prevents reusing an untrusted process across incompatible authorization domains.
+    pub fn matches_domain(&self, domain: &AuthorizationDomain) -> bool {
+        &self.authorization_domain == domain
+    }
+
+    /// Verified OS confinement metadata applied to the running child.
+    pub fn applied_confinement(&self) -> &AppliedConfinement {
+        &self.applied_confinement
+    }
+
+    /// Tool descriptors discovered during RPC `tool.list` handshake.
+    pub fn discovered_tools(&self) -> &[ToolDescriptor] {
+        &self.discovered_tools
+    }
+
+    /// Underlying multiplexed Protobuf RPC client.
+    pub fn rpc_client(&self) -> &Arc<RpcToolClient> {
+        &self.client
+    }
+
+    /// Non-blocking check whether the confined subprocess is still alive.
+    pub async fn is_alive(&self) -> bool {
+        let mut child = self.child.lock().await;
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    /// Invoke a tool over the confined RPC connection and await its terminal [`ToolOutput`].
+    pub async fn invoke_tool(&self, invocation: ToolInvocation) -> Result<ToolOutput, SdkError> {
+        self.client.invoke_tool(invocation).await
+    }
+
+    /// Invoke a tool over the confined RPC connection, forwarding streaming
+    /// [`ToolStreamEvent::Progress`] updates onto `event_tx` as [`EngineEvent::ToolProgress`].
+    pub async fn invoke_tool_with_events(
+        &self,
+        invocation: ToolInvocation,
+        event_tx: Option<&broadcast::Sender<EngineEvent>>,
+    ) -> Result<ToolOutput, SdkError> {
+        let mut stream = self.client.invoke_tool_streaming(invocation).await?;
+        while let Some(ev) = stream.next_event().await {
+            match ev {
+                ToolStreamEvent::Progress { update, .. } => {
+                    if let Some(tx) = event_tx {
+                        let _ = tx.send(EngineEvent::ToolProgress(update));
+                    }
+                }
+                ToolStreamEvent::Terminal(res) => return res,
+            }
+        }
+        Err(SdkError::Wire(oms_wire::WireError::ConnectionClosed(
+            "confined RPC tool stream closed without terminal outcome".to_owned(),
+        )))
+    }
+
+    /// Gracefully shut down the RPC transport and kill+reap the confined process group (`-pgid`).
+    pub async fn shutdown(&self) -> Result<(), RuntimeError> {
+        self.client.shutdown();
+        let mut child = self.child.lock().await;
+        child.kill_tree().await.map_err(|e| {
+            RuntimeError::Internal(format!(
+                "failed to kill_tree confined module `{}` (pgid {}): {e}",
+                self.identity.module_id, self.applied_confinement.pgid
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+impl Drop for ConfinedRpcToolHandle {
+    fn drop(&mut self) {
+        self.client.shutdown();
+        if let Ok(mut guard) = self.child.try_lock() {
+            let _ = guard.start_kill_tree();
+        }
+    }
+}
+
+/// Entry stored inside [`ToolRegistry`] binding a [`ToolDescriptor`] to its verified backend.
+#[derive(Debug, Clone)]
+pub struct RegisteredTool {
+    pub descriptor: ToolDescriptor,
+    pub module_digest: ArtifactDigest,
+    pub trust_class: TrustClass,
+    pub authorization_domain: Option<AuthorizationDomain>,
+    pub backend: ToolBackend,
+}
+
+/// Session-scoped registry of authorized tools (both `TrustedStatic` and `ConfinedRpc`).
+#[derive(Debug, Clone, Default)]
+pub struct ToolRegistry {
+    tools: BTreeMap<String, RegisteredTool>,
+}
+
+impl ToolRegistry {
+    /// Construct an empty [`ToolRegistry`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a trusted in-process Rust tool (`TrustClass::TrustedStatic`).
+    pub fn register_static(&mut self, tool: Arc<dyn Tool>) -> Result<(), RuntimeError> {
+        let descriptor = tool.descriptor();
+        let digest = ArtifactDigest::sha256_of(
+            format!("trusted-static:{}", descriptor.tool_id).as_bytes(),
+        );
+        self.register_static_with_digest(tool, digest)
+    }
+
+    /// Register a trusted in-process Rust tool with an explicit [`ArtifactDigest`].
+    pub fn register_static_with_digest(
+        &mut self,
+        tool: Arc<dyn Tool>,
+        module_digest: ArtifactDigest,
+    ) -> Result<(), RuntimeError> {
+        let descriptor = tool.descriptor();
+        if descriptor.tool_id.trim().is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "tool_id must not be empty".to_owned(),
+            ));
+        }
+        let tool_id = descriptor.tool_id.clone();
+        self.tools.insert(
+            tool_id,
+            RegisteredTool {
+                descriptor,
+                module_digest,
+                trust_class: TrustClass::TrustedStatic,
+                authorization_domain: None,
+                backend: ToolBackend::TrustedStatic(tool),
+            },
+        );
+        Ok(())
+    }
+
+    /// Register a tool exposed by an active [`ConfinedRpcToolHandle`].
+    pub fn register_confined(
+        &mut self,
+        descriptor: ToolDescriptor,
+        handle: Arc<ConfinedRpcToolHandle>,
+    ) -> Result<(), RuntimeError> {
+        if descriptor.tool_id.trim().is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "confined tool_id must not be empty".to_owned(),
+            ));
+        }
+        let tool_id = descriptor.tool_id.clone();
+        let module_digest = handle.module_identity().artifact_digest.clone();
+        let auth_domain = handle.authorization_domain().clone();
+        self.tools.insert(
+            tool_id,
+            RegisteredTool {
+                descriptor,
+                module_digest,
+                trust_class: TrustClass::ConfinedNative,
+                authorization_domain: Some(auth_domain),
+                backend: ToolBackend::ConfinedRpc(handle),
+            },
+        );
+        Ok(())
+    }
+
+    /// Look up a registered tool by `tool_id`.
+    pub fn get(&self, tool_id: &str) -> Option<&RegisteredTool> {
+        self.tools.get(tool_id)
+    }
+
+    /// Deterministically sorted slice of all registered [`ToolDescriptor`]s.
+    pub fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.tools.values().map(|r| r.descriptor.clone()).collect()
+    }
+
+    /// Number of registered tools.
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// Returns `true` if no tools are registered.
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// Shut down all unique [`ConfinedRpcToolHandle`] processes referenced by this registry.
+    pub async fn shutdown_confined_tools(&self) -> Result<(), RuntimeError> {
+        let mut seen: Vec<Arc<ConfinedRpcToolHandle>> = Vec::new();
+        for reg in self.tools.values() {
+            if let ToolBackend::ConfinedRpc(ref handle) = reg.backend {
+                if !seen.iter().any(|existing| Arc::ptr_eq(existing, handle)) {
+                    seen.push(Arc::clone(handle));
+                }
+            }
+        }
+        for handle in seen {
+            handle.shutdown().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Composite pool key guaranteeing confined processes are NEVER shared across
+/// distinct module digests or incompatible authorization domains (RFC-0001 §4.3, `B5`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DomainProcessKey {
+    module_id: String,
+    artifact_digest: String,
+    authorization_domain: String,
+}
+
+/// Supervisor managing OS-confined Protobuf RPC tool subprocesses with strict
+/// authorization-domain isolation and pre-spawn store integrity verification.
+pub struct ToolHost {
+    limits: WireLimits,
+    deadlines: WireDeadlines,
+    next_instance_id: ModuleInstanceId,
+    processes: HashMap<DomainProcessKey, Arc<ConfinedRpcToolHandle>>,
+}
+
+impl std::fmt::Debug for ToolHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolHost")
+            .field("active_processes", &self.processes.len())
+            .field("next_instance_id", &self.next_instance_id)
+            .finish()
+    }
+}
+
+impl Default for ToolHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToolHost {
+    /// Construct a new [`ToolHost`] with default [`WireLimits`] and R17 [`WireDeadlines`].
+    pub fn new() -> Self {
+        Self {
+            limits: WireLimits::default(),
+            deadlines: WireDeadlines::default(),
+            next_instance_id: ModuleInstanceId::initial(),
+            processes: HashMap::new(),
+        }
+    }
+
+    /// Override RPC framing, concurrency, and flow-control [`WireLimits`].
+    pub fn with_wire_limits(mut self, limits: WireLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Override R17 stalled-peer [`WireDeadlines`].
+    pub fn with_wire_deadlines(mut self, deadlines: WireDeadlines) -> Self {
+        self.deadlines = deadlines;
+        self
+    }
+
+    /// Number of supervised confined processes currently tracked.
+    pub fn active_process_count(&self) -> usize {
+        self.processes.len()
+    }
+
+    fn allocate_instance_id(&mut self) -> Result<ModuleInstanceId, RuntimeError> {
+        let current = self.next_instance_id;
+        self.next_instance_id = current.checked_next()?;
+        Ok(current)
+    }
+
+    /// Verify an installed module in [`StoreManager`] at `policy_epoch`, enforce its
+    /// context-bound local grant, spawn its immutable generation entrypoint under
+    /// zero-FS fail-closed OS confinement (`oms-confinement`) wired to `fs_broker`,
+    /// discover its tools via RPC `tool.list`, and register them into `registry`.
+    ///
+    /// Fails closed on:
+    /// - Post-install artifact/manifest/lockfile tampering (`StoreError::DigestMismatch` / `TamperDetected`).
+    /// - Missing or cross-context grants (`StoreError::CrossContextGrantDenied` / `GrantDenied`).
+    /// - Confinement enforcement failure (`ConfinementError`).
+    /// - RPC handshake or `tool.list` failure (immediately kills the child process tree).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_active_from_store(
+        &mut self,
+        store: &StoreManager,
+        module_id: &str,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        auth_domain: &AuthorizationDomain,
+        fs_broker: Arc<ConfinedFsCapBroker>,
+        registry: &mut ToolRegistry,
+    ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError> {
+        // 1. Re-hash every file in the immutable generation & verify context-bound grant FIRST.
+        let report = store.verify_installed_at_epoch(module_id, context, policy_epoch)?;
+
+        // 2. Enforce explicit context-bound local Host Grant Store admission (R21, B5, Scenario 14).
+        match report.grant_check {
+            GrantCheck::Authorized { .. } => {}
+            GrantCheck::CrossContextGrantDenied {
+                requested_context,
+                granted_contexts,
+            } => {
+                return Err(RuntimeError::Store(StoreError::CrossContextGrantDenied {
+                    module_id: report.identity.module_id.as_str().to_owned(),
+                    requested_context: execution_context_key(&requested_context),
+                    granted_contexts: granted_contexts
+                        .iter()
+                        .map(execution_context_key)
+                        .collect(),
+                }));
+            }
+            GrantCheck::Denied { reason, .. } => {
+                return Err(RuntimeError::Store(StoreError::GrantDenied {
+                    module_id: report.identity.module_id.as_str().to_owned(),
+                    reason,
+                }));
+            }
+        }
+
+        if report.trust_class != TrustClass::ConfinedNative {
+            return Err(RuntimeError::Store(StoreError::UnsupportedTrustClass {
+                trust_class: report.trust_class,
+                reason: "ToolHost::load_active_from_store only spawns ConfinedNative modules"
+                    .to_owned(),
+            }));
+        }
+
+        let host_caps: Arc<dyn HostCapProxy> = fs_broker;
+        self.spawn_confined_binary(
+            &report.entrypoint_path,
+            report.identity,
+            auth_domain,
+            host_caps,
+            registry,
+        )
+        .await
+    }
+
+    /// Spawn (or reuse within the EXACT same `(module_id, artifact_digest, authorization_domain)`)
+    /// a `ConfinedNative` RPC tool binary with **zero direct filesystem paths**,
+    /// `allow_network = false`, `allow_subprocess = false`, and brokered `host_caps`.
+    pub async fn spawn_confined_binary(
+        &mut self,
+        entrypoint_path: &Path,
+        identity: ModuleIdentity,
+        auth_domain: &AuthorizationDomain,
+        host_caps: Arc<dyn HostCapProxy>,
+        registry: &mut ToolRegistry,
+    ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError> {
+        let pool_key = DomainProcessKey {
+            module_id: identity.module_id.as_str().to_owned(),
+            artifact_digest: identity.artifact_digest.as_hex().to_owned(),
+            authorization_domain: auth_domain.as_str().to_owned(),
+        };
+
+        // Reuse ONLY if the exact same `(module_id, artifact_digest, authorization_domain)`
+        // process is already running and healthy (strictly zero cross-domain reuse!).
+        if let Some(existing) = self.processes.get(&pool_key).cloned() {
+            if existing.matches_domain(auth_domain) && existing.is_alive().await {
+                for desc in existing.discovered_tools() {
+                    registry.register_confined(desc.clone(), Arc::clone(&existing))?;
+                }
+                return Ok(existing);
+            }
+            let _ = existing.shutdown().await;
+            self.processes.remove(&pool_key);
+        }
+
+        // Strict fail-closed zero-FS confinement policy (RFC-0001 §4.3).
+        let policy = ConfinementPolicy::new(entrypoint_path, auth_domain.as_str())
+            .with_allow_network(false)
+            .with_allow_subprocess(false);
+        debug_assert!(policy.read_only_paths.is_empty());
+        debug_assert!(policy.read_write_paths.is_empty());
+
+        let mut child = spawn_confined(&policy, std::iter::empty::<&str>())?;
+        let applied_confinement = child.applied_confinement().clone();
+
+        let instance_id = self.allocate_instance_id()?;
+        let host_info = default_handshake_info(
+            "oms-runtime",
+            env!("CARGO_PKG_VERSION"),
+            TrustClass::TrustedStatic,
+            &[ContractSlot::Tool],
+            &self.limits,
+        );
+
+        // Each freshly spawned stdio subprocess owns a dedicated OS pipe pair starting at
+        // `ConnectionEpoch::initial()`, matching `oms-store` and `oms-tool-files`.
+        let client = match RpcToolClient::from_child(
+            child.inner_mut(),
+            ConnectionEpoch::initial(),
+            host_info,
+            host_caps,
+            self.limits.clone(),
+            self.deadlines.clone(),
+        )
+        .await
+        {
+            Ok(client) => Arc::new(client),
+            Err(err) => {
+                let _ = child.kill_tree().await;
+                return Err(RuntimeError::from(err));
+            }
+        };
+
+        let discovered_tools = match client.list_tools().await {
+            Ok(tools) => tools,
+            Err(err) => {
+                client.shutdown();
+                let _ = child.kill_tree().await;
+                return Err(RuntimeError::from(err));
+            }
+        };
+
+        let handle = Arc::new(ConfinedRpcToolHandle {
+            instance_id,
+            identity,
+            authorization_domain: auth_domain.clone(),
+            client,
+            child: Mutex::new(child),
+            discovered_tools: discovered_tools.clone(),
+            applied_confinement,
+        });
+
+        for desc in discovered_tools {
+            registry.register_confined(desc, Arc::clone(&handle))?;
+        }
+
+        self.processes.insert(pool_key, Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    /// Gracefully shut down and kill+reap all supervised confined tool subprocesses.
+    pub async fn shutdown_all(&mut self) -> Result<(), RuntimeError> {
+        let handles: Vec<Arc<ConfinedRpcToolHandle>> =
+            self.processes.drain().map(|(_, h)| h).collect();
+        for handle in handles {
+            handle.shutdown().await?;
+        }
+        Ok(())
+    }
+}
