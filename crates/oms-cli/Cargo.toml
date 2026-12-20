@@ -1,9 +1,9 @@
 [package]
 name = "oms-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Command-line interface (`oms`) for OMS v2 signed module store, profiles, and durable session execution (RFC-0001 Phase 1E)"
+description = "Command-line interface (`oms`) for OMS v2 interactive TUI, signed module store, profiles, and durable session execution (RFC-0001)"
 
 [[bin]]
 name = "oms"
@@ -24,6 +24,7 @@ oms-daemon = { path = "../oms-daemon" }
 oms-profile-builder = { path = "../oms-profile-builder" }
 oms-runtime = { path = "../oms-runtime" }
 oms-provider-openai = { path = "../../../oms-provider-openai" }
+oms-frontend-tui = { path = "../../../oms-frontend-tui" }
 
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = "2"

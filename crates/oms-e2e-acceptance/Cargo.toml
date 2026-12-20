@@ -31,7 +31,12 @@ tokio = { version = "1", features = [
 [dev-dependencies]
 oms-confinement = { path = "../oms-confinement" }
 oms-kernel = { path = "../oms-kernel" }
+oms-redaction-kernel = { path = "../oms-redaction-kernel" }
+oms-store-kernel = { path = "../oms-store-kernel" }
 oms-move-kernel = { path = "../oms-move-kernel" }
+oms-board-kernel = { path = "../oms-board-kernel" }
+oms-mnemopi-kernel = { path = "../oms-mnemopi-kernel" }
+oms-compaction-kernel = { path = "../oms-compaction-kernel" }
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }
 oms-security-runtime = { path = "../oms-security-runtime" }
@@ -55,6 +60,7 @@ oms-frontend-tui = { path = "../../../oms-frontend-tui" }
 oms-frontend-acp = { path = "../../../oms-frontend-acp" }
 
 ed25519-dalek = "2"
+crossterm = "0.28"
 futures-util = "0.3"
 hex = "0.4"
 semver = "1"

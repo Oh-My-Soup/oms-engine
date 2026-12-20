@@ -22,8 +22,13 @@ use oms_contracts::{
     AuthorizationDomain, BranchId, EngineEvent, EngineId, ExecutionContextScope, InjectionReceipt,
     LeaseEpoch, ModuleManifest, ModuleTransport, ProviderAccountAffinity, PublisherId,
     RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId, StoreTrustRootId, TrustClass,
+    TurnId,
 };
 use oms_daemon::{DaemonClient, DaemonServer, DaemonServices};
+use oms_frontend_tui::{
+    ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, OmsTheme, ThinkingEffort,
+    TrustedTuiApprovalChannel, UiChromeConfig,
+};
 use oms_memory_local::LocalMemorySystem;
 use oms_move_kernel::{MoveTxId, NodeId};
 use oms_profile_builder::{
@@ -31,14 +36,19 @@ use oms_profile_builder::{
     TCB_OPT_IN_SCHEMA_VERSION,
 };
 use oms_provider_openai::{
-    ContributionResolver, EpochProvider, EpochSnapshot, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+    default_oms_agent_dir, load_default_oms_live_model, load_live_model_from_agent_dir,
+    resolve_chat_completions_endpoint, resolve_responses_endpoint, AnyOpenAiProvider,
+    ChatCompletionsCompat, ContributionResolver, EpochProvider, EpochSnapshot,
+    LoadedLiveModelProfile, OpenAiApiKind, OpenAiChatCompletionsConfig,
+    OpenAiChatCompletionsProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    ThinkingCallback, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
 };
 use oms_runtime::{
     readonly_workspace_authority_layers, AutoApproveTrustedChannel, DenyAllApprovalChannel,
     SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry,
+    DEFAULT_EVENT_CHANNEL_CAPACITY,
 };
-use oms_sdk::{SdkError, SessionStore};
+use oms_sdk::{HttpCredentialBroker, Provider, SdkError, SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{
     canonical_origin, BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence,
     LiveEpochs, ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
@@ -59,14 +69,15 @@ use oms_store::{
     STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME,
 };
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 type CliResult<T> = Result<T, String>;
@@ -75,7 +86,7 @@ type CliResult<T> = Result<T, String>;
 #[command(
     name = "oms",
     version,
-    about = "OMS v2 CLI — signed local module store, profiles, and confined durable runtime"
+    about = "OMS v2 CLI — interactive oh-my-soup TUI, signed module store, profiles, and confined durable runtime"
 )]
 struct Cli {
     /// Emit machine-readable JSON output on stdout.
@@ -83,11 +94,13 @@ struct Cli {
     json: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Launch the interactive 1:1 `oh-my-soup` graphical TUI (also the default when running bare `oms`).
+    Tui(TuiArgs),
     /// Manage independently bootstrapped local signed module stores and host grants.
     Store {
         #[command(subcommand)]
@@ -110,7 +123,7 @@ enum Commands {
     },
     /// Assemble (and optionally compile) a deterministic custom static profile single-binary crate with TCB attestation.
     Build(BuildProfileArgs),
-    /// Run or resume a durable OMS v2 session turn against an OpenAI Responses endpoint.
+    /// Run or resume a durable OMS v2 session turn against an OpenAI Responses or Chat Completions endpoint.
     Run(RunArgs),
 }
 
@@ -399,6 +412,46 @@ struct ProfileShowArgs {
     context: String,
 }
 
+#[derive(Debug, Clone, Args, Default)]
+struct TuiArgs {
+    /// Workspace root directory exposed via `ConfinedFsCapBroker` under handle `"workspace"` (defaults to current working directory).
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+    /// Local OMS host data directory (defaults to `$XDG_DATA_HOME/oms-v2` or `~/.local/share/oms-v2`).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Numeric non-zero session ID (defaults to `1` or next unused ID; recovers if session already exists).
+    #[arg(long)]
+    session_id: Option<u64>,
+    /// Built-in `oh-my-soup` theme preset (`dark` [default], `light`, `alabaster`, `amethyst`).
+    #[arg(long)]
+    theme: Option<String>,
+    /// Built-in composer frame shape (`band` [default], `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`).
+    #[arg(long)]
+    shape: Option<String>,
+    /// Optional model selector override (`provider/model:effort`, role name, or model ID).
+    #[arg(long)]
+    model: Option<String>,
+    /// Optional OpenAI-compatible base URL or full endpoint override.
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Optional OpenAI wire dialect override (`responses` or `chat-completions`).
+    #[arg(long)]
+    api: Option<String>,
+    /// Optional legacy `~/.oms/agent` catalog directory override (defaults to `$OMS_AGENT_DIR` or `~/.oms/agent`).
+    #[arg(long)]
+    oms_agent_dir: Option<PathBuf>,
+    /// Installed verified confined module ID(s) to load (repeatable; authorized active modules in `data_dir` are also auto-loaded).
+    #[arg(long = "module")]
+    modules: Vec<String>,
+    /// Automatically approve interactive tool approval prompts instead of using the R16 dock approval dialog.
+    #[arg(long)]
+    auto_approve: bool,
+    /// Run the graphical TUI without requiring API credentials (local session / slash commands / demo preview).
+    #[arg(long)]
+    offline: bool,
+}
+
 #[derive(Debug, Args)]
 struct RunArgs {
     /// Local OMS host data directory holding `sessions.sqlite`, `memory.sqlite`, `grants.sqlite`.
@@ -419,12 +472,21 @@ struct RunArgs {
     /// Installed verified confined module ID(s) to load for this session (e.g. `oms/tool-files`).
     #[arg(long = "module")]
     modules: Vec<String>,
-    /// OpenAI Responses API endpoint URL.
-    #[arg(long, default_value = DEFAULT_OPENAI_RESPONSES_ENDPOINT)]
-    endpoint: String,
-    /// Model identifier sent to the provider.
-    #[arg(long, default_value = "gpt-5-codex")]
-    model: String,
+    /// OpenAI API endpoint URL (defaults to OpenAI Responses endpoint unless `--oms-catalog` discovers one).
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Model identifier or catalog selector (`provider/model:effort` when `--oms-catalog` is set; defaults to `gpt-5-codex` otherwise).
+    #[arg(long)]
+    model: Option<String>,
+    /// OpenAI API wire dialect (`auto` [default], `responses`, or `chat-completions`).
+    #[arg(long, default_value = "auto")]
+    api: String,
+    /// Load model, endpoint, dialect compat flags, and brokered secret handle from `~/.oms/agent/{config.yml,models.yml}`.
+    #[arg(long)]
+    oms_catalog: bool,
+    /// Optional path to legacy `~/.oms/agent` directory (used with `--oms-catalog`).
+    #[arg(long)]
+    oms_agent_dir: Option<PathBuf>,
     /// Environment variable holding the provider API key injected at the HTTP broker boundary.
     #[arg(long, default_value = "OPENAI_API_KEY")]
     api_key_env: String,
@@ -746,6 +808,8 @@ struct RunSummaryOutput {
     context_key: String,
     steps_executed: usize,
     final_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_summary: Option<String>,
     finish_reason: String,
     tool_results_count: usize,
     frozen_receipts_count: usize,
@@ -895,7 +959,9 @@ fn main() -> ExitCode {
 async fn dispatch(cli: Cli) -> CliResult<()> {
     let json_output = cli.json;
     match cli.command {
-        Commands::Store { command } => match command {
+        None => cmd_tui(TuiArgs::default()).await,
+        Some(Commands::Tui(args)) => cmd_tui(args).await,
+        Some(Commands::Store { command }) => match command {
             StoreCommands::InitDev(args) => cmd_store_init_dev(args, json_output),
             StoreCommands::PublishDev(args) => cmd_store_publish_dev(args, json_output),
             StoreCommands::PublishTuf(args) => cmd_store_publish_tuf(args, json_output),
@@ -908,22 +974,22 @@ async fn dispatch(cli: Cli) -> CliResult<()> {
             }
             StoreCommands::Verify(args) => cmd_store_verify(args, json_output),
         },
-        Commands::Profile { command } => match command {
+        Some(Commands::Profile { command }) => match command {
             ProfileCommands::Show(args) => cmd_profile_show(args, json_output),
         },
-        Commands::Session { command } => match command {
+        Some(Commands::Session { command }) => match command {
             SessionCommands::ImportV3(args) => cmd_session_import_v3(args, json_output),
             SessionCommands::ExportV4(args) => cmd_session_export_v4(args, json_output),
             SessionCommands::ImportV4(args) => cmd_session_import_v4(args, json_output),
             SessionCommands::Move(args) => cmd_session_move(args, json_output),
             SessionCommands::RecoverMove(args) => cmd_session_recover_move(args, json_output),
         },
-        Commands::Daemon { command } => match command {
+        Some(Commands::Daemon { command }) => match command {
             DaemonCommands::Serve(args) => cmd_daemon_serve(args, json_output).await,
             DaemonCommands::Ping(args) => cmd_daemon_ping(args, json_output).await,
         },
-        Commands::Build(args) => cmd_build(args, json_output),
-        Commands::Run(args) => cmd_run(args, json_output).await,
+        Some(Commands::Build(args)) => cmd_build(args, json_output),
+        Some(Commands::Run(args)) => cmd_run(args, json_output).await,
     }
 }
 
@@ -2030,84 +2096,217 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         })?;
     fs_broker.register_root(workspace_root);
 
-    // 6. Configure `ScopedHttpCredentialBroker` + `StreamingLiteralRedactor` + `OpenAiResponsesProvider`.
-    let parsed_endpoint = Url::parse(args.endpoint.trim())
-        .map_err(|e| format!("invalid --endpoint URL `{}`: {e}", args.endpoint))?;
-    let endpoint_origin = canonical_origin(&parsed_endpoint)
-        .map_err(|e| format!("invalid --endpoint origin: {e}"))?;
-    let allowed_paths = if parsed_endpoint.path().starts_with('/') {
-        vec![parsed_endpoint.path().to_owned()]
+    // 6. Configure `ScopedHttpCredentialBroker` + `StreamingLiteralRedactor` + `AnyOpenAiProvider`.
+    let api_flag_override = parse_cli_api_flag(&args.api)?;
+    let thinking_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+    let (provider, effective_model, redactor): (
+        Arc<dyn Provider>,
+        String,
+        Option<StreamingLiteralRedactor>,
+    ) = if args.oms_catalog {
+        let mut loaded = match &args.oms_agent_dir {
+            Some(dir) => load_live_model_from_agent_dir(
+                dir,
+                args.model.as_deref(),
+                Some(epochs.clone()),
+            ),
+            None => {
+                if let Some(dir) = default_oms_agent_dir() {
+                    load_live_model_from_agent_dir(
+                        &dir,
+                        args.model.as_deref(),
+                        Some(epochs.clone()),
+                    )
+                } else {
+                    load_default_oms_live_model(Some(epochs.clone()))
+                }
+            }
+        }
+        .map_err(|e| format!("failed to load brokered live model from `~/.oms/agent`: {e}"))?;
+
+        apply_catalog_overrides(&mut loaded, args.endpoint.as_deref(), api_flag_override)?;
+
+        let redactor_for_cb = loaded.redactor.clone();
+        let thinking_acc = Arc::clone(&thinking_buf);
+        let thinking_cb: ThinkingCallback = Arc::new(move |delta: &str| {
+            if delta.is_empty() {
+                return;
+            }
+            let clean = String::from_utf8_lossy(&redactor_for_cb.redact_bytes(delta.as_bytes()))
+                .into_owned();
+            if let Ok(mut guard) = thinking_acc.lock() {
+                guard.push_str(&clean);
+            }
+        });
+
+        let ws_instructions = format!(
+            "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
+            ws_handle.as_str(),
+            ws_handle.as_str()
+        );
+        let prov = build_any_openai_provider_from_loaded(
+            &loaded,
+            epochs.clone(),
+            session_store.clone(),
+            session_id,
+            Some(thinking_cb),
+            Some(ws_instructions),
+        )?;
+        let model_id = loaded.profile.model_id.clone();
+        (prov, model_id, Some(loaded.redactor))
     } else {
-        Vec::new()
-    };
+        let raw_endpoint = args
+            .endpoint
+            .as_deref()
+            .unwrap_or(DEFAULT_OPENAI_RESPONSES_ENDPOINT)
+            .trim();
+        let model_name = args
+            .model
+            .as_deref()
+            .unwrap_or("gpt-5-codex")
+            .trim()
+            .to_owned();
 
-    let api_key = std::env::var(&args.api_key_env).map_err(|_| {
-        format!(
-            "API key environment variable `{}` is not set",
-            args.api_key_env
-        )
-    })?;
-    if api_key.trim().is_empty() {
-        return Err(format!(
-            "API key environment variable `{}` must not be empty",
-            args.api_key_env
-        ));
-    }
+        let api_kind = match api_flag_override {
+            Some(explicit) => explicit,
+            None => {
+                if raw_endpoint
+                    .trim_end_matches('/')
+                    .ends_with("/chat/completions")
+                {
+                    OpenAiApiKind::ChatCompletions
+                } else {
+                    OpenAiApiKind::Responses
+                }
+            }
+        };
 
-    let secret_handle = SecretHandleId::new("openai-api-key")
-        .map_err(|e| format!("invalid secret handle: {e}"))?;
+        let resolved_endpoint = match api_kind {
+            OpenAiApiKind::Responses => raw_endpoint.to_owned(),
+            OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(raw_endpoint),
+        };
 
-    let redactor = if api_key.len() <= DEFAULT_MAX_PATTERN_BYTES {
-        Some(
-            StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
-                "provider_api_key",
-                api_key.as_bytes().to_vec(),
-                b"[REDACTED]".to_vec(),
-            )])
-            .map_err(|e| format!("failed to build streaming secret redactor: {e}"))?,
-        )
-    } else {
-        None
-    };
+        let parsed_endpoint = Url::parse(&resolved_endpoint)
+            .map_err(|e| format!("invalid --endpoint URL `{resolved_endpoint}`: {e}"))?;
+        let endpoint_origin = canonical_origin(&parsed_endpoint)
+            .map_err(|e| format!("invalid --endpoint origin: {e}"))?;
+        let allowed_paths = if parsed_endpoint.path().starts_with('/') {
+            vec![parsed_endpoint.path().to_owned()]
+        } else {
+            Vec::new()
+        };
 
-    let mut http_broker = ScopedHttpCredentialBroker::new(epochs.clone())
-        .map_err(|e| format!("failed to construct HTTP credential broker: {e}"))?;
-    if let Some(ref r) = redactor {
-        http_broker = http_broker.with_redactor(r.clone());
-    }
-    http_broker
-        .register_secret(
-            BrokerSecretEntry::new(
-                secret_handle.clone(),
-                api_key,
-                vec![endpoint_origin],
-                allowed_paths,
+        let api_key = std::env::var(&args.api_key_env).map_err(|_| {
+            format!(
+                "API key environment variable `{}` is not set",
+                args.api_key_env
             )
-            .map_err(|e| format!("failed to register provider secret on HTTP broker: {e}"))?,
-        )
-        .map_err(|e| format!("failed to register secret entry: {e}"))?;
-    let http_broker = Arc::new(http_broker);
+        })?;
+        if api_key.trim().is_empty() {
+            return Err(format!(
+                "API key environment variable `{}` must not be empty",
+                args.api_key_env
+            ));
+        }
 
-    let provider_cfg = OpenAiResponsesConfig::new(
-        args.endpoint.trim(),
-        args.model.trim(),
-        ProviderAccountAffinity::new("oms-cli-local")
-            .map_err(|e| format!("invalid account affinity: {e}"))?,
-        secret_handle,
-    )
-    .with_redirect_policy(RedirectPolicy::DenyAll);
+        let secret_handle = SecretHandleId::new("openai-api-key")
+            .map_err(|e| format!("invalid secret handle: {e}"))?;
 
-    let provider = Arc::new(
-        OpenAiResponsesProvider::new(provider_cfg, Arc::clone(&http_broker) as _)
-            .map_err(|e| format!("failed to construct OpenAiResponsesProvider: {e}"))?
-            .with_epoch_provider(Arc::new(LiveFenceEpochAdapter {
-                fence: epochs.clone(),
-            }))
-            .with_contribution_resolver(Arc::new(SqliteReceiptContributionResolver {
+        let redactor = if api_key.len() <= DEFAULT_MAX_PATTERN_BYTES {
+            Some(
+                StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+                    "provider_api_key",
+                    api_key.as_bytes().to_vec(),
+                    b"[REDACTED]".to_vec(),
+                )])
+                .map_err(|e| format!("failed to build streaming secret redactor: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        let mut http_broker = ScopedHttpCredentialBroker::new(epochs.clone())
+            .map_err(|e| format!("failed to construct HTTP credential broker: {e}"))?;
+        if let Some(ref r) = redactor {
+            http_broker = http_broker.with_redactor(r.clone());
+        }
+        http_broker
+            .register_secret(
+                BrokerSecretEntry::new(
+                    secret_handle.clone(),
+                    api_key,
+                    vec![endpoint_origin],
+                    allowed_paths,
+                )
+                .map_err(|e| format!("failed to register provider secret on HTTP broker: {e}"))?,
+            )
+            .map_err(|e| format!("failed to register secret entry: {e}"))?;
+        let http_broker = Arc::new(http_broker);
+
+        let epoch_adapter: Arc<dyn EpochProvider> = Arc::new(LiveFenceEpochAdapter {
+            fence: epochs.clone(),
+        });
+        let contrib_resolver: Arc<dyn ContributionResolver> =
+            Arc::new(SqliteReceiptContributionResolver {
                 store: session_store.clone(),
                 session_id,
-            })),
-    );
+            });
+        let affinity = ProviderAccountAffinity::new("oms-cli-local")
+            .map_err(|e| format!("invalid account affinity: {e}"))?;
+
+        let any_provider = match api_kind {
+            OpenAiApiKind::Responses => {
+                let provider_cfg = OpenAiResponsesConfig::new(
+                    resolved_endpoint,
+                    model_name.clone(),
+                    affinity,
+                    secret_handle,
+                )
+                .with_redirect_policy(RedirectPolicy::DenyAll);
+                let p = OpenAiResponsesProvider::new(provider_cfg, Arc::clone(&http_broker) as _)
+                    .map_err(|e| format!("failed to construct OpenAiResponsesProvider: {e}"))?
+                    .with_epoch_provider(epoch_adapter)
+                    .with_contribution_resolver(contrib_resolver);
+                AnyOpenAiProvider::Responses(p)
+            }
+            OpenAiApiKind::ChatCompletions => {
+                let provider_cfg = OpenAiChatCompletionsConfig::new(
+                    resolved_endpoint,
+                    model_name.clone(),
+                    affinity,
+                    secret_handle,
+                )
+                .with_compat(ChatCompletionsCompat::default())
+                .with_redirect_policy(RedirectPolicy::DenyAll);
+                let redactor_for_cb = redactor.clone();
+                let thinking_acc = Arc::clone(&thinking_buf);
+                let thinking_cb: ThinkingCallback = Arc::new(move |delta: &str| {
+                    if delta.is_empty() {
+                        return;
+                    }
+                    let clean = match &redactor_for_cb {
+                        Some(r) => String::from_utf8_lossy(&r.redact_bytes(delta.as_bytes()))
+                            .into_owned(),
+                        None => delta.to_owned(),
+                    };
+                    if let Ok(mut guard) = thinking_acc.lock() {
+                        guard.push_str(&clean);
+                    }
+                });
+                let p =
+                    OpenAiChatCompletionsProvider::new(provider_cfg, Arc::clone(&http_broker) as _)
+                        .map_err(|e| {
+                            format!("failed to construct OpenAiChatCompletionsProvider: {e}")
+                        })?
+                        .with_epoch_provider(epoch_adapter)
+                        .with_contribution_resolver(contrib_resolver)
+                        .with_thinking_callback(thinking_cb);
+                AnyOpenAiProvider::ChatCompletions(p)
+            }
+        };
+        (any_provider.into_arc_provider(), model_name, redactor)
+    };
 
     // 7. Load any requested verified confined modules under real OS confinement (`ToolHost`).
     let auth_domain = AuthorizationDomain::new(format!(
@@ -2147,10 +2346,17 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
 
     // 8. Build or recover `SessionCoordinator`.
     let engine_id = EngineId::new(u64::from(std::process::id()).max(1));
-    let mut coord_cfg = SessionCoordinatorConfig::new(engine_id, session_id, branch_id, &args.model);
+    let mut coord_cfg =
+        SessionCoordinatorConfig::new(engine_id, session_id, branch_id, &effective_model);
     coord_cfg.context_scope = context_scope.clone();
     coord_cfg.authorization_domain = auth_domain;
+    coord_cfg.system_instructions = format!(
+        "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
+        ws_handle.as_str(),
+        ws_handle.as_str()
+    );
 
+    let redactor_for_err = redactor.clone();
     let mut builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
         .with_epochs(epochs)
         .with_local_memory(memory)
@@ -2261,13 +2467,22 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     drop(coordinator);
     let _ = event_task.await;
 
-    let summary = turn_res.map_err(|e| format!("turn execution failed: {e}"))?;
+    let summary = turn_res.map_err(|e| {
+        let raw_msg = format!("turn execution failed: {e}");
+        scrub_text_with_optional_redactor(&redactor_for_err, &raw_msg)
+    })?;
     if let Err(err) = shutdown_tools_res {
         return Err(format!("failed shutting down confined tools: {err}"));
     }
     if let Err(err) = shutdown_host_res {
         return Err(format!("failed shutting down tool host: {err}"));
     }
+
+    let thinking_summary = thinking_buf
+        .lock()
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     let out = RunSummaryOutput {
         session_id: session_id.as_u64(),
@@ -2278,6 +2493,7 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         context_key: execution_context_key(&context_scope),
         steps_executed: summary.steps_executed,
         final_text: summary.final_text,
+        thinking_summary,
         finish_reason: format!("{:?}", summary.finish_reason),
         tool_results_count: summary.tool_results.len(),
         frozen_receipts_count: summary.frozen_receipts.len(),
@@ -2289,6 +2505,9 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     if json_output {
         print_json(&out)?;
     } else {
+        if let Some(ref thought) = out.thinking_summary {
+            eprintln!("[thinking] {thought}");
+        }
         let summary_json = serde_json::to_string(&out)
             .map_err(|e| format!("failed to serialize summary JSON: {e}"))?;
         eprintln!("{summary_json}");
@@ -2917,4 +3136,708 @@ fn cmd_store_import_marketplace(
         println!("  index_path       : {}", out.index_path.display());
     }
     Ok(())
+}
+
+// ============================================================================
+// Phase 4: Shared Catalog/Provider Helpers & Interactive `oh-my-soup` TUI
+// ============================================================================
+
+fn parse_cli_api_flag(raw: &str) -> CliResult<Option<OpenAiApiKind>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(None),
+        "responses" | "openai-responses" | "openai-codex-responses" => {
+            Ok(Some(OpenAiApiKind::Responses))
+        }
+        "chat-completions" | "openai-completions" | "openai-chat-completions" => {
+            Ok(Some(OpenAiApiKind::ChatCompletions))
+        }
+        other => Err(format!(
+            "unsupported --api `{other}` (expected `auto`, `responses`, or `chat-completions`)"
+        )),
+    }
+}
+
+fn scrub_text_with_optional_redactor(
+    redactor: &Option<StreamingLiteralRedactor>,
+    text: &str,
+) -> String {
+    match redactor {
+        Some(r) => String::from_utf8_lossy(&r.redact_bytes(text.as_bytes())).into_owned(),
+        None => text.to_owned(),
+    }
+}
+
+fn apply_catalog_overrides(
+    loaded: &mut LoadedLiveModelProfile,
+    endpoint_override: Option<&str>,
+    api_override: Option<OpenAiApiKind>,
+) -> CliResult<()> {
+    if let Some(api) = api_override {
+        loaded.profile.api_kind = api;
+    }
+
+    if endpoint_override.is_none() && api_override.is_none() {
+        return Ok(());
+    }
+
+    let base_candidate = match endpoint_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => explicit.to_owned(),
+        None => {
+            let trimmed = loaded.profile.endpoint_url.trim().trim_end_matches('/');
+            trimmed
+                .strip_suffix("/chat/completions")
+                .or_else(|| trimmed.strip_suffix("/responses"))
+                .unwrap_or(trimmed)
+                .to_owned()
+        }
+    };
+
+    let resolved_url = match loaded.profile.api_kind {
+        OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&base_candidate),
+        OpenAiApiKind::Responses => resolve_responses_endpoint(&base_candidate),
+    };
+
+    if resolved_url != loaded.profile.endpoint_url {
+        let parsed = Url::parse(&resolved_url)
+            .map_err(|e| format!("invalid overridden endpoint URL `{resolved_url}`: {e}"))?;
+        let origin = canonical_origin(&parsed)
+            .map_err(|e| format!("invalid overridden endpoint origin: {e}"))?;
+        let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
+            vec![parsed.path().to_owned()]
+        } else {
+            Vec::new()
+        };
+        let secret_str = String::from_utf8(loaded.protected_secret.literal.clone())
+            .map_err(|_| "brokered API secret is not valid UTF-8".to_owned())?;
+        loaded
+            .http_broker
+            .register_secret(
+                BrokerSecretEntry::new(
+                    loaded.profile.secret_handle.clone(),
+                    secret_str,
+                    vec![origin],
+                    allowed_paths,
+                )
+                .map_err(|e| {
+                    format!("failed to re-register brokered secret for endpoint override: {e}")
+                })?,
+            )
+            .map_err(|e| {
+                format!("failed to update HTTP credential broker for endpoint override: {e}")
+            })?;
+        loaded.profile.endpoint_url = resolved_url;
+    }
+
+    Ok(())
+}
+
+fn build_any_openai_provider_from_loaded(
+    loaded: &LoadedLiveModelProfile,
+    epochs: LiveEpochFence,
+    session_store: SqliteSessionStore,
+    session_id: SessionId,
+    thinking_cb: Option<ThinkingCallback>,
+    instructions_override: Option<String>,
+) -> CliResult<Arc<dyn Provider>> {
+    let epoch_adapter: Arc<dyn EpochProvider> = Arc::new(LiveFenceEpochAdapter { fence: epochs });
+    let contrib_resolver: Arc<dyn ContributionResolver> =
+        Arc::new(SqliteReceiptContributionResolver {
+            store: session_store,
+            session_id,
+        });
+    let broker: Arc<dyn HttpCredentialBroker> = Arc::clone(&loaded.http_broker) as _;
+    let any_provider = match loaded.profile.api_kind {
+        OpenAiApiKind::ChatCompletions => {
+            let mut cfg = loaded
+                .profile
+                .to_chat_completions_config()
+                .map_err(|e| format!("invalid Chat Completions catalog config: {e}"))?;
+            cfg.instructions_override = instructions_override;
+            let mut p = OpenAiChatCompletionsProvider::new(cfg, broker)
+                .map_err(|e| format!("failed to construct OpenAiChatCompletionsProvider: {e}"))?
+                .with_epoch_provider(epoch_adapter)
+                .with_contribution_resolver(contrib_resolver);
+            if let Some(cb) = thinking_cb {
+                p = p.with_thinking_callback(cb);
+            }
+            AnyOpenAiProvider::ChatCompletions(p)
+        }
+        OpenAiApiKind::Responses => {
+            let mut cfg = loaded
+                .profile
+                .to_responses_config()
+                .map_err(|e| format!("invalid Responses catalog config: {e}"))?;
+            cfg.instructions_override = instructions_override;
+            let p = OpenAiResponsesProvider::new(cfg, broker)
+                .map_err(|e| format!("failed to construct OpenAiResponsesProvider: {e}"))?
+                .with_epoch_provider(epoch_adapter)
+                .with_contribution_resolver(contrib_resolver);
+            AnyOpenAiProvider::Responses(p)
+        }
+    };
+    Ok(any_provider.into_arc_provider())
+}
+
+fn default_oms_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("oms-v2");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".local")
+                .join("share")
+                .join("oms-v2");
+        }
+    }
+    std::env::temp_dir().join("oms-v2-data")
+}
+
+async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
+    let branch_fut = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+
+    let branch_out = match tokio::time::timeout(Duration::from_millis(400), branch_fut).await {
+        Ok(Ok(out)) if out.status.success() => out,
+        _ => return (None, false),
+    };
+
+    let branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_owned();
+    if branch.is_empty() {
+        return (None, false);
+    }
+
+    let status_fut = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["status", "--porcelain"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+
+    let dirty = match tokio::time::timeout(Duration::from_millis(400), status_fut).await {
+        Ok(Ok(out)) if out.status.success() => {
+            !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        }
+        _ => false,
+    };
+
+    (Some(branch), dirty)
+}
+
+async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
+    // 1. Validate visual & API override CLI flags upfront.
+    let theme_name = match args.theme.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            OmsTheme::builtin(trimmed)
+                .ok_or_else(|| {
+                    format!(
+                        "unknown --theme `{trimmed}` (expected `dark`, `light`, `alabaster`, or `amethyst`)"
+                    )
+                })?
+                .name
+        }
+        None => "dark".to_owned(),
+    };
+
+    let composer_shape = match args.shape.as_deref() {
+        Some(raw) => ComposerShapeId::parse(raw).ok_or_else(|| {
+            format!(
+                "unknown --shape `{}` (expected `box`, `band`, `claude`, `pi`, `borderless`, `rule`, `field`, or `rail`)",
+                raw.trim()
+            )
+        })?,
+        None => ComposerShapeId::Band,
+    };
+
+    let api_override = match args.api.as_deref() {
+        Some(raw) => parse_cli_api_flag(raw)?,
+        None => None,
+    };
+
+    if matches!(args.session_id, Some(0)) {
+        return Err("--session-id must be >= 1".to_owned());
+    }
+
+    let workspace = match args.workspace {
+        Some(p) => p,
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    let explicit_data_dir = args.data_dir.is_some();
+    let data_dir = args.data_dir.unwrap_or_else(default_oms_data_dir);
+
+    fs::create_dir_all(&data_dir).map_err(|e| {
+        format!(
+            "failed to create data directory `{}`: {e}",
+            data_dir.display()
+        )
+    })?;
+
+    // 2. Open durable SQLite stores and compute execution context scope cleanly.
+    let session_store = SqliteSessionStore::open(data_dir.join("sessions.sqlite"))
+        .map_err(|e| format!("failed to open sessions.sqlite: {e}"))?;
+    let memory = Arc::new(
+        LocalMemorySystem::open(data_dir.join("memory.sqlite"))
+            .map_err(|e| format!("failed to open memory.sqlite: {e}"))?,
+    );
+    let grant_store = HostGrantStore::open(data_dir.join("grants.sqlite"))
+        .map_err(|e| format!("failed to open grants.sqlite: {e}"))?;
+
+    let home_dir_env = std::env::var("HOME").ok();
+    let ws_canon = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
+    let home_canon = home_dir_env
+        .as_deref()
+        .map(|h| fs::canonicalize(h).unwrap_or_else(|_| PathBuf::from(h)));
+    let running_in_home = home_canon.as_ref().is_some_and(|h| h == &ws_canon);
+
+    let context_scope = if running_in_home {
+        ExecutionContextScope::UserGlobal
+    } else if grant_store.assert_outside_project(&workspace).is_ok() {
+        project_context_scope(&workspace)
+    } else if explicit_data_dir {
+        grant_store
+            .assert_outside_project(&workspace)
+            .map_err(|e| format!("unsafe --data-dir inside workspace: {e}"))?;
+        project_context_scope(&workspace)
+    } else {
+        ExecutionContextScope::UserGlobal
+    };
+
+    // 3. Synchronize shared `LiveEpochFence` and confined workspace broker.
+    let policy_epoch = grant_store
+        .current_policy_epoch()
+        .map_err(|e| format!("failed to read policy_epoch: {e}"))?;
+    let capability_epoch = grant_store
+        .current_capability_epoch()
+        .map_err(|e| format!("failed to read capability_epoch: {e}"))?;
+    let epochs = LiveEpochFence::new(LiveEpochs::new(
+        LeaseEpoch::initial(),
+        policy_epoch,
+        capability_epoch,
+    ));
+
+    let ws_handle = ResourceHandleId::new("workspace")
+        .map_err(|e| format!("invalid workspace handle: {e}"))?;
+    let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
+    let workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &workspace)
+        .map_err(|e| format!("failed to open workspace root `{}`: {e}", workspace.display()))?;
+    fs_broker.register_root(workspace_root);
+
+    // 4. Resolve target `(session_id, branch_id, should_recover)`.
+    let branch_id = BranchId::initial();
+    let (session_id, should_recover) = match args.session_id {
+        Some(explicit_id) => {
+            let sid = SessionId::new(explicit_id);
+            let exists = session_store
+                .load_header(sid)
+                .await
+                .map_err(|e| format!("failed checking session {explicit_id}: {e}"))?
+                .is_some();
+            (sid, exists)
+        }
+        None => {
+            let mut candidate = 1u64;
+            loop {
+                let sid = SessionId::new(candidate);
+                let exists = session_store
+                    .load_header(sid)
+                    .await
+                    .map_err(|e| format!("failed checking session {candidate}: {e}"))?
+                    .is_some();
+                if !exists {
+                    break (sid, false);
+                }
+                candidate = candidate
+                    .checked_add(1)
+                    .ok_or_else(|| "exhausted session IDs".to_owned())?;
+            }
+        }
+    };
+
+    // 5. Discover live model profile from `~/.oms/agent/{config.yml,models.yml}` or env fallback.
+    let mut offline_reason: Option<String> = None;
+    let loaded_live: Option<LoadedLiveModelProfile> = if args.offline {
+        offline_reason = Some(
+            "Running in --offline mode (slash commands & local UI preview enabled; restart without --offline to send prompts)."
+                .to_owned(),
+        );
+        None
+    } else {
+        let catalog_res = match &args.oms_agent_dir {
+            Some(dir) => load_live_model_from_agent_dir(
+                dir,
+                args.model.as_deref(),
+                Some(epochs.clone()),
+            ),
+            None => match default_oms_agent_dir() {
+                Some(dir) => load_live_model_from_agent_dir(
+                    &dir,
+                    args.model.as_deref(),
+                    Some(epochs.clone()),
+                ),
+                None => load_default_oms_live_model(Some(epochs.clone())),
+            },
+        };
+
+        match catalog_res {
+            Ok(mut loaded) => {
+                apply_catalog_overrides(&mut loaded, args.endpoint.as_deref(), api_override)?;
+                Some(loaded)
+            }
+            Err(err) => {
+                offline_reason = Some(format!(
+                    "No live provider configured ({err}). Configure `~/.oms/agent/models.yml` or set `OPENAI_API_KEY`."
+                ));
+                None
+            }
+        }
+    };
+
+    // 6. Populate `UiChromeConfig` matching upstream `oh-my-soup` 1:1.
+    let (git_branch, git_dirty) = detect_git_status(&workspace).await;
+    let (model_label, thinking_effort, context_window_tokens) = match &loaded_live {
+        Some(loaded) => (
+            loaded.profile.display_name.clone(),
+            ThinkingEffort::parse(&loaded.profile.thinking_effort)
+                .unwrap_or(ThinkingEffort::High),
+            loaded.profile.context_window_tokens,
+        ),
+        None => (
+            "offline (no provider configured)".to_owned(),
+            ThinkingEffort::High,
+            131_072,
+        ),
+    };
+
+    let chrome = UiChromeConfig {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        model_label,
+        thinking_effort,
+        cwd_display: workspace.to_string_lossy().into_owned(),
+        home_dir: home_dir_env,
+        git_branch,
+        git_dirty,
+        context_window_tokens,
+        composer_shape,
+        theme_name,
+        ..UiChromeConfig::default()
+    };
+
+    // 7. Wire R16 physically separated `TrustedTuiApprovalChannel` & live update channels.
+    let (approval_channel, approval_driver, _untrusted_ui_handle) =
+        TrustedTuiApprovalChannel::new_isolated(32, Duration::from_secs(300));
+    let (update_tx, update_rx) = tokio::sync::mpsc::channel::<InteractiveRuntimeUpdate>(1024);
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel::<String>(32);
+
+    // 8. Spawn background durable `SessionCoordinator` worker (or non-blocking offline handler).
+    let worker_handle = if let Some(loaded) = loaded_live {
+        let auth_domain = AuthorizationDomain::new(format!(
+            "tui:session:{}:branch:{}",
+            session_id.as_u64(),
+            branch_id.as_u64()
+        ))
+        .map_err(|e| format!("invalid authorization domain: {e}"))?;
+
+        let store_mgr = StoreManager::new(data_dir.clone(), grant_store);
+        let mut tool_host = ToolHost::new();
+        let mut tool_registry = ToolRegistry::new();
+
+        // Collect explicit `--module` requests plus any authorized active modules from `data_dir`.
+        let explicit_set: BTreeSet<String> = args.modules.iter().cloned().collect();
+        let mut auto_modules: Vec<String> = Vec::new();
+        if let Ok(profile_summary) = store_mgr.show_profile(&context_scope) {
+            for active in profile_summary.active_modules {
+                let mid = active.identity.module_id.as_str().to_owned();
+                if active.grant_check.is_authorized() && !explicit_set.contains(&mid) {
+                    auto_modules.push(mid);
+                }
+            }
+        }
+
+        for module_id in explicit_set {
+            if let Err(err) = tool_host
+                .load_active_from_store(
+                    &store_mgr,
+                    &module_id,
+                    &context_scope,
+                    policy_epoch,
+                    &auth_domain,
+                    Arc::clone(&fs_broker),
+                    &mut tool_registry,
+                )
+                .await
+            {
+                let _ = tool_host.shutdown_all().await;
+                return Err(format!(
+                    "failed to load verified confined module `{module_id}`: {err}"
+                ));
+            }
+        }
+
+        for module_id in auto_modules {
+            if let Err(err) = tool_host
+                .load_active_from_store(
+                    &store_mgr,
+                    &module_id,
+                    &context_scope,
+                    policy_epoch,
+                    &auth_domain,
+                    Arc::clone(&fs_broker),
+                    &mut tool_registry,
+                )
+                .await
+            {
+                let _ = update_tx.try_send(InteractiveRuntimeUpdate::Engine(EngineEvent::Warning {
+                    code: "MODULE_SKIP".to_owned(),
+                    message: format!("skipped auto-loading module `{module_id}`: {err}"),
+                }));
+            }
+        }
+
+        let active_turn_id = Arc::new(AtomicU64::new(1));
+        let streamed_chars = Arc::new(AtomicU64::new(0));
+        let redactor_for_think = loaded.redactor.clone();
+        let active_turn_for_think = Arc::clone(&active_turn_id);
+        let streamed_chars_for_think = Arc::clone(&streamed_chars);
+        let update_tx_for_think = update_tx.clone();
+
+        let thinking_cb: ThinkingCallback = Arc::new(move |delta: &str| {
+            if delta.is_empty() {
+                return;
+            }
+            let clean = String::from_utf8_lossy(&redactor_for_think.redact_bytes(delta.as_bytes()))
+                .into_owned();
+            if clean.is_empty() {
+                return;
+            }
+            let tid = active_turn_for_think.load(Ordering::Acquire).max(1);
+            let est_tokens = ((clean.len() as u64).saturating_add(3) / 4).max(1);
+            streamed_chars_for_think.fetch_add(clean.len() as u64, Ordering::Relaxed);
+            let _ = update_tx_for_think.try_send(InteractiveRuntimeUpdate::ThinkingDelta {
+                turn_id: TurnId::new(tid),
+                delta: clean,
+                tokens_delta: est_tokens,
+            });
+        });
+
+        let ws_instructions = format!(
+            "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
+            ws_handle.as_str(),
+            ws_handle.as_str()
+        );
+        let provider = build_any_openai_provider_from_loaded(
+            &loaded,
+            epochs.clone(),
+            session_store.clone(),
+            session_id,
+            Some(thinking_cb),
+            Some(ws_instructions),
+        )?;
+
+        let engine_id = EngineId::new(u64::from(std::process::id()).max(1));
+        let mut coord_cfg = SessionCoordinatorConfig::new(
+            engine_id,
+            session_id,
+            branch_id,
+            &loaded.profile.model_id,
+        );
+        coord_cfg.context_scope = context_scope.clone();
+        coord_cfg.authorization_domain = auth_domain;
+        coord_cfg.system_instructions = format!(
+            "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
+            ws_handle.as_str(),
+            ws_handle.as_str()
+        );
+
+        let (coord_event_tx, mut coord_event_rx) =
+            tokio::sync::broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
+
+        let approval_impl: Arc<dyn TrustedApprovalChannel> = if args.auto_approve {
+            Arc::new(AutoApproveTrustedChannel)
+        } else {
+            Arc::new(approval_channel)
+        };
+
+        let builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
+            .with_epochs(epochs)
+            .with_local_memory(memory)
+            .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
+            .with_tools(tool_registry)
+            .with_host_caps(fs_broker)
+            .with_redactor(loaded.redactor.clone())
+            .with_event_sender(coord_event_tx)
+            .with_approval_channel(approval_impl);
+
+        let mut coordinator = if should_recover {
+            match builder.recover_session(true).await {
+                Ok((coord, _report)) => coord,
+                Err(err) => {
+                    let _ = tool_host.shutdown_all().await;
+                    return Err(format!(
+                        "failed to recover session {}: {err}",
+                        session_id.as_u64()
+                    ));
+                }
+            }
+        } else {
+            match builder.create_session().await {
+                Ok(coord) => coord,
+                Err(err) => {
+                    let _ = tool_host.shutdown_all().await;
+                    return Err(format!(
+                        "failed to create session {}: {err}",
+                        session_id.as_u64()
+                    ));
+                }
+            }
+        };
+
+        let update_tx_events = update_tx.clone();
+        let active_turn_for_events = Arc::clone(&active_turn_id);
+        let streamed_chars_for_events = Arc::clone(&streamed_chars);
+        let event_forwarder = tokio::spawn(async move {
+            let mut turn_started_at = Instant::now();
+            loop {
+                match coord_event_rx.recv().await {
+                    Ok(ev) => {
+                        match &ev {
+                            EngineEvent::TurnStarted { turn_id, .. } => {
+                                active_turn_for_events.store(turn_id.as_u64(), Ordering::Release);
+                                streamed_chars_for_events.store(0, Ordering::Relaxed);
+                                turn_started_at = Instant::now();
+                            }
+                            EngineEvent::AssistantTextDelta { delta, .. } if !delta.is_empty() => {
+                                let total_chars = streamed_chars_for_events
+                                    .fetch_add(delta.len() as u64, Ordering::Relaxed)
+                                    .saturating_add(delta.len() as u64);
+                                let elapsed = turn_started_at.elapsed().as_secs_f64();
+                                if elapsed >= 0.1 {
+                                    let est_toks = (total_chars as f64) / 4.0;
+                                    let _ = update_tx_events.try_send(
+                                        InteractiveRuntimeUpdate::Telemetry {
+                                            tok_per_sec: Some(est_toks / elapsed),
+                                            context_used_tokens: None,
+                                        },
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                        if update_tx_events
+                            .send(InteractiveRuntimeUpdate::Engine(ev))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        let redactor_for_worker = Some(loaded.redactor);
+        let update_tx_worker = update_tx.clone();
+        tokio::spawn(async move {
+            while let Some(prompt) = prompt_rx.recv().await {
+                let started = Instant::now();
+                match coordinator.run_turn(&prompt).await {
+                    Ok(summary) => {
+                        let total_tokens = summary
+                            .usage
+                            .input_tokens
+                            .saturating_add(summary.usage.output_tokens);
+                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                        let est_from_chars =
+                            streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
+                        let out_tokens = summary.usage.output_tokens.max(est_from_chars);
+                        let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
+                        let _ = update_tx_worker
+                            .send(InteractiveRuntimeUpdate::Telemetry {
+                                tok_per_sec: tps,
+                                context_used_tokens: (total_tokens > 0).then_some(total_tokens),
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        let msg = scrub_text_with_optional_redactor(
+                            &redactor_for_worker,
+                            &err.to_string(),
+                        );
+                        let _ = update_tx_worker
+                            .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
+                                code: "TURN_ERROR".to_owned(),
+                                message: msg,
+                            }))
+                            .await;
+                    }
+                }
+            }
+            let _ = coordinator.tools().shutdown_confined_tools().await;
+            let _ = tool_host.shutdown_all().await;
+            drop(coordinator);
+            let _ = event_forwarder.await;
+        })
+    } else {
+        let offline_code = if args.offline {
+            "OFFLINE_MODE"
+        } else {
+            "NO_PROVIDER"
+        };
+        let notice_msg = offline_reason.unwrap_or_else(|| {
+            "No live model provider configured. Configure `~/.oms/agent/models.yml` or set `OPENAI_API_KEY`."
+                .to_owned()
+        });
+        let _ = update_tx.try_send(InteractiveRuntimeUpdate::Engine(
+            EngineEvent::SessionReady {
+                session_id,
+                branch_id,
+                lease_epoch: LeaseEpoch::initial(),
+            },
+        ));
+        tokio::spawn(async move {
+            while let Some(_prompt) = prompt_rx.recv().await {
+                if update_tx
+                    .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
+                        code: offline_code.to_owned(),
+                        message: notice_msg.clone(),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
+
+    // 9. Run the 60 FPS interactive `oh-my-soup` graphical terminal session.
+    let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx);
+    let run_res = tui_session.run_terminal().await;
+
+    // Closing `tui_session` drops `prompt_tx`, triggering clean confined tool teardown in worker.
+    drop(tui_session);
+    let _ = tokio::time::timeout(Duration::from_secs(3), worker_handle).await;
+
+    run_res.map_err(|e| format!("interactive TUI session error: {e}"))
 }
