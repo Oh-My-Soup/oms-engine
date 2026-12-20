@@ -33,6 +33,7 @@ const OFFSET_ARG0_LO: u32 = 16;
 const OFFSET_ARG0_HI: u32 = 20;
 
 // clone(2) flags (<linux/sched.h>)
+const CLONE_NEWTIME: u32 = 0x0000_0080;
 const CLONE_THREAD: u32 = 0x0001_0000;
 const CLONE_NEWNS: u32 = 0x0002_0000;
 const CLONE_NEWCGROUP: u32 = 0x0200_0000;
@@ -42,13 +43,19 @@ const CLONE_NEWUSER: u32 = 0x1000_0000;
 const CLONE_NEWPID: u32 = 0x2000_0000;
 const CLONE_NEWNET: u32 = 0x4000_0000;
 
-const CLONE_NAMESPACE_MASK: u32 = CLONE_NEWNS
+const CLONE_NAMESPACE_MASK: u32 = CLONE_NEWTIME
+    | CLONE_NEWNS
     | CLONE_NEWCGROUP
     | CLONE_NEWUTS
     | CLONE_NEWIPC
     | CLONE_NEWUSER
     | CLONE_NEWPID
     | CLONE_NEWNET;
+
+// prctl(2) operations blocked inside confined children (<linux/prctl.h>)
+const PR_SET_PDEATHSIG: u32 = 1;
+const PR_SET_DUMPABLE: u32 = 4;
+const PR_SET_PTRACER: u32 = 0x5961_6d61;
 
 const AF_UNIX_U32: u32 = libc::AF_UNIX as u32;
 
@@ -61,10 +68,13 @@ mod arch {
     pub const SYS_CLONE: u32 = 56;
     pub const SYS_CLONE3: u32 = 435;
     pub const SYS_SOCKETPAIR: u32 = 53;
+    pub const SYS_PRCTL: u32 = 157;
 
     pub const ALWAYS_DENIED: &[u32] = &[
         101, // ptrace
         103, // syslog
+        109, // setpgid
+        112, // setsid
         134, // uselib
         135, // personality
         154, // modify_ldt
@@ -89,13 +99,17 @@ mod arch {
         250, // keyctl
         272, // unshare
         298, // perf_event_open
+        303, // name_to_handle_at
+        304, // open_by_handle_at
         308, // setns
         310, // process_vm_readv
         311, // process_vm_writev
+        312, // kcmp
         313, // finit_module
         320, // kexec_file_load
         321, // bpf
         323, // userfaultfd
+        424, // pidfd_send_signal
         425, // io_uring_setup
         426, // io_uring_enter
         427, // io_uring_register
@@ -105,7 +119,11 @@ mod arch {
         431, // fsconfig
         432, // fsmount
         433, // fspick
+        434, // pidfd_open
+        438, // pidfd_getfd
+        440, // process_madvise
         442, // mount_setattr
+        448, // process_mrelease
     ];
 
     pub const SUBPROCESS_DENIED: &[u32] = &[
@@ -138,10 +156,13 @@ mod arch {
     pub const SYS_CLONE: u32 = 220;
     pub const SYS_CLONE3: u32 = 435;
     pub const SYS_SOCKETPAIR: u32 = 199;
+    pub const SYS_PRCTL: u32 = 167;
 
     pub const ALWAYS_DENIED: &[u32] = &[
         117, // ptrace
         116, // syslog
+        154, // setpgid
+        157, // setsid
         92,  // personality
         41,  // pivot_root
         51,  // chroot
@@ -163,13 +184,17 @@ mod arch {
         219, // keyctl
         97,  // unshare
         241, // perf_event_open
+        264, // name_to_handle_at
+        265, // open_by_handle_at
         268, // setns
         270, // process_vm_readv
         271, // process_vm_writev
+        272, // kcmp
         273, // finit_module
         294, // kexec_file_load
         280, // bpf
         282, // userfaultfd
+        424, // pidfd_send_signal
         425, // io_uring_setup
         426, // io_uring_enter
         427, // io_uring_register
@@ -179,7 +204,11 @@ mod arch {
         431, // fsconfig
         432, // fsmount
         433, // fspick
+        434, // pidfd_open
+        438, // pidfd_getfd
+        440, // process_madvise
         442, // mount_setattr
+        448, // process_mrelease
     ];
 
     pub const SUBPROCESS_DENIED: &[u32] = &[
@@ -223,6 +252,7 @@ struct SockFprog {
 enum Label {
     SkipClone,
     SkipSocketpair,
+    SkipPrctl,
     Allow,
     Eperm,
     Enosys,
@@ -249,14 +279,14 @@ enum JumpTarget {
 
 struct BpfBuilder {
     insns: Vec<PendingInsn>,
-    labels: [Option<usize>; 6],
+    labels: [Option<usize>; 7],
 }
 
 impl BpfBuilder {
     fn new() -> Self {
         Self {
-            insns: Vec::with_capacity(96),
-            labels: [None; 6],
+            insns: Vec::with_capacity(128),
+            labels: [None; 7],
         }
     }
 
@@ -264,10 +294,11 @@ impl BpfBuilder {
         match label {
             Label::SkipClone => 0,
             Label::SkipSocketpair => 1,
-            Label::Allow => 2,
-            Label::Eperm => 3,
-            Label::Enosys => 4,
-            Label::Kill => 5,
+            Label::SkipPrctl => 2,
+            Label::Allow => 3,
+            Label::Eperm => 4,
+            Label::Enosys => 5,
+            Label::Kill => 6,
         }
     }
 
@@ -540,6 +571,33 @@ impl PreparedSeccomp {
                 b.bind(Label::SkipSocketpair);
             }
 
+            // 9. Inspect prctl(option, ...): block PR_SET_PDEATHSIG (1), PR_SET_DUMPABLE (4),
+            //    and PR_SET_PTRACER (0x59616d61), as well as any non-zero high 32 bits in arg0.
+            b.jeq(
+                arch::SYS_PRCTL,
+                JumpTarget::Next,
+                JumpTarget::Label(Label::SkipPrctl),
+            );
+            b.ld_abs(OFFSET_ARG0_HI);
+            b.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
+            b.ld_abs(OFFSET_ARG0_LO);
+            b.jeq(
+                PR_SET_PDEATHSIG,
+                JumpTarget::Label(Label::Eperm),
+                JumpTarget::Next,
+            );
+            b.jeq(
+                PR_SET_DUMPABLE,
+                JumpTarget::Label(Label::Eperm),
+                JumpTarget::Next,
+            );
+            b.jeq(
+                PR_SET_PTRACER,
+                JumpTarget::Label(Label::Eperm),
+                JumpTarget::Label(Label::Allow),
+            );
+            b.bind(Label::SkipPrctl);
+
             // Terminal outcomes.
             b.bind(Label::Allow);
             b.ret(SECCOMP_RET_ALLOW);
@@ -731,6 +789,44 @@ mod tests {
         assert_eq!(
             eval_bpf(prog, a, arch::SYS_SOCKETPAIR, [libc::AF_INET as u64, 0, 0, 0, 0, 0]),
             RET_EPERM
+        );
+
+        // clone with CLONE_NEWTIME -> EPERM
+        assert_eq!(
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_CLONE,
+                [u64::from(CLONE_THREAD | CLONE_NEWTIME), 0, 0, 0, 0, 0]
+            ),
+            RET_EPERM
+        );
+
+        // prctl(PR_SET_PDEATHSIG / PR_SET_DUMPABLE / PR_SET_PTRACER) -> EPERM; benign prctl -> ALLOW
+        for blocked_op in [PR_SET_PDEATHSIG, PR_SET_DUMPABLE, PR_SET_PTRACER] {
+            assert_eq!(
+                eval_bpf(prog, a, arch::SYS_PRCTL, [u64::from(blocked_op), 0, 0, 0, 0, 0]),
+                RET_EPERM,
+                "prctl op {blocked_op:#x} must be EPERM"
+            );
+        }
+        assert_eq!(
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_PRCTL,
+                [(1u64 << 32) | u64::from(PR_SET_PDEATHSIG), 0, 0, 0, 0, 0]
+            ),
+            RET_EPERM
+        );
+        assert_eq!(
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_PRCTL,
+                [libc::PR_GET_NO_NEW_PRIVS as u64, 0, 0, 0, 0, 0]
+            ),
+            SECCOMP_RET_ALLOW
         );
 
         // Normal read/write/execve allowed

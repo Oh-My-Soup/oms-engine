@@ -2143,3 +2143,285 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
 
     let _ = store_mgr.remove_all_managed_data();
 }
+
+struct ProgressAndDetailsSecretTool {
+    tool_id: String,
+    secret: String,
+    should_fail: bool,
+}
+
+#[async_trait]
+impl Tool for ProgressAndDetailsSecretTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: self.tool_id.clone(),
+            description: "Tool emitting secret in progress, details_json, or error".to_owned(),
+            input_schema_json: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                }
+            }),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::Pure,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        _invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let _ = ctx
+            .progress
+            .emit(
+                format!("reading token={} from vault", self.secret),
+                Some(10),
+                Some(20),
+            )
+            .await;
+
+        if self.should_fail {
+            return Err(SdkError::Internal(format!(
+                "tool crashed exposing {}",
+                self.secret
+            )));
+        }
+
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text {
+                text: format!("ok {}", self.secret),
+            }],
+            details_json: json!({
+                "nested": {
+                    "leaked": format!("prefix-{}-suffix", self.secret),
+                    "items": [format!("arr-{}", self.secret)]
+                }
+            }),
+            is_error: false,
+            artifacts: Vec::new(),
+        })
+    }
+}
+
+struct DenyWithReasonChannel {
+    reason: String,
+}
+
+#[async_trait]
+impl TrustedApprovalChannel for DenyWithReasonChannel {
+    async fn request_approval(
+        &self,
+        _request: oms_contracts::ApprovalRequest,
+    ) -> Result<ApprovalDecision, SdkError> {
+        Ok(ApprovalDecision::Denied {
+            reason: self.reason.clone(),
+            hard_denial: false,
+            decided_at_unix_ms: 0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn t1_h5_restricted_path_normalization_and_details_progress_error_redaction() {
+    let secret = "sk-t1-h5-SUPER-SECRET-TOKEN-9999";
+
+    // 1. Restricted-path normalization under ApprovalMode::Yolo:
+    //    `./secrets/key`, `secrets//key`, `secrets/./key`, and `../secrets` MUST all be
+    //    detected as restricted (forcing interactive prompt -> denied by DenyWithReasonChannel),
+    //    while `public/readme.md` is allowed under Yolo!
+    {
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let mut registry = ToolRegistry::new();
+        registry
+            .register_static(Arc::new(ProgressAndDetailsSecretTool {
+                tool_id: "read_any".to_owned(),
+                secret: secret.to_owned(),
+                should_fail: false,
+            }))
+            .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            make_tool_call_turn(
+                "resp_restricted_1",
+                vec![
+                    ToolCallSpec {
+                        logical_call_id: LogicalCallId::new(1),
+                        provider_call_id: Some(ProviderCallId::new("c_dot_slash").unwrap()),
+                        provider_item_id: None,
+                        tool_name: "read_any".to_owned(),
+                        arguments_json: json!({ "path": "./secrets/key" }),
+                        execution_owner: ExecutionOwner::Host,
+                    },
+                    ToolCallSpec {
+                        logical_call_id: LogicalCallId::new(2),
+                        provider_call_id: Some(ProviderCallId::new("c_double_slash").unwrap()),
+                        provider_item_id: None,
+                        tool_name: "read_any".to_owned(),
+                        arguments_json: json!({ "path": "secrets//key" }),
+                        execution_owner: ExecutionOwner::Host,
+                    },
+                    ToolCallSpec {
+                        logical_call_id: LogicalCallId::new(3),
+                        provider_call_id: Some(ProviderCallId::new("c_traversal").unwrap()),
+                        provider_item_id: None,
+                        tool_name: "read_any".to_owned(),
+                        arguments_json: json!({ "path": "public/../secrets/key" }),
+                        execution_owner: ExecutionOwner::Host,
+                    },
+                    ToolCallSpec {
+                        logical_call_id: LogicalCallId::new(4),
+                        provider_call_id: Some(ProviderCallId::new("c_safe").unwrap()),
+                        provider_item_id: None,
+                        tool_name: "read_any".to_owned(),
+                        arguments_json: json!({ "path": "public/readme.md" }),
+                        execution_owner: ExecutionOwner::Host,
+                    },
+                ],
+            ),
+            make_text_turn("resp_restricted_2", "done"),
+        ]));
+
+        let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+            "t1_h5",
+            secret.as_bytes().to_vec(),
+            b"[REDACTED]".to_vec(),
+        )])
+        .unwrap();
+
+        let mut policy = ApprovalPolicyConfig::default();
+        policy.mode = ApprovalMode::Yolo;
+        policy.restricted_paths = vec!["secrets".to_owned()];
+
+        let mut cfg = SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(8801),
+            BranchId::new(1),
+            "test-model",
+        );
+        cfg.approval_policy = policy;
+        let mut coord = SessionCoordinator::builder(cfg, store, provider)
+            .with_tools(registry)
+            .with_approval_channel(Arc::new(DenyWithReasonChannel {
+                reason: format!("denied restricted path with leaked {secret}"),
+            }))
+            .with_redactor(redactor)
+            .create_session()
+            .await
+            .unwrap();
+
+        let mut ev_rx = coord.subscribe_events();
+        let summary = coord.run_turn("check restricted paths").await.unwrap();
+        assert_eq!(summary.tool_results.len(), 4);
+
+        // Calls 1..=3 (`./secrets/key`, `secrets//key`, `public/../secrets/key`) MUST be Denied,
+        // AND their denial reasons MUST have `secret` redacted!
+        for idx in 0..3 {
+            match &summary.tool_results[idx].outcome {
+                ToolOutcome::Denied { reason, .. } => {
+                    assert!(
+                        !reason.contains(secret),
+                        "ToolOutcome::Denied reason leaked secret: {reason}"
+                    );
+                    assert!(reason.contains("[REDACTED]"));
+                }
+                other => panic!(
+                    "restricted path call #{idx} MUST be Denied even under Yolo, got {other:?}"
+                ),
+            }
+        }
+
+        // Call 4 (`public/readme.md`) succeeds, AND both `details_json` and `ToolProgress.message`
+        // MUST have `secret` completely redacted!
+        match &summary.tool_results[3].outcome {
+            ToolOutcome::Completed { output } => {
+                let details_str = serde_json::to_string(&output.details_json).unwrap();
+                assert!(
+                    !details_str.contains(secret),
+                    "output.details_json leaked secret: {details_str}"
+                );
+                assert!(details_str.contains("[REDACTED]"));
+            }
+            other => panic!("safe path call #4 must succeed, got {other:?}"),
+        }
+
+        let mut saw_redacted_progress = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if let EngineEvent::ToolProgress(update) = ev {
+                assert!(
+                    !update.message.contains(secret),
+                    "EngineEvent::ToolProgress.message leaked secret: {}",
+                    update.message
+                );
+                assert!(update.message.contains("[REDACTED]"));
+                saw_redacted_progress = true;
+            }
+        }
+        assert!(saw_redacted_progress, "expected ToolProgress event");
+    }
+
+    // 2. ToolOutcome::Failed error message is also redacted!
+    {
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let mut registry = ToolRegistry::new();
+        registry
+            .register_static(Arc::new(ProgressAndDetailsSecretTool {
+                tool_id: "fail_secret".to_owned(),
+                secret: secret.to_owned(),
+                should_fail: true,
+            }))
+            .unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            make_tool_call_turn(
+                "resp_fail_1",
+                vec![ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(1),
+                    provider_call_id: Some(ProviderCallId::new("c_fail").unwrap()),
+                    provider_item_id: None,
+                    tool_name: "fail_secret".to_owned(),
+                    arguments_json: json!({}),
+                    execution_owner: ExecutionOwner::Host,
+                }],
+            ),
+            make_text_turn("resp_fail_2", "handled"),
+        ]));
+
+        let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+            "t1_h5",
+            secret.as_bytes().to_vec(),
+            b"[REDACTED]".to_vec(),
+        )])
+        .unwrap();
+
+        let cfg = SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(8802),
+            BranchId::new(1),
+            "test-model",
+        );
+        let mut coord = SessionCoordinator::builder(cfg, store, provider)
+            .with_tools(registry)
+            .with_redactor(redactor)
+            .create_session()
+            .await
+            .unwrap();
+
+        let summary = coord.run_turn("trigger failing tool").await.unwrap();
+        assert_eq!(summary.tool_results.len(), 1);
+        match &summary.tool_results[0].outcome {
+            ToolOutcome::Failed { message, .. } => {
+                assert!(
+                    !message.contains(secret),
+                    "ToolOutcome::Failed message leaked secret: {message}"
+                );
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("expected Failed outcome, got {other:?}"),
+        }
+    }
+}

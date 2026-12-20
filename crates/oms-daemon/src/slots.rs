@@ -134,7 +134,10 @@ impl ProviderSlotBroker {
         }
 
         let (tx, rx) = oneshot::channel();
-        let mut guard = self.state.lock().expect("slot broker mutex poisoned");
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DaemonError::Internal("slot broker mutex poisoned".to_owned()))?;
         let lane = guard.lanes.entry(lane_key.to_owned()).or_default();
         lane.waiters.push_back(SlotWaiter {
             conn_id,
@@ -159,7 +162,10 @@ impl ProviderSlotBroker {
 
     /// Explicitly release a granted slot lease owned by `conn_id`, waking eligible waiters.
     pub fn release(&self, lease_id: u64, conn_id: u64) -> Result<(), DaemonError> {
-        let mut guard = self.state.lock().expect("slot broker mutex poisoned");
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| DaemonError::Internal("slot broker mutex poisoned".to_owned()))?;
         let Some(lane_key) = guard.lease_to_lane.get(&lease_id).cloned() else {
             return Err(DaemonError::SlotNotFound(lease_id));
         };
@@ -186,7 +192,10 @@ impl ProviderSlotBroker {
     ///
     /// Returns the number of active slot leases reclaimed.
     pub fn release_connection(&self, conn_id: u64) -> usize {
-        let mut guard = self.state.lock().expect("slot broker mutex poisoned");
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut affected_lanes = Vec::new();
         let mut reclaimed_leases = Vec::new();
 
@@ -220,7 +229,10 @@ impl ProviderSlotBroker {
     /// Inspect current active count and queued waiter count for a lane.
     pub fn lane_status(&self, lane_key: &str) -> Result<SlotLaneSnapshot, DaemonError> {
         validate_lane_key(lane_key)?;
-        let guard = self.state.lock().expect("slot broker mutex poisoned");
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| DaemonError::Internal("slot broker mutex poisoned".to_owned()))?;
         let (active_count, queued_waiters) = guard
             .lanes
             .get(lane_key)
@@ -254,24 +266,22 @@ fn dispatch_lane_waiters(state: &mut BrokerState, lane_key: &str) {
             break;
         };
 
-        let waiter = {
-            let lane = state
-                .lanes
-                .get_mut(lane_key)
-                .expect("lane existed moments ago");
-            lane.waiters.remove(idx).expect("index verified in bounds")
+        let Some(waiter) = state
+            .lanes
+            .get_mut(lane_key)
+            .and_then(|lane| lane.waiters.remove(idx))
+        else {
+            break;
         };
 
         let lease_id = state.next_lease_id;
         state.next_lease_id = state.next_lease_id.saturating_add(1);
 
-        let active_count = {
-            let lane = state
-                .lanes
-                .get_mut(lane_key)
-                .expect("lane existed moments ago");
+        let Some(active_count) = state.lanes.get_mut(lane_key).map(|lane| {
             lane.active.insert(lease_id, waiter.conn_id);
             lane.active.len()
+        }) else {
+            break;
         };
         state.lease_to_lane.insert(lease_id, lane_key.to_owned());
 

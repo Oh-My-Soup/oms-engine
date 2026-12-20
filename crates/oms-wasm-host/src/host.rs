@@ -13,8 +13,8 @@ use crate::tool_adapter::WasmComponentTool;
 use crate::wasi_restricted::build_restricted_wasi_ctx;
 use async_trait::async_trait;
 use oms_contracts::{
-    CapabilityEpoch, LeaseEpoch, PolicyEpoch, RelativeResourcePath, ResourceHandleId,
-    ToolInvocation, MAX_TOOLS_PER_MODULE,
+    CapabilityEpoch, CapabilitySpec, LeaseEpoch, PolicyEpoch, RelativeResourcePath,
+    ResourceHandleId, ToolInvocation, MAX_TOOLS_PER_MODULE,
 };
 use oms_sdk::{
     CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
@@ -52,20 +52,23 @@ pub struct WasmToolResponse {
 
 /// Per-invocation authority and fencing context supplied to [`WasmComponentHost::invoke`].
 ///
-/// Every `oms:plugin/host-caps::fs-read` call executed by the guest routes
-/// through `host_caps` stamped with `(lease_epoch, policy_epoch, capability_epoch)`
-/// so the host broker can enforce dispatch-time revalidation before touching any OS resource.
+/// Every `oms:plugin/host-caps::fs-read` call executed by the guest is checked
+/// against `granted_capabilities` first and then routed through `host_caps`
+/// stamped with `(lease_epoch, policy_epoch, capability_epoch)` so the host
+/// broker can enforce dispatch-time revalidation before touching any OS resource.
 #[derive(Clone)]
 pub struct WasmInvocationContext {
     pub host_caps: Arc<dyn HostCapProxy>,
     pub lease_epoch: LeaseEpoch,
     pub policy_epoch: PolicyEpoch,
     pub capability_epoch: CapabilityEpoch,
+    pub granted_capabilities: Vec<CapabilitySpec>,
     pub cancel: CancelSignal,
 }
 
 impl WasmInvocationContext {
-    /// Construct a new invocation context bound to explicit fencing epochs.
+    /// Construct a new invocation context bound to explicit fencing epochs with
+    /// default-deny empty `granted_capabilities`.
     pub fn new(
         host_caps: Arc<dyn HostCapProxy>,
         lease_epoch: LeaseEpoch,
@@ -77,8 +80,15 @@ impl WasmInvocationContext {
             lease_epoch,
             policy_epoch,
             capability_epoch,
+            granted_capabilities: Vec::new(),
             cancel: CancelSignal::never(),
         }
+    }
+
+    /// Attach explicitly granted host capabilities to this invocation context.
+    pub fn with_granted_capabilities(mut self, granted_capabilities: Vec<CapabilitySpec>) -> Self {
+        self.granted_capabilities = granted_capabilities;
+        self
     }
 
     /// Attach a cooperative [`CancelSignal`] to this invocation context.
@@ -87,32 +97,137 @@ impl WasmInvocationContext {
         self
     }
 
-    /// Derive invocation fencing epochs from an OMS [`ToolInvocation`].
+    /// Derive invocation fencing epochs and granted capabilities from an OMS [`ToolInvocation`].
+    ///
+    /// Fails closed with [`WasmHostError::MissingAuthorizationBinding`] when
+    /// `invocation.binding` is `None`.
     pub fn from_tool_invocation(
         invocation: &ToolInvocation,
         host_caps: Arc<dyn HostCapProxy>,
         cancel: CancelSignal,
-    ) -> Self {
-        let (lease_epoch, policy_epoch, capability_epoch) = match &invocation.binding {
-            Some(binding) => (
-                binding.lease_epoch,
-                binding.policy_epoch,
-                binding.capability_epoch,
-            ),
-            None => (
-                LeaseEpoch::initial(),
-                PolicyEpoch::initial(),
-                CapabilityEpoch::initial(),
-            ),
+    ) -> Result<Self, WasmHostError> {
+        let Some(binding) = &invocation.binding else {
+            return Err(WasmHostError::MissingAuthorizationBinding);
         };
-        Self {
+        Ok(Self {
             host_caps,
-            lease_epoch,
-            policy_epoch,
-            capability_epoch,
+            lease_epoch: binding.lease_epoch,
+            policy_epoch: binding.policy_epoch,
+            capability_epoch: binding.capability_epoch,
+            granted_capabilities: invocation.granted_capabilities.clone(),
             cancel,
+        })
+    }
+}
+
+const SCRUBBED_STALE_EPOCH_MESSAGE: &str = "stale authorization epoch";
+
+fn sanitize_guest_broker_error(err: &SdkError) -> (String, SdkError) {
+    if matches!(err, SdkError::StaleEpoch(_)) {
+        return (
+            SCRUBBED_STALE_EPOCH_MESSAGE.to_owned(),
+            SdkError::StaleEpoch(SCRUBBED_STALE_EPOCH_MESSAGE.to_owned()),
+        );
+    }
+    let msg = err.to_string();
+    if !matches!(err, SdkError::NotFound(_) | SdkError::InvalidArgument(_)) {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("epoch fence")
+            || lower.contains("epoch mismatch")
+            || lower.contains("lease_epoch")
+            || lower.contains("policy_epoch")
+            || lower.contains("capability_epoch")
+            || lower.contains("stale epoch")
+            || lower.contains("stale_epoch")
+        {
+            return (
+                SCRUBBED_STALE_EPOCH_MESSAGE.to_owned(),
+                SdkError::StaleEpoch(SCRUBBED_STALE_EPOCH_MESSAGE.to_owned()),
+            );
         }
     }
+    (msg, err.clone())
+}
+
+fn relative_path_within_prefix<'a>(
+    subpath: Option<&RelativeResourcePath>,
+    req_path: &'a RelativeResourcePath,
+) -> Option<&'a str> {
+    match subpath {
+        None => Some(req_path.as_str()),
+        Some(prefix) if prefix.is_root() => Some(req_path.as_str()),
+        Some(prefix) => {
+            let req = req_path.as_str();
+            let pref = prefix.as_str();
+            if req == pref {
+                Some("")
+            } else {
+                req.strip_prefix(pref)
+                    .and_then(|rest| rest.strip_prefix('/'))
+            }
+        }
+    }
+}
+
+fn matches_allowed_extension(path: &RelativeResourcePath, allowed_extensions: &[String]) -> bool {
+    if allowed_extensions.is_empty() {
+        return true;
+    }
+    let file_name = path.as_str().rsplit('/').next().unwrap_or("");
+    let Some(ext) = Path::new(file_name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if ext.is_empty() {
+        return false;
+    }
+    allowed_extensions.iter().any(|allowed| {
+        let normalized = allowed.strip_prefix('.').unwrap_or(allowed.as_str());
+        !normalized.is_empty() && ext.eq_ignore_ascii_case(normalized)
+    })
+}
+
+fn authorize_fs_read(
+    granted_capabilities: &[CapabilitySpec],
+    req_root: &ResourceHandleId,
+    req_path: &RelativeResourcePath,
+    req_max_bytes: u64,
+) -> bool {
+    for cap in granted_capabilities {
+        let CapabilitySpec::FsRead {
+            root_handle,
+            subpath,
+            constraints,
+        } = cap
+        else {
+            continue;
+        };
+
+        if root_handle != req_root {
+            continue;
+        }
+
+        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
+            continue;
+        };
+
+        if !constraints.allow_subdirectories && rel_below.contains('/') {
+            continue;
+        }
+
+        if !matches_allowed_extension(req_path, &constraints.allowed_extensions) {
+            continue;
+        }
+
+        if let Some(limit) = constraints.max_read_bytes {
+            // Reject over-budget reads AND zero-byte requests before touching the broker.
+            if req_max_bytes == 0 || req_max_bytes > limit {
+                continue;
+            }
+        }
+
+        return true;
+    }
+    false
 }
 
 /// Fail-closed capability proxy used during `list_tools` discovery (zero host authority).
@@ -145,6 +260,7 @@ struct HostState {
     lease_epoch: LeaseEpoch,
     policy_epoch: PolicyEpoch,
     capability_epoch: CapabilityEpoch,
+    granted_capabilities: Vec<CapabilitySpec>,
     cancel: CancelSignal,
     host_calls_made: u32,
     max_host_calls: u32,
@@ -168,6 +284,7 @@ impl HostState {
             lease_epoch: ctx.lease_epoch,
             policy_epoch: ctx.policy_epoch,
             capability_epoch: ctx.capability_epoch,
+            granted_capabilities: ctx.granted_capabilities,
             cancel: ctx.cancel,
             host_calls_made: 0,
             max_host_calls,
@@ -245,7 +362,21 @@ impl host_caps::Host for HostState {
             return Ok(Err(msg));
         }
 
-        // 4. Clamp requested bytes to host limit before calling broker.
+        // 4. Enforce explicit granted_capabilities containment BEFORE calling the broker.
+        if !authorize_fs_read(
+            &self.granted_capabilities,
+            &root_handle,
+            &relative_path,
+            req.max_bytes,
+        ) {
+            let sdk_err =
+                SdkError::CapabilityDenied("capability denied by host grant".to_owned());
+            let msg = sdk_err.to_string();
+            self.last_broker_error = Some(sdk_err);
+            return Ok(Err(msg));
+        }
+
+        // 5. Clamp requested bytes to host limit before calling broker.
         let clamped_max_bytes = u32::try_from(req.max_bytes.min(u64::from(self.max_fs_read_bytes)))
             .unwrap_or(self.max_fs_read_bytes);
 
@@ -259,7 +390,8 @@ impl host_caps::Host for HostState {
             capability_epoch: self.capability_epoch,
         };
 
-        // 5. Dispatch through capability broker with live epoch revalidation.
+        // 6. Dispatch through capability broker with live epoch revalidation,
+        //    scrubbing live epoch numbers from any StaleEpoch error returned to the guest.
         match self.host_caps.fs_read(broker_req).await {
             Ok(resp) => Ok(Ok(host_caps::FsReadResponse {
                 bytes: resp.content,
@@ -267,9 +399,9 @@ impl host_caps::Host for HostState {
                 truncated: !resp.eof,
             })),
             Err(sdk_err) => {
-                let msg = sdk_err.to_string();
-                self.last_broker_error = Some(sdk_err);
-                Ok(Err(msg))
+                let (guest_msg, scrubbed_err) = sanitize_guest_broker_error(&sdk_err);
+                self.last_broker_error = Some(scrubbed_err);
+                Ok(Err(guest_msg))
             }
         }
     }
@@ -656,10 +788,18 @@ impl WasmComponentHost {
                         host_calls_made,
                     })
                 }
-                Err(message) => Err(WasmHostError::GuestError {
-                    message,
-                    last_broker_error: store.data().last_broker_error.clone(),
-                }),
+                Err(message) => {
+                    if message.len() > self.inner.config.max_output_bytes {
+                        return Err(WasmHostError::OutputLimitExceeded {
+                            actual_bytes: message.len(),
+                            limit_bytes: self.inner.config.max_output_bytes,
+                        });
+                    }
+                    Err(WasmHostError::GuestError {
+                        message,
+                        last_broker_error: store.data().last_broker_error.clone(),
+                    })
+                }
             }
         };
 
@@ -669,12 +809,29 @@ impl WasmComponentHost {
     }
 
     /// Discover all exported tools and wrap each one as an [`oms_sdk::Tool`] adapter
-    /// ([`WasmComponentTool`]).
+    /// ([`WasmComponentTool`]) with default-deny empty `required_capabilities`.
     pub async fn load_tools(&self) -> Result<Vec<WasmComponentTool>, WasmHostError> {
+        self.load_tools_with_caps(|_| Vec::new()).await
+    }
+
+    /// Discover all exported tools and wrap each one as a [`WasmComponentTool`],
+    /// attaching host-owned `required_capabilities` resolved per tool descriptor.
+    pub async fn load_tools_with_caps<F>(
+        &self,
+        mut cap_resolver: F,
+    ) -> Result<Vec<WasmComponentTool>, WasmHostError>
+    where
+        F: FnMut(&WasmToolDescriptor) -> Vec<CapabilitySpec>,
+    {
         let descriptors = self.list_tools().await?;
         let mut tools = Vec::with_capacity(descriptors.len());
         for desc in &descriptors {
-            tools.push(WasmComponentTool::from_wit_descriptor(self.clone(), desc)?);
+            let caps = cap_resolver(desc);
+            tools.push(WasmComponentTool::from_wit_descriptor_with_caps(
+                self.clone(),
+                desc,
+                caps,
+            )?);
         }
         Ok(tools)
     }

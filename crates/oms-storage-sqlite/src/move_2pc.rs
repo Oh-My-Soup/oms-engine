@@ -36,8 +36,8 @@ use crate::schema::{
     MoveState, UNSCOPED_BLOB_SCOPE,
 };
 use crate::store::{
-    insert_injection_receipt_tx, persist_verified_blob_tx, verify_blob_persisted_tx,
-    SqliteSessionStore,
+    harden_sqlite_db_files, insert_injection_receipt_tx, persist_verified_blob_tx,
+    prepare_private_sqlite_path, verify_blob_persisted_tx, SqliteSessionStore,
 };
 use oms_contracts::{
     BlobRef, BranchId, ContentDigest, ContractError, EngineId, ExecutionContextScope,
@@ -330,20 +330,21 @@ impl std::fmt::Debug for TwoPhaseMoveCoordinator {
     }
 }
 
+fn ensure_machine_inv(machine: &Move2pcMachine) -> Result<(), SessionMoveError> {
+    if !machine.check_inv() {
+        return Err(SessionMoveError::InvalidBundle(
+            "2PC kernel invariant violated on persisted state".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl TwoPhaseMoveCoordinator {
-    /// Open (or create) a file-backed SQLite WAL 2PC coordinator log (`PRAGMA synchronous = FULL`).
+    /// Open (or create) a file-backed SQLite WAL 2PC coordinator log (`PRAGMA synchronous = FULL`),
+    /// enforcing `0o700` on private parent directories and `0o600` on the database file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionMoveError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    SdkError::Internal(format!(
-                        "failed to create coordinator parent directory `{}`: {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
+        prepare_private_sqlite_path(path)?;
 
         let conn = Connection::open_with_flags(
             path,
@@ -355,6 +356,7 @@ impl TwoPhaseMoveCoordinator {
 
         configure_pragmas(&conn, true)?;
         initialize_coordinator_schema(&conn)?;
+        harden_sqlite_db_files(path)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -511,10 +513,7 @@ impl TwoPhaseMoveCoordinator {
                         dst_obs.as_ref(),
                         new_dest_writer,
                     )?;
-                    assert!(
-                        machine.check_inv(),
-                        "Move2pcMachine invariant failed before idempotent decide_commit"
-                    );
+                    ensure_machine_inv(&machine)?;
                     machine
                         .decide_commit(WriterId::new(new_dest_writer.as_u64()))
                         .map_err(|e| {
@@ -525,10 +524,7 @@ impl TwoPhaseMoveCoordinator {
                                 None,
                             )
                         })?;
-                    assert!(
-                        machine.check_inv(),
-                        "Move2pcMachine invariant failed after idempotent decide_commit"
-                    );
+                    ensure_machine_inv(&machine)?;
                     tx.commit().map_err(sqlite_err)?;
                     return Ok(existing);
                 }
@@ -568,7 +564,7 @@ impl TwoPhaseMoveCoordinator {
                 src.lease_epoch,
                 0,
             )?;
-            assert!(machine.check_inv());
+            ensure_machine_inv(&machine)?;
             let err = machine
                 .decide_commit(WriterId::new(new_dest_writer.as_u64()))
                 .expect_err("decide_commit with unallocated dest must fail");
@@ -644,10 +640,7 @@ impl TwoPhaseMoveCoordinator {
                 source_node: Some(source_node_id),
             },
         };
-        assert!(
-            machine.check_inv(),
-            "Move2pcMachine invariant failed before decide_commit"
-        );
+        ensure_machine_inv(&machine)?;
         machine
             .decide_commit(WriterId::new(new_dest_writer.as_u64()))
             .map_err(|e| {
@@ -658,10 +651,7 @@ impl TwoPhaseMoveCoordinator {
                     Some(src.move_state),
                 )
             })?;
-        assert!(
-            machine.check_inv(),
-            "Move2pcMachine invariant failed after decide_commit"
-        );
+        ensure_machine_inv(&machine)?;
 
         let tx_id_i64 = u64_to_i64(tx_id.as_u64(), "tx_id")?;
         let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
@@ -910,10 +900,7 @@ pub fn prepare_source_move_out(
             observed_epoch,
             0,
         )?;
-        assert!(
-            machine.check_inv(),
-            "Move2pcMachine invariant failed before idempotent prepare_source"
-        );
+        ensure_machine_inv(&machine)?;
         let idemp_epoch = machine.prepare_source().map_err(|e| {
             SessionMoveError::from_kernel_err(
                 e,
@@ -922,10 +909,7 @@ pub fn prepare_source_move_out(
                 Some(move_state),
             )
         })?;
-        assert!(
-            machine.check_inv(),
-            "Move2pcMachine invariant failed after idempotent prepare_source"
-        );
+        ensure_machine_inv(&machine)?;
         assert_eq!(idemp_epoch.as_u64(), observed_epoch);
 
         let pre_prepare_epoch = observed_epoch.saturating_sub(1).max(1);
@@ -1042,10 +1026,7 @@ pub fn prepare_source_move_out(
                     Some(move_state),
                 )
             })?;
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed after init_move"
-    );
+    ensure_machine_inv(&machine)?;
 
     let bumped_epoch = machine.prepare_source().map_err(|e| {
         SessionMoveError::from_kernel_err(
@@ -1055,10 +1036,7 @@ pub fn prepare_source_move_out(
             Some(move_state),
         )
     })?;
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed after prepare_source"
-    );
+    ensure_machine_inv(&machine)?;
 
     let mut updated_header: SessionHeader = serde_json::from_str(&header_json)
         .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
@@ -1240,10 +1218,7 @@ pub fn prepare_dest_move_in(
                         source_node: Some(source_node_id),
                     },
                 };
-                assert!(
-                    machine.check_inv(),
-                    "Move2pcMachine invariant failed before idempotent prepare_dest"
-                );
+                ensure_machine_inv(&machine)?;
                 let idemp_dest_epoch = machine
                     .prepare_dest(SessionRev::new(bundle.header.revision), incoming_digest)
                     .map_err(|e| match e {
@@ -1264,10 +1239,7 @@ pub fn prepare_dest_move_in(
                             Some(obs_move_state),
                         ),
                     })?;
-                assert!(
-                    machine.check_inv(),
-                    "Move2pcMachine invariant failed after idempotent prepare_dest"
-                );
+                ensure_machine_inv(&machine)?;
                 assert_eq!(idemp_dest_epoch.as_u64(), obs_epoch);
                 assert_eq!(staged_rev, obs_rev);
 
@@ -1339,17 +1311,11 @@ pub fn prepare_dest_move_in(
     .map_err(|e| {
         SessionMoveError::from_kernel_err(e, Some(tx_id.as_u64()), Some(session_id), None)
     })?;
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed after init_move on dest"
-    );
+    ensure_machine_inv(&machine)?;
     machine.prepare_source().map_err(|e| {
         SessionMoveError::from_kernel_err(e, Some(tx_id.as_u64()), Some(session_id), None)
     })?;
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed after source prepare view on dest"
-    );
+    ensure_machine_inv(&machine)?;
 
     // 1. RFC-0001 §4.4 Slot 4: Persist & SHA-256-verify every referenced blob BEFORE staging rows!
     for blob in &bundle.blobs {
@@ -1411,10 +1377,7 @@ pub fn prepare_dest_move_in(
                 Some(MoveState::PreparedInbound),
             ),
         })?;
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed after prepare_dest"
-    );
+    ensure_machine_inv(&machine)?;
     assert_eq!(dest_epoch.as_u64(), tentative_dest_epoch);
 
     let staged_digest_hex = hex::encode(staged_digest.as_bytes());
@@ -1579,10 +1542,7 @@ pub fn commit_dest_move_in(
                 source_node: Some(source_node_id),
             },
         };
-        assert!(
-            machine.check_inv(),
-            "Move2pcMachine invariant failed before idempotent commit_dest"
-        );
+        ensure_machine_inv(&machine)?;
         let idemp_epoch = machine
             .commit_dest(WriterId::new(new_dest_writer.as_u64()))
             .map_err(|e| {
@@ -1593,10 +1553,7 @@ pub fn commit_dest_move_in(
                     Some(move_state),
                 )
             })?;
-        assert!(
-            machine.check_inv(),
-            "Move2pcMachine invariant failed after idempotent commit_dest"
-        );
+        ensure_machine_inv(&machine)?;
         assert_eq!(idemp_epoch.as_u64(), obs_epoch);
 
         let mut current_header: SessionHeader = serde_json::from_str(&header_json)
@@ -1656,10 +1613,7 @@ pub fn commit_dest_move_in(
             source_node: Some(source_node_id),
         },
     };
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed before commit_dest"
-    );
+    ensure_machine_inv(&machine)?;
     let committed_epoch = machine
         .commit_dest(WriterId::new(new_dest_writer.as_u64()))
         .map_err(|e| {
@@ -1670,10 +1624,7 @@ pub fn commit_dest_move_in(
                 Some(move_state),
             )
         })?;
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed after commit_dest"
-    );
+    ensure_machine_inv(&machine)?;
 
     let mut header: SessionHeader = serde_json::from_str(&header_json)
         .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
@@ -1855,10 +1806,7 @@ pub fn finalize_source_moved_out(
             source_node: Some(source_node_id),
         },
     };
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed before finalize_source_moved_out"
-    );
+    ensure_machine_inv(&machine)?;
     machine.finalize_source_moved_out().map_err(|e| {
         SessionMoveError::from_kernel_err(
             e,
@@ -1867,10 +1815,7 @@ pub fn finalize_source_moved_out(
             Some(src_move_state),
         )
     })?;
-    assert!(
-        machine.check_inv(),
-        "Move2pcMachine invariant failed after finalize_source_moved_out"
-    );
+    ensure_machine_inv(&machine)?;
 
     if src_move_state == MoveState::PreparingMove {
         tx.execute(
@@ -1965,10 +1910,7 @@ pub fn abort_two_phase_move(
                 dst_obs.as_ref(),
                 committed_writer,
             )?;
-            assert!(
-                machine.check_inv(),
-                "Move2pcMachine invariant failed before refused decide_and_abort"
-            );
+            ensure_machine_inv(&machine)?;
             let err = machine
                 .decide_and_abort(WriterId::new(restored_source_writer.as_u64()))
                 .expect_err("decide_and_abort after Commit must be rejected by kernel");
@@ -2084,10 +2026,7 @@ pub fn abort_two_phase_move(
                 ));
             };
 
-            assert!(
-                machine.check_inv(),
-                "Move2pcMachine invariant failed before decide_and_abort"
-            );
+            ensure_machine_inv(&machine)?;
             let bumped_src_epoch = machine
                 .decide_and_abort(WriterId::new(restored_source_writer.as_u64()))
                 .map_err(|e| {
@@ -2098,10 +2037,7 @@ pub fn abort_two_phase_move(
                         Some(src_obs.move_state),
                     )
                 })?;
-            assert!(
-                machine.check_inv(),
-                "Move2pcMachine invariant failed after decide_and_abort"
-            );
+            ensure_machine_inv(&machine)?;
 
             // Step 1: Durably record `Abort` in coordinator SQLite WAL BEFORE unfreezing `source`!
             record_abort_in_coordinator(
@@ -2162,10 +2098,7 @@ pub fn abort_two_phase_move(
             source_node: Some(source_node_id),
         },
     };
-    assert!(
-        idemp_check.check_inv(),
-        "Move2pcMachine invariant failed on post-abort state verification"
-    );
+    ensure_machine_inv(&idemp_check)?;
 
     Ok(restored_header)
 }

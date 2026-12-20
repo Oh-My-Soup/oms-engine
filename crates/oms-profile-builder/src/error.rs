@@ -94,6 +94,16 @@ pub enum ProfileBuildError {
         reason: String,
     },
 
+    /// `rust_constructor_expr` is missing from or does not match `tcb-opt-in.toml` approval.
+    #[error(
+        "unapproved or mismatched rust_constructor_expr in TCB crate `{crate_name}` (module `{module_id}`): {reason}"
+    )]
+    UnapprovedConstructorExpr {
+        module_id: String,
+        crate_name: String,
+        reason: String,
+    },
+
     /// Bundled `ConfinedComponent` or `ConfinedNative` artifact failed validation.
     #[error("invalid confined artifact for module `{module_id}`: {reason}")]
     InvalidConfinedArtifact { module_id: String, reason: String },

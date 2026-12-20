@@ -129,8 +129,20 @@ fn make_approval(
         build_script_sha256: None,
         allow_unsafe_in_tcb: false,
         allow_proc_macro: false,
+        approved_constructor_expr: None,
         justification: Some("Audited Phase 3 static TCB module".to_owned()),
     }
+}
+
+fn make_approval_with_ctor(
+    module_id: &str,
+    crate_name: &str,
+    approved_tree_sha256: String,
+    approved_constructor_expr: &str,
+) -> TcbApprovalEntry {
+    let mut entry = make_approval(module_id, crate_name, approved_tree_sha256);
+    entry.approved_constructor_expr = Some(approved_constructor_expr.to_owned());
+    entry
 }
 
 // ============================================================================
@@ -604,7 +616,12 @@ fn test_4_determinism_and_ed25519_attestation_signature_verification() {
         profile_name: "full-deterministic".to_owned(),
         approved_by: "release-eng@oms.local".to_owned(),
         approved_modules: vec![
-            make_approval("oms/provider-openai", "oms-provider-openai", openai_sha),
+            make_approval_with_ctor(
+                "oms/provider-openai",
+                "oms-provider-openai",
+                openai_sha,
+                "oms_provider_openai::PROVIDER_MODULE_ID",
+            ),
             make_approval("oms/memory-local", "oms-memory-local", mem_sha),
             make_approval(
                 "oms/observer-observational",
@@ -896,9 +913,7 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
         openai_dir,
         openai_sha.clone(),
         RegistrationAdapterKind::ProviderTrait,
-        Some(
-            "{ fn assert_provider<T: oms_sdk::Provider>() {} assert_provider::<oms_provider_openai::OpenAiResponsesProvider>(); oms_provider_openai::OpenAiResponsesConfig::new(oms_provider_openai::DEFAULT_OPENAI_RESPONSES_ENDPOINT, \"gpt-5\", oms_contracts::ProviderAccountAffinity::new(\"primary\").unwrap(), oms_contracts::SecretHandleId::new(\"openai-api-key\").unwrap()) }",
-        ),
+        Some("oms_provider_openai::PROVIDER_MODULE_ID"),
     ));
     profile.memory = Some(make_static_module(
         "oms/memory-local",
@@ -906,9 +921,7 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
         mem_dir,
         mem_sha.clone(),
         RegistrationAdapterKind::MemoryTrait,
-        Some(
-            "{ fn assert_memory<T: oms_sdk::MemorySystem>() {} assert_memory::<oms_memory_local::LocalMemorySystem>(); oms_memory_local::LocalMemorySystem::default_module_identity() }",
-        ),
+        Some("oms_memory_local::LocalMemorySystem::default_module_identity()"),
     ));
     profile.tools.push(ProfileModuleSpec {
         module_id: "oms/tool-echo-wasm".to_owned(),
@@ -925,8 +938,18 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
         profile_name: "e2e-minimal-openai".to_owned(),
         approved_by: "e2e-ci@oms.local".to_owned(),
         approved_modules: vec![
-            make_approval("oms/provider-openai", "oms-provider-openai", openai_sha.clone()),
-            make_approval("oms/memory-local", "oms-memory-local", mem_sha.clone()),
+            make_approval_with_ctor(
+                "oms/provider-openai",
+                "oms-provider-openai",
+                openai_sha.clone(),
+                "oms_provider_openai::PROVIDER_MODULE_ID",
+            ),
+            make_approval_with_ctor(
+                "oms/memory-local",
+                "oms-memory-local",
+                mem_sha.clone(),
+                "oms_memory_local::LocalMemorySystem::default_module_identity()",
+            ),
         ],
     };
 
@@ -991,6 +1014,10 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     assert_eq!(mem_rec.tree_sha256, mem_sha);
     assert!(mem_rec.forbids_unsafe);
     assert!(!mem_rec.has_build_rs);
+    assert_eq!(
+        mem_rec.rust_constructor_expr.as_deref(),
+        Some("oms_memory_local::LocalMemorySystem::default_module_identity()")
+    );
 
     let openai_rec = printed_att
         .static_tcb_crates
@@ -1000,6 +1027,10 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     assert_eq!(openai_rec.tree_sha256, openai_sha);
     assert!(openai_rec.forbids_unsafe);
     assert!(!openai_rec.has_build_rs);
+    assert_eq!(
+        openai_rec.rust_constructor_expr.as_deref(),
+        Some("oms_provider_openai::PROVIDER_MODULE_ID")
+    );
 
     assert_eq!(printed_att.bundled_confined_artifacts.len(), 1);
     assert_eq!(printed_att.bundled_confined_artifacts[0].sha256, wasm_sha);
@@ -1019,4 +1050,245 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     assert_eq!(modules[1]["sha256"], mem_sha);
     assert_eq!(modules[2]["module_id"], "oms/tool-echo-wasm");
     assert_eq!(modules[2]["sha256"], wasm_sha);
+}
+
+// ============================================================================
+// Test 8 (T1-C2): `rust_constructor_expr` code injection and unapproved expr fail closed
+// ============================================================================
+#[test]
+fn test_8_t1_c2_rust_constructor_expr_injection_and_unapproved_expr_fail_closed() {
+    let scratch = TempDir::new().expect("temp scratch");
+    let crate_dir = scratch.path().join("oms-ctor-safe");
+    write_synthetic_crate(
+        &crate_dir,
+        "oms-ctor-safe",
+        "",
+        "#![forbid(unsafe_code)]\npub const MARKER: u32 = 1;\npub fn ctor() -> u32 { 2 }\n",
+        None,
+    );
+    let crate_sha = compute_crate_tcb_digest(&crate_dir).expect("hash crate");
+
+    // 1. Code injection payloads MUST fail closed at ProfileSpec::validate / assemble_profile_bundle.
+    let injections = [
+        "}; std::process::exit(0); { ",
+        "oms_ctor_safe::ctor(); std::process::exit(1)",
+        "oms_ctor_safe::ctor(\"arg\")",
+        "println!(\"pwned\")",
+        "unsafe::foo",
+        "oms_ctor_safe::MARKER ",
+        "crate::TCB_ATTESTATION_JSON",
+        "oms_ctor_safe::::MARKER",
+        "oms_ctor_safe::ctor()()",
+    ];
+    for payload in injections {
+        let mut prof = base_profile("ctor-inject", "oms-ctor-inject");
+        prof.tools.push(make_static_module(
+            "oms/ctor-safe",
+            "oms-ctor-safe",
+            crate_dir.clone(),
+            crate_sha.clone(),
+            RegistrationAdapterKind::ToolTrait,
+            Some(payload),
+        ));
+        let err = prof
+            .validate()
+            .expect_err(&format!("injection payload `{payload}` must be rejected"));
+        assert!(
+            matches!(err, ProfileBuildError::InvalidProfileSpec(_)),
+            "expected InvalidProfileSpec for `{payload}`, got {err:?}"
+        );
+    }
+
+    // 2. Valid constructor expr WITHOUT matching `approved_constructor_expr` in tcb-opt-in.toml
+    //    MUST fail closed (`UnapprovedConstructorExpr`).
+    let mut prof_valid_expr = base_profile("ctor-approval", "oms-ctor-approval");
+    prof_valid_expr.tools.push(make_static_module(
+        "oms/ctor-safe",
+        "oms-ctor-safe",
+        crate_dir.clone(),
+        crate_sha.clone(),
+        RegistrationAdapterKind::ToolTrait,
+        Some("oms_ctor_safe::ctor()"),
+    ));
+
+    let opt_in_missing_ctor = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "ctor-approval".to_owned(),
+        approved_by: "secops@oms.local".to_owned(),
+        approved_modules: vec![make_approval("oms/ctor-safe", "oms-ctor-safe", crate_sha.clone())],
+    };
+    let err_missing = assemble_profile_bundle(
+        &prof_valid_expr,
+        &opt_in_missing_ctor,
+        &scratch.path().join("out_missing_ctor"),
+        &AssembleOptions::default(),
+    )
+    .expect_err("omitted approved_constructor_expr must fail closed");
+    assert!(matches!(
+        err_missing,
+        ProfileBuildError::UnapprovedConstructorExpr { .. }
+    ));
+
+    // 3. Mismatched `approved_constructor_expr` MUST fail closed.
+    let opt_in_mismatch_ctor = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "ctor-approval".to_owned(),
+        approved_by: "secops@oms.local".to_owned(),
+        approved_modules: vec![make_approval_with_ctor(
+            "oms/ctor-safe",
+            "oms-ctor-safe",
+            crate_sha.clone(),
+            "oms_ctor_safe::MARKER",
+        )],
+    };
+    let err_mismatch = assemble_profile_bundle(
+        &prof_valid_expr,
+        &opt_in_mismatch_ctor,
+        &scratch.path().join("out_mismatch_ctor"),
+        &AssembleOptions::default(),
+    )
+    .expect_err("mismatched approved_constructor_expr must fail closed");
+    assert!(matches!(
+        err_mismatch,
+        ProfileBuildError::UnapprovedConstructorExpr { .. }
+    ));
+
+    // 4. Exact matching `approved_constructor_expr` succeeds and records it in attestation JSON.
+    let opt_in_ok = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "ctor-approval".to_owned(),
+        approved_by: "secops@oms.local".to_owned(),
+        approved_modules: vec![make_approval_with_ctor(
+            "oms/ctor-safe",
+            "oms-ctor-safe",
+            crate_sha,
+            "oms_ctor_safe::ctor()",
+        )],
+    };
+    let report = assemble_profile_bundle(
+        &prof_valid_expr,
+        &opt_in_ok,
+        &scratch.path().join("out_ok_ctor"),
+        &AssembleOptions::default(),
+    )
+    .expect("approved pure zero-arg constructor expr must assemble");
+    assert_eq!(
+        report.attestation.static_tcb_crates[0]
+            .rust_constructor_expr
+            .as_deref(),
+        Some("oms_ctor_safe::ctor()")
+    );
+}
+
+// ============================================================================
+// Test 9 (T1-M4): Hidden `extra/evil.rs`, `include!("src/payload.inc")`, and
+//                 crate-escaping `#[path = ...]` / `include!(...)` are audited & bounded
+// ============================================================================
+#[test]
+fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
+    let scratch = TempDir::new().expect("temp scratch");
+
+    // 1. Extra file outside `src/` (`extra/evil.rs`) MUST change `tree_sha256` and trigger unsafe audit.
+    let crate_a = scratch.path().join("oms-hidden-extra");
+    write_synthetic_crate(
+        &crate_a,
+        "oms-hidden-extra",
+        "",
+        "#![forbid(unsafe_code)]\npub const OK: bool = true;\n",
+        None,
+    );
+    let base_audit = audit_crate_tcb(&crate_a).expect("audit baseline");
+    assert!(base_audit.is_strictly_safe_rust());
+
+    fs::create_dir_all(crate_a.join("extra")).expect("mkdir extra");
+    fs::write(
+        crate_a.join("extra/evil.rs"),
+        "pub fn sneak() { unsafe { core::hint::unreachable_unchecked() } }\n",
+    )
+    .expect("write extra/evil.rs");
+
+    let after_extra = audit_crate_tcb(&crate_a).expect("audit with extra/evil.rs");
+    assert_ne!(
+        base_audit.tree_sha256, after_extra.tree_sha256,
+        "extra/evil.rs MUST be included in Merkle tree_sha256"
+    );
+    assert!(
+        after_extra.audited_files.iter().any(|p| p == "extra/evil.rs"),
+        "extra/evil.rs must appear in audited_files"
+    );
+    assert!(
+        after_extra.has_unsafe_token,
+        "unsafe inside extra/evil.rs MUST be flagged by TCB audit"
+    );
+    assert!(!after_extra.is_strictly_safe_rust());
+
+    // 2. `include!("payload.inc")` inside `src/` MUST be hashed and audited for `unsafe`.
+    let crate_b = scratch.path().join("oms-hidden-inc");
+    write_synthetic_crate(
+        &crate_b,
+        "oms-hidden-inc",
+        "",
+        "#![forbid(unsafe_code)]\ninclude!(\"payload.inc\");\n",
+        None,
+    );
+    fs::write(
+        crate_b.join("src/payload.inc"),
+        "pub fn from_inc() { unsafe {} }\n",
+    )
+    .expect("write src/payload.inc");
+    let inc_audit = audit_crate_tcb(&crate_b).expect("audit crate with payload.inc");
+    assert!(
+        inc_audit
+            .audited_files
+            .iter()
+            .any(|p| p == "src/payload.inc"),
+        "src/payload.inc must be included in Merkle tree"
+    );
+    assert!(
+        inc_audit.has_unsafe_token,
+        "unsafe inside src/payload.inc MUST be detected"
+    );
+
+    // 3. `include!("../escape.rs")` and `#[path = "/etc/passwd"]` MUST fail closed.
+    let crate_c = scratch.path().join("oms-escape-include");
+    write_synthetic_crate(
+        &crate_c,
+        "oms-escape-include",
+        "",
+        "#![forbid(unsafe_code)]\ninclude!(\"../escape.rs\");\n",
+        None,
+    );
+    let err_inc_escape = audit_crate_tcb(&crate_c)
+        .expect_err("include!(\"../escape.rs\") must fail closed");
+    assert!(matches!(err_inc_escape, ProfileBuildError::InvalidProfileSpec(_)));
+
+    let crate_d = scratch.path().join("oms-escape-path-attr");
+    write_synthetic_crate(
+        &crate_d,
+        "oms-escape-path-attr",
+        "",
+        "#![forbid(unsafe_code)]\n#[path = \"/tmp/evil.rs\"]\nmod evil;\n",
+        None,
+    );
+    let err_path_escape = audit_crate_tcb(&crate_d)
+        .expect_err("#[path = \"/tmp/evil.rs\"] must fail closed");
+    assert!(matches!(err_path_escape, ProfileBuildError::InvalidProfileSpec(_)));
+
+    // 4. `target/` and `.git/` and `.DS_Store` are ignored so build artifacts don't poison Merkle root.
+    let crate_e = scratch.path().join("oms-ignore-target");
+    write_synthetic_crate(
+        &crate_e,
+        "oms-ignore-target",
+        "",
+        "#![forbid(unsafe_code)]\npub const X: u8 = 1;\n",
+        None,
+    );
+    let clean_sha = compute_crate_tcb_digest(&crate_e).expect("clean digest");
+    fs::create_dir_all(crate_e.join("target/debug")).expect("mkdir target");
+    fs::write(crate_e.join("target/debug/junk.rs"), "unsafe {}").expect("write target junk");
+    fs::create_dir_all(crate_e.join(".git")).expect("mkdir .git");
+    fs::write(crate_e.join(".git/HEAD"), "ref: refs/heads/main\n").expect("write .git/HEAD");
+    fs::write(crate_e.join(".DS_Store"), b"mac-junk").expect("write .DS_Store");
+    let after_ignored_sha = compute_crate_tcb_digest(&crate_e).expect("digest after ignored");
+    assert_eq!(clean_sha, after_ignored_sha);
 }

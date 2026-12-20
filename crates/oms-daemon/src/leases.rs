@@ -125,7 +125,10 @@ impl SessionLeaseService {
             ));
         }
 
-        let mut guard = self.leases.lock().expect("lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let expires_at = now_unix_ms.saturating_add(ttl_ms);
 
         match guard.get_mut(&session_id) {
@@ -191,7 +194,10 @@ impl SessionLeaseService {
             ));
         }
 
-        let mut guard = self.leases.lock().expect("lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let rec = guard
             .get_mut(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -233,7 +239,10 @@ impl SessionLeaseService {
         lease_epoch: LeaseEpoch,
         now_unix_ms: u64,
     ) -> Result<(), DaemonError> {
-        let mut guard = self.leases.lock().expect("lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let rec = guard
             .get_mut(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -278,7 +287,10 @@ impl SessionLeaseService {
             ));
         }
 
-        let mut guard = self.leases.lock().expect("lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let expires_at = now_unix_ms.saturating_add(ttl_ms);
 
         match guard.get_mut(&session_id) {
@@ -324,7 +336,10 @@ impl SessionLeaseService {
             ));
         }
 
-        let mut guard = self.leases.lock().expect("lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let rec = guard
             .get_mut(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -351,7 +366,10 @@ impl SessionLeaseService {
     /// 2PC move phase 2 (`thaw`): unfreezes a frozen session for matching `tx_id`,
     /// re-enabling mutations and daemon self-upgrade.
     pub fn thaw(&self, session_id: SessionId, tx_id: &str) -> Result<MoveState, DaemonError> {
-        let mut guard = self.leases.lock().expect("lease mutex poisoned");
+        let mut guard = self
+            .leases
+            .lock()
+            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let rec = guard
             .get_mut(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -380,7 +398,10 @@ impl SessionLeaseService {
         lease_epoch: LeaseEpoch,
         now_unix_ms: u64,
     ) -> Result<LeaseEpoch, DaemonError> {
-        let guard = self.leases.lock().expect("lease mutex poisoned");
+        let guard = self
+            .leases
+            .lock()
+            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let rec = guard
             .get(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -413,13 +434,16 @@ impl SessionLeaseService {
 
     /// Inspect the current lease record for `session_id`, if any.
     pub fn inspect(&self, session_id: SessionId) -> Option<SessionLeaseRecord> {
-        let guard = self.leases.lock().expect("lease mutex poisoned");
+        let guard = self.leases.lock().ok()?;
         guard.get(&session_id).cloned()
     }
 
     /// Gate daemon self-upgrade: blocks while ANY session is in [`MoveState::Frozen`]!
     pub fn check_self_upgrade_allowed(&self) -> Result<(), DaemonError> {
-        let guard = self.leases.lock().expect("lease mutex poisoned");
+        let guard = self
+            .leases
+            .lock()
+            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         for rec in guard.values() {
             if rec.move_state == MoveState::Frozen {
                 return Err(DaemonError::UpgradeBlocked(format!(

@@ -3,7 +3,8 @@
 
 use crate::error::ProfileBuildError;
 use crate::spec::{
-    validate_crate_name, validate_slug_identifier, ProfileModuleSpec, ProfileTransport,
+    validate_crate_name, validate_rust_constructor_expr, validate_slug_identifier,
+    ProfileModuleSpec, ProfileTransport,
 };
 use crate::tcb_audit::{audit_crate_tcb, expr_contains_unsafe, CrateTcbAudit};
 use oms_contracts::{ArtifactDigest, ModuleId};
@@ -43,6 +44,10 @@ pub struct TcbApprovalEntry {
     /// Explicit opt-in for `proc-macro = true` crates (defaults to `false` -> fail closed).
     #[serde(default)]
     pub allow_proc_macro: bool,
+    /// Explicitly approved pure-path / zero-arg `rust_constructor_expr` (required to match
+    /// `ProfileModuleSpec::rust_constructor_expr` whenever the profile specifies one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_constructor_expr: Option<String>,
     /// Optional human audit rationale recorded by the operator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justification: Option<String>,
@@ -135,6 +140,14 @@ impl TcbOptInManifest {
                 ArtifactDigest::from_hex(bs_sha).map_err(|e| {
                     ProfileBuildError::InvalidOptInManifest(format!(
                         "invalid build_script_sha256 for module `{}`: {e}",
+                        entry.module_id
+                    ))
+                })?;
+            }
+            if let Some(ctor_expr) = &entry.approved_constructor_expr {
+                validate_rust_constructor_expr(ctor_expr).map_err(|e| {
+                    ProfileBuildError::InvalidOptInManifest(format!(
+                        "invalid approved_constructor_expr for module `{}`: {e}",
                         entry.module_id
                     ))
                 })?;
@@ -304,14 +317,36 @@ pub fn verify_static_module_against_opt_in(
         });
     }
 
-    // Also guard `rust_constructor_expr` against injecting `unsafe` into the generated binary crate!
+    // 6. Enforce strict grammar and explicit TCB opt-in approval for `rust_constructor_expr`.
     if let Some(expr) = &module.rust_constructor_expr {
+        validate_rust_constructor_expr(expr)?;
         if expr_contains_unsafe(expr) {
             return Err(ProfileBuildError::UnapprovedUnsafeCode {
                 module_id: module.module_id.clone(),
                 crate_name: crate_name.to_owned(),
                 reason: "`rust_constructor_expr` must not contain `unsafe` tokens (generated binary enforces `#![forbid(unsafe_code)]`)".to_owned(),
             });
+        }
+        match approval.approved_constructor_expr.as_deref() {
+            Some(approved) if approved == expr.as_str() => {}
+            Some(approved) => {
+                return Err(ProfileBuildError::UnapprovedConstructorExpr {
+                    module_id: module.module_id.clone(),
+                    crate_name: crate_name.to_owned(),
+                    reason: format!(
+                        "profile requested `{expr}` but tcb-opt-in.toml approved `{approved}`"
+                    ),
+                });
+            }
+            None => {
+                return Err(ProfileBuildError::UnapprovedConstructorExpr {
+                    module_id: module.module_id.clone(),
+                    crate_name: crate_name.to_owned(),
+                    reason: format!(
+                        "profile requested `{expr}` but `approved_constructor_expr` is missing in tcb-opt-in.toml"
+                    ),
+                });
+            }
         }
     }
 

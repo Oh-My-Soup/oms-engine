@@ -1425,6 +1425,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-beads-kernel"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
 name = "oms-board-kernel"
 version = "0.1.0"
 dependencies = [
@@ -1865,6 +1872,8 @@ dependencies = [
  "async-trait",
  "ed25519-dalek",
  "hex",
+ "oms-beads-kernel",
+ "oms-board-kernel",
  "oms-contracts",
  "oms-sdk",
  "oms-wire",

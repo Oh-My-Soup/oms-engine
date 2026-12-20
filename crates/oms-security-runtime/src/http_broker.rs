@@ -200,6 +200,30 @@ fn authorize_url_for_secret(
     Ok(())
 }
 
+fn is_scope_narrowed(old: &BrokerSecretEntry, new: &BrokerSecretEntry) -> bool {
+    // Narrowed if any previously allowed origin is removed.
+    if old
+        .allowed_origins
+        .iter()
+        .any(|orig| !new.allowed_origins.contains(orig))
+    {
+        return true;
+    }
+    // Narrowed if previously unrestricted paths become restricted, or any previously
+    // allowed path prefix is no longer covered by the new prefixes.
+    if old.allowed_path_prefixes.is_empty() && !new.allowed_path_prefixes.is_empty() {
+        return true;
+    }
+    if old
+        .allowed_path_prefixes
+        .iter()
+        .any(|old_prefix| !path_matches_prefixes(old_prefix, &new.allowed_path_prefixes))
+    {
+        return true;
+    }
+    false
+}
+
 /// Scoped Host HTTP Credential Broker implementing [`oms_sdk::HttpCredentialBroker`].
 ///
 /// Never follows HTTP redirects automatically (`reqwest::redirect::Policy::none()`) and enforces
@@ -289,6 +313,8 @@ impl ScopedHttpCredentialBroker {
     /// Register (or replace) a scoped secret entry in the broker registry.
     ///
     /// All `allowed_origins` are validated and normalized to canonical `scheme://host:port` form.
+    /// If overwriting an existing handle narrows its allowed origin or path scope, monotonically
+    /// bumps `capability_epoch` on [`LiveEpochFence`] so in-flight requests are fenced.
     pub fn register_secret(&self, mut entry: BrokerSecretEntry) -> Result<(), SdkError> {
         entry.allowed_origins = entry
             .allowed_origins
@@ -297,21 +323,34 @@ impl ScopedHttpCredentialBroker {
             .collect::<Result<Vec<_>, _>>()?;
         validate_path_prefixes(&entry.allowed_path_prefixes)?;
 
-        let mut guard = self
-            .secrets
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.insert(entry.handle.clone(), entry);
+        let narrowed = {
+            let mut guard = self
+                .secrets
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev = guard.insert(entry.handle.clone(), entry.clone());
+            prev.as_ref().is_some_and(|old| is_scope_narrowed(old, &entry))
+        };
+        if narrowed {
+            let _ = self.epochs.bump_capability();
+        }
         Ok(())
     }
 
-    /// Revoke a previously registered secret handle. Returns `true` if the handle existed.
+    /// Revoke a previously registered secret handle and bump `capability_epoch` if it existed.
+    /// Returns `true` if the handle existed.
     pub fn revoke_secret(&self, handle: &SecretHandleId) -> bool {
-        let mut guard = self
-            .secrets
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(handle).is_some()
+        let removed = {
+            let mut guard = self
+                .secrets
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(handle).is_some()
+        };
+        if removed {
+            let _ = self.epochs.bump_capability();
+        }
+        removed
     }
 
     /// Borrow the shared [`LiveEpochFence`] enforced by this broker.
@@ -408,16 +447,17 @@ fn validate_caller_headers(
         })?;
         let lower = header_name.as_str();
 
-        if lower == "host" {
-            return Err(SdkError::CapabilityDenied(
-                "caller-supplied Host header is forbidden by HTTP broker".to_owned(),
-            ));
+        if matches!(lower, "host" | "transfer-encoding" | "content-length") {
+            return Err(SdkError::CapabilityDenied(format!(
+                "caller-supplied '{lower}' header is forbidden by HTTP broker"
+            )));
         }
 
         if let Some(cred_header) = injected_cred_header {
             if lower == "authorization"
                 || lower == "proxy-authorization"
                 || lower == "x-api-key"
+                || lower == "cookie"
                 || lower == cred_header.as_str()
             {
                 return Err(SdkError::CapabilityDenied(format!(
@@ -479,6 +519,21 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                         "invalid credential_header '{cred_header_raw}': {err}"
                     ))
                 })?;
+            if matches!(
+                header_name.as_str(),
+                "host"
+                    | "cookie"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "upgrade"
+                    | "te"
+            ) {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "forbidden credential_header '{}' rejected by HTTP broker",
+                    header_name.as_str()
+                )));
+            }
             Some(header_name)
         } else {
             None
@@ -486,7 +541,8 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
 
         let caller_headers = validate_caller_headers(&req.headers, cred_header_name.as_ref())?;
 
-        let injected_cred: Option<(BrokerSecretEntry, HeaderName, HeaderValue)> =
+        // Validate secret presence, scope, and header format before entering the hop loop.
+        let secret_binding: Option<(SecretHandleId, HeaderName, String)> =
             if let (Some(ref handle), Some(cred_name)) = (&req.secret_handle, cred_header_name) {
                 let entry = self.lookup_secret(handle).ok_or_else(|| {
                     SdkError::CapabilityDenied(format!(
@@ -496,16 +552,16 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
 
                 authorize_url_for_secret(&initial_url, &initial_origin, &entry)?;
 
-                let prefix = req.credential_prefix.as_deref().unwrap_or("");
+                let prefix = req.credential_prefix.as_deref().unwrap_or("").to_owned();
                 let combined = format!("{prefix}{}", entry.secret_value);
-                let cred_header_value = HeaderValue::from_str(&combined).map_err(|_| {
+                let _ = HeaderValue::from_str(&combined).map_err(|_| {
                     SdkError::InvalidArgument(
                         "injected credential header value contains invalid HTTP header bytes"
                             .to_owned(),
                     )
                 })?;
 
-                Some((entry, cred_name, cred_header_value))
+                Some((handle.clone(), cred_name, prefix))
             } else {
                 None
             };
@@ -527,6 +583,29 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
             self.epochs
                 .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
 
+            let current_origin = canonical_origin(&current_url)?;
+            let hop_cred: Option<(HeaderName, HeaderValue)> =
+                if let Some((ref handle, ref cred_name, ref prefix)) = secret_binding {
+                    // Re-fetch live secret entry on EVERY hop so revocations or scope
+                    // narrowings take effect immediately before sending any hop.
+                    let entry = self.lookup_secret(handle).ok_or_else(|| {
+                        SdkError::CapabilityDenied(format!(
+                            "unknown or revoked secret handle '{handle}'"
+                        ))
+                    })?;
+                    authorize_url_for_secret(&current_url, &current_origin, &entry)?;
+                    let combined = format!("{prefix}{}", entry.secret_value);
+                    let cred_value = HeaderValue::from_str(&combined).map_err(|_| {
+                        SdkError::InvalidArgument(
+                            "injected credential header value contains invalid HTTP header bytes"
+                                .to_owned(),
+                        )
+                    })?;
+                    Some((cred_name.clone(), cred_value))
+                } else {
+                    None
+                };
+
             let mut builder = self
                 .client
                 .request(current_method.clone(), current_url.clone())
@@ -541,7 +620,7 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                 builder = builder.header(name, value);
             }
 
-            if let Some((_, ref cred_name, ref cred_value)) = injected_cred {
+            if let Some((ref cred_name, ref cred_value)) = hop_cred {
                 builder = builder.header(cred_name, cred_value);
             }
 
@@ -590,7 +669,6 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                             )))
                         })?;
 
-                        let current_origin = canonical_origin(&current_url)?;
                         let next_origin = canonical_origin(&next_url)?;
 
                         match &req.redirect_policy {
@@ -616,9 +694,14 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                             RedirectPolicy::DenyAll => unreachable!(),
                         }
 
-                        // Reauthorize redirect target against the secret handle's origin & path scope.
-                        if let Some((ref entry, _, _)) = injected_cred {
-                            authorize_url_for_secret(&next_url, &next_origin, entry)?;
+                        // Re-fetch live secret entry & reauthorize redirect target on EVERY hop.
+                        if let Some((ref handle, _, _)) = secret_binding {
+                            let entry = self.lookup_secret(handle).ok_or_else(|| {
+                                SdkError::CapabilityDenied(format!(
+                                    "unknown or revoked secret handle '{handle}'"
+                                ))
+                            })?;
+                            authorize_url_for_secret(&next_url, &next_origin, &entry)?;
                         }
 
                         // Standard HTTP redirect method/body handling.

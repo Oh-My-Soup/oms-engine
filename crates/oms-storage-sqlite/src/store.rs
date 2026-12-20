@@ -41,22 +41,116 @@ impl std::fmt::Debug for SqliteSessionStore {
     }
 }
 
+pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refusing to open symlinked SQLite database `{}`",
+                path.display()
+            )));
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let existed = match std::fs::symlink_metadata(parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(SdkError::CapabilityDenied(format!(
+                            "refusing SQLite database inside symlinked directory `{}`",
+                            parent.display()
+                        )));
+                    }
+                    true
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        SdkError::Internal(format!(
+                            "failed to create parent directory `{}`: {err}",
+                            parent.display()
+                        ))
+                    })?;
+                    false
+                }
+                Err(e) => {
+                    return Err(SdkError::Internal(format!(
+                        "failed to stat parent directory `{}`: {e}",
+                        parent.display()
+                    )));
+                }
+            };
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                let is_shared_dir = matches!(
+                    canon.to_str(),
+                    Some("/" | "/tmp" | "/var/tmp" | "/dev/shm")
+                ) || std::env::var_os("HOME")
+                    .is_some_and(|home| Path::new(&home) == canon.as_path());
+
+                let owned_by_self = std::fs::metadata("/proc/self")
+                    .ok()
+                    .zip(std::fs::metadata(parent).ok())
+                    .is_some_and(|(self_meta, dir_meta)| self_meta.uid() == dir_meta.uid());
+
+                if (!existed || owned_by_self) && !is_shared_dir {
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| {
+                            SdkError::Internal(format!(
+                                "failed to set 0o700 on SQLite parent directory `{}`: {e}",
+                                parent.display()
+                            ))
+                        })?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn harden_sqlite_db_files(path: &Path) -> Result<(), SdkError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            SdkError::Internal(format!(
+                "failed to set 0o600 on SQLite database `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        // Best-effort restrict WAL/SHM sidecar files if SQLite created them.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = Path::new(&sidecar);
+            if let Ok(meta) = std::fs::symlink_metadata(sidecar_path) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    let _ = std::fs::set_permissions(
+                        sidecar_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 impl SqliteSessionStore {
     /// Open (or create) a durable file-backed SQLite WAL session store.
     ///
-    /// Enforces `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;`.
+    /// Enforces `0o700` on private parent directories, `0o600` on the database file,
+    /// and `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SdkError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    SdkError::Internal(format!(
-                        "failed to create parent directory `{}`: {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
+        prepare_private_sqlite_path(path)?;
 
         let conn = Connection::open_with_flags(
             path,
@@ -68,6 +162,7 @@ impl SqliteSessionStore {
 
         configure_pragmas(&conn, true)?;
         initialize_schema(&conn)?;
+        harden_sqlite_db_files(path)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

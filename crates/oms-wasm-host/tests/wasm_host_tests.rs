@@ -13,8 +13,9 @@
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, ContentBlock, ContentDigest,
-    LeaseEpoch, LogicalCallId, PolicyEpoch, ResourceHandleId, SessionId, ToolInvocation, TurnId,
+    ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock,
+    ContentDigest, FsConstraints, LeaseEpoch, LogicalCallId, PolicyEpoch, RelativeResourcePath,
+    ResourceHandleId, SessionId, ToolInvocation, TurnId,
 };
 use oms_sdk::{
     CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
@@ -114,6 +115,17 @@ fn setup_confined_broker() -> (
     (dir, epochs, broker, root_handle)
 }
 
+fn workspace_fs_read_grant() -> Vec<CapabilitySpec> {
+    vec![CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            allow_subdirectories: true,
+            ..FsConstraints::default()
+        },
+    }]
+}
+
 fn make_tool_invocation(
     tool_id: &str,
     arguments_json: serde_json::Value,
@@ -140,7 +152,7 @@ fn make_tool_invocation(
             policy_epoch,
             capability_epoch,
         }),
-        granted_capabilities: Vec::new(),
+        granted_capabilities: workspace_fs_read_grant(),
     }
 }
 
@@ -196,7 +208,8 @@ async fn test_valid_brokered_fs_read_succeeds() {
         live.lease_epoch,
         live.policy_epoch,
         live.capability_epoch,
-    );
+    )
+    .with_granted_capabilities(workspace_fs_read_grant());
     let resp = host
         .invoke(
             "wasm_read_file",
@@ -336,7 +349,8 @@ async fn test_unauthorized_fs_and_stale_lease_denied() {
                     live.lease_epoch,
                     live.policy_epoch,
                     live.capability_epoch,
-                ),
+                )
+                .with_granted_capabilities(workspace_fs_read_grant()),
             )
             .await
             .expect_err("symlink escape must be denied");
@@ -364,7 +378,8 @@ async fn test_unauthorized_fs_and_stale_lease_denied() {
                 stale_lease,
                 live.policy_epoch,
                 live.capability_epoch,
-            ),
+            )
+            .with_granted_capabilities(workspace_fs_read_grant()),
         )
         .await
         .expect_err("stale lease_epoch must be rejected");
@@ -421,7 +436,8 @@ async fn test_unauthorized_fs_and_stale_lease_denied() {
                 new_lease,
                 live.policy_epoch,
                 live.capability_epoch,
-            ),
+            )
+            .with_granted_capabilities(workspace_fs_read_grant()),
         )
         .await
         .expect_err("revoked root handle must be denied");
@@ -594,7 +610,8 @@ async fn test_host_call_quota_traps_spam() {
                 live.lease_epoch,
                 live.policy_epoch,
                 live.capability_epoch,
-            ),
+            )
+            .with_granted_capabilities(workspace_fs_read_grant()),
         )
         .await
         .expect_err("host-call spam must trap on HostCallQuotaExceeded");
@@ -730,4 +747,293 @@ async fn test_cancel_signal_interrupts_spinning_guest() {
     let _ = cancel_thread.join();
 
     assert_eq!(err, WasmHostError::Cancelled);
+}
+
+#[tokio::test]
+async fn test_t1_c1_missing_authorization_binding_fails_closed() {
+    let (_dir, _epochs, broker, _root_handle) = setup_confined_broker();
+    let host = shared_host_with_config(WasmComponentConfig::default());
+    let spy = Arc::new(CountingHostCapProxy::new(broker));
+
+    let inv_without_binding = ToolInvocation {
+        logical_call_id: LogicalCallId::new(99),
+        tool_id: "wasm_read_file".to_owned(),
+        arguments_json: serde_json::json!({
+            "root_handle": "workspace-root",
+            "rel_path": "hello.txt"
+        }),
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: workspace_fs_read_grant(),
+    };
+
+    // 1. WasmInvocationContext::from_tool_invocation MUST fail closed when binding is None.
+    let ctx_err = WasmInvocationContext::from_tool_invocation(
+        &inv_without_binding,
+        spy.clone(),
+        CancelSignal::never(),
+    )
+    .err()
+    .expect("binding: None must fail closed");
+    assert_eq!(ctx_err, WasmHostError::MissingAuthorizationBinding);
+    assert!(ctx_err.is_capability_denied());
+
+    // 2. WasmComponentTool::execute MUST map MissingAuthorizationBinding to CapabilityDenied
+    //    and NEVER call the broker.
+    let read_tool = host
+        .load_tools()
+        .await
+        .expect("load_tools")
+        .into_iter()
+        .find(|t| t.descriptor().tool_id == "wasm_read_file")
+        .expect("wasm_read_file");
+    let sdk_err = read_tool
+        .execute(
+            inv_without_binding,
+            ToolExecutionContext {
+                host_caps: spy.clone(),
+                progress: ProgressReporter::noop(LogicalCallId::new(99)),
+                cancel: CancelSignal::never(),
+            },
+        )
+        .await
+        .expect_err("binding: None through WasmComponentTool must fail closed");
+    assert!(
+        matches!(sdk_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied, got {sdk_err:?}"
+    );
+    assert_eq!(
+        spy.count(),
+        0,
+        "broker must NEVER be invoked when AuthorizationBinding is missing"
+    );
+}
+
+#[tokio::test]
+async fn test_t1_c1_ungranted_fs_read_fails_closed_before_broker() {
+    let (_dir, epochs, broker, root_handle) = setup_confined_broker();
+    let host = shared_host_with_config(WasmComponentConfig::default());
+    let live = epochs.current();
+
+    // 1. Empty granted_capabilities denies fs_read before touching broker.
+    let spy = Arc::new(CountingHostCapProxy::new(broker.clone()));
+    let err = host
+        .invoke(
+            "wasm_read_file",
+            serde_json::json!({
+                "root_handle": "workspace-root",
+                "rel_path": "hello.txt"
+            })
+            .to_string(),
+            WasmInvocationContext::new(
+                spy.clone(),
+                live.lease_epoch,
+                live.policy_epoch,
+                live.capability_epoch,
+            ),
+        )
+        .await
+        .expect_err("ungranted fs_read must fail closed");
+    assert!(err.is_capability_denied(), "expected capability denied, got {err:?}");
+    assert_eq!(spy.count(), 0, "broker must not be called without grant");
+
+    // 2. Subpath / allow_subdirectories / extension / max_read_bytes constraints are all enforced before broker.
+    let restricted_grant = vec![CapabilitySpec::FsRead {
+        root_handle: root_handle.clone(),
+        subpath: Some(RelativeResourcePath::parse("nested").unwrap()),
+        constraints: FsConstraints {
+            max_read_bytes: Some(8),
+            allowed_extensions: vec!["txt".to_owned()],
+            allow_subdirectories: false,
+            allow_list_dir: false,
+        },
+    }];
+
+    // 2a. Outside granted subpath ("hello.txt" vs "nested").
+    let err_outside = host
+        .invoke(
+            "wasm_read_file",
+            serde_json::json!({
+                "root_handle": "workspace-root",
+                "rel_path": "hello.txt",
+                "max_bytes": 4
+            })
+            .to_string(),
+            WasmInvocationContext::new(
+                spy.clone(),
+                live.lease_epoch,
+                live.policy_epoch,
+                live.capability_epoch,
+            )
+            .with_granted_capabilities(restricted_grant.clone()),
+        )
+        .await
+        .expect_err("read outside granted subpath must fail closed");
+    assert!(err_outside.is_capability_denied());
+    assert_eq!(spy.count(), 0);
+
+    // 2b. Over max_read_bytes budget (16 > 8).
+    let err_over_budget = host
+        .invoke(
+            "wasm_read_file",
+            serde_json::json!({
+                "root_handle": "workspace-root",
+                "rel_path": "nested/data.txt",
+                "max_bytes": 16
+            })
+            .to_string(),
+            WasmInvocationContext::new(
+                spy.clone(),
+                live.lease_epoch,
+                live.policy_epoch,
+                live.capability_epoch,
+            )
+            .with_granted_capabilities(restricted_grant.clone()),
+        )
+        .await
+        .expect_err("over-budget read must fail closed");
+    assert!(err_over_budget.is_capability_denied());
+    assert_eq!(spy.count(), 0);
+
+    // 2c. Root-only grant (`subpath: None, allow_subdirectories: false`) denies nested path before broker.
+    let flat_root_grant = vec![CapabilitySpec::FsRead {
+        root_handle: root_handle.clone(),
+        subpath: None,
+        constraints: FsConstraints {
+            allow_subdirectories: false,
+            ..FsConstraints::default()
+        },
+    }];
+    let err_nested = host
+        .invoke(
+            "wasm_read_file",
+            serde_json::json!({
+                "root_handle": "workspace-root",
+                "rel_path": "nested/data.txt",
+                "max_bytes": 6
+            })
+            .to_string(),
+            WasmInvocationContext::new(
+                spy.clone(),
+                live.lease_epoch,
+                live.policy_epoch,
+                live.capability_epoch,
+            )
+            .with_granted_capabilities(flat_root_grant),
+        )
+        .await
+        .expect_err("nested path must fail closed when allow_subdirectories = false");
+    assert!(err_nested.is_capability_denied());
+    assert_eq!(spy.count(), 0);
+
+    // 2d. Within subpath, extension, and max_read_bytes succeeds cleanly.
+    let ok = host
+        .invoke(
+            "wasm_read_file",
+            serde_json::json!({
+                "root_handle": "workspace-root",
+                "rel_path": "nested/data.txt",
+                "max_bytes": 6
+            })
+            .to_string(),
+            WasmInvocationContext::new(
+                spy.clone(),
+                live.lease_epoch,
+                live.policy_epoch,
+                live.capability_epoch,
+            )
+            .with_granted_capabilities(restricted_grant),
+        )
+        .await
+        .expect("compliant read inside constrained grant must succeed");
+    assert_eq!(ok.content_text, "012345");
+    assert_eq!(spy.count(), 1);
+}
+
+#[tokio::test]
+async fn test_t1_c1_stale_epoch_error_scrubs_live_epoch_digits() {
+    let (_dir, epochs, broker, _root_handle) = setup_confined_broker();
+    let host = shared_host_with_config(WasmComponentConfig::default());
+    let stale_live = epochs.current();
+
+    // Advance lease_epoch multiple times to a distinctive multi-digit live value.
+    let mut current_lease = stale_live.lease_epoch;
+    for _ in 0..36 {
+        current_lease = epochs.bump_lease().expect("bump lease");
+    }
+    let live_digits = current_lease.as_u64().to_string();
+    assert_eq!(live_digits, "37");
+
+    let err = host
+        .invoke(
+            "wasm_read_file",
+            serde_json::json!({
+                "root_handle": "workspace-root",
+                "rel_path": "hello.txt"
+            })
+            .to_string(),
+            WasmInvocationContext::new(
+                broker,
+                stale_live.lease_epoch,
+                stale_live.policy_epoch,
+                stale_live.capability_epoch,
+            )
+            .with_granted_capabilities(workspace_fs_read_grant()),
+        )
+        .await
+        .expect_err("stale lease must fail");
+
+    assert!(err.is_stale_epoch(), "expected stale epoch, got {err:?}");
+    let display = err.to_string();
+    assert!(
+        display.contains("stale authorization epoch"),
+        "expected scrubbed stale epoch message, got: {display}"
+    );
+    assert!(
+        !display.contains(&live_digits),
+        "live epoch digits '{live_digits}' MUST NOT leak to Wasm guest: {display}"
+    );
+    assert!(
+        !display.chars().any(|c| c.is_ascii_digit()),
+        "stale epoch error returned to Wasm guest MUST contain zero epoch digits: {display}"
+    );
+}
+
+#[tokio::test]
+async fn test_t1_m3_oversized_guest_err_message_trips_output_limit_exceeded() {
+    let (_dir, epochs, broker, _root_handle) = setup_confined_broker();
+    let output_cap = 2048;
+    let config = WasmComponentConfig::default().with_max_output_bytes(output_cap);
+    let host = shared_host_with_config(config);
+    let live = epochs.current();
+
+    // Trigger guest's `Err(format!("unknown wasm tool '{unknown}'"))` branch with an
+    // oversized error message (> max_output_bytes).
+    let oversized_tool_name = "e".repeat(8192);
+    let err = host
+        .invoke(
+            oversized_tool_name,
+            "{}",
+            WasmInvocationContext::new(
+                broker,
+                live.lease_epoch,
+                live.policy_epoch,
+                live.capability_epoch,
+            ),
+        )
+        .await
+        .expect_err("oversized guest Err(message) must trip OutputLimitExceeded");
+
+    match err {
+        WasmHostError::OutputLimitExceeded {
+            actual_bytes,
+            limit_bytes,
+        } => {
+            assert_eq!(limit_bytes, output_cap);
+            assert!(actual_bytes > 8192);
+        }
+        other => panic!("expected OutputLimitExceeded for oversized Err(message), got: {other:?}"),
+    }
 }

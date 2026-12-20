@@ -234,6 +234,7 @@ where
             pgid,
             applied,
             exit_status: None,
+            pgid_killed: false,
         })
     }
 }
@@ -241,14 +242,16 @@ where
 /// A running OS-confined child process with dedicated process-group cleanup and
 /// authorization-domain tagging.
 ///
-/// Dropping a `ConfinedChild` that has not yet been reaped immediately sends `SIGKILL`
-/// to its entire process group (`-pgid`) so confined processes cannot outlive supervision.
+/// Dropping a `ConfinedChild` immediately sends `SIGKILL` to its entire process group
+/// (`-pgid`) unless the process group has already been signaled, ensuring neither
+/// the leader nor any orphaned grandchildren can outlive supervision.
 #[derive(Debug)]
 pub struct ConfinedChild {
     child: Child,
     pgid: i32,
     applied: AppliedConfinement,
     exit_status: Option<ExitStatus>,
+    pgid_killed: bool,
 }
 
 impl ConfinedChild {
@@ -341,20 +344,25 @@ impl ConfinedChild {
 
     /// Immediately send `SIGKILL` to the child's entire process group (`-pgid`) without awaiting reap.
     ///
-    /// Safe against PID/PGID reuse: no signal is sent if the child has already been reaped.
+    /// Tracks `pgid_killed` separately from `exit_status` so orphaned grandchildren are still
+    /// killed even if the leader process was already reaped via `wait()` / `try_wait()`, while
+    /// avoiding repeated signaling of a previously killed PGID.
     pub fn start_kill_tree(&mut self) -> io::Result<()> {
-        if self.exit_status.is_some() || self.child.id().is_none() {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        if self.pgid > 0 {
-            let ret = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
-            if ret != 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(err);
+        if !self.pgid_killed {
+            #[cfg(target_os = "linux")]
+            if self.pgid > 0 {
+                let ret = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+                if ret != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(err);
+                    }
                 }
             }
+            self.pgid_killed = true;
+        }
+        if self.exit_status.is_some() || self.child.id().is_none() {
+            return Ok(());
         }
         // Fallback/belt-and-suspenders on the leader PID itself.
         match self.child.start_kill() {
@@ -366,13 +374,13 @@ impl ConfinedChild {
 
     /// Send `SIGKILL` to the entire confined process group (`-pgid`) and cleanly reap the child.
     ///
-    /// Idempotent: calling `kill_tree` again after the child has been reaped returns the cached
-    /// [`ExitStatus`] without signaling any potentially recycled PGID.
+    /// Always signals `-pgid` once (even if `wait()`/`try_wait()` already reaped the leader child),
+    /// and remains idempotent across subsequent calls.
     pub async fn kill_tree(&mut self) -> io::Result<ExitStatus> {
+        self.start_kill_tree()?;
         if let Some(status) = self.exit_status {
             return Ok(status);
         }
-        self.start_kill_tree()?;
         let status = self.child.wait().await?;
         self.exit_status = Some(status);
         Ok(status)
@@ -381,7 +389,7 @@ impl ConfinedChild {
 
 impl Drop for ConfinedChild {
     fn drop(&mut self) {
-        if self.exit_status.is_none() && self.child.id().is_some() {
+        if !self.pgid_killed || (self.exit_status.is_none() && self.child.id().is_some()) {
             let _ = self.start_kill_tree();
         }
     }

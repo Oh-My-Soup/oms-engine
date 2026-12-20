@@ -69,6 +69,9 @@ pub enum DaemonError {
 
     #[error("I/O error: {0}")]
     Io(String),
+
+    #[error("internal daemon error: {0}")]
+    Internal(String),
 }
 
 impl DaemonError {
@@ -88,7 +91,7 @@ impl DaemonError {
             Self::RefreshFailed(_) => DaemonErrorCode::RefreshFailed,
             Self::InvalidArgument(_) => DaemonErrorCode::InvalidArgument,
             Self::Remote { code, .. } => *code,
-            Self::Io(_) => DaemonErrorCode::Internal,
+            Self::Io(_) | Self::Internal(_) => DaemonErrorCode::Internal,
         }
     }
 

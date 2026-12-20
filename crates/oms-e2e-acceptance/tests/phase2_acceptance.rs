@@ -773,16 +773,28 @@ async fn phase2_02_wasm_confined_component_in_session_coordinator() {
     let epochs = LiveEpochFence::initial();
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
     let ws_handle = ResourceHandleId::new("workspace-root").unwrap();
-    fs_broker.register_root(BrokeredRoot::open_default(ws_handle, &workspace).unwrap());
+    fs_broker.register_root(BrokeredRoot::open_default(ws_handle.clone(), &workspace).unwrap());
 
-    // Load real `wasm32-wasip2` WIT guest component into `ToolRegistry` via `ToolHost::load_wasm_component`.
+    // Load real `wasm32-wasip2` WIT guest component into `ToolRegistry` via
+    // `ToolHost::load_wasm_component_with_caps` so `wasm_read_file` carries explicit
+    // host-owned `CapabilitySpec::FsRead` while other tools stay zero-capability.
     let tool_host = ToolHost::new();
     let mut registry = ToolRegistry::new();
     let wasm_cfg = WasmComponentConfig::default().with_max_fuel(250_000);
     let loaded_tools = tool_host
-        .load_wasm_component(wasm_bytes, wasm_cfg, &mut registry)
+        .load_wasm_component_with_caps(wasm_bytes, wasm_cfg, &mut registry, |desc| {
+            if desc.name == "wasm_read_file" {
+                vec![CapabilitySpec::FsRead {
+                    root_handle: ws_handle.clone(),
+                    subpath: None,
+                    constraints: oms_contracts::FsConstraints::default(),
+                }]
+            } else {
+                Vec::new()
+            }
+        })
         .await
-        .expect("load_wasm_component must succeed");
+        .expect("load_wasm_component_with_caps must succeed");
     assert!(loaded_tools.len() >= 2);
 
     let reg_read = registry

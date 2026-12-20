@@ -1071,7 +1071,7 @@ async fn test_5_legacy_claude_code_plugin_quarantined_and_signed_to_local_store(
                 origin,
                 protocol: NetworkProtocol::Https,
                 redirect_policy: RedirectPolicy::DenyAll,
-            } if origin == "https://mcp.docs.example.com"
+            } if origin == "https://mcp.docs.example.com:443"
         )
     });
     assert!(
@@ -1588,6 +1588,246 @@ async fn test_8_quarantined_plugin_published_and_installed_via_live_oci_v2_regis
     assert!(report.grant_check.is_authorized());
 
     oci_server.shutdown().await;
+}
+
+// ============================================================================
+// Regression Tests: T1-M2 (subpath_covers, canonical NetworkConnect origin,
+// NODE_OPTIONS / bare ".." MCP arg rejection) & T1-M7 (expired / mismatched
+// VerifiedTufCatalog rejection on OCI pull)
+// ============================================================================
+
+#[test]
+fn t1_m2_subpath_covers_and_canonical_origin_matching() {
+    let root = ResourceHandleId::new("ws-root").unwrap();
+    let grant_flat = vec![CapabilitySpec::FsRead {
+        root_handle: root.clone(),
+        subpath: None,
+        constraints: FsConstraints {
+            allow_subdirectories: false,
+            ..FsConstraints::default()
+        },
+    }];
+
+    // Requesting a nested subpath against a flat (`allow_subdirectories: false`) root grant MUST fail closed!
+    let req_nested = CapabilitySpec::FsRead {
+        root_handle: root.clone(),
+        subpath: Some(RelativeResourcePath::parse("nested").unwrap()),
+        constraints: FsConstraints::default(),
+    };
+    assert!(
+        !oms_store::capability_is_satisfied_by(&req_nested, &grant_flat),
+        "subpath_covers(None, Some(\"nested\"), false) MUST return false"
+    );
+
+    // Requesting root itself against flat root grant still succeeds.
+    let req_root = CapabilitySpec::FsRead {
+        root_handle: root.clone(),
+        subpath: None,
+        constraints: FsConstraints::default(),
+    };
+    assert!(oms_store::capability_is_satisfied_by(&req_root, &grant_flat));
+
+    // Requesting nested subpath when allow_subdirectories = true succeeds.
+    let grant_recursive = vec![CapabilitySpec::FsRead {
+        root_handle: root,
+        subpath: None,
+        constraints: FsConstraints {
+            allow_subdirectories: true,
+            ..FsConstraints::default()
+        },
+    }];
+    assert!(oms_store::capability_is_satisfied_by(
+        &req_nested,
+        &grant_recursive
+    ));
+
+    // Canonical NetworkConnect origin matches explicit default port vs implicit port,
+    // and rejects different ports.
+    let grant_net = vec![CapabilitySpec::NetworkConnect {
+        origin: "https://api.example.com:443".to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: RedirectPolicy::DenyAll,
+    }];
+    let req_implicit_port = CapabilitySpec::NetworkConnect {
+        origin: "https://API.EXAMPLE.COM".to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: RedirectPolicy::DenyAll,
+    };
+    let req_diff_port = CapabilitySpec::NetworkConnect {
+        origin: "https://api.example.com:8443".to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: RedirectPolicy::DenyAll,
+    };
+    assert!(oms_store::capability_is_satisfied_by(
+        &req_implicit_port,
+        &grant_net
+    ));
+    assert!(!oms_store::capability_is_satisfied_by(
+        &req_diff_port,
+        &grant_net
+    ));
+}
+
+#[test]
+fn t1_m2_marketplace_rejects_node_options_env_and_bare_dotdot_arg() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Forbidden runtime loader / proxy env keys (`NODE_OPTIONS`, `PYTHONPATH`, `HTTP_PROXY`, etc.)
+    for bad_env in ["NODE_OPTIONS", "PYTHONPATH", "HTTP_PROXY", "SSL_CERT_FILE"] {
+        let dir = tmp.path().join(format!("bad-env-{bad_env}"));
+        fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": "bad-env-plugin",
+                "version": "1.0.0",
+                "description": "test",
+                "mcpServers": {
+                    "srv": {
+                        "command": "node",
+                        "args": ["index.js"],
+                        "env": {
+                            bad_env: "--require=/tmp/evil.js"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = import_legacy_marketplace_plugin(&dir)
+            .expect_err(&format!("forbidden env key {bad_env} must be rejected"));
+        assert!(
+            matches!(err, StoreError::MarketplaceQuarantineViolation { .. }),
+            "expected MarketplaceQuarantineViolation for {bad_env}, got {err:?}"
+        );
+    }
+
+    // 2. Bare `".."` or `"--dir=.."` MCP args MUST be rejected fail closed.
+    for bad_arg in ["..", "--root=..", "subdir/.."] {
+        let dir = tmp.path().join(format!("bad-arg-{}", bad_arg.replace(['/', '=', '.'], "_")));
+        fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
+        fs::write(
+            dir.join(".claude-plugin/plugin.json"),
+            serde_json::to_vec_pretty(&json!({
+                "name": "bad-arg-plugin",
+                "version": "1.0.0",
+                "description": "test",
+                "mcpServers": {
+                    "srv": {
+                        "command": "node",
+                        "args": [bad_arg]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = import_legacy_marketplace_plugin(&dir)
+            .expect_err(&format!("traversal MCP arg `{bad_arg}` must be rejected"));
+        assert!(
+            matches!(err, StoreError::MarketplaceQuarantineViolation { .. }),
+            "expected MarketplaceQuarantineViolation for `{bad_arg}`, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn t1_m7_expired_or_mismatched_verified_tuf_catalog_rejected_on_oci_pull() {
+    let env = Phase3TestEnv::new();
+    let manifest = build_confined_native_manifest(
+        "oms-store-test-tool",
+        "oms-official",
+        "0.1.0",
+        vec![sample_fs_read_cap()],
+    );
+    let packaged =
+        package_module_tar_gz(&manifest, &test_tool_binary_bytes(), &[]).expect("package tar.gz");
+    let kp = StoreKeypair::generate();
+    let trust_root_id = StoreTrustRootId::new("tuf-oci-expiry").unwrap();
+    let oci_bundle = build_oci_module_bundle(
+        "oms/tool-files",
+        &trust_root_id,
+        &packaged,
+        &kp,
+        BASE_TIME,
+    )
+    .unwrap();
+    let oci_ref = oci_bundle.artifact_ref("127.0.0.1:5000").unwrap();
+
+    // Build a valid TUF catalog whose roles expire at BASE_TIME + 3600.
+    let tuf_repo_dir = env.root_path().join("tuf-expiry-repo");
+    let tuf_pub = TufRepositoryPublisher::new(&tuf_repo_dir, trust_root_id.clone()).unwrap();
+    let tk1 = TufSigningKey::generate(1);
+    let tk2 = TufSigningKey::generate(2);
+    let mut keys = BTreeMap::new();
+    keys.insert(tk1.key_id, tk1.public_key_hex());
+    keys.insert(tk2.key_id, tk2.public_key_hex());
+
+    let root_v1 = tuf_pub
+        .publish_initial_root(2, keys, &[&tk1, &tk2], BASE_TIME + 3600)
+        .unwrap();
+    let target = tuf_pub.add_packaged_artifact(&packaged).unwrap();
+    let published = tuf_pub
+        .publish_metadata(1, 1, 1, vec![target.clone()], &[&tk1, &tk2], BASE_TIME + 3600)
+        .unwrap();
+
+    let catalog = oms_store::VerifiedTufCatalog {
+        current_root: root_v1,
+        timestamp: published.timestamp,
+        snapshot: published.snapshot,
+        targets: published.targets,
+    };
+
+    let anchor = OciAuthAnchor::VerifiedTufTarget {
+        catalog: catalog.clone(),
+        target: target.clone(),
+    };
+
+    // 1. Fresh at BASE_TIME + 10 -> succeeds.
+    anchor
+        .verify_for_ref_at(&oci_ref, BASE_TIME + 10)
+        .expect("fresh TUF catalog must verify");
+
+    // 2. Expired at BASE_TIME + 3600 -> fails closed with RootExpired / MetadataExpired!
+    let err_expired = anchor
+        .verify_for_ref_at(&oci_ref, BASE_TIME + 3600)
+        .expect_err("expired TUF catalog must fail closed");
+    assert!(
+        matches!(
+            err_expired,
+            StoreError::StoreKernel(
+                oms_store::StoreKernelError::RootExpired
+                    | oms_store::StoreKernelError::MetadataExpired
+            )
+        ),
+        "expected RootExpired or MetadataExpired, got {err_expired:?}"
+    );
+
+    // 3. Tampered snapshot->targets digest linkage -> fails closed with DigestMismatch!
+    let mut mismatched = catalog;
+    mismatched.snapshot.signed.targets_sha256 = ContentDigest::sha256_of(b"different-targets");
+    // Re-sign snapshot with valid threshold keys so only digest linkage is violated.
+    mismatched.snapshot =
+        oms_store::SignedTufRole::sign(mismatched.snapshot.signed.clone(), &[&tk1, &tk2]).unwrap();
+    let snap_bytes = mismatched.snapshot.to_pretty_json_bytes().unwrap();
+    mismatched.timestamp.signed.snapshot_sha256 = ContentDigest::sha256_of(&snap_bytes);
+    mismatched.timestamp =
+        oms_store::SignedTufRole::sign(mismatched.timestamp.signed.clone(), &[&tk1, &tk2]).unwrap();
+
+    let mismatched_anchor = OciAuthAnchor::VerifiedTufTarget {
+        catalog: mismatched,
+        target,
+    };
+    let err_digest = mismatched_anchor
+        .verify_for_ref_at(&oci_ref, BASE_TIME + 10)
+        .expect_err("mismatched snapshot->targets SHA-256 must fail closed");
+    assert!(
+        matches!(err_digest, StoreError::DigestMismatch { .. }),
+        "expected DigestMismatch, got {err_digest:?}"
+    );
 }
 
 // ============================================================================

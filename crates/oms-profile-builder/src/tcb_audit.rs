@@ -5,7 +5,7 @@ use crate::error::ProfileBuildError;
 use oms_contracts::{ModuleManifest, ModuleTransport, RelativeResourcePath, TrustClass};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ pub struct CrateTcbAudit {
     pub source_dir: PathBuf,
     /// Canonical reproducible binary Merkle SHA-256 hex digest over sorted relative source paths.
     pub tree_sha256: String,
-    /// Sorted relative paths included in the Merkle tree (`Cargo.toml`, build scripts, `src/**/*.{rs,wit,proto}`).
+    /// Sorted relative paths included in the Merkle tree (all regular files under `crate_dir` excluding `target/`, `.git/`, and `.DS_Store`).
     pub audited_files: Vec<String>,
     /// `true` if a `build.rs` or `[package].build` compile-time script exists.
     pub has_build_rs: bool,
@@ -71,7 +71,7 @@ impl CrateTcbAudit {
 }
 
 /// Compute the canonical, reproducible SHA-256 Merkle digest of a Rust crate source tree
-/// (`Cargo.toml` + any build script + every `.rs` / `.wit` / `.proto` file under `src/`, rejecting symlinks).
+/// (all regular files under `crate_dir`, excluding `target/`, `.git/`, and `.DS_Store`, rejecting symlinks).
 pub fn compute_crate_tcb_digest(crate_dir: &Path) -> Result<String, ProfileBuildError> {
     audit_crate_tcb(crate_dir).map(|audit| audit.tree_sha256)
 }
@@ -230,31 +230,24 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         merkle_files.insert(rel.clone(), bytes.clone());
     }
 
-    // 8. Recursively walk `src/` (rejecting all symlinks) and collect `.rs`, `.wit`, `.proto`.
-    let src_dir = crate_dir.join("src");
-    let src_meta = fs::symlink_metadata(&src_dir).map_err(|e| ProfileBuildError::io(&src_dir, e))?;
-    if src_meta.file_type().is_symlink() {
-        return Err(ProfileBuildError::SymlinkRejected { path: src_dir });
-    }
-    if !src_meta.is_dir() {
-        return Err(ProfileBuildError::InvalidProfileSpec(format!(
-            "`{}` is not a directory",
-            src_dir.display()
-        )));
-    }
-    collect_source_files_recursive(crate_dir, &src_dir, &mut merkle_files)?;
+    // 8. Recursively walk the entire `crate_dir` (excluding `target/`, `.git/`, and `.DS_Store`,
+    //    rejecting all symlinks) so every regular file is bound into `tree_sha256`.
+    collect_crate_files_recursive(crate_dir, crate_dir, &mut merkle_files)?;
 
-    let has_any_rs = merkle_files
-        .keys()
-        .any(|k| k.starts_with("src/") && k.ends_with(".rs"));
+    // Collect and validate any explicit `[lib] path = ...` and `[[bin]] path = ...` paths.
+    let explicit_target_paths = extract_manifest_target_paths(&cargo_doc, &crate_name)?;
+
+    let has_any_rs = merkle_files.keys().any(|k| k.ends_with(".rs"))
+        || explicit_target_paths.iter().any(|p| merkle_files.contains_key(p));
     if !has_any_rs {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
-            "crate `{crate_name}` at `{}` contains no `.rs` source files under `src/`",
+            "crate `{crate_name}` at `{}` contains no `.rs` source files",
             crate_dir.display()
         )));
     }
 
-    // 9. Audit `#![forbid(unsafe_code)]`, `allow(unsafe_code)`, and `unsafe` tokens.
+    // 9. Audit `#![forbid(unsafe_code)]`, `allow(unsafe_code)`, `unsafe` tokens,
+    //    and `include!(...)` / `#[path = ...]` confinement across all `.rs`/`.inc` and target files.
     let crate_root_rel = resolve_crate_root_rel_path(&cargo_doc, &merkle_files);
     let forbids_unsafe = crate_root_rel
         .and_then(|rel| merkle_files.get(&rel))
@@ -264,16 +257,37 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
             contains_crate_forbid_unsafe(&stripped)
         });
 
+    let mut scan_queue: VecDeque<String> = VecDeque::new();
+    let mut scanned: BTreeSet<String> = BTreeSet::new();
+
+    for rel in merkle_files.keys() {
+        if rel.ends_with(".rs") || rel.ends_with(".inc") {
+            if scanned.insert(rel.clone()) {
+                scan_queue.push_back(rel.clone());
+            }
+        }
+    }
+    for rel in &explicit_target_paths {
+        if !merkle_files.contains_key(rel) {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "Cargo.toml target path `{rel}` in crate `{crate_name}` does not exist inside crate directory"
+            )));
+        }
+        if scanned.insert(rel.clone()) {
+            scan_queue.push_back(rel.clone());
+        }
+    }
+
     let mut allows_unsafe_attr = false;
     let mut has_unsafe_token = false;
 
-    for (rel, bytes) in &merkle_files {
-        if !rel.ends_with(".rs") {
+    while let Some(rel) = scan_queue.pop_front() {
+        let Some(bytes) = merkle_files.get(&rel) else {
             continue;
-        }
+        };
         let src = std::str::from_utf8(bytes).map_err(|e| {
             ProfileBuildError::InvalidProfileSpec(format!(
-                "Rust source file `{rel}` in crate `{crate_name}` is not valid UTF-8: {e}"
+                "Rust source/include file `{rel}` in crate `{crate_name}` is not valid UTF-8: {e}"
             ))
         })?;
         let stripped = strip_comments_and_literals(src);
@@ -282,6 +296,19 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         }
         if contains_unsafe_keyword_token(&stripped) {
             has_unsafe_token = true;
+        }
+
+        // Validate all `include!("...")` and `#[path = "..."]` directives against crate escape,
+        // and ensure every referenced in-crate file is also scanned for `unsafe` even if non-.rs.
+        let referenced = extract_include_and_path_directives(src, &rel, &crate_name)?;
+        for target_raw in referenced {
+            if let Some(resolved_rel) =
+                resolve_and_validate_directive_target(&rel, &target_raw, &merkle_files, &crate_name)?
+            {
+                if scanned.insert(resolved_rel.clone()) {
+                    scan_queue.push_back(resolved_rel);
+                }
+            }
         }
     }
 
@@ -516,7 +543,7 @@ fn read_validated_rel_file(
     fs::read(&cur).map_err(|e| ProfileBuildError::io(&cur, e))
 }
 
-fn collect_source_files_recursive(
+fn collect_crate_files_recursive(
     crate_root: &Path,
     dir: &Path,
     out: &mut BTreeMap<String, Vec<u8>>,
@@ -529,31 +556,335 @@ fn collect_source_files_recursive(
     entries.sort();
 
     for path in entries {
+        let file_name = path.file_name().and_then(|n| n.to_str());
+        if matches!(file_name, Some("target" | ".git" | ".DS_Store")) {
+            continue;
+        }
         let meta = fs::symlink_metadata(&path).map_err(|e| ProfileBuildError::io(&path, e))?;
         if meta.file_type().is_symlink() {
             return Err(ProfileBuildError::SymlinkRejected { path });
         }
         if meta.is_dir() {
-            collect_source_files_recursive(crate_root, &path, out)?;
+            collect_crate_files_recursive(crate_root, &path, out)?;
         } else if meta.is_file() {
-            let include = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| matches!(ext, "rs" | "wit" | "proto"));
-            if include {
-                let rel = path.strip_prefix(crate_root).map_err(|e| {
-                    ProfileBuildError::InvalidProfileSpec(format!(
-                        "failed to relativize `{}`: {e}",
-                        path.display()
-                    ))
-                })?;
-                let rel_norm = normalize_rel_path(rel)?;
+            let rel = path.strip_prefix(crate_root).map_err(|e| {
+                ProfileBuildError::InvalidProfileSpec(format!(
+                    "failed to relativize `{}`: {e}",
+                    path.display()
+                ))
+            })?;
+            let rel_norm = normalize_rel_path(rel)?;
+            if !out.contains_key(&rel_norm) {
                 let bytes = fs::read(&path).map_err(|e| ProfileBuildError::io(&path, e))?;
                 out.insert(rel_norm, bytes);
             }
         }
     }
     Ok(())
+}
+
+fn extract_manifest_target_paths(
+    cargo_doc: &toml::Value,
+    crate_name: &str,
+) -> Result<Vec<String>, ProfileBuildError> {
+    let mut out = Vec::new();
+    if let Some(lib_path) = cargo_doc
+        .get("lib")
+        .and_then(|l| l.get("path"))
+        .and_then(toml::Value::as_str)
+    {
+        let validated = RelativeResourcePath::parse(lib_path).map_err(|e| {
+            ProfileBuildError::InvalidProfileSpec(format!(
+                "invalid `[lib].path` `{lib_path}` in crate `{crate_name}`: {e}"
+            ))
+        })?;
+        if validated.is_root() {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "empty `[lib].path` in crate `{crate_name}`"
+            )));
+        }
+        out.push(validated.as_str().to_owned());
+    }
+    if let Some(bins) = cargo_doc.get("bin").and_then(toml::Value::as_array) {
+        for bin in bins {
+            if let Some(bin_path) = bin.get("path").and_then(toml::Value::as_str) {
+                let validated = RelativeResourcePath::parse(bin_path).map_err(|e| {
+                    ProfileBuildError::InvalidProfileSpec(format!(
+                        "invalid `[[bin]].path` `{bin_path}` in crate `{crate_name}`: {e}"
+                    ))
+                })?;
+                if validated.is_root() {
+                    return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                        "empty `[[bin]].path` in crate `{crate_name}`"
+                    )));
+                }
+                out.push(validated.as_str().to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a Rust string literal (`"..."` or `r#*"..."#*`) starting at `bytes[start]`,
+/// returning `(decoded_string, next_index)`.
+fn parse_rust_string_literal(src: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = src.as_bytes();
+    if start >= bytes.len() {
+        return None;
+    }
+    if let Some((hashes, body_start)) = try_match_raw_string_open(bytes, start) {
+        let end = skip_raw_string_body(bytes, body_start, hashes);
+        if end < body_start + 1 + hashes {
+            return None;
+        }
+        let body_end = end - 1 - hashes;
+        return Some((src[body_start..body_end].to_owned(), end));
+    }
+    if bytes[start] == b'"' {
+        let mut i = start + 1;
+        let mut out = String::new();
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                match bytes[i + 1] {
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'\\' => out.push('\\'),
+                    b'"' => out.push('"'),
+                    b'0' => out.push('\0'),
+                    other => out.push(other as char),
+                }
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                return Some((out, i + 1));
+            }
+            let ch = src[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+/// Scan `src` (skipping comments and unrelated literals) for `include!(...)` and
+/// `#[path = "..."]` directives, returning all referenced path strings.
+fn extract_include_and_path_directives(
+    src: &str,
+    rel: &str,
+    crate_name: &str,
+) -> Result<Vec<String>, ProfileBuildError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut found = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+
+        // Skip line comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Skip nested block comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Skip unrelated string/char literals so string contents don't false-positive.
+        if let Some((hashes, after_open)) = try_match_raw_string_open(bytes, i) {
+            i = skip_raw_string_body(bytes, after_open, hashes);
+            continue;
+        }
+        if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"' {
+            i = skip_escaped_quoted(bytes, i + 2, b'"');
+            continue;
+        }
+        if b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+            i = skip_escaped_quoted(bytes, i + 2, b'\'');
+            continue;
+        }
+        if b == b'"' {
+            i = skip_escaped_quoted(bytes, i + 1, b'"');
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(next_idx) = try_skip_char_literal(&src[i..]) {
+                i += next_idx;
+                continue;
+            }
+        }
+
+        // Match `#[path = "..."]` (with optional whitespace)
+        if b == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if src[j..].starts_with("path")
+                && (j + 4 == len || !is_ident_continue(bytes[j + 4]))
+            {
+                j += 4;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'=' {
+                    j += 1;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if let Some((path_val, next_j)) = parse_rust_string_literal(src, j) {
+                        found.push(path_val);
+                        i = next_j;
+                        continue;
+                    } else {
+                        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                            "unparseable `#[path = ...]` directive in `{rel}` of crate `{crate_name}`"
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Match `include!(...)` / `include![...]` / `include!{...}` (not `include_str!` / `include_bytes!`)
+        if src[i..].starts_with("include") {
+            let left_ok = i == 0 || !is_ident_continue(bytes[i - 1]);
+            let after_word = i + "include".len();
+            let right_ok = after_word < len && !is_ident_continue(bytes[after_word]);
+            if left_ok && right_ok {
+                let mut j = after_word;
+                while j < len && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'!' {
+                    j += 1;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < len && matches!(bytes[j], b'(' | b'[' | b'{') {
+                        let close = match bytes[j] {
+                            b'(' => b')',
+                            b'[' => b']',
+                            _ => b'}',
+                        };
+                        let mut k = j + 1;
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if let Some((path_val, next_k)) = parse_rust_string_literal(src, k) {
+                            found.push(path_val);
+                            i = next_k;
+                            continue;
+                        }
+                        // Non-literal `include!(...)` (e.g. concat!(...)): scan string args inside delimiters
+                        let open = bytes[j];
+                        let mut depth = 1usize;
+                        let mut scan = j + 1;
+                        while scan < len && depth > 0 {
+                            if let Some((lit, after_lit)) = parse_rust_string_literal(src, scan) {
+                                if lit.contains("..")
+                                    || lit.starts_with('/')
+                                    || lit.starts_with('\\')
+                                {
+                                    found.push(lit);
+                                }
+                                scan = after_lit;
+                                continue;
+                            }
+                            if bytes[scan] == open {
+                                depth += 1;
+                            } else if bytes[scan] == close {
+                                depth -= 1;
+                            }
+                            scan += 1;
+                        }
+                        i = scan;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = src[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+
+    Ok(found)
+}
+
+/// Validate a `#[path = "..."]` or `include!("...")` target against `..` / absolute escape,
+/// and resolve it to a relative path inside `merkle_files` if present.
+fn resolve_and_validate_directive_target(
+    source_rel: &str,
+    target_raw: &str,
+    merkle_files: &BTreeMap<String, Vec<u8>>,
+    crate_name: &str,
+) -> Result<Option<String>, ProfileBuildError> {
+    if target_raw.is_empty()
+        || target_raw.starts_with('/')
+        || target_raw.starts_with('\\')
+        || target_raw.bytes().any(|b| b == 0)
+        || (target_raw.len() >= 2
+            && target_raw.as_bytes()[0].is_ascii_alphabetic()
+            && target_raw.as_bytes()[1] == b':')
+    {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "directive path `{target_raw}` in `{source_rel}` of crate `{crate_name}` escapes crate directory"
+        )));
+    }
+
+    let mut clean_segments: Vec<&str> = Vec::new();
+    for seg in target_raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "directive path `{target_raw}` in `{source_rel}` of crate `{crate_name}` contains forbidden `..` traversal"
+            )));
+        }
+        clean_segments.push(seg);
+    }
+
+    let crate_rel_candidate = clean_segments.join("/");
+
+    // Rust resolves `include!` and `#[path = ...]` relative to the declaring file's directory.
+    let parent_dir = Path::new(source_rel).parent().and_then(|p| p.to_str()).unwrap_or("");
+    let file_rel_candidate = if parent_dir.is_empty() {
+        crate_rel_candidate.clone()
+    } else {
+        format!("{parent_dir}/{crate_rel_candidate}")
+    };
+
+    if merkle_files.contains_key(&file_rel_candidate) {
+        return Ok(Some(file_rel_candidate));
+    }
+    if merkle_files.contains_key(&crate_rel_candidate) {
+        return Ok(Some(crate_rel_candidate));
+    }
+    Ok(None)
 }
 
 fn normalize_rel_path(rel: &Path) -> Result<String, ProfileBuildError> {

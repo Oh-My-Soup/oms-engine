@@ -21,7 +21,8 @@ use oms_contracts::{
     EngineEvent, EngineId, ExecutionContextScope, ExecutionOwner, IdempotencyKey,
     InjectionReceipt, JournalEntry, LeaseEpoch, LogicalCallId, MessageRole, MiddlewareProposal,
     ModuleId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult,
-    ReplayAttachment, ResourceHandleId, RetentionRecord, RetentionStatus, RunId, SessionHeader,
+    RelativeResourcePath, ReplayAttachment, ResourceHandleId, RetentionRecord, RetentionStatus,
+    RunId, SessionHeader,
     SessionId, StorageFence, TokenUsage, ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput,
     ToolProgressUpdate, ToolResultBlock, TrajectoryEvent, TurnId, SESSION_SCHEMA_VERSION,
 };
@@ -1285,6 +1286,10 @@ impl SessionCoordinator {
             let plan_json = serde_json::to_value(&plan)?;
             plan.plan_digest = content_digest_from_json(&plan_json);
 
+            // Snapshot epochs immediately before durable `DispatchCommitted` so any lease,
+            // policy, or capability epoch invalidation prior to provider I/O is caught.
+            let pre_commit_epochs = self.epochs.current();
+
             // Transition provider effect through `Proposed -> Prepared -> Authorized -> DispatchCommitted`.
             let k_provider_eid = to_kernel_effect_id(provider_effect_id);
             let k_plan_digest = digest256_from_content_digest(&plan.plan_digest);
@@ -1347,13 +1352,12 @@ impl SessionCoordinator {
             }
 
             // Broker pre-I/O lease/epoch validation before invoking provider network I/O.
-            let live_epochs = self.epochs.current();
             if let Err(stale_err) = self.epochs.validate(
                 self.writer_lease_epoch,
-                live_epochs.policy_epoch,
-                live_epochs.capability_epoch,
+                pre_commit_epochs.policy_epoch,
+                pre_commit_epochs.capability_epoch,
             ) {
-                let err_msg = stale_err.to_string();
+                let err_msg = self.redact_str(&stale_err.to_string());
                 let _ = provider_effect.reject_post_commit(
                     NonExecutionProof::ProvenNotStarted,
                     non_empty_error_payload(409, "stale_epoch", &err_msg),
@@ -1369,6 +1373,26 @@ impl SessionCoordinator {
                     ) {
                         self.observed_rev = new_rev;
                         *receipt = updated;
+                    }
+                }
+                // Best-effort terminal `Denied` journal entry so crash recovery does not
+                // misclassify a policy/capability epoch rejection (while lease is still held)
+                // as `OutcomeUnknown`.
+                if let Ok(denied_entry) = self.make_journal_entry(
+                    current_turn_id,
+                    Some(provider_effect_id),
+                    None,
+                    EffectLifecycleState::Denied,
+                    json!({
+                        "kind": "provider_turn_denied",
+                        "error": err_msg,
+                    }),
+                ) {
+                    let fence = self.storage_fence();
+                    if let Ok(new_rev) =
+                        self.store.append_journal_entry(&fence, denied_entry).await
+                    {
+                        self.observed_rev = new_rev;
                     }
                 }
                 return Err(RuntimeError::StaleEpoch(err_msg));
@@ -1413,6 +1437,7 @@ impl SessionCoordinator {
                             }
                         }
 
+                        let redacted_err = self.redact_str(&sdk_err.to_string());
                         let fail_entry = self.make_journal_entry(
                             current_turn_id,
                             Some(provider_effect_id),
@@ -1420,7 +1445,7 @@ impl SessionCoordinator {
                             target_effect_state,
                             json!({
                                 "kind": "provider_turn_error",
-                                "error": sdk_err.to_string(),
+                                "error": redacted_err,
                             }),
                         )?;
                         let fence = self.storage_fence();
@@ -2127,9 +2152,13 @@ impl SessionCoordinator {
                     resolve_invocation_resources(&registered.descriptor, &mutated_args);
                 let mutated_content_digest =
                     canonical_op_content_digest(&tool_name, &mutated_args);
+                let live_reauth = self.epochs.current();
                 let mutated_contract_binding = AuthorizationBinding {
                     finalized_op_digest: mutated_content_digest,
                     resolved_resource_ids: mutated_handles,
+                    lease_epoch: self.writer_lease_epoch,
+                    policy_epoch: live_reauth.policy_epoch,
+                    capability_epoch: live_reauth.capability_epoch,
                     ..contract_binding.clone()
                 };
                 let mutated_ctx = approval_context_from_binding(
@@ -2138,17 +2167,15 @@ impl SessionCoordinator {
                 );
 
                 // Verified kernel revalidation MUST reject with `ApprovalInvalidated` whenever
-                // arguments or resolved resource changed after approval (RFC-0001 B5 / Scenario 5)!
-                if let Err(KernelError::ApprovalInvalidated) =
-                    minted_binding.revalidate(&mutated_ctx)
-                {
+                // arguments, resolved resources, or epochs changed after approval (RFC-0001 B5 / Scenario 5)!
+                if let Err(_) = minted_binding.revalidate(&mutated_ctx) {
                     approval_invalidations += 1;
                     let rewrite_reason = post_approval_mutated_reason
                         .unwrap_or_else(|| "post-approval rewrite".to_owned());
-                    let warn_msg = format!(
+                    let warn_msg = self.redact_str(&format!(
                         "approval invalidated for tool `{tool_name}` (call {}): arguments mutated after approval ({rewrite_reason})",
                         lcid.as_u64()
-                    );
+                    ));
                     let _ = self.event_tx.send(EngineEvent::Warning {
                         code: "approval_invalidated".to_owned(),
                         message: warn_msg.clone(),
@@ -2177,9 +2204,9 @@ impl SessionCoordinator {
                         &registered.descriptor.input_schema_json,
                         &mutated_args,
                     ) {
-                        let reason = format!(
+                        let reason = self.redact_str(&format!(
                             "post-approval rewritten arguments failed schema validation: {schema_err}"
-                        );
+                        ));
                         batch.deny_prepared_call(
                             idx,
                             non_empty_error_payload(400, "schema_validation_failed", &reason),
@@ -2241,12 +2268,40 @@ impl SessionCoordinator {
                         binding: mutated_contract_binding.clone(),
                         speculation_class: registered.descriptor.speculation_class,
                     };
-                    match self.approval_channel.request_approval(reauth_req).await? {
+                    let reauth_decision = match self
+                        .approval_channel
+                        .request_approval(reauth_req)
+                        .await
+                    {
+                        Ok(dec) => dec,
+                        Err(err) => {
+                            let reason = self.redact_str(&format!(
+                                "re-approval channel error for `{tool_name}`: {err}"
+                            ));
+                            batch.deny_prepared_call(
+                                idx,
+                                non_empty_error_payload(403, "reapproval_channel_error", &reason),
+                            )?;
+                            slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                                reason,
+                                hard_denial: false,
+                            });
+                            self.emit_tool_status(
+                                turn_id,
+                                lcid,
+                                &tool_name,
+                                EffectLifecycleState::Denied,
+                            );
+                            continue;
+                        }
+                    };
+                    match reauth_decision {
                         ApprovalDecision::Denied {
                             reason,
                             hard_denial,
                             ..
                         } => {
+                            let reason = self.redact_str(&reason);
                             batch.deny_prepared_call(
                                 idx,
                                 non_empty_error_payload(403, "reapproval_denied", &reason),
@@ -2269,11 +2324,61 @@ impl SessionCoordinator {
                                 &binding,
                                 mutated_path.as_deref(),
                             );
-                            let fresh_binding = ApprovalBinding::mint(
+                            let fresh_binding = match ApprovalBinding::mint(
                                 self.approval_policy.channel_kind,
                                 fresh_ctx,
-                            )?;
-                            fresh_binding.revalidate(&mutated_ctx)?;
+                            ) {
+                                Ok(b) => b,
+                                Err(err) => {
+                                    let hard = matches!(err, KernelError::UntrustedApprovalChannel);
+                                    let reason = self.redact_str(&format!(
+                                        "re-approval mint failed for `{tool_name}`: {err:?}"
+                                    ));
+                                    batch.deny_prepared_call(
+                                        idx,
+                                        non_empty_error_payload(
+                                            403,
+                                            "reapproval_mint_failed",
+                                            &reason,
+                                        ),
+                                    )?;
+                                    slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                                        reason,
+                                        hard_denial: hard,
+                                    });
+                                    self.emit_tool_status(
+                                        turn_id,
+                                        lcid,
+                                        &tool_name,
+                                        EffectLifecycleState::Denied,
+                                    );
+                                    continue;
+                                }
+                            };
+                            if let Err(err) = fresh_binding.revalidate(&mutated_ctx) {
+                                let reason = self.redact_str(&format!(
+                                    "re-approval binding did not match mutated finalized_op_digest for `{tool_name}`: {err:?}"
+                                ));
+                                batch.deny_prepared_call(
+                                    idx,
+                                    non_empty_error_payload(
+                                        403,
+                                        "reapproval_invalidated",
+                                        &reason,
+                                    ),
+                                )?;
+                                slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                                    reason,
+                                    hard_denial: false,
+                                });
+                                self.emit_tool_status(
+                                    turn_id,
+                                    lcid,
+                                    &tool_name,
+                                    EffectLifecycleState::Denied,
+                                );
+                                continue;
+                            }
                             minted_binding = fresh_binding;
                             contract_binding = mutated_contract_binding;
                             current_args = mutated_args;
@@ -2281,6 +2386,12 @@ impl SessionCoordinator {
                             final_effective_caps = mutated_caps;
                         }
                     }
+                } else {
+                    // Arguments normalized to the exact same finalized_op_digest; keep binding consistent.
+                    contract_binding = mutated_contract_binding;
+                    current_args = mutated_args;
+                    final_resolved_path = mutated_path;
+                    final_effective_caps = mutated_caps;
                 }
             }
 
@@ -2477,11 +2588,15 @@ impl SessionCoordinator {
                 };
                 let host_caps = Arc::clone(&self.host_caps);
                 let event_tx = self.event_tx.clone();
+                let progress_redactor = self.redactor.clone();
 
                 join_set.spawn(async move {
                     let result = match registered.backend {
                         ToolBackend::TrustedStatic(tool) => {
-                            let sink = Arc::new(BroadcastProgressSink { event_tx });
+                            let sink = Arc::new(BroadcastProgressSink {
+                                event_tx,
+                                redactor: progress_redactor,
+                            });
                             let ctx = ToolExecutionContext {
                                 host_caps,
                                 progress: ProgressReporter::new(lcid, sink),
@@ -2491,11 +2606,18 @@ impl SessionCoordinator {
                         }
                         ToolBackend::ConfinedRpc(handle) => {
                             handle
-                                .invoke_tool_with_events(invocation, Some(&event_tx))
+                                .invoke_tool_with_events_redacted(
+                                    invocation,
+                                    Some(&event_tx),
+                                    progress_redactor.as_ref(),
+                                )
                                 .await
                         }
                         ToolBackend::ConfinedWasm(wasm_tool) => {
-                            let sink = Arc::new(BroadcastProgressSink { event_tx });
+                            let sink = Arc::new(BroadcastProgressSink {
+                                event_tx,
+                                redactor: progress_redactor,
+                            });
                             let ctx = ToolExecutionContext {
                                 host_caps,
                                 progress: ProgressReporter::new(lcid, sink),
@@ -2535,6 +2657,7 @@ impl SessionCoordinator {
                 match exec_res {
                     Ok(mut output) => {
                         output.content_blocks = self.redact_content_blocks(output.content_blocks);
+                        output.details_json = self.redact_json_value(output.details_json);
                         let out_digest = content_digest_from_json(&json!({
                             "content_blocks": output.content_blocks,
                             "details_json": output.details_json,
@@ -2562,7 +2685,7 @@ impl SessionCoordinator {
                         | WireError::FlowControlViolation { .. }),
                     )) => {
                         // Mid-flight crash/disconnect/deadline/forced-teardown -> conservatively `OutcomeUnknown` (Scenario 3/8)!
-                        let msg = err.to_string();
+                        let msg = self.redact_str(&err.to_string());
                         batch.recover_uncertain_call(
                             b_idx,
                             non_empty_error_payload(503, "plugin_outcome_unknown", &msg),
@@ -2580,6 +2703,7 @@ impl SessionCoordinator {
                     }
                     Err(SdkError::Cancelled(msg)) => {
                         // Without verifiable non-execution proof -> conservatively `OutcomeUnknown` (`B1` rule 4)!
+                        let msg = self.redact_str(&msg);
                         let _ = batch.resolve_cancel_ack_call(
                             b_idx,
                             NonExecutionProof::NoNonExecutionProof,
@@ -2597,6 +2721,7 @@ impl SessionCoordinator {
                         );
                     }
                     Err(SdkError::CapabilityDenied(msg)) => {
+                        let msg = self.redact_str(&msg);
                         batch.fail_dispatched_call(
                             b_idx,
                             non_empty_error_payload(403, "capability_denied", &msg),
@@ -2615,6 +2740,7 @@ impl SessionCoordinator {
                     }
                     Err(SdkError::StaleEpoch(msg)) => {
                         broker_stale_epoch_rejections += 1;
+                        let msg = self.redact_str(&msg);
                         batch.fail_dispatched_call(
                             b_idx,
                             non_empty_error_payload(409, "stale_epoch", &msg),
@@ -2632,7 +2758,7 @@ impl SessionCoordinator {
                         );
                     }
                     Err(other) => {
-                        let msg = other.to_string();
+                        let msg = self.redact_str(&other.to_string());
                         batch.fail_dispatched_call(
                             b_idx,
                             non_empty_error_payload(500, "tool_execution_failed", &msg),
@@ -2827,12 +2953,12 @@ impl SessionCoordinator {
 
         for published in batch.published_outcomes() {
             let slot = &slots[published.canonical_index];
-            let outcome = slot.final_outcome.clone().unwrap_or_else(|| {
+            let outcome = self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
                 ToolOutcome::OutcomeUnknown {
                     reason: "missing runtime outcome for recorded kernel effect".to_owned(),
                     last_observed_state: EffectLifecycleState::Recorded,
                 }
-            });
+            }));
             let block = ToolResultBlock {
                 logical_call_id: from_kernel_logical_call_id(published.logical_call_id),
                 provider_call_id: slot.spec.provider_call_id.clone(),
@@ -3010,12 +3136,12 @@ impl SessionCoordinator {
         while *emitted_count < published.len() {
             let item = published[*emitted_count];
             let slot_meta = &meta[item.canonical_index];
-            let outcome = slot_meta.outcome.clone().unwrap_or_else(|| {
+            let outcome = self.redact_tool_outcome(slot_meta.outcome.clone().unwrap_or_else(|| {
                 ToolOutcome::OutcomeUnknown {
                     reason: "outcome unavailable at publication".to_owned(),
                     last_observed_state: EffectLifecycleState::Recorded,
                 }
-            });
+            }));
             let result = ToolResultBlock {
                 logical_call_id: from_kernel_logical_call_id(item.logical_call_id),
                 provider_call_id: slot_meta.provider_call_id.clone(),
@@ -3032,19 +3158,62 @@ impl SessionCoordinator {
         }
     }
 
+    fn redact_str(&self, text: &str) -> String {
+        let Some(ref redactor) = self.redactor else {
+            return text.to_owned();
+        };
+        let safe = redactor.redact_bytes(text.as_bytes());
+        String::from_utf8_lossy(&safe).into_owned()
+    }
+
+    fn redact_tool_outcome(&self, outcome: ToolOutcome) -> ToolOutcome {
+        if self.redactor.is_none() {
+            return outcome;
+        }
+        match outcome {
+            ToolOutcome::Completed { mut output } => {
+                output.content_blocks = self.redact_content_blocks(output.content_blocks);
+                output.details_json = self.redact_json_value(output.details_json);
+                ToolOutcome::Completed { output }
+            }
+            ToolOutcome::Failed {
+                error_code,
+                message,
+                retryable,
+            } => ToolOutcome::Failed {
+                error_code,
+                message: self.redact_str(&message),
+                retryable,
+            },
+            ToolOutcome::Denied {
+                reason,
+                hard_denial,
+            } => ToolOutcome::Denied {
+                reason: self.redact_str(&reason),
+                hard_denial,
+            },
+            ToolOutcome::OutcomeUnknown {
+                reason,
+                last_observed_state,
+            } => ToolOutcome::OutcomeUnknown {
+                reason: self.redact_str(&reason),
+                last_observed_state,
+            },
+            ToolOutcome::Cancelled {
+                reason,
+                non_execution_proven,
+            } => ToolOutcome::Cancelled {
+                reason: self.redact_str(&reason),
+                non_execution_proven,
+            },
+        }
+    }
+
     fn redact_json_value(&self, value: Value) -> Value {
         let Some(ref redactor) = self.redactor else {
             return value;
         };
-        match serde_json::to_vec(&value) {
-            Ok(raw) => {
-                let safe = redactor.redact_bytes(&raw);
-                serde_json::from_slice(&safe).unwrap_or_else(|_| {
-                    Value::String(String::from_utf8_lossy(&safe).into_owned())
-                })
-            }
-            Err(_) => value,
-        }
+        redact_json_value_recursive(value, redactor)
     }
 
     async fn emit_trajectory_event(
@@ -3234,13 +3403,43 @@ trait HasPublishMeta {
 // Local helper wrapper for `SlotPublishMeta` construction inside `execute_tool_batch`.
 struct BroadcastProgressSink {
     event_tx: broadcast::Sender<EngineEvent>,
+    redactor: Option<StreamingLiteralRedactor>,
 }
 
 #[async_trait]
 impl ProgressSink for BroadcastProgressSink {
-    async fn report(&self, update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+    async fn report(&self, mut update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+        if let Some(ref redactor) = self.redactor {
+            let safe = redactor.redact_bytes(update.message.as_bytes());
+            update.message = String::from_utf8_lossy(&safe).into_owned();
+        }
         let _ = self.event_tx.send(EngineEvent::ToolProgress(update));
         Ok(())
+    }
+}
+
+fn redact_json_value_recursive(value: Value, redactor: &StreamingLiteralRedactor) -> Value {
+    match value {
+        Value::String(s) => {
+            let safe = redactor.redact_bytes(s.as_bytes());
+            Value::String(String::from_utf8_lossy(&safe).into_owned())
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_json_value_recursive(item, redactor))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let safe_k = redactor.redact_bytes(k.as_bytes());
+                let clean_k = String::from_utf8_lossy(&safe_k).into_owned();
+                out.insert(clean_k, redact_json_value_recursive(v, redactor));
+            }
+            Value::Object(out)
+        }
+        other => other,
     }
 }
 
@@ -3317,6 +3516,7 @@ fn resolve_invocation_resources(
 
     let arg_path = args_json
         .get("path")
+        .or_else(|| args_json.get("rel_path"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
@@ -3372,6 +3572,27 @@ fn resolve_invocation_resources(
     (handles, arg_path, effective_caps)
 }
 
+fn canonicalize_restricted_path(raw: &str) -> Option<RelativeResourcePath> {
+    if raw.bytes().any(|b| b == 0) || raw.starts_with('/') || raw.contains('\\') {
+        return None;
+    }
+    if raw.as_bytes().get(1) == Some(&b':') && raw.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut clean: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        clean.push(seg);
+    }
+    let joined = clean.join("/");
+    RelativeResourcePath::parse(&joined).ok()
+}
+
 fn is_restricted_target(
     restricted_paths: &[String],
     handles: &[ResourceHandleId],
@@ -3380,9 +3601,24 @@ fn is_restricted_target(
     if restricted_paths.is_empty() {
         return false;
     }
+
+    let normalized_target = match path {
+        Some(p) => match canonicalize_restricted_path(p) {
+            Some(norm) => Some(norm),
+            // Any `..`, absolute path, backslash, NUL, or unparseable path fails closed as restricted!
+            None => return true,
+        },
+        None => None,
+    };
+
     for restricted in restricted_paths {
-        if let Some(p) = path {
-            if p == restricted || p.starts_with(&format!("{restricted}/")) {
+        if let Some(ref target) = normalized_target {
+            let Some(norm_restricted) = canonicalize_restricted_path(restricted) else {
+                return true;
+            };
+            let t = target.as_str();
+            let r = norm_restricted.as_str();
+            if r.is_empty() || t == r || t.starts_with(&format!("{r}/")) {
                 return true;
             }
         }

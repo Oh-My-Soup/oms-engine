@@ -29,6 +29,8 @@ pub struct StaticTcbCrateRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_script_sha256: Option<String>,
     pub is_proc_macro: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_constructor_expr: Option<String>,
 }
 
 /// Attested record for a bundled `ConfinedComponent` (`.wasm`) or `ConfinedNative` artifact.

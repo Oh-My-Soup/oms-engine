@@ -405,3 +405,128 @@ async fn provider_slot_broker_preserves_fifo_fairness_among_equal_limit_waiters(
     broker.release(g4.lease_id, 4).unwrap();
     assert_eq!(broker.lane_status(&lane).unwrap().active_count, 0);
 }
+
+#[tokio::test]
+async fn t1_h3_daemon_bind_hardens_parent_dir_and_rejects_symlinks_and_non_sockets() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Loose parent directory permissions (0o755) are tightened to 0o700 on bind.
+    let run_dir = tmp.path().join("daemon-run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sock_path = run_dir.join("oms.sock");
+
+    let server = DaemonServer::bind(&sock_path, DaemonServices::new()).unwrap();
+    let dir_mode = std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "socket parent dir must be tightened to 0o700");
+    let handle = server.spawn();
+
+    // Verify same-UID peer connects and succeeds under SO_PEERCRED enforcement.
+    let mut client = DaemonClient::connect(&sock_path).await.unwrap();
+    assert_eq!(client.ping().await.unwrap(), std::process::id());
+    handle.shutdown().await;
+
+    // 2. Pre-existing regular file at socket path MUST fail closed and MUST NOT be deleted!
+    let regular_file = run_dir.join("important.txt");
+    std::fs::write(&regular_file, b"do-not-delete").unwrap();
+    let err_regular = DaemonServer::bind(&regular_file, DaemonServices::new())
+        .err()
+        .expect("binding over regular file must fail closed");
+    assert!(matches!(err_regular, DaemonError::Io(_)));
+    assert_eq!(
+        std::fs::read(&regular_file).unwrap(),
+        b"do-not-delete",
+        "non-socket file must NEVER be unlinked"
+    );
+
+    // 3. Symlink at socket path MUST fail closed without unlinking target!
+    let sym_sock = run_dir.join("sym.sock");
+    std::os::unix::fs::symlink(&regular_file, &sym_sock).unwrap();
+    let err_sym = DaemonServer::bind(&sym_sock, DaemonServices::new())
+        .err()
+        .expect("binding over symlink must fail closed");
+    assert!(matches!(err_sym, DaemonError::Io(_)));
+    assert!(std::fs::symlink_metadata(&sym_sock).is_ok());
+    assert_eq!(std::fs::read(&regular_file).unwrap(), b"do-not-delete");
+
+    // 4. Symlinked parent directory MUST fail closed!
+    let sym_parent = tmp.path().join("sym-parent");
+    std::os::unix::fs::symlink(&run_dir, &sym_parent).unwrap();
+    let err_sym_dir = DaemonServer::bind(sym_parent.join("oms2.sock"), DaemonServices::new())
+        .err()
+        .expect("symlinked parent directory must fail closed");
+    assert!(matches!(err_sym_dir, DaemonError::Io(_)));
+
+    // 5. Genuine stale Unix domain socket IS cleaned up and rebound cleanly.
+    let stale_sock = run_dir.join("stale.sock");
+    {
+        let _listener = std::os::unix::net::UnixListener::bind(&stale_sock).unwrap();
+    }
+    assert!(std::fs::symlink_metadata(&stale_sock).is_ok());
+    let rebound = DaemonServer::bind(&stale_sock, DaemonServices::new())
+        .expect("stale Unix socket must be safely replaced");
+    rebound.spawn().shutdown().await;
+}
+
+#[test]
+fn t1_l1_stored_credential_debug_redacts_all_secret_fields() {
+    use oms_daemon::StoredCredential;
+
+    let input = StoredCredentialInput {
+        credential_id: "cred-1".to_owned(),
+        provider: "openai".to_owned(),
+        account_label: Some("alice@example.com".to_owned()),
+        access_token: Some("SECRET_ACCESS_TOKEN_111".to_owned()),
+        expires_at_unix_ms: Some(12345),
+        refresh_token: Some("SECRET_REFRESH_TOKEN_222".to_owned()),
+        client_secret: Some("SECRET_CLIENT_SECRET_333".to_owned()),
+        dpop_private_key: Some("SECRET_DPOP_KEY_444".to_owned()),
+        metadata: json!({
+            "tier": "pro",
+            "refresh_token": "SECRET_META_RT_555"
+        }),
+    };
+    let input_dbg = format!("{input:?}");
+    for secret in [
+        "SECRET_ACCESS_TOKEN_111",
+        "SECRET_REFRESH_TOKEN_222",
+        "SECRET_CLIENT_SECRET_333",
+        "SECRET_DPOP_KEY_444",
+        "SECRET_META_RT_555",
+    ] {
+        assert!(
+            !input_dbg.contains(secret),
+            "StoredCredentialInput Debug leaked `{secret}`: {input_dbg}"
+        );
+    }
+    assert!(input_dbg.contains("<REDACTED>"));
+
+    let stored = StoredCredential {
+        credential_id: "cred-1".to_owned(),
+        provider: "openai".to_owned(),
+        account_label: Some("alice@example.com".to_owned()),
+        access_token: Some("SECRET_ACCESS_TOKEN_111".to_owned()),
+        expires_at_unix_ms: Some(12345),
+        refresh_token: Some("SECRET_REFRESH_TOKEN_222".to_owned()),
+        client_secret: Some("SECRET_CLIENT_SECRET_333".to_owned()),
+        dpop_private_key: Some("SECRET_DPOP_KEY_444".to_owned()),
+        metadata: json!({ "client_secret": "SECRET_META_CS_666", "ok": true }),
+        blocked_until_unix_ms: None,
+        block_reason: None,
+        refresh_count: 1,
+    };
+    let stored_dbg = format!("{stored:?}");
+    for secret in [
+        "SECRET_ACCESS_TOKEN_111",
+        "SECRET_REFRESH_TOKEN_222",
+        "SECRET_CLIENT_SECRET_333",
+        "SECRET_DPOP_KEY_444",
+        "SECRET_META_CS_666",
+    ] {
+        assert!(
+            !stored_dbg.contains(secret),
+            "StoredCredential Debug leaked `{secret}`: {stored_dbg}"
+        );
+    }
+    assert!(stored_dbg.contains("<REDACTED>"));
+}

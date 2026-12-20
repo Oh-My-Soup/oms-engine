@@ -9,11 +9,10 @@ use crate::trust::{
     decode_verifying_key, verify_ed25519_signature, write_packaged_artifact_to_store,
     PackagedModuleArtifact, SignedTargetEntry, StoreKeypair,
 };
-use flate2::read::GzDecoder;
 use oms_contracts::{
     ArtifactDigest, ContentDigest, RelativeResourcePath, StoreTrustRootId, TargetTriple,
 };
-use oms_platform_fs_safe::ExtractLimits;
+use oms_platform_fs_safe::{inspect_tar_gz_entries_bounded, ExtractLimits};
 use oms_store_kernel::{
     all_distinct_u64, component_norm_id, normalized_path_hash, validate_relative_components,
     ActivatedTarget, ArchiveBudget, Digest256, RootMeta, SnapshotMeta, StoreKernelError,
@@ -24,7 +23,6 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -105,7 +103,9 @@ pub fn validate_relative_path_with_kernel(
     Ok(comps)
 }
 
-/// Pre-validate every entry inside a `.tar.gz` archive against the Verus-verified
+/// Pre-validate every entry inside a `.tar.gz` archive against `oms-platform-fs-safe`'s
+/// bounded streaming gzip + strict USTAR/PAX/GNU LongName parser (64 KiB PAX cap, hard
+/// decompressed stream ceiling) and the Verus-verified
 /// `oms_store_kernel::validate_relative_components`, `normalized_path_hash`, and
 /// [`oms_store_kernel::ArchiveBudget`] BEFORE filesystem extraction.
 pub fn validate_archive_with_kernel(
@@ -118,43 +118,19 @@ pub fn validate_archive_with_kernel(
         .map(|s| component_norm_id(s.as_bytes()))
         .collect();
 
-    let mut budget = ArchiveBudget::new(limits.max_entries as u64, limits.max_total_bytes as u64);
-    let gz = GzDecoder::new(archive_bytes);
-    let mut tar = tar::Archive::new(gz);
+    let entries = inspect_tar_gz_entries_bounded(archive_bytes, limits)?;
+    let mut budget = ArchiveBudget::new(limits.max_entries as u64, limits.max_total_bytes);
 
-    let entries = tar
-        .entries()
-        .map_err(|e| StoreError::io("read tar.gz header stream for kernel validation", e))?;
-
-    for entry_res in entries {
-        let mut entry = entry_res
-            .map_err(|e| StoreError::io("decode tar.gz entry for kernel validation", e))?;
-        let entry_type = entry.header().entry_type();
-        if entry_type != tar::EntryType::Regular && entry_type != tar::EntryType::Directory {
-            return Err(StoreError::TufMetadataInvalid(format!(
-                "archive contains forbidden non-regular/non-directory tar entry type {entry_type:?}"
-            )));
-        }
-
-        let raw_path = entry.path_bytes().into_owned();
-        if raw_path.is_empty() {
-            validate_relative_components(&[], &reserved_ids)?;
-        }
-        let path_slice: &[u8] =
-            if entry_type == tar::EntryType::Directory && raw_path.len() > 1 && raw_path.ends_with(b"/") {
-                &raw_path[..raw_path.len() - 1]
-            } else {
-                &raw_path
-            };
-
-        if path_slice.len() > limits.max_path_bytes {
+    for entry in entries {
+        let path_bytes = entry.normalized_rel_path.as_bytes();
+        if path_bytes.len() > limits.max_path_bytes {
             return Err(StoreError::StoreKernel(StoreKernelError::ComponentTooLong));
         }
 
-        let comps: Vec<Vec<u8>> = if path_slice.is_empty() {
+        let comps: Vec<Vec<u8>> = if path_bytes.is_empty() {
             Vec::new()
         } else {
-            path_slice
+            path_bytes
                 .split(|&b| b == b'/')
                 .map(|seg| seg.to_vec())
                 .collect()
@@ -164,32 +140,16 @@ pub fn validate_archive_with_kernel(
             return Err(StoreError::StoreKernel(StoreKernelError::PathDepthExceeded));
         }
 
-        // Validate lexical containment explicitly and count actual decompressed bytes safely.
         validate_relative_components(&comps, &reserved_ids)?;
 
-        let header_size = entry
-            .header()
-            .size()
-            .map_err(|e| StoreError::io("read tar entry header size", e))?;
-        let max_single = limits.max_file_bytes as u64;
-        if header_size > max_single {
+        if entry.size_bytes > limits.max_file_bytes {
             return Err(StoreError::StoreKernel(
                 StoreKernelError::ArchiveByteBudgetExceeded,
             ));
         }
 
-        let mut limited_reader = (&mut entry).take(max_single.saturating_add(1));
-        let actual_read = std::io::copy(&mut limited_reader, &mut std::io::sink())
-            .map_err(|e| StoreError::io("decompress tar entry for kernel budget check", e))?;
-        if actual_read > max_single {
-            return Err(StoreError::StoreKernel(
-                StoreKernelError::ArchiveByteBudgetExceeded,
-            ));
-        }
-
-        let effective_bytes = actual_read.max(header_size);
         let norm_hash = normalized_path_hash(&comps);
-        budget.admit_entry(&comps, &reserved_ids, effective_bytes, norm_hash)?;
+        budget.admit_entry(&comps, &reserved_ids, entry.size_bytes, norm_hash)?;
     }
 
     Ok(budget)

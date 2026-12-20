@@ -446,6 +446,65 @@ async fn dangerous_kernel_syscalls_return_eperm_in_live_kernel() {
     assert_eq!(kv.get("UNSHARE").copied(), Some(eperm.as_str()));
     assert_eq!(kv.get("IO_URING").copied(), Some(eperm.as_str()));
     assert_eq!(kv.get("KEYCTL").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("PRCTL_PDEATHSIG").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("PRCTL_DUMPABLE").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("PRCTL_PTRACER").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("SETSID").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("SETPGID").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("PIDFD_OPEN").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("OPEN_BY_HANDLE_AT").copied(), Some(eperm.as_str()));
+}
+
+#[tokio::test]
+async fn t1_c3_kill_tree_and_drop_kill_orphaned_grandchild_even_after_leader_wait() {
+    let exe = fs::canonicalize(probe_bin()).expect("canonicalize probe_bin");
+    let policy = ConfinementPolicy::new(&exe, "domain-orphan-grandchild")
+        .with_allow_subprocess(true);
+
+    let mut child = spawn_confined(&policy, ["spawn-orphan-grandchild", exe.to_str().unwrap()])
+        .expect("spawn child that leaves orphan grandchild");
+
+    let mut reader = BufReader::new(child.take_stdout().expect("piped stdout"));
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for ORPHAN")
+        .expect("read ORPHAN");
+
+    let parts: Vec<&str> = line.trim().split(':').collect();
+    assert_eq!(parts.len(), 4, "unexpected ORPHAN line: {line:?}");
+    assert_eq!(parts[0], "ORPHAN");
+    let grandchild_pid: i32 = parts[3].parse().unwrap();
+
+    // Leader exits and is reaped via wait() FIRST — before kill_tree()!
+    let status = child.wait().await.expect("wait for leader exit");
+    assert!(status.success());
+
+    // Confirm orphaned grandchild is STILL alive in the process group!
+    assert_eq!(
+        unsafe { libc::kill(grandchild_pid, 0) },
+        0,
+        "orphaned grandchild {grandchild_pid} should still be alive after leader exited"
+    );
+
+    // Now kill_tree() MUST still signal -pgid even though exit_status is already Some!
+    let status2 = child.kill_tree().await.expect("kill_tree after wait");
+    assert_eq!(status, status2);
+
+    let mut grandchild_dead = false;
+    for _ in 0..50 {
+        if unsafe { libc::kill(grandchild_pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            grandchild_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        grandchild_dead,
+        "orphaned grandchild PID {grandchild_pid} survived kill_tree() after leader wait()"
+    );
 }
 
 #[tokio::test]

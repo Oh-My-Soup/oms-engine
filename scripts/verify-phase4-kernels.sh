@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 BOARD_DIR="${REPO_ROOT}/crates/oms-board-kernel"
+BEADS_DIR="${REPO_ROOT}/crates/oms-beads-kernel"
 MNEMOPI_DIR="${REPO_ROOT}/crates/oms-mnemopi-kernel"
 COMPACTION_DIR="${REPO_ROOT}/crates/oms-compaction-kernel"
 
@@ -42,31 +43,38 @@ audit_kernel() {
     echo "    ${name} hygiene audit PASSED (0 forbidden constructs)."
 }
 
-echo "==> [1/8] Auditing Phase 4 kernel proof hygiene..."
+echo "==> [1/10] Auditing Phase 4 kernel proof hygiene (4 kernels)..."
 audit_kernel "oms-board-kernel" "${BOARD_DIR}/src"
+audit_kernel "oms-beads-kernel" "${BEADS_DIR}/src"
 audit_kernel "oms-mnemopi-kernel" "${MNEMOPI_DIR}/src"
 audit_kernel "oms-compaction-kernel" "${COMPACTION_DIR}/src"
 
-echo "==> [2/8] Checking toolchain versions..."
+echo "==> [2/10] Checking toolchain versions..."
 rustc --version
 verus --version
 
-echo "==> [3/8] Running Verus verification on oms-board-kernel (136 proofs)..."
+echo "==> [3/10] Running Verus verification on oms-board-kernel (136 proofs)..."
 cargo-verus verify --manifest-path "${BOARD_DIR}/Cargo.toml"
 
-echo "==> [4/8] Running Verus verification on oms-mnemopi-kernel (106 proofs)..."
+echo "==> [4/10] Running Verus verification on oms-beads-kernel (128 proofs)..."
+cargo-verus verify --manifest-path "${BEADS_DIR}/Cargo.toml"
+
+echo "==> [5/10] Running Verus verification on oms-mnemopi-kernel (106 proofs)..."
 cargo-verus verify --manifest-path "${MNEMOPI_DIR}/Cargo.toml"
 
-echo "==> [5/8] Running Verus verification on oms-compaction-kernel (79 proofs)..."
+echo "==> [6/10] Running Verus verification on oms-compaction-kernel (79 proofs)..."
 cargo-verus verify --manifest-path "${COMPACTION_DIR}/Cargo.toml"
 
-echo "==> [6/8] Running executable Rust unit & integration tests on oms-board-kernel..."
+echo "==> [7/10] Running executable Rust unit & integration tests on oms-board-kernel..."
 RUSTFLAGS="-D warnings" cargo test --manifest-path "${BOARD_DIR}/Cargo.toml"
 
-echo "==> [7/8] Running executable Rust unit & integration tests on oms-mnemopi-kernel..."
+echo "==> [8/10] Running executable Rust unit & integration tests on oms-beads-kernel..."
+RUSTFLAGS="-D warnings" cargo test --manifest-path "${BEADS_DIR}/Cargo.toml"
+
+echo "==> [9/10] Running executable Rust unit & integration tests on oms-mnemopi-kernel..."
 RUSTFLAGS="-D warnings" cargo test --manifest-path "${MNEMOPI_DIR}/Cargo.toml"
 
-echo "==> [8/8] Running executable Rust unit & integration tests on oms-compaction-kernel..."
+echo "==> [10/10] Running executable Rust unit & integration tests on oms-compaction-kernel..."
 RUSTFLAGS="-D warnings" cargo test --manifest-path "${COMPACTION_DIR}/Cargo.toml"
 
-echo "==> SUCCESS: All 3 Phase 4 Verus kernels (oms-board-kernel 136 + oms-mnemopi-kernel 106 + oms-compaction-kernel 79 = 321 proofs) verified and tested with 0 errors."
+echo "==> SUCCESS: All 4 Phase 4 Verus kernels (oms-board-kernel 136 + oms-beads-kernel 128 + oms-mnemopi-kernel 106 + oms-compaction-kernel 79 = 449 proofs; 1,312 total across all 8 kernels) verified and tested with 0 errors."

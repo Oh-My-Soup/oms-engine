@@ -50,7 +50,9 @@ pub fn redact_for_wire(raw: &Value) -> Value {
 }
 
 /// Input payload used to register/update a credential inside the daemon's local credential store.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// Implements a custom redacted [`std::fmt::Debug`] so secret tokens/keys never leak to logs.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredCredentialInput {
     pub credential_id: String,
     pub provider: String,
@@ -70,11 +72,39 @@ pub struct StoredCredentialInput {
     pub metadata: Value,
 }
 
+impl std::fmt::Debug for StoredCredentialInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredCredentialInput")
+            .field("credential_id", &self.credential_id)
+            .field("provider", &self.provider)
+            .field("account_label", &self.account_label)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field(
+                "dpop_private_key",
+                &self.dpop_private_key.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("metadata", &redact_for_wire(&self.metadata))
+            .finish()
+    }
+}
+
 /// Daemon-internal credential record holding refresh secrets strictly in-process.
 ///
 /// Intentionally does NOT implement `Serialize` so it can NEVER be accidentally serialized
-/// onto an IPC wire response!
-#[derive(Debug, Clone)]
+/// onto an IPC wire response, and implements a custom redacted [`std::fmt::Debug`].
+#[derive(Clone)]
 pub struct StoredCredential {
     pub credential_id: String,
     pub provider: String,
@@ -88,6 +118,37 @@ pub struct StoredCredential {
     pub blocked_until_unix_ms: Option<u64>,
     pub block_reason: Option<String>,
     pub refresh_count: u64,
+}
+
+impl std::fmt::Debug for StoredCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredCredential")
+            .field("credential_id", &self.credential_id)
+            .field("provider", &self.provider)
+            .field("account_label", &self.account_label)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field(
+                "dpop_private_key",
+                &self.dpop_private_key.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("metadata", &redact_for_wire(&self.metadata))
+            .field("blocked_until_unix_ms", &self.blocked_until_unix_ms)
+            .field("block_reason", &self.block_reason)
+            .field("refresh_count", &self.refresh_count)
+            .finish()
+    }
 }
 
 impl StoredCredential {

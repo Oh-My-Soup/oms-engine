@@ -103,7 +103,104 @@ fn main() {
                     0
                 };
                 println!("KEYCTL={keyctl_err}");
+
+                // T1-C3 hardened escape/lifecycle syscalls
+                let pdeath_ret = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0, 0, 0, 0) };
+                let pdeath_err = if pdeath_ret < 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                } else {
+                    0
+                };
+                println!("PRCTL_PDEATHSIG={pdeath_err}");
+
+                let dumpable_ret = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+                let dumpable_err = if dumpable_ret < 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                } else {
+                    0
+                };
+                println!("PRCTL_DUMPABLE={dumpable_err}");
+
+                let ptracer_ret = unsafe { libc::prctl(0x5961_6d61, 0, 0, 0, 0) };
+                let ptracer_err = if ptracer_ret < 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                } else {
+                    0
+                };
+                println!("PRCTL_PTRACER={ptracer_err}");
+
+                let setsid_ret = unsafe { libc::setsid() };
+                let setsid_err = if setsid_ret < 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                } else {
+                    0
+                };
+                println!("SETSID={setsid_err}");
+
+                let setpgid_ret = unsafe { libc::setpgid(0, 0) };
+                let setpgid_err = if setpgid_ret < 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                } else {
+                    0
+                };
+                println!("SETPGID={setpgid_err}");
+
+                // pidfd_open = 434 on x86_64 and aarch64
+                let pidfd_ret = unsafe { libc::syscall(434, libc::getpid(), 0u32) };
+                let pidfd_err = if pidfd_ret < 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                } else {
+                    unsafe { libc::close(pidfd_ret as i32) };
+                    0
+                };
+                println!("PIDFD_OPEN={pidfd_err}");
+
+                let open_handle_ret = unsafe {
+                    libc::syscall(
+                        libc::SYS_open_by_handle_at,
+                        libc::AT_FDCWD,
+                        std::ptr::null_mut::<libc::c_void>(),
+                        0,
+                    )
+                };
+                let open_handle_err = if open_handle_ret < 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                } else {
+                    unsafe { libc::close(open_handle_ret as i32) };
+                    0
+                };
+                println!("OPEN_BY_HANDLE_AT={open_handle_err}");
             }
+        }
+        "spawn-orphan-grandchild" => {
+            let self_exe = args.get(2).expect("missing self exe path");
+            let mut grandchild = Command::new(self_exe)
+                .arg("sleep-forever")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn orphan grandchild");
+            // Drop stdin pipe so grandchild sees EOF and enters its sleep loop (no /dev/null needed under Landlock).
+            drop(grandchild.stdin.take());
+            let mut g_stdout = io::BufReader::new(
+                grandchild.stdout.take().expect("grandchild piped stdout"),
+            );
+            let mut ready_line = String::new();
+            io::BufRead::read_line(&mut g_stdout, &mut ready_line)
+                .expect("read READY from grandchild");
+            assert!(
+                ready_line.starts_with("READY:"),
+                "unexpected grandchild banner: {ready_line:?}"
+            );
+            let gpid = grandchild.id();
+            #[cfg(target_os = "linux")]
+            {
+                let pid = unsafe { libc::getpid() };
+                let pgid = unsafe { libc::getpgrp() };
+                println!("ORPHAN:{pid}:{pgid}:{gpid}");
+                let _ = io::stdout().flush();
+            }
+            // Intentionally exit leader immediately without waiting on grandchild!
         }
         "spawn-grandchild" => {
             let self_exe = args.get(2).expect("missing self exe path");
@@ -295,7 +392,10 @@ fn main() {
                 let _ = io::stdout().flush();
             }
             let mut buf = [0u8; 16];
-            let _ = io::stdin().read(&mut buf);
+            if io::stdin().read(&mut buf).unwrap_or(0) == 0 {
+                // Keep sleeping if stdin is /dev/null (used by spawn-orphan-grandchild).
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
         }
         other => {
             eprintln!("unknown subcommand: {other}");

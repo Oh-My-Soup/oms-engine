@@ -821,7 +821,7 @@ fn single_capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec
                 redirect_policy: r_redir,
             },
         ) => {
-            g_origin == r_origin
+            origins_equal(g_origin, r_origin)
                 && g_proto == r_proto
                 && redirect_policy_covers(g_redir, r_redir)
         }
@@ -874,7 +874,8 @@ fn subpath_covers(
     allow_subdirectories: bool,
 ) -> bool {
     match (granted, requested) {
-        (None, _) => true,
+        (None, None) => true,
+        (None, Some(r)) => allow_subdirectories || r.is_root(),
         (Some(g), None) => g.is_root(),
         (Some(g), Some(r)) => {
             if g.is_root() {
@@ -893,6 +894,33 @@ fn subpath_covers(
     }
 }
 
+pub(crate) fn canonicalize_network_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return None;
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let port = parsed.port_or_known_default()?;
+    Some(format!(
+        "{}://{}:{}",
+        parsed.scheme().to_ascii_lowercase(),
+        host.to_ascii_lowercase(),
+        port
+    ))
+}
+
+fn origins_equal(a: &str, b: &str) -> bool {
+    match (canonicalize_network_origin(a), canonicalize_network_origin(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
 fn redirect_policy_covers(granted: &RedirectPolicy, requested: &RedirectPolicy) -> bool {
     if granted == requested {
         return true;
@@ -902,7 +930,9 @@ fn redirect_policy_covers(granted: &RedirectPolicy, requested: &RedirectPolicy) 
         (
             RedirectPolicy::AllowListedOrigins { origins: g_origins },
             RedirectPolicy::AllowListedOrigins { origins: r_origins },
-        ) => r_origins.iter().all(|o| g_origins.contains(o)),
+        ) => r_origins
+            .iter()
+            .all(|ro| g_origins.iter().any(|go| origins_equal(go, ro))),
         _ => false,
     }
 }

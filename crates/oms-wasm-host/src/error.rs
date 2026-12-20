@@ -67,6 +67,10 @@ pub enum WasmHostError {
     #[error("invalid wasm tool descriptor for '{tool_name}': {reason}")]
     InvalidToolDescriptor { tool_name: String, reason: String },
 
+    /// Invocation lacked a host-minted [`oms_contracts::AuthorizationBinding`].
+    #[error("missing host authorization binding")]
+    MissingAuthorizationBinding,
+
     /// Invocation was cancelled via [`oms_sdk::CancelSignal`].
     #[error("wasm component execution cancelled")]
     Cancelled,
@@ -96,10 +100,11 @@ impl WasmHostError {
     pub fn is_capability_denied(&self) -> bool {
         matches!(
             self,
-            Self::GuestError {
-                last_broker_error: Some(SdkError::CapabilityDenied(_)),
-                ..
-            }
+            Self::MissingAuthorizationBinding
+                | Self::GuestError {
+                    last_broker_error: Some(SdkError::CapabilityDenied(_)),
+                    ..
+                }
         )
     }
 
@@ -117,6 +122,9 @@ impl WasmHostError {
     /// Convert into [`SdkError`] for [`oms_sdk::Tool::execute`] integration.
     pub fn into_sdk_error(self) -> SdkError {
         match self {
+            Self::MissingAuthorizationBinding => {
+                SdkError::CapabilityDenied("missing host authorization binding".to_owned())
+            }
             Self::Cancelled => SdkError::Cancelled(self.to_string()),
             Self::GuestError {
                 message,

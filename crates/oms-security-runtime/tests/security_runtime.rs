@@ -1389,3 +1389,161 @@ async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stal
         .unwrap_err();
     assert!(matches!(err, SdkError::CapabilityDenied(_)));
 }
+
+#[tokio::test]
+async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mid_redirect_revocation()
+{
+    // 1. Forbidden `credential_header` names (`host`, `cookie`, `content-length`,
+    //    `transfer-encoding`, `connection`, `upgrade`, `te`) fail closed with 0 hits.
+    let srv = MockHttpServer::start(|_req| MockHttpResponse::ok("ok")).await;
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).expect("broker init");
+    let handle = SecretHandleId::new("h2_secret").unwrap();
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                "super-secret-h2",
+                vec![srv.origin.clone()],
+                vec!["/v1".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    for bad_cred_hdr in [
+        "host",
+        "Host",
+        "cookie",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "te",
+    ] {
+        let mut req = base_http_request(
+            srv.url("/v1/data"),
+            Some(handle.clone()),
+            RedirectPolicy::DenyAll,
+            fence.current(),
+        );
+        req.credential_header = Some(bad_cred_hdr.to_owned());
+        let err = broker.execute_http(req).await.unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "credential_header={bad_cred_hdr:?} must fail closed with CapabilityDenied, got {err:?}"
+        );
+    }
+
+    // 2. Caller-supplied `transfer-encoding` / `content-length` always rejected (even without secret),
+    //    and caller-supplied `cookie` rejected when `secret_handle` is Some.
+    for smuggle_hdr in ["transfer-encoding", "content-length"] {
+        let mut req = base_http_request(
+            srv.url("/v1/data"),
+            None,
+            RedirectPolicy::DenyAll,
+            fence.current(),
+        );
+        req.headers
+            .insert(smuggle_hdr.to_owned(), "chunked".to_owned());
+        let err = broker.execute_http(req).await.unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "caller header {smuggle_hdr} must fail closed, got {err:?}"
+        );
+    }
+
+    let mut cookie_req = base_http_request(
+        srv.url("/v1/data"),
+        Some(handle.clone()),
+        RedirectPolicy::DenyAll,
+        fence.current(),
+    );
+    cookie_req
+        .headers
+        .insert("Cookie".to_owned(), "session=hijack".to_owned());
+    let err = broker.execute_http(cookie_req).await.unwrap_err();
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_)),
+        "caller Cookie with secret_handle must fail closed, got {err:?}"
+    );
+    assert_eq!(srv.hit_count(), 0, "all rejected requests must send 0 hits");
+
+    // 3. Narrowing an existing secret's scope via register_secret bumps capability_epoch!
+    let cap_before_narrow = fence.current().capability_epoch;
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                "super-secret-h2",
+                vec![srv.origin.clone()],
+                vec!["/v1/sub".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        fence.current().capability_epoch > cap_before_narrow,
+        "narrowing secret scope in register_secret must bump capability_epoch"
+    );
+
+    // 4. Revoking a secret mid-redirect fails closed BEFORE hop 2 (0 hits on /hop2)!
+    let hop2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hop2_hits_srv = Arc::clone(&hop2_hits);
+
+    let fence2 = LiveEpochFence::initial();
+    let broker2 = ScopedHttpCredentialBroker::new(fence2.clone()).expect("broker2 init");
+    let redirect_handle = SecretHandleId::new("mid_redirect_secret").unwrap();
+    let broker_for_srv = broker2.clone();
+    let handle_for_srv = redirect_handle.clone();
+
+    let redir_srv = MockHttpServer::start(move |req| match req.path.as_str() {
+        "/hop1" => {
+            // Revoke the secret deterministically during hop 1 BEFORE returning 302 -> /hop2!
+            assert!(broker_for_srv.revoke_secret(&handle_for_srv));
+            MockHttpResponse::redirect(302, "/hop2")
+        }
+        "/hop2" => {
+            hop2_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            MockHttpResponse::ok("should-never-reach-hop2")
+        }
+        _ => MockHttpResponse::ok("unexpected"),
+    })
+    .await;
+
+    broker2
+        .register_secret(
+            BrokerSecretEntry::new(
+                redirect_handle.clone(),
+                "mid-redirect-token",
+                vec![redir_srv.origin.clone()],
+                vec!["/hop1".to_owned(), "/hop2".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let cap_before_revoke = fence2.current().capability_epoch;
+    let err = broker2
+        .execute_http(base_http_request(
+            redir_srv.url("/hop1"),
+            Some(redirect_handle),
+            RedirectPolicy::SameOriginOnly,
+            fence2.current(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SdkError::CapabilityDenied(_) | SdkError::StaleEpoch(_)),
+        "mid-redirect secret revocation must fail closed, got {err:?}"
+    );
+    assert!(
+        fence2.current().capability_epoch > cap_before_revoke,
+        "revoke_secret must bump capability_epoch"
+    );
+    assert_eq!(
+        hop2_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "/hop2 must NEVER be contacted after mid-redirect secret revocation"
+    );
+}

@@ -26,15 +26,27 @@ impl WasmComponentTool {
         Self { host, descriptor }
     }
 
-    /// Construct a [`WasmComponentTool`] from a guest-advertised [`WasmToolDescriptor`].
+    /// Construct a [`WasmComponentTool`] from a guest-advertised [`WasmToolDescriptor`]
+    /// with default-deny empty `required_capabilities`.
     ///
     /// Parses `input_schema_json` fail-closed and applies conservative security defaults
     /// (`SchedulingClass::Read`, `ApprovalSeverity::Medium`, `SpeculationClass::None`,
-    /// `MountMode::TopLevel`, empty `required_capabilities`). Callers can refine metadata
-    /// via the `with_*` builder methods.
+    /// `MountMode::TopLevel`, empty `required_capabilities`). Prefer
+    /// [`Self::from_wit_descriptor_with_caps`] or [`Self::with_required_capabilities`]
+    /// to declare explicit host-owned capabilities.
     pub fn from_wit_descriptor(
         host: WasmComponentHost,
         wit_desc: &WasmToolDescriptor,
+    ) -> Result<Self, WasmHostError> {
+        Self::from_wit_descriptor_with_caps(host, wit_desc, Vec::new())
+    }
+
+    /// Construct a [`WasmComponentTool`] from a guest-advertised [`WasmToolDescriptor`]
+    /// and explicitly supplied host-owned `required_capabilities`.
+    pub fn from_wit_descriptor_with_caps(
+        host: WasmComponentHost,
+        wit_desc: &WasmToolDescriptor,
+        required_capabilities: Vec<CapabilitySpec>,
     ) -> Result<Self, WasmHostError> {
         if wit_desc.name.is_empty() {
             return Err(WasmHostError::InvalidToolDescriptor {
@@ -65,7 +77,7 @@ impl WasmComponentTool {
             approval_severity: ApprovalSeverity::Medium,
             speculation_class: SpeculationClass::None,
             mount_mode: MountMode::TopLevel,
-            required_capabilities: Vec::new(),
+            required_capabilities,
         };
 
         Ok(Self { host, descriptor })
@@ -123,8 +135,12 @@ impl Tool for WasmComponentTool {
             SdkError::InvalidArgument(format!("failed to serialize tool arguments: {err}"))
         })?;
 
-        let wasm_ctx =
-            WasmInvocationContext::from_tool_invocation(&invocation, ctx.host_caps, ctx.cancel);
+        let wasm_ctx = WasmInvocationContext::from_tool_invocation(
+            &invocation,
+            ctx.host_caps,
+            ctx.cancel,
+        )
+        .map_err(WasmHostError::into_sdk_error)?;
 
         let resp = self
             .host

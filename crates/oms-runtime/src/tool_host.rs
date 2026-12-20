@@ -13,16 +13,18 @@
 use crate::error::RuntimeError;
 use oms_confinement::{spawn_confined, AppliedConfinement, ConfinedChild, ConfinementPolicy};
 use oms_contracts::{
-    ArtifactDigest, AuthorizationDomain, ConnectionEpoch, ContractSlot, EngineEvent,
-    ExecutionContextScope, ModuleIdentity, ModuleInstanceId, PolicyEpoch, ToolDescriptor,
-    ToolInvocation, ToolOutput, TrustClass,
+    ArtifactDigest, AuthorizationDomain, CapabilitySpec, ConnectionEpoch, ContractSlot,
+    EngineEvent, ExecutionContextScope, ModuleIdentity, ModuleInstanceId, PolicyEpoch,
+    ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
 use oms_sdk::{
     default_handshake_info, HostCapProxy, RpcToolClient, SdkError, Tool, ToolStreamEvent,
 };
-use oms_security_runtime::ConfinedFsCapBroker;
+use oms_security_runtime::{ConfinedFsCapBroker, StreamingLiteralRedactor};
 use oms_store::{execution_context_key, GrantCheck, StoreError, StoreManager};
-use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmComponentTool};
+use oms_wasm_host::{
+    WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmToolDescriptor,
+};
 use oms_wire::{WireDeadlines, WireLimits};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -141,10 +143,27 @@ impl ConfinedRpcToolHandle {
         invocation: ToolInvocation,
         event_tx: Option<&broadcast::Sender<EngineEvent>>,
     ) -> Result<ToolOutput, SdkError> {
+        self.invoke_tool_with_events_redacted(invocation, event_tx, None)
+            .await
+    }
+
+    /// Invoke a tool over the confined RPC connection, forwarding streaming
+    /// [`ToolStreamEvent::Progress`] updates (redacted through `redactor` when supplied)
+    /// onto `event_tx` as [`EngineEvent::ToolProgress`].
+    pub async fn invoke_tool_with_events_redacted(
+        &self,
+        invocation: ToolInvocation,
+        event_tx: Option<&broadcast::Sender<EngineEvent>>,
+        redactor: Option<&StreamingLiteralRedactor>,
+    ) -> Result<ToolOutput, SdkError> {
         let mut stream = self.client.invoke_tool_streaming(invocation).await?;
         while let Some(ev) = stream.next_event().await {
             match ev {
-                ToolStreamEvent::Progress { update, .. } => {
+                ToolStreamEvent::Progress { mut update, .. } => {
+                    if let Some(r) = redactor {
+                        let safe = r.redact_bytes(update.message.as_bytes());
+                        update.message = String::from_utf8_lossy(&safe).into_owned();
+                    }
                     if let Some(tx) = event_tx {
                         let _ = tx.send(EngineEvent::ToolProgress(update));
                     }
@@ -645,16 +664,34 @@ impl ToolHost {
 
     /// Compile, validate, and discover all tools exported by a `wasm32-wasip2` WebAssembly
     /// Component (`package oms:plugin@0.1.0`, `world tool-plugin`), registering each discovered
-    /// tool into `registry` as [`ToolBackend::ConfinedWasm`] (`TrustClass::ConfinedComponent`).
+    /// tool into `registry` as [`ToolBackend::ConfinedWasm`] (`TrustClass::ConfinedComponent`)
+    /// with default-deny empty `required_capabilities`.
     pub async fn load_wasm_component(
         &self,
         wasm_bytes: &[u8],
         config: WasmComponentConfig,
         registry: &mut ToolRegistry,
     ) -> Result<Vec<Arc<WasmComponentTool>>, RuntimeError> {
+        self.load_wasm_component_with_caps(wasm_bytes, config, registry, |_| Vec::new())
+            .await
+    }
+
+    /// Compile, validate, and discover all tools exported by a `wasm32-wasip2` WebAssembly
+    /// Component, attaching host-owned `required_capabilities` resolved per tool descriptor
+    /// before registering each tool into `registry`.
+    pub async fn load_wasm_component_with_caps<F>(
+        &self,
+        wasm_bytes: &[u8],
+        config: WasmComponentConfig,
+        registry: &mut ToolRegistry,
+        cap_resolver: F,
+    ) -> Result<Vec<Arc<WasmComponentTool>>, RuntimeError>
+    where
+        F: FnMut(&WasmToolDescriptor) -> Vec<CapabilitySpec>,
+    {
         let module_digest = ArtifactDigest::sha256_of(wasm_bytes);
         let host = WasmComponentHost::from_bytes(wasm_bytes, config)?;
-        let tools = host.load_tools().await?;
+        let tools = host.load_tools_with_caps(cap_resolver).await?;
         let mut registered = Vec::with_capacity(tools.len());
         for tool in tools {
             let arc_tool = Arc::new(tool);

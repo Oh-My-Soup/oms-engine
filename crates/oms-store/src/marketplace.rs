@@ -60,7 +60,8 @@ const MAX_LEGACY_BUNDLED_FILE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum directory entries scanned per directory inside a legacy plugin root.
 const MAX_LEGACY_DIR_ENTRIES: usize = 4096;
 
-/// Dangerous dynamic-linker / shell-startup environment variable names forbidden in MCP `env`.
+/// Dangerous dynamic-linker / runtime-loader / proxy / shell-startup environment variable names
+/// forbidden in quarantined MCP `env`.
 const FORBIDDEN_MCP_ENV_KEYS: &[&str] = &[
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
@@ -72,6 +73,21 @@ const FORBIDDEN_MCP_ENV_KEYS: &[&str] = &[
     "PROMPT_COMMAND",
     "PATH",
     "IFS",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "RUBYOPT",
+    "JAVA_TOOL_OPTIONS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "ZDOTDIR",
+    "GCONV_PATH",
 ];
 
 /// Forbidden authority-spoofing keys inside untrusted legacy JSON manifests.
@@ -1707,7 +1723,14 @@ fn substitute_and_validate_mcp_arg(
     }
 
     if !raw_arg.contains(CLAUDE_ROOT_PLACEHOLDER) && !raw_arg.contains(OMS_ROOT_PLACEHOLDER) {
-        if raw_arg.contains("..") && (raw_arg.contains('/') || raw_arg.contains('\\')) {
+        let value_part = raw_arg
+            .split_once('=')
+            .filter(|(k, _)| k.starts_with('-'))
+            .map_or(raw_arg, |(_, v)| v);
+        if raw_arg == ".."
+            || value_part == ".."
+            || value_part.split(['/', '\\']).any(|seg| seg == "..")
+        {
             return Err(StoreError::MarketplaceQuarantineViolation {
                 plugin: plugin_label.to_owned(),
                 reason: format!("parent path traversal rejected in MCP argument '{raw_arg}'"),
@@ -2143,10 +2166,17 @@ fn validate_and_classify_mcp_remote_url(
         }
     };
 
-    let origin = match parsed.port() {
-        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
-        None => format!("{}://{host}", parsed.scheme()),
-    };
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        StoreError::MarketplaceManifestInvalid(format!(
+            "MCP remote URL '{trimmed}' for server '{server_name}' lacks a known port"
+        ))
+    })?;
+    let origin = format!(
+        "{}://{}:{}",
+        parsed.scheme().to_ascii_lowercase(),
+        host.to_ascii_lowercase(),
+        port
+    );
 
     Ok((parsed.to_string(), origin, protocol, transport))
 }

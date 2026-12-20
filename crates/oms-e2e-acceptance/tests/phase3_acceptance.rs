@@ -709,6 +709,7 @@ fn phase3_scenario_01_cli_build_profile_enforces_tcb_opt_in_and_emits_signed_att
             build_script_sha256: None,
             allow_unsafe_in_tcb: false,
             allow_proc_macro: false,
+            approved_constructor_expr: None,
             justification: Some("Audited OpenAI provider".to_owned()),
         }],
     };
@@ -754,6 +755,7 @@ fn phase3_scenario_01_cli_build_profile_enforces_tcb_opt_in_and_emits_signed_att
                 build_script_sha256: None,
                 allow_unsafe_in_tcb: false,
                 allow_proc_macro: false,
+                approved_constructor_expr: None,
                 justification: Some("Audited OpenAI provider".to_owned()),
             },
             TcbApprovalEntry {
@@ -765,6 +767,7 @@ fn phase3_scenario_01_cli_build_profile_enforces_tcb_opt_in_and_emits_signed_att
                 build_script_sha256: None,
                 allow_unsafe_in_tcb: false,
                 allow_proc_macro: false,
+                approved_constructor_expr: None,
                 justification: Some("Audited Middleware Core".to_owned()),
             },
         ],

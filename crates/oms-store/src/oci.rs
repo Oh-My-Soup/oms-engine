@@ -17,6 +17,7 @@
 //!   confined `openat2` extraction.
 
 use crate::error::StoreError;
+use crate::fs_util::now_unix_secs;
 use crate::trust::{
     decode_verifying_key, verify_ed25519_signature, PackagedModuleArtifact, SignedTargetEntry,
     StoreKeypair, TrustedStoreRoot,
@@ -231,8 +232,30 @@ impl OciArtifactRef {
         target_triple: &TargetTriple,
         manifest_digests_by_artifact: &BTreeMap<ArtifactDigest, ContentDigest>,
     ) -> Result<(Self, OciAuthAnchor), StoreError> {
-        // Re-verify the TUF catalog's cryptographic quorum before trusting any target resolution.
-        verify_tuf_catalog_quorum(catalog)?;
+        Self::resolve_mutable_tag_via_tuf_at(
+            raw_tagged_uri,
+            catalog,
+            module_id,
+            target_triple,
+            manifest_digests_by_artifact,
+            now_unix_secs(),
+        )
+    }
+
+    /// Resolve a mutable OCI tag reference via a [`VerifiedTufCatalog`] evaluated at an
+    /// explicit `now_unix_secs` timestamp (enforcing full TUF role expiry and
+    /// `timestamp -> snapshot -> targets` SHA-256 linkage).
+    pub fn resolve_mutable_tag_via_tuf_at(
+        raw_tagged_uri: &str,
+        catalog: &VerifiedTufCatalog,
+        module_id: &str,
+        target_triple: &TargetTriple,
+        manifest_digests_by_artifact: &BTreeMap<ArtifactDigest, ContentDigest>,
+        now_unix_secs: u64,
+    ) -> Result<(Self, OciAuthAnchor), StoreError> {
+        // Re-verify the TUF catalog's cryptographic quorum, role freshness, and digest chain
+        // before trusting any target resolution.
+        verify_tuf_catalog_quorum_at(catalog, now_unix_secs)?;
 
         let trimmed = raw_tagged_uri.trim();
         if trimmed.contains('@') {
@@ -698,11 +721,22 @@ pub enum OciAuthAnchor {
 }
 
 impl OciAuthAnchor {
-    /// Authenticate the anchor for `oci_ref` and return the verified [`SignedTargetEntry`].
+    /// Authenticate the anchor for `oci_ref` at current wall-clock time and return the
+    /// verified [`SignedTargetEntry`].
     pub fn verify_for_ref(&self, oci_ref: &OciArtifactRef) -> Result<SignedTargetEntry, StoreError> {
+        self.verify_for_ref_at(oci_ref, now_unix_secs())
+    }
+
+    /// Authenticate the anchor for `oci_ref` at an explicit `now_unix_secs` timestamp
+    /// and return the verified [`SignedTargetEntry`].
+    pub fn verify_for_ref_at(
+        &self,
+        oci_ref: &OciArtifactRef,
+        now_unix_secs: u64,
+    ) -> Result<SignedTargetEntry, StoreError> {
         match self {
             Self::VerifiedTufTarget { catalog, target } => {
-                verify_tuf_catalog_quorum(catalog)?;
+                verify_tuf_catalog_quorum_at(catalog, now_unix_secs)?;
                 let expected_root_id = &catalog.current_root.signed.store_trust_root_id;
                 if &target.store_trust_root_id != expected_root_id {
                     return Err(StoreError::InvalidTrustRoot(format!(
@@ -1203,17 +1237,63 @@ async fn read_oci_response_bounded(
     Ok(out)
 }
 
-fn verify_tuf_catalog_quorum(catalog: &VerifiedTufCatalog) -> Result<(), StoreError> {
+fn verify_tuf_catalog_quorum_at(
+    catalog: &VerifiedTufCatalog,
+    now_unix_secs: u64,
+) -> Result<(), StoreError> {
     catalog.current_root.signed.validate()?;
     let root_id = &catalog.current_root.signed.store_trust_root_id;
+    catalog.timestamp.signed.validate(root_id)?;
+    catalog.snapshot.signed.validate(root_id)?;
     catalog.targets.signed.validate(root_id)?;
 
+    // Enforce full role expiry (`now_unix_secs < expires_at`) across all 4 TUF roles.
+    if now_unix_secs >= catalog.current_root.signed.expires_at_unix_secs {
+        return Err(StoreError::StoreKernel(StoreKernelError::RootExpired));
+    }
+    if now_unix_secs >= catalog.timestamp.signed.expires_at_unix_secs
+        || now_unix_secs >= catalog.snapshot.signed.expires_at_unix_secs
+        || now_unix_secs >= catalog.targets.signed.expires_at_unix_secs
+    {
+        return Err(StoreError::StoreKernel(StoreKernelError::MetadataExpired));
+    }
+
+    let threshold = catalog.current_root.signed.threshold;
+    if threshold == 0 {
+        return Err(StoreError::StoreKernel(
+            StoreKernelError::InvalidBootstrapRoot,
+        ));
+    }
+
+    // Verify threshold Ed25519 signature quorums on root, timestamp, snapshot, and targets.
     let root_keys = catalog
         .current_root
         .signed
         .authorized_keys_for_role(TufRoleKind::Root)?;
     let valid_root_sigs = catalog.current_root.count_valid_signatures(&root_keys)?;
-    if valid_root_sigs < catalog.current_root.signed.threshold {
+    if valid_root_sigs < threshold {
+        return Err(StoreError::StoreKernel(
+            StoreKernelError::InsufficientRoleSignatures,
+        ));
+    }
+
+    let timestamp_keys = catalog
+        .current_root
+        .signed
+        .authorized_keys_for_role(TufRoleKind::Timestamp)?;
+    let valid_timestamp_sigs = catalog.timestamp.count_valid_signatures(&timestamp_keys)?;
+    if valid_timestamp_sigs < threshold {
+        return Err(StoreError::StoreKernel(
+            StoreKernelError::InsufficientRoleSignatures,
+        ));
+    }
+
+    let snapshot_keys = catalog
+        .current_root
+        .signed
+        .authorized_keys_for_role(TufRoleKind::Snapshot)?;
+    let valid_snapshot_sigs = catalog.snapshot.count_valid_signatures(&snapshot_keys)?;
+    if valid_snapshot_sigs < threshold {
         return Err(StoreError::StoreKernel(
             StoreKernelError::InsufficientRoleSignatures,
         ));
@@ -1224,10 +1304,41 @@ fn verify_tuf_catalog_quorum(catalog: &VerifiedTufCatalog) -> Result<(), StoreEr
         .signed
         .authorized_keys_for_role(TufRoleKind::Targets)?;
     let valid_targets_sigs = catalog.targets.count_valid_signatures(&targets_keys)?;
-    if valid_targets_sigs < catalog.current_root.signed.threshold {
+    if valid_targets_sigs < threshold {
         return Err(StoreError::StoreKernel(
             StoreKernelError::InsufficientRoleSignatures,
         ));
+    }
+
+    // Enforce `timestamp -> snapshot -> targets` version and SHA-256 digest linkage.
+    if catalog.snapshot.signed.version != catalog.timestamp.signed.snapshot_version {
+        return Err(StoreError::StoreKernel(
+            StoreKernelError::SnapshotVersionMismatch,
+        ));
+    }
+    let snapshot_bytes = catalog.snapshot.to_pretty_json_bytes()?;
+    let actual_snapshot_sha = ContentDigest::sha256_of(&snapshot_bytes);
+    if actual_snapshot_sha != catalog.timestamp.signed.snapshot_sha256 {
+        return Err(StoreError::DigestMismatch {
+            subject: "TUF snapshot.json".to_owned(),
+            expected: catalog.timestamp.signed.snapshot_sha256.as_hex().to_owned(),
+            actual: actual_snapshot_sha.as_hex().to_owned(),
+        });
+    }
+
+    if catalog.targets.signed.version != catalog.snapshot.signed.targets_version {
+        return Err(StoreError::StoreKernel(
+            StoreKernelError::TargetsVersionMismatch,
+        ));
+    }
+    let targets_bytes = catalog.targets.to_pretty_json_bytes()?;
+    let actual_targets_sha = ContentDigest::sha256_of(&targets_bytes);
+    if actual_targets_sha != catalog.snapshot.signed.targets_sha256 {
+        return Err(StoreError::DigestMismatch {
+            subject: "TUF targets.json".to_owned(),
+            expected: catalog.snapshot.signed.targets_sha256.as_hex().to_owned(),
+            actual: actual_targets_sha.as_hex().to_owned(),
+        });
     }
 
     Ok(())

@@ -9,8 +9,8 @@ use crate::attestation::{
 use crate::error::ProfileBuildError;
 use crate::opt_in::{verify_static_module_against_opt_in, TcbOptInManifest};
 use crate::spec::{
-    ProfileModuleSpec, ProfileSlotKind, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
-    PROFILE_SCHEMA_VERSION,
+    validate_rust_constructor_expr, ProfileModuleSpec, ProfileSlotKind, ProfileSpec,
+    ProfileTransport, RegistrationAdapterKind, PROFILE_SCHEMA_VERSION,
 };
 use crate::tcb_audit::{compute_crate_tcb_digest, sha256_hex};
 use ed25519_dalek::SigningKey;
@@ -197,6 +197,7 @@ pub fn assemble_profile_bundle(
                     has_build_rs: verified.audit.has_build_rs,
                     build_script_sha256: verified.audit.build_script_sha256.clone(),
                     is_proc_macro: verified.audit.is_proc_macro,
+                    rust_constructor_expr: module.rust_constructor_expr.clone(),
                 });
 
                 codegen_entries.push(CodegenModuleEntry {
@@ -579,8 +580,9 @@ fn render_main_rs(
             let _ = writeln!(out, "    use {crate_ident} as _;");
         }
         if let Some(expr) = &entry.rust_constructor_expr {
+            validate_rust_constructor_expr(expr)?;
             let _ = writeln!(out, "    if std::hint::black_box(false) {{");
-            let _ = writeln!(out, "        let _ = {{ {expr} }};");
+            let _ = writeln!(out, "        let _ = {expr};");
             let _ = writeln!(out, "    }}");
         } else {
             let _ = writeln!(

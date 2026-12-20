@@ -323,6 +323,15 @@ impl ProfileSpec {
                     })?;
                     validate_crate_name(crate_name)?;
 
+                    if let Some(expr) = &module.rust_constructor_expr {
+                        validate_rust_constructor_expr(expr).map_err(|e| {
+                            ProfileBuildError::InvalidProfileSpec(format!(
+                                "invalid rust_constructor_expr for module `{}`: {e}",
+                                module.module_id
+                            ))
+                        })?;
+                    }
+
                     if let Some((prev_path, prev_digest)) = seen_crates.get(crate_name) {
                         if *prev_path != module.source_path.as_path()
                             || *prev_digest != module.expected_tree_sha256.as_str()
@@ -413,6 +422,67 @@ pub(crate) fn validate_crate_name(name: &str) -> Result<(), ProfileBuildError> {
             "invalid crate_name `{name}`: only `[a-zA-Z0-9_-]` are permitted"
         )));
     }
+    Ok(())
+}
+
+/// Strictly validate `rust_constructor_expr` against the pure Rust path or zero-arg
+/// call grammar: `ident ("::" ident)* ("()")?`, where `ident` matches `[A-Za-z_][A-Za-z0-9_]*`.
+///
+/// Rejects arbitrary Rust syntax (braces, semicolons, quotes, macros `!`, arguments,
+/// whitespace, keywords such as `unsafe`, `crate`, `self`, `super`, etc.).
+pub(crate) fn validate_rust_constructor_expr(expr: &str) -> Result<(), ProfileBuildError> {
+    const MAX_CONSTRUCTOR_EXPR_LEN: usize = 512;
+    const FORBIDDEN_KEYWORDS: &[&str] = &[
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
+        "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if",
+        "impl", "in", "let", "loop", "macro", "macro_rules", "match", "mod", "move", "mut",
+        "override", "priv", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
+        "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where",
+        "while", "yield",
+    ];
+
+    if expr.is_empty() || expr.len() > MAX_CONSTRUCTOR_EXPR_LEN {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "rust_constructor_expr must be 1..={MAX_CONSTRUCTOR_EXPR_LEN} ASCII characters"
+        )));
+    }
+
+    let path_part = expr.strip_suffix("()").unwrap_or(expr);
+    if path_part.is_empty() || path_part.starts_with(':') || path_part.ends_with(':') {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "rust_constructor_expr `{expr}` must match `ident (:: ident)* (\"()\")?`"
+        )));
+    }
+
+    for segment in path_part.split("::") {
+        if segment.is_empty() {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "rust_constructor_expr `{expr}` contains an empty path segment"
+            )));
+        }
+        let mut bytes = segment.bytes();
+        let Some(first) = bytes.next() else {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "rust_constructor_expr `{expr}` contains an empty path segment"
+            )));
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "rust_constructor_expr `{expr}` segment `{segment}` must start with `[A-Za-z_]`"
+            )));
+        }
+        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "rust_constructor_expr `{expr}` segment `{segment}` contains disallowed characters"
+            )));
+        }
+        if FORBIDDEN_KEYWORDS.contains(&segment) {
+            return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                "rust_constructor_expr `{expr}` contains forbidden keyword `{segment}`"
+            )));
+        }
+    }
+
     Ok(())
 }
 

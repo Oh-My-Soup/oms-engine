@@ -966,3 +966,49 @@ async fn commit_exchange_atomic_rolls_back_completely_on_unacknowledged_receipt(
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn t1_h4_sqlite_open_enforces_0700_private_parent_and_0600_db_file() {
+    use oms_storage_sqlite::TwoPhaseMoveCoordinator;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base_dir = std::env::temp_dir().join(format!(
+        "oms-sqlite-perms-{}-{nanos}",
+        std::process::id()
+    ));
+    let data_dir = base_dir.join("private-db-dir");
+    let session_db = data_dir.join("sessions.sqlite");
+    let coord_db = data_dir.join("coord.sqlite");
+
+    let _store = SqliteSessionStore::open(&session_db).expect("open session store");
+    let _coord = TwoPhaseMoveCoordinator::open(&coord_db).expect("open 2pc coordinator");
+
+    let dir_mode = std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "private parent dir must have mode 0o700");
+
+    for db in [&session_db, &coord_db] {
+        let file_mode = std::fs::metadata(db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            file_mode,
+            0o600,
+            "SQLite DB `{}` must have mode 0o600",
+            db.display()
+        );
+    }
+
+    // Symlinked SQLite path must fail closed!
+    let sym_db = data_dir.join("sym.sqlite");
+    std::os::unix::fs::symlink(&session_db, &sym_db).unwrap();
+    assert!(
+        SqliteSessionStore::open(&sym_db).is_err(),
+        "symlinked SQLite DB path must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+

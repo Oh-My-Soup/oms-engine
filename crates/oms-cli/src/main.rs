@@ -1054,26 +1054,122 @@ fn parse_context_scope(raw: &str) -> CliResult<(ExecutionContextScope, Option<Pa
 }
 
 fn write_file_with_mode(path: &Path, content: &[u8], mode: u32) -> CliResult<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write through symlink `{}`",
+                path.display()
+            ));
         }
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(mode)
-        .open(path)
-        .map_err(|e| format!("failed to open `{}` for writing: {e}", path.display()))?;
-    file.write_all(content)
-        .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("failed to fsync `{}`: {e}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("failed to set mode {:o} on `{}`: {e}", mode, path.display()))?;
-    Ok(())
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to write inside symlinked directory `{}`",
+                parent.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid target filename `{}`", path.display()))?;
+
+    let mut attempts = 0u32;
+    let (mut tmp_file, tmp_path) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = parent.join(format!(
+            ".{file_name}.oms-tmp-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&candidate)
+        {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+                continue;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to create atomic temp file `{}`: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    };
+
+    let write_res = (|| -> CliResult<()> {
+        tmp_file
+            .write_all(content)
+            .map_err(|e| format!("failed to write `{}`: {e}", tmp_path.display()))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("failed to fsync `{}`: {e}", tmp_path.display()))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)).map_err(|e| {
+            format!(
+                "failed to set mode {:o} on `{}`: {e}",
+                mode,
+                tmp_path.display()
+            )
+        })?;
+        drop(tmp_file);
+
+        // Re-check target is not a symlink right before atomic rename.
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to overwrite symlink `{}`",
+                    path.display()
+                ));
+            }
+        }
+
+        fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "failed to atomically rename `{}` to `{}`: {e}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn build_cli_api_key_redactor(api_key: &str) -> CliResult<StreamingLiteralRedactor> {
+    let max_pattern_bytes = api_key.len().max(DEFAULT_MAX_PATTERN_BYTES);
+    StreamingLiteralRedactor::new(
+        vec![ProtectedSecret::new(
+            "provider_api_key",
+            api_key.as_bytes().to_vec(),
+            b"[REDACTED]".to_vec(),
+        )],
+        max_pattern_bytes,
+    )
+    .map_err(|e| format!("failed to build streaming secret redactor: {e}"))
 }
 
 fn print_json<T: Serialize>(value: &T) -> CliResult<()> {
@@ -2213,18 +2309,7 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         let secret_handle = SecretHandleId::new("openai-api-key")
             .map_err(|e| format!("invalid secret handle: {e}"))?;
 
-        let redactor = if api_key.len() <= DEFAULT_MAX_PATTERN_BYTES {
-            Some(
-                StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
-                    "provider_api_key",
-                    api_key.as_bytes().to_vec(),
-                    b"[REDACTED]".to_vec(),
-                )])
-                .map_err(|e| format!("failed to build streaming secret redactor: {e}"))?,
-            )
-        } else {
-            None
-        };
+        let redactor = Some(build_cli_api_key_redactor(&api_key)?);
 
         let mut http_broker = ScopedHttpCredentialBroker::new(epochs.clone())
             .map_err(|e| format!("failed to construct HTTP credential broker: {e}"))?;
@@ -3408,19 +3493,16 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         .as_deref()
         .map(|h| fs::canonicalize(h).unwrap_or_else(|_| PathBuf::from(h)));
     let running_in_home = home_canon.as_ref().is_some_and(|h| h == &ws_canon);
+    let data_dir_inside_workspace = grant_store.assert_outside_project(&workspace).is_err();
 
-    let context_scope = if running_in_home {
-        ExecutionContextScope::UserGlobal
-    } else if grant_store.assert_outside_project(&workspace).is_ok() {
-        project_context_scope(&workspace)
-    } else if explicit_data_dir {
-        grant_store
-            .assert_outside_project(&workspace)
-            .map_err(|e| format!("unsafe --data-dir inside workspace: {e}"))?;
-        project_context_scope(&workspace)
-    } else {
-        ExecutionContextScope::UserGlobal
-    };
+    let (context_scope, expose_workspace_root) =
+        resolve_tui_workspace_policy(
+            &workspace,
+            &data_dir,
+            explicit_data_dir,
+            running_in_home,
+            data_dir_inside_workspace,
+        )?;
 
     // 3. Synchronize shared `LiveEpochFence` and confined workspace broker.
     let policy_epoch = grant_store
@@ -3438,9 +3520,11 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let ws_handle = ResourceHandleId::new("workspace")
         .map_err(|e| format!("invalid workspace handle: {e}"))?;
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
-    let workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &workspace)
-        .map_err(|e| format!("failed to open workspace root `{}`: {e}", workspace.display()))?;
-    fs_broker.register_root(workspace_root);
+    if expose_workspace_root {
+        let workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &workspace)
+            .map_err(|e| format!("failed to open workspace root `{}`: {e}", workspace.display()))?;
+        fs_broker.register_root(workspace_root);
+    }
 
     // 4. Resolve target `(session_id, branch_id, should_recover)`.
     let branch_id = BranchId::initial();
@@ -3547,6 +3631,7 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         TrustedTuiApprovalChannel::new_isolated(32, Duration::from_secs(300));
     let (update_tx, update_rx) = tokio::sync::mpsc::channel::<InteractiveRuntimeUpdate>(1024);
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel::<String>(32);
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
     // 8. Spawn background durable `SessionCoordinator` worker (or non-blocking offline handler).
     let worker_handle = if let Some(loaded) = loaded_live {
@@ -3639,18 +3724,22 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             });
         });
 
-        let ws_instructions = format!(
-            "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
-            ws_handle.as_str(),
-            ws_handle.as_str()
-        );
+        let ws_instructions = if expose_workspace_root {
+            format!(
+                "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
+                ws_handle.as_str(),
+                ws_handle.as_str()
+            )
+        } else {
+            "You are OMS v2, a formally verified modular Rust coding assistant. Direct filesystem tool roots are disabled while launched from $HOME to protect local OMS credentials and grant stores; launch `oms` inside a project directory to enable workspace file tools.".to_owned()
+        };
         let provider = build_any_openai_provider_from_loaded(
             &loaded,
             epochs.clone(),
             session_store.clone(),
             session_id,
             Some(thinking_cb),
-            Some(ws_instructions),
+            Some(ws_instructions.clone()),
         )?;
 
         let engine_id = EngineId::new(u64::from(std::process::id()).max(1));
@@ -3662,11 +3751,7 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         );
         coord_cfg.context_scope = context_scope.clone();
         coord_cfg.authorization_domain = auth_domain;
-        coord_cfg.system_instructions = format!(
-            "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
-            ws_handle.as_str(),
-            ws_handle.as_str()
-        );
+        coord_cfg.system_instructions = ws_instructions;
 
         let (coord_event_tx, mut coord_event_rx) =
             tokio::sync::broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
@@ -3759,38 +3844,56 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         let redactor_for_worker = Some(loaded.redactor);
         let update_tx_worker = update_tx.clone();
         tokio::spawn(async move {
-            while let Some(prompt) = prompt_rx.recv().await {
+            loop {
+                let maybe_prompt = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => None,
+                    p = prompt_rx.recv() => p,
+                };
+                let Some(prompt) = maybe_prompt else {
+                    break;
+                };
                 let started = Instant::now();
-                match coordinator.run_turn(&prompt).await {
-                    Ok(summary) => {
-                        let total_tokens = summary
-                            .usage
-                            .input_tokens
-                            .saturating_add(summary.usage.output_tokens);
-                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                        let est_from_chars =
-                            streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
-                        let out_tokens = summary.usage.output_tokens.max(est_from_chars);
-                        let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
-                        let _ = update_tx_worker
-                            .send(InteractiveRuntimeUpdate::Telemetry {
-                                tok_per_sec: tps,
-                                context_used_tokens: (total_tokens > 0).then_some(total_tokens),
-                            })
-                            .await;
+                let shutdown_requested = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => true,
+                    turn_res = coordinator.run_turn(&prompt) => {
+                        match turn_res {
+                            Ok(summary) => {
+                                let total_tokens = summary
+                                    .usage
+                                    .input_tokens
+                                    .saturating_add(summary.usage.output_tokens);
+                                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                                let est_from_chars =
+                                    streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
+                                let out_tokens = summary.usage.output_tokens.max(est_from_chars);
+                                let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
+                                let _ = update_tx_worker
+                                    .send(InteractiveRuntimeUpdate::Telemetry {
+                                        tok_per_sec: tps,
+                                        context_used_tokens: (total_tokens > 0).then_some(total_tokens),
+                                    })
+                                    .await;
+                            }
+                            Err(err) => {
+                                let msg = scrub_text_with_optional_redactor(
+                                    &redactor_for_worker,
+                                    &err.to_string(),
+                                );
+                                let _ = update_tx_worker
+                                    .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
+                                        code: "TURN_ERROR".to_owned(),
+                                        message: msg,
+                                    }))
+                                    .await;
+                            }
+                        }
+                        false
                     }
-                    Err(err) => {
-                        let msg = scrub_text_with_optional_redactor(
-                            &redactor_for_worker,
-                            &err.to_string(),
-                        );
-                        let _ = update_tx_worker
-                            .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
-                                code: "TURN_ERROR".to_owned(),
-                                message: msg,
-                            }))
-                            .await;
-                    }
+                };
+                if shutdown_requested {
+                    break;
                 }
             }
             let _ = coordinator.tools().shutdown_confined_tools().await;
@@ -3816,7 +3919,15 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             },
         ));
         tokio::spawn(async move {
-            while let Some(_prompt) = prompt_rx.recv().await {
+            loop {
+                let maybe_prompt = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => None,
+                    p = prompt_rx.recv() => p,
+                };
+                let Some(_prompt) = maybe_prompt else {
+                    break;
+                };
                 if update_tx
                     .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
                         code: offline_code.to_owned(),
@@ -3835,9 +3946,143 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx);
     let run_res = tui_session.run_terminal().await;
 
-    // Closing `tui_session` drops `prompt_tx`, triggering clean confined tool teardown in worker.
+    // Closing `tui_session` drops `prompt_tx` AND signals `shutdown_tx` so any in-flight
+    // `coordinator.run_turn` exits cleanly via `tokio::select!` and runs confined tool teardown!
     drop(tui_session);
-    let _ = tokio::time::timeout(Duration::from_secs(3), worker_handle).await;
+    let _ = shutdown_tx.send(true);
+    let abort_handle = worker_handle.abort_handle();
+    if tokio::time::timeout(Duration::from_secs(3), worker_handle)
+        .await
+        .is_err()
+    {
+        abort_handle.abort();
+    }
 
     run_res.map_err(|e| format!("interactive TUI session error: {e}"))
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    while shutdown_rx.changed().await.is_ok() {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+    }
+}
+
+fn resolve_tui_workspace_policy(
+    workspace: &Path,
+    data_dir: &Path,
+    explicit_data_dir: bool,
+    running_in_home: bool,
+    data_dir_inside_workspace: bool,
+) -> CliResult<(ExecutionContextScope, bool)> {
+    if explicit_data_dir && data_dir_inside_workspace {
+        return Err(format!(
+            "unsafe --data-dir `{}` resides inside workspace `{}`; choose a data directory outside the workspace",
+            data_dir.display(),
+            workspace.display()
+        ));
+    }
+    if running_in_home {
+        // Bare `oms` launched from $HOME runs cleanly in UserGlobal scope WITHOUT registering
+        // `$HOME` as an unrestricted BrokeredRoot (protecting grants.sqlite and ~/.oms/agent/models.yml).
+        return Ok((ExecutionContextScope::UserGlobal, false));
+    }
+    if data_dir_inside_workspace {
+        return Err(format!(
+            "OMS data directory `{}` resides inside workspace `{}`; pass --data-dir outside the workspace or launch `oms` inside a project directory",
+            data_dir.display(),
+            workspace.display()
+        ));
+    }
+    Ok((project_context_scope(workspace), true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t1_h4_write_file_with_mode_is_atomic_0600_and_rejects_symlinks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "oms-cli-write-mode-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let target = tmp_dir.join("secret.key");
+        write_file_with_mode(&target, b"top-secret-key", 0o600).expect("write secret file");
+
+        assert_eq!(fs::read(&target).unwrap(), b"top-secret-key");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secret file must be written with exact mode 0o600");
+
+        // Zero lingering temp files left behind.
+        let entries: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        // Symlink target MUST fail closed without overwriting destination!
+        let real_other = tmp_dir.join("victim.txt");
+        fs::write(&real_other, b"original").unwrap();
+        let sym = tmp_dir.join("sym.key");
+        std::os::unix::fs::symlink(&real_other, &sym).unwrap();
+        assert!(write_file_with_mode(&sym, b"overwritten", 0o600).is_err());
+        assert_eq!(fs::read(&real_other).unwrap(), b"original");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn t1_h4_long_jwt_token_never_disables_cli_redactor() {
+        let long_jwt = format!("eyJ{}.eyJ{}.sig{}", "a".repeat(180), "b".repeat(180), "c".repeat(120));
+        assert!(long_jwt.len() > DEFAULT_MAX_PATTERN_BYTES);
+        let redactor =
+            build_cli_api_key_redactor(&long_jwt).expect("long JWT must still build redactor");
+        let scrubbed = String::from_utf8(
+            redactor.redact_bytes(format!("Bearer {long_jwt} ok").as_bytes()),
+        )
+        .unwrap();
+        assert_eq!(scrubbed, "Bearer [REDACTED] ok");
+        assert!(!scrubbed.contains(&long_jwt));
+    }
+
+    #[test]
+    fn t1_h4_tui_workspace_policy_protects_home_and_rejects_data_dir_inside_workspace() {
+        let ws = Path::new("/tmp/proj");
+        let data_inside = Path::new("/tmp/proj/data");
+        let data_outside = Path::new("/tmp/oms-data");
+
+        // Explicit --data-dir inside workspace MUST fail closed even in $HOME.
+        assert!(resolve_tui_workspace_policy(ws, data_inside, true, false, true).is_err());
+        assert!(resolve_tui_workspace_policy(ws, data_inside, true, true, true).is_err());
+
+        // Non-home workspace containing default data_dir MUST fail closed (no silent UserGlobal widening).
+        assert!(resolve_tui_workspace_policy(ws, data_inside, false, false, true).is_err());
+
+        // Bare `oms` launched from $HOME with default data_dir launches cleanly with expose_workspace_root = false!
+        let (home_scope, expose_home) =
+            resolve_tui_workspace_policy(ws, data_inside, false, true, true)
+                .expect("bare oms in $HOME must launch cleanly");
+        assert_eq!(home_scope, ExecutionContextScope::UserGlobal);
+        assert!(
+            !expose_home,
+            "$HOME must NEVER be registered as an unrestricted BrokeredRoot"
+        );
+
+        // Normal project workspace with external data_dir gets project scope + BrokeredRoot!
+        let (proj_scope, expose_proj) =
+            resolve_tui_workspace_policy(ws, data_outside, false, false, false)
+                .expect("normal project workspace must succeed");
+        assert!(matches!(proj_scope, ExecutionContextScope::Project { .. }));
+        assert!(expose_proj);
+    }
 }
