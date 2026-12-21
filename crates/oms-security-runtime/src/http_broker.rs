@@ -17,7 +17,7 @@ use crate::epochs::LiveEpochFence;
 use crate::redactor::{redact_whole, ProtectedSecret, StreamingLiteralRedactor};
 use async_trait::async_trait;
 use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId};
-use oms_sdk::{HttpCredentialBroker, SdkError};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use reqwest::header::{HeaderName, HeaderValue, LOCATION};
 use reqwest::Method;
 use std::collections::{BTreeMap, HashMap};
@@ -477,9 +477,17 @@ fn validate_caller_headers(
     Ok(validated)
 }
 
-#[async_trait]
-impl HttpCredentialBroker for ScopedHttpCredentialBroker {
-    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+impl ScopedHttpCredentialBroker {
+    /// Execute epoch fencing, secret-scope authorization, anti-smuggling checks, and explicit
+    /// redirect reauthorization, returning the live `reqwest::Response` positioned at the body.
+    ///
+    /// When `streaming` is `true`, `timeout` bounds connection/response-header wait (and each
+    /// subsequent chunk read) rather than cutting off long streaming generations mid-flight.
+    async fn send_authorized_request(
+        &self,
+        req: HttpBrokerRequest,
+        streaming: bool,
+    ) -> Result<(reqwest::Response, u16, BTreeMap<String, String>, String, u8, Duration), SdkError> {
         // 1. Validate live epoch fence BEFORE any URL parsing or network I/O (R13, B3).
         self.epochs
             .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
@@ -608,8 +616,10 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
 
             let mut builder = self
                 .client
-                .request(current_method.clone(), current_url.clone())
-                .timeout(timeout);
+                .request(current_method.clone(), current_url.clone());
+            if !streaming {
+                builder = builder.timeout(timeout);
+            }
 
             for (name, value) in &caller_headers {
                 if dropped_body_headers
@@ -628,12 +638,29 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                 builder = builder.body(current_body.clone());
             }
 
-            let mut response = builder.send().await.map_err(|err| {
-                SdkError::Internal(self.scrub_diagnostic(&format!(
-                    "HTTP broker transport error for {}: {err}",
-                    current_url.origin().ascii_serialization()
-                )))
-            })?;
+            let response = if streaming {
+                tokio::time::timeout(timeout, builder.send())
+                    .await
+                    .map_err(|_| {
+                        SdkError::Internal(self.scrub_diagnostic(&format!(
+                            "HTTP broker timed out awaiting response headers from {}",
+                            current_url.origin().ascii_serialization()
+                        )))
+                    })?
+                    .map_err(|err| {
+                        SdkError::Internal(self.scrub_diagnostic(&format!(
+                            "HTTP broker transport error for {}: {err}",
+                            current_url.origin().ascii_serialization()
+                        )))
+                    })?
+            } else {
+                builder.send().await.map_err(|err| {
+                    SdkError::Internal(self.scrub_diagnostic(&format!(
+                        "HTTP broker transport error for {}: {err}",
+                        current_url.origin().ascii_serialization()
+                    )))
+                })?
+            };
 
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -733,28 +760,138 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                     .or_insert(val);
             }
 
-            let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|err| {
-                SdkError::Internal(self.scrub_diagnostic(&format!(
-                    "HTTP broker failed reading response body: {err}"
-                )))
-            })? {
-                if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "HTTP response body exceeded broker limit of {} bytes",
-                        self.max_response_bytes
-                    )));
-                }
-                body.extend_from_slice(&chunk);
-            }
-
-            return Ok(HttpBrokerResponse {
+            return Ok((
+                response,
                 status,
-                headers: resp_headers,
-                body,
-                final_url: current_url.to_string(),
+                resp_headers,
+                current_url.to_string(),
                 redirect_count,
-            });
+                timeout,
+            ));
         }
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ScopedHttpCredentialBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        let (mut response, status, headers, final_url, redirect_count, _timeout) =
+            self.send_authorized_request(req, false).await?;
+
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
+            SdkError::Internal(self.scrub_diagnostic(&format!(
+                "HTTP broker failed reading response body: {err}"
+            )))
+        })? {
+            if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "HTTP response body exceeded broker limit of {} bytes",
+                    self.max_response_bytes
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        Ok(HttpBrokerResponse {
+            status,
+            headers,
+            body,
+            final_url,
+            redirect_count,
+        })
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let (mut response, status, headers, final_url, redirect_count, idle_timeout) =
+            self.send_authorized_request(req, true).await?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let max_bytes = self.max_response_bytes;
+        let secrets = Arc::clone(&self.secrets);
+        let redactor = Arc::clone(&self.redactor);
+
+        tokio::spawn(async move {
+            let scrub = |raw: &str| -> String {
+                let mut text = {
+                    let guard = redactor.read().unwrap_or_else(|p| p.into_inner());
+                    if let Some(ref r) = *guard {
+                        String::from_utf8_lossy(&r.redact_bytes(raw.as_bytes())).into_owned()
+                    } else {
+                        raw.to_owned()
+                    }
+                };
+                let literals: Vec<ProtectedSecret> = {
+                    let guard = secrets.read().unwrap_or_else(|p| p.into_inner());
+                    guard
+                        .values()
+                        .filter(|e| !e.secret_value.is_empty())
+                        .map(|e| {
+                            ProtectedSecret::new(
+                                e.handle.to_string(),
+                                e.secret_value.as_bytes().to_vec(),
+                                b"[REDACTED]".to_vec(),
+                            )
+                        })
+                        .collect()
+                };
+                if !literals.is_empty() {
+                    if let Ok(scrubbed) = redact_whole(&literals, text.as_bytes()) {
+                        text = String::from_utf8_lossy(&scrubbed).into_owned();
+                    }
+                }
+                text
+            };
+
+            let mut total_bytes: usize = 0;
+            loop {
+                let next_chunk = tokio::time::timeout(idle_timeout, response.chunk()).await;
+                match next_chunk {
+                    Ok(Ok(Some(chunk))) => {
+                        total_bytes = total_bytes.saturating_add(chunk.len());
+                        if total_bytes > max_bytes {
+                            let _ = tx
+                                .send(Err(SdkError::CapabilityDenied(format!(
+                                    "HTTP streaming response exceeded broker limit of {max_bytes} bytes"
+                                ))))
+                                .await;
+                            break;
+                        }
+                        if tx.send(Ok(chunk.to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Ok(None)) => break,
+                    Ok(Err(err)) => {
+                        let _ = tx
+                            .send(Err(SdkError::Internal(scrub(&format!(
+                                "HTTP broker failed reading streaming chunk: {err}"
+                            )))))
+                            .await;
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(SdkError::Internal(format!(
+                                "HTTP broker stream idle timeout after {}ms",
+                                idle_timeout.as_millis()
+                            ))))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(HttpBrokerStreamResponse {
+            status,
+            headers,
+            final_url,
+            redirect_count,
+            chunks: rx,
+        })
     }
 }
