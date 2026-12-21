@@ -2,8 +2,8 @@
 name = "oms-cli"
 version = "0.2.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Command-line interface (`oms`) for OMS v2 interactive TUI, signed module store, profiles, and durable session execution (RFC-0001)"
+license = "MIT"
+description = "Command line tool for running OMS sessions and managing modules"
 
 [[bin]]
 name = "oms"

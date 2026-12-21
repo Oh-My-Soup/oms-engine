@@ -5,8 +5,8 @@
 name = "oms-wasm-guest-tool"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Real wasm32-wasip2 Component Model test guest implementing oms:plugin/tool for oms-wasm-host integration tests"
+license = "MIT"
+description = "Test guest component for oms-wasm-host"
 
 [lib]
 crate-type = ["cdylib"]

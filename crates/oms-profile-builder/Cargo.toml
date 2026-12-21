@@ -3,8 +3,8 @@ name = "oms-profile-builder"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Deterministic OMS v2 static profile bundle assembler (`oms build --profile`) with Merkle TCB auditing, mandatory operator TCB opt-in, and signed build attestations (RFC-0001 v5 §4.3, §5.2, §7 Phase 3)"
+license = "MIT"
+description = "Generates custom OMS binary crates from a profile"
 
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }

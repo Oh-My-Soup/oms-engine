@@ -3,8 +3,8 @@ name = "oms-daemon"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Per-user Unix domain socket coordination daemon (SessionLeaseService, ProviderSlotBroker, AuthBrokerService) for OMS v2 (RFC-0001 Phase 2)"
+license = "MIT"
+description = "Per-user OMS service for session leases, provider slots and credentials"
 
 [dependencies]
 async-trait = "0.1"

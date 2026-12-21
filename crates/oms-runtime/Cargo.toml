@@ -2,8 +2,8 @@
 name = "oms-runtime"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Durable async runtime orchestrator, verified oms-kernel bridge, and confined RPC tool supervisor for OMS v2 (RFC-0001 v5)"
+license = "MIT"
+description = "Session runtime for OMS"
 
 [dependencies]
 oms-kernel = { path = "../oms-kernel" }

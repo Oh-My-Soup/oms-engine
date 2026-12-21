@@ -2,8 +2,8 @@
 name = "oms-store"
 version = "0.1.0"
 edition = "2021"
-description = "Phase 2 TUF remote multi-store, signed local module store, context-bound Host Grant Store (SQLite WAL), multi-store shadowing resolver, and transactional confined installer for OMS v2 (RFC-0001 §5)"
-license = "MIT OR Apache-2.0"
+description = "Signed module installer and permission grant store for OMS"
+license = "MIT"
 
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }

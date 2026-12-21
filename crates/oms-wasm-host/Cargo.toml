@@ -2,8 +2,8 @@
 name = "oms-wasm-host"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Wasmtime Component Model (ConfinedComponent) runtime host with fuel, memory, epoch, host-call, and output caps for OMS v2 (RFC-0001 §4.3, §7 Phase 2)"
+license = "MIT"
+description = "WebAssembly component tool host for OMS"
 
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }

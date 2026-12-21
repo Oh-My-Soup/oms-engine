@@ -2,8 +2,8 @@
 name = "oms-e2e-acceptance"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Master Phase 1 end-to-end acceptance suite covering all 15 RFC-0001 mandatory scenarios plus full CLI walkthrough"
+license = "MIT"
+description = "End-to-end tests for the OMS engine, CLI and modules"
 
 [[bin]]
 name = "oms-e2e-adversarial-tool"

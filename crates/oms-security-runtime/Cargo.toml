@@ -2,8 +2,8 @@
 name = "oms-security-runtime"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Runtime security brokers (HTTP credential broker, confined FS capability broker), live epoch fencing, and bounded-literal streaming secret redactor for OMS v2 (RFC-0001)"
+license = "MIT"
+description = "File and HTTP credential brokers and secret redaction for OMS"
 
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
