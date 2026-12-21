@@ -2496,6 +2496,12 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                         saw_text_delta = true;
                     }
                 }
+                Ok(EngineEvent::AssistantReasoningDelta { delta, .. }) => {
+                    if stream_human_stdout && !delta.is_empty() {
+                        eprint!("{delta}");
+                        let _ = std::io::stderr().flush();
+                    }
+                }
                 Ok(EngineEvent::ToolCallStatus {
                     logical_call_id,
                     tool_name,
@@ -2528,6 +2534,9 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                             result.tool_name
                         );
                     }
+                }
+                Ok(EngineEvent::TurnFailed { code, message, .. }) => {
+                    eprintln!("[turn_failed:{code}] {message}");
                 }
                 Ok(EngineEvent::Warning { code, message }) => {
                     eprintln!("[warning:{code}] {message}");

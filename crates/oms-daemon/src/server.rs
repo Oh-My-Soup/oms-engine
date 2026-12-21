@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 /// Shared bundle of all three coordination services hosted by [`DaemonServer`].
@@ -266,8 +266,38 @@ impl Drop for ConnectionSlotGuard {
     }
 }
 
+/// RAII cleanup guard ensuring the per-connection background reader task is aborted
+/// immediately when `handle_connection` exits.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Maximum number of unread pipelined IPC frames buffered per connection before closing
+/// the connection so peer EOF detection can never be stalled by a flooding client.
+const MAX_BUFFERED_CONNECTION_FRAMES: usize = 16;
+
+enum DispatchOutcome {
+    Reply(DaemonResponse),
+    Disconnected,
+}
+
+async fn wait_for_watch_true(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn handle_connection(
-    mut stream: UnixStream,
+    stream: UnixStream,
     conn_id: u64,
     expected_uid: u32,
     services: DaemonServices,
@@ -284,28 +314,69 @@ async fn handle_connection(
         slots: Arc::clone(&services.slots),
     };
 
+    // Split the Unix domain socket into independent read and write halves so a lightweight
+    // reader task continuously detects peer EOF/disconnect even while the handler is blocked
+    // awaiting a queued `SlotAcquire` grant!
+    let (mut read_half, mut write_half) = stream.into_split();
+    let (disconnect_tx, disconnect_rx) = watch::channel(false);
+    let (frame_tx, mut frame_rx) =
+        mpsc::channel::<Result<Vec<u8>, DaemonError>>(MAX_BUFFERED_CONNECTION_FRAMES);
+
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match read_ipc_frame(&mut read_half).await {
+                Ok(Some(bytes)) => {
+                    match frame_tx.try_send(Ok(bytes)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let _ = disconnect_tx.send(true);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            let _ = disconnect_tx.send(true);
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    // Clean client EOF: immediately signal disconnect to cancel any blocked
+                    // slot wait so `ConnectionSlotGuard` frees all held slots promptly!
+                    let _ = disconnect_tx.send(true);
+                    break;
+                }
+                Err(err) => {
+                    if !matches!(err, DaemonError::Io(_)) {
+                        let _ = frame_tx.try_send(Err(err));
+                    }
+                    let _ = disconnect_tx.send(true);
+                    break;
+                }
+            }
+        }
+    });
+    let _reader_guard = AbortOnDrop(reader_task);
+
     loop {
         let frame_res = tokio::select! {
             biased;
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                continue;
+            _ = wait_for_watch_true(&mut shutdown_rx) => {
+                break;
             }
-            res = read_ipc_frame(&mut stream) => res,
+            maybe_frame = frame_rx.recv() => match maybe_frame {
+                Some(res) => res,
+                None => break, // Peer closed connection -> ConnectionSlotGuard frees all slots!
+            },
         };
 
         let raw_payload = match frame_res {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => break, // Clean client disconnect -> ConnectionSlotGuard frees all slots!
+            Ok(bytes) => bytes,
             Err(err) => {
                 let resp = DaemonResponse::Error {
                     code: err.code(),
                     message: err.to_string(),
                 };
                 if let Ok(encoded) = encode_json_frame(&resp) {
-                    let _ = write_ipc_frame(&mut stream, &encoded).await;
+                    let _ = write_ipc_frame(&mut write_half, &encoded).await;
                 }
                 break;
             }
@@ -319,13 +390,29 @@ async fn handle_connection(
                     message: err.to_string(),
                 };
                 if let Ok(encoded) = encode_json_frame(&resp) {
-                    let _ = write_ipc_frame(&mut stream, &encoded).await;
+                    let _ = write_ipc_frame(&mut write_half, &encoded).await;
                 }
                 continue;
             }
         };
 
-        let response = dispatch_request(req, conn_id, &services, &mut shutdown_rx).await;
+        let response = match dispatch_request(
+            req,
+            conn_id,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+        )
+        .await
+        {
+            DispatchOutcome::Reply(resp) => resp,
+            DispatchOutcome::Disconnected => {
+                // Peer disconnected while request was waiting -> exit immediately so
+                // `_slot_guard` drops and releases ALL held slots for this connection!
+                break;
+            }
+        };
+
         let encoded = match encode_json_frame(&response) {
             Ok(b) => b,
             Err(err) => {
@@ -337,7 +424,7 @@ async fn handle_connection(
             }
         };
 
-        if write_ipc_frame(&mut stream, &encoded).await.is_err() {
+        if write_ipc_frame(&mut write_half, &encoded).await.is_err() {
             // Peer disconnected before receiving response -> guard releases any granted slot!
             break;
         }
@@ -349,7 +436,8 @@ async fn dispatch_request(
     conn_id: u64,
     services: &DaemonServices,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> DaemonResponse {
+    disconnect_rx: &watch::Receiver<bool>,
+) -> DispatchOutcome {
     let now = now_unix_ms();
     let res: Result<DaemonResponse, DaemonError> = match req {
         DaemonRequest::Ping => Ok(DaemonResponse::Pong {
@@ -424,24 +512,20 @@ async fn dispatch_request(
         DaemonRequest::SlotAcquire {
             lane_key,
             max_concurrency,
-        } => match services.slots.enqueue_acquire(&lane_key, conn_id, max_concurrency) {
-            Ok(rx) => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => {
-                        Err(DaemonError::Io("daemon shutting down".to_owned()))
-                    }
-                    grant = rx => {
-                        match grant {
-                            Ok(Ok(g)) => Ok(DaemonResponse::SlotGranted(g)),
-                            Ok(Err(e)) => Err(e),
-                            Err(_) => Err(DaemonError::Io("slot waiter dropped".to_owned())),
-                        }
-                    }
+        } => {
+            tokio::select! {
+                biased;
+                _ = wait_for_watch_true(shutdown_rx) => {
+                    Err(DaemonError::Io("daemon shutting down".to_owned()))
                 }
+                grant = services.slots.acquire_slot_cancellable(
+                    &lane_key,
+                    conn_id,
+                    max_concurrency,
+                    disconnect_rx.clone(),
+                ) => grant.map(DaemonResponse::SlotGranted),
             }
-            Err(e) => Err(e),
-        },
+        }
         DaemonRequest::SlotRelease { lease_id } => services
             .slots
             .release(lease_id, conn_id)
@@ -476,11 +560,12 @@ async fn dispatch_request(
     };
 
     match res {
-        Ok(resp) => resp,
-        Err(err) => DaemonResponse::Error {
+        Ok(resp) => DispatchOutcome::Reply(resp),
+        Err(DaemonError::Disconnected) => DispatchOutcome::Disconnected,
+        Err(err) => DispatchOutcome::Reply(DaemonResponse::Error {
             code: err.code(),
             message: err.to_string(),
-        },
+        }),
     }
 }
 

@@ -7,9 +7,10 @@ use ed25519_dalek::SigningKey;
 use oms_contracts::{ModuleTransport, TrustClass};
 use oms_profile_builder::{
     assemble_profile_bundle, audit_crate_tcb, compute_crate_tcb_digest, sha256_hex,
-    AssembleOptions, ProfileBuildError, ProfileModuleSpec, ProfileSpec, ProfileTransport,
-    RegistrationAdapterKind, TcbApprovalEntry, TcbBuildAttestation, TcbOptInManifest,
-    PROFILE_SCHEMA_VERSION, TCB_OPT_IN_SCHEMA_VERSION,
+    AssembleOptions, ProfileBuildError, ProfileKind, ProfileModuleSpec, ProfileSpec,
+    ProfileTransport, RegistrationAdapterKind, TcbApprovalEntry, TcbBuildAttestation,
+    TcbOptInManifest, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_SCHEMA_VERSION,
+    TCB_OPT_IN_SCHEMA_VERSION,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1001,6 +1002,7 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
         .verify(Some(&verifying_key))
         .expect("printed attestation Ed25519 signature & self-digest must verify");
 
+    assert_eq!(printed_att.profile_kind, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION);
     assert_eq!(printed_att.profile_name, "e2e-minimal-openai");
     assert_eq!(printed_att.binary_name, "oms-custom-minimal");
     assert!(printed_att.rustc_version.contains("1.100.1"));
@@ -1046,10 +1048,51 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     assert_eq!(modules.len(), 3);
     assert_eq!(modules[0]["module_id"], "oms/provider-openai");
     assert_eq!(modules[0]["sha256"], openai_sha);
+    assert_eq!(modules[0]["linkage_verified"], true);
     assert_eq!(modules[1]["module_id"], "oms/memory-local");
     assert_eq!(modules[1]["sha256"], mem_sha);
+    assert_eq!(modules[1]["linkage_verified"], true);
     assert_eq!(modules[2]["module_id"], "oms/tool-echo-wasm");
     assert_eq!(modules[2]["sha256"], wasm_sha);
+    assert_eq!(modules[2]["linkage_verified"], true);
+
+    // Execute `<binary> --describe` and verify honest `linkage_probe_attestation` metadata
+    // and instantiated `RuntimeModuleInventory` output!
+    let desc_out = Command::new(bin_path)
+        .arg("--describe")
+        .output()
+        .expect("run compiled binary --describe");
+    assert!(desc_out.status.success());
+    let desc_json: serde_json::Value =
+        serde_json::from_slice(&desc_out.stdout).expect("parse --describe JSON");
+    assert_eq!(desc_json["profile_kind"], PROFILE_KIND_LINKAGE_PROBE_ATTESTATION);
+    assert_eq!(desc_json["interactive_agent_loop"], false);
+    assert_eq!(desc_json["profile_name"], "e2e-minimal-openai");
+    assert_eq!(desc_json["binary_name"], "oms-custom-minimal");
+    assert_eq!(desc_json["module_count"], 3);
+    assert_eq!(desc_json["modules"].as_array().unwrap().len(), 3);
+
+    // Execute `<binary> --print-profile` and verify `profile_kind` & `interactive_agent_loop`.
+    let prof_out = Command::new(bin_path)
+        .arg("--print-profile")
+        .output()
+        .expect("run compiled binary --print-profile");
+    assert!(prof_out.status.success());
+    let prof_json: serde_json::Value =
+        serde_json::from_slice(&prof_out.stdout).expect("parse --print-profile JSON");
+    assert_eq!(prof_json["profile_kind"], PROFILE_KIND_LINKAGE_PROBE_ATTESTATION);
+    assert_eq!(prof_json["interactive_agent_loop"], false);
+
+    // Execute `<binary> --help` and verify honest linkage-probe banner.
+    let help_out = Command::new(bin_path)
+        .arg("--help")
+        .output()
+        .expect("run compiled binary --help");
+    assert!(help_out.status.success());
+    let help_str = String::from_utf8(help_out.stdout).expect("UTF-8 help stdout");
+    assert!(help_str.contains("linkage_probe_attestation"));
+    assert!(help_str.contains("--describe"));
+    assert!(help_str.contains("interactive_agent_loop=false"));
 }
 
 // ============================================================================
@@ -1291,4 +1334,65 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
     fs::write(crate_e.join(".DS_Store"), b"mac-junk").expect("write .DS_Store");
     let after_ignored_sha = compute_crate_tcb_digest(&crate_e).expect("digest after ignored");
     assert_eq!(clean_sha, after_ignored_sha);
+}
+
+// ============================================================================
+// Test 10 (L6 & L7): Zero hardcoded workstation paths in assembler & honest
+//                    `linkage_probe_attestation` + `RuntimeModuleInventory` metadata
+// ============================================================================
+#[test]
+fn l6_l7_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
+    let assembler_src = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/assembler.rs"),
+    )
+    .expect("read src/assembler.rs");
+    assert!(
+        !assembler_src.contains("/home/oms"),
+        "L6 regression: assembler.rs must not hardcode workstation path `/home/oms`"
+    );
+
+    let scratch = TempDir::new().expect("temp scratch");
+    let openai_sha = compute_crate_tcb_digest(&provider_openai_path()).expect("hash openai");
+    let mut profile = base_profile("l7-honest-probe", "oms-l7-honest-probe");
+    assert_eq!(profile.profile_kind(), ProfileKind::LinkageProbeAttestation);
+    assert_eq!(
+        profile.profile_kind_str(),
+        PROFILE_KIND_LINKAGE_PROBE_ATTESTATION
+    );
+    assert!(!profile.profile_kind().is_operational_runtime());
+
+    profile.providers.push(make_static_module(
+        "oms/provider-openai",
+        "oms-provider-openai",
+        provider_openai_path(),
+        openai_sha.clone(),
+        RegistrationAdapterKind::ProviderTrait,
+        None,
+    ));
+
+    let opt_in = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "l7-honest-probe".to_owned(),
+        approved_by: "secops@oms.local".to_owned(),
+        approved_modules: vec![make_approval(
+            "oms/provider-openai",
+            "oms-provider-openai",
+            openai_sha,
+        )],
+    };
+
+    let out_dir = scratch.path().join("l7-out");
+    let report = assemble_profile_bundle(&profile, &opt_in, &out_dir, &AssembleOptions::default())
+        .expect("assemble l7 bundle");
+
+    assert_eq!(
+        report.attestation.profile_kind,
+        PROFILE_KIND_LINKAGE_PROBE_ATTESTATION
+    );
+    let main_rs = fs::read_to_string(&report.main_rs_path).expect("read generated main.rs");
+    assert!(main_rs.contains("pub const PROFILE_KIND: &str = \"linkage_probe_attestation\";"));
+    assert!(main_rs.contains("pub struct RuntimeModuleInventory"));
+    assert!(main_rs.contains("Some(\"--describe\")"));
+    assert!(main_rs.contains("Some(\"--list-modules\")"));
+    assert!(main_rs.contains("INTERACTIVE_AGENT_LOOP: bool = false"));
 }

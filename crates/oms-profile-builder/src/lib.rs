@@ -38,8 +38,9 @@ pub use opt_in::{
     TCB_OPT_IN_SCHEMA_VERSION,
 };
 pub use spec::{
-    ProfileModuleSpec, ProfileSlotKind, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
-    MAX_PROFILE_NAME_LEN, PROFILE_SCHEMA_VERSION,
+    ProfileKind, ProfileModuleSpec, ProfileSlotKind, ProfileSpec, ProfileTransport,
+    RegistrationAdapterKind, MAX_PROFILE_NAME_LEN, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION,
+    PROFILE_SCHEMA_VERSION,
 };
 pub use tcb_audit::{
     audit_crate_tcb, compute_crate_tcb_digest, read_regular_file_sha256, sha256_hex, CrateTcbAudit,

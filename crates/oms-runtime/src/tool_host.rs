@@ -14,18 +14,19 @@ use crate::error::RuntimeError;
 use oms_confinement::{spawn_confined, AppliedConfinement, ConfinedChild, ConfinementPolicy};
 use oms_contracts::{
     ArtifactDigest, AuthorizationDomain, CapabilitySpec, ConnectionEpoch, ContractSlot,
-    EngineEvent, ExecutionContextScope, ModuleIdentity, ModuleInstanceId, PolicyEpoch,
-    ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
+    EngineEvent, ExecutionContextScope, ModuleIdentity, ModuleInstanceId, ModuleTransport,
+    PolicyEpoch, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
 use oms_sdk::{
-    default_handshake_info, HostCapProxy, RpcToolClient, SdkError, Tool, ToolStreamEvent,
+    default_handshake_info, CancelSignal, HostCapProxy, RpcToolClient, SdkError, Tool,
+    ToolStreamEvent,
 };
 use oms_security_runtime::{ConfinedFsCapBroker, StreamingLiteralRedactor};
 use oms_store::{execution_context_key, GrantCheck, StoreError, StoreManager};
 use oms_wasm_host::{
-    WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmToolDescriptor,
+    WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError, WasmToolDescriptor,
 };
-use oms_wire::{WireDeadlines, WireLimits};
+use oms_wire::{CancelOutcome, WireDeadlines, WireLimits};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -156,24 +157,85 @@ impl ConfinedRpcToolHandle {
         event_tx: Option<&broadcast::Sender<EngineEvent>>,
         redactor: Option<&StreamingLiteralRedactor>,
     ) -> Result<ToolOutput, SdkError> {
+        self.invoke_tool_with_events_redacted_cancellable(
+            invocation,
+            event_tx,
+            redactor,
+            CancelSignal::never(),
+        )
+        .await
+    }
+
+    /// Cooperative-cancellable variant of [`Self::invoke_tool_with_events_redacted`] that
+    /// propagates [`CancelSignal`] into RPC priority cancellation (`stream.cancel(...)`) and
+    /// preserves [`SdkError::Cancelled`] (`H17`, `M20`).
+    pub async fn invoke_tool_with_events_redacted_cancellable(
+        &self,
+        invocation: ToolInvocation,
+        event_tx: Option<&broadcast::Sender<EngineEvent>>,
+        redactor: Option<&StreamingLiteralRedactor>,
+        mut cancel: CancelSignal,
+    ) -> Result<ToolOutput, SdkError> {
+        if cancel.is_cancelled() {
+            return Err(SdkError::Cancelled(
+                "confined RPC tool cancelled before invocation".to_owned(),
+            ));
+        }
+
         let mut stream = self.client.invoke_tool_streaming(invocation).await?;
-        while let Some(ev) = stream.next_event().await {
-            match ev {
-                ToolStreamEvent::Progress { mut update, .. } => {
-                    if let Some(r) = redactor {
-                        let safe = r.redact_bytes(update.message.as_bytes());
-                        update.message = String::from_utf8_lossy(&safe).into_owned();
-                    }
-                    if let Some(tx) = event_tx {
-                        let _ = tx.send(EngineEvent::ToolProgress(update));
+        let mut cancel_sent = false;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled(), if !cancel_sent => {
+                    cancel_sent = true;
+                    match stream.cancel("turn cancelled").await {
+                        Ok(CancelOutcome::Acknowledged { detail, .. }) => {
+                            let reason = if detail.trim().is_empty() {
+                                "confined RPC tool cancelled".to_owned()
+                            } else {
+                                detail
+                            };
+                            return Err(SdkError::Cancelled(reason));
+                        }
+                        Ok(CancelOutcome::StreamAlreadyTerminated) => {
+                            // Stream already finished; fall through and read the terminal outcome.
+                        }
+                        Err(wire_err) => {
+                            return Err(SdkError::Cancelled(format!(
+                                "confined RPC tool cancellation failed: {wire_err}"
+                            )));
+                        }
                     }
                 }
-                ToolStreamEvent::Terminal(res) => return res,
+                maybe_ev = stream.next_event() => {
+                    match maybe_ev {
+                        Some(ToolStreamEvent::Progress { mut update, .. }) => {
+                            if let Some(r) = redactor {
+                                let safe = r.redact_bytes(update.message.as_bytes());
+                                update.message = String::from_utf8_lossy(&safe).into_owned();
+                            }
+                            if let Some(tx) = event_tx {
+                                let _ = tx.send(EngineEvent::ToolProgress(update));
+                            }
+                        }
+                        Some(ToolStreamEvent::Terminal(res)) => return res,
+                        None => {
+                            if cancel_sent {
+                                return Err(SdkError::Cancelled(
+                                    "confined RPC tool stream closed after cancellation".to_owned(),
+                                ));
+                            }
+                            return Err(SdkError::Wire(oms_wire::WireError::ConnectionClosed(
+                                "confined RPC tool stream closed without terminal outcome"
+                                    .to_owned(),
+                            )));
+                        }
+                    }
+                }
             }
         }
-        Err(SdkError::Wire(oms_wire::WireError::ConnectionClosed(
-            "confined RPC tool stream closed without terminal outcome".to_owned(),
-        )))
     }
 
     /// Gracefully shut down the RPC transport and kill+reap the confined process group (`-pgid`).
@@ -340,6 +402,9 @@ impl ToolRegistry {
     }
 
     /// Shut down all unique [`ConfinedRpcToolHandle`] processes referenced by this registry.
+    ///
+    /// Always attempts cleanup of EVERY unique handle even when an earlier handle returns an
+    /// error, returning the first error encountered after all handles have been shut down (`L5`).
     pub async fn shutdown_confined_tools(&self) -> Result<(), RuntimeError> {
         let mut seen: Vec<Arc<ConfinedRpcToolHandle>> = Vec::new();
         for reg in self.tools.values() {
@@ -349,10 +414,37 @@ impl ToolRegistry {
                 }
             }
         }
-        for handle in seen {
-            handle.shutdown().await?;
+        shutdown_all_collect_first_error(seen, |handle| async move { handle.shutdown().await })
+            .await
+    }
+}
+
+/// Handle returned by [`ToolHost::load_active_from_store_any`] identifying the loaded
+/// confined backend (`ConfinedNative` RPC subprocess vs `ConfinedComponent` Wasm) (`M18`).
+#[derive(Clone)]
+pub enum LoadedStoreModule {
+    /// OS-confined native Protobuf RPC subprocess (`TrustClass::ConfinedNative`).
+    ConfinedNative(Arc<ConfinedRpcToolHandle>),
+    /// Wasmtime Component Model module (`TrustClass::ConfinedComponent`).
+    ConfinedComponent {
+        identity: ModuleIdentity,
+        tools: Vec<Arc<WasmComponentTool>>,
+    },
+}
+
+impl std::fmt::Debug for LoadedStoreModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfinedNative(handle) => f.debug_tuple("ConfinedNative").field(handle).finish(),
+            Self::ConfinedComponent { identity, tools } => {
+                let tool_ids: Vec<String> = tools.iter().map(|t| t.descriptor().tool_id).collect();
+                f.debug_struct("ConfinedComponent")
+                    .field("module_id", &identity.module_id)
+                    .field("artifact_digest", &identity.artifact_digest)
+                    .field("tools", &tool_ids)
+                    .finish()
+            }
         }
-        Ok(())
     }
 }
 
@@ -701,13 +793,172 @@ impl ToolHost {
         Ok(registered)
     }
 
+    /// Verify an installed module in [`StoreManager`] at `policy_epoch`, enforce its
+    /// context-bound local grant, and dispatch seamlessly by verified [`TrustClass`] /
+    /// [`ModuleTransport`] (`M18`):
+    /// - `TrustClass::ConfinedNative` (`ModuleTransport::NativeRpcStdio`) -> spawns under
+    ///   zero-FS fail-closed Linux confinement (`oms-confinement`) via [`Self::spawn_confined_binary`].
+    /// - `TrustClass::ConfinedComponent` (`ModuleTransport::WasmComponent`) -> compiles and
+    ///   registers its exported WIT tools under [`WasmComponentHost`] (`wasm_config`) bound to
+    ///   the granted host capabilities.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_active_from_store_any(
+        &mut self,
+        store: &StoreManager,
+        module_id: &str,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        auth_domain: &AuthorizationDomain,
+        fs_broker: Arc<ConfinedFsCapBroker>,
+        wasm_config: WasmComponentConfig,
+        registry: &mut ToolRegistry,
+    ) -> Result<LoadedStoreModule, RuntimeError> {
+        let report = store.verify_installed_at_epoch(module_id, context, policy_epoch)?;
+
+        let granted_capabilities = match report.grant_check {
+            GrantCheck::Authorized { grant } => grant.capabilities,
+            GrantCheck::CrossContextGrantDenied {
+                requested_context,
+                granted_contexts,
+            } => {
+                return Err(RuntimeError::Store(StoreError::CrossContextGrantDenied {
+                    module_id: report.identity.module_id.as_str().to_owned(),
+                    requested_context: execution_context_key(&requested_context),
+                    granted_contexts: granted_contexts
+                        .iter()
+                        .map(execution_context_key)
+                        .collect(),
+                }));
+            }
+            GrantCheck::Denied { reason, .. } => {
+                return Err(RuntimeError::Store(StoreError::GrantDenied {
+                    module_id: report.identity.module_id.as_str().to_owned(),
+                    reason,
+                }));
+            }
+        };
+
+        match (report.trust_class, report.identity.transport) {
+            (TrustClass::ConfinedNative, ModuleTransport::NativeRpcStdio) => {
+                let handle = self
+                    .spawn_confined_binary(
+                        &report.entrypoint_path,
+                        report.identity,
+                        auth_domain,
+                        fs_broker as Arc<dyn HostCapProxy>,
+                        registry,
+                    )
+                    .await?;
+                Ok(LoadedStoreModule::ConfinedNative(handle))
+            }
+            (TrustClass::ConfinedComponent, ModuleTransport::WasmComponent) => {
+                let wasm_bytes = std::fs::read(&report.entrypoint_path).map_err(|err| {
+                    RuntimeError::WasmHost(WasmHostError::Io(format!(
+                        "failed to read verified wasm component '{}': {err}",
+                        report.entrypoint_path.display()
+                    )))
+                })?;
+                let host = WasmComponentHost::from_bytes(&wasm_bytes, wasm_config)?;
+                let tools = host
+                    .load_tools_with_caps(|_| granted_capabilities.clone())
+                    .await?;
+                let mut registered = Vec::with_capacity(tools.len());
+                for tool in tools {
+                    let arc_tool = Arc::new(tool);
+                    registry.register_wasm_with_digest(
+                        Arc::clone(&arc_tool),
+                        report.identity.artifact_digest.clone(),
+                    )?;
+                    registered.push(arc_tool);
+                }
+                Ok(LoadedStoreModule::ConfinedComponent {
+                    identity: report.identity,
+                    tools: registered,
+                })
+            }
+            (trust_class, transport) => Err(RuntimeError::Store(
+                StoreError::UnsupportedTrustClass {
+                    trust_class,
+                    reason: format!(
+                        "ToolHost::load_active_from_store_any cannot load {trust_class:?} with transport {transport:?}"
+                    ),
+                },
+            )),
+        }
+    }
+
     /// Gracefully shut down and kill+reap all supervised confined tool subprocesses.
+    ///
+    /// Always attempts cleanup of EVERY unique handle even when an earlier handle returns an
+    /// error, returning the first error encountered after all handles have been shut down (`L5`).
     pub async fn shutdown_all(&mut self) -> Result<(), RuntimeError> {
         let handles: Vec<Arc<ConfinedRpcToolHandle>> =
             self.processes.drain().map(|(_, h)| h).collect();
+        let mut seen: Vec<Arc<ConfinedRpcToolHandle>> = Vec::with_capacity(handles.len());
         for handle in handles {
-            handle.shutdown().await?;
+            if !seen.iter().any(|existing| Arc::ptr_eq(existing, &handle)) {
+                seen.push(handle);
+            }
         }
-        Ok(())
+        shutdown_all_collect_first_error(seen, |handle| async move { handle.shutdown().await })
+            .await
+    }
+}
+
+async fn shutdown_all_collect_first_error<T, F, Fut>(
+    items: Vec<T>,
+    mut shutdown_fn: F,
+) -> Result<(), RuntimeError>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future<Output = Result<(), RuntimeError>>,
+{
+    let mut first_err: Option<RuntimeError> = None;
+    for item in items {
+        if let Err(err) = shutdown_fn(item).await {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn l5_shutdown_collects_first_error_and_cleans_up_all_remaining_handles() {
+        let cleaned = Arc::new(StdMutex::new(Vec::<usize>::new()));
+        let cleaned_ref = Arc::clone(&cleaned);
+
+        let res = shutdown_all_collect_first_error(vec![1usize, 2, 3, 4], move |id| {
+            let log = Arc::clone(&cleaned_ref);
+            async move {
+                log.lock().unwrap().push(id);
+                match id {
+                    1 => Err(RuntimeError::Internal("handle-1-failed".to_owned())),
+                    3 => Err(RuntimeError::Internal("handle-3-failed".to_owned())),
+                    _ => Ok(()),
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(
+            *cleaned.lock().unwrap(),
+            vec![1, 2, 3, 4],
+            "L5: shutdown must attempt cleanup of EVERY remaining handle even after earlier errors"
+        );
+        let err = res.expect_err("first error must be returned");
+        assert!(
+            err.to_string().contains("handle-1-failed"),
+            "L5: expected first error 'handle-1-failed', got: {err}"
+        );
     }
 }

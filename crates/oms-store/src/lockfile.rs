@@ -4,6 +4,10 @@
 //! `requested_capabilities` ONLY. It **NEVER** grants capabilities, configures
 //! trust roots, or confers authority of any kind.
 //!
+//! Per-context lockfiles managed by [`crate::installer::StoreManager`] track
+//! **activated** generations only: staging an ungranted generation leaves the
+//! active context lockfile untouched until explicit activation succeeds.
+//!
 //! Any untrusted lockfile attempting to inject authority fields (`grants`,
 //! `granted_capabilities`, `trust_roots`, `authority`, etc.) is rejected with
 //! [`StoreError::UntrustedLockfileCannotGrantAuthority`].
@@ -160,6 +164,19 @@ impl ProjectLockfile {
         let content = fs::read_to_string(path)
             .map_err(|e| StoreError::io(format!("read lockfile '{}'", path.display()), e))?;
         Self::from_toml_str(&content)
+    }
+
+    /// Load an existing `oms.lock` file from disk, or create a new empty v1 lockfile
+    /// when `path` does not yet exist.
+    pub fn load_or_new(path: &Path) -> Result<Self, StoreError> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Self::load_from_path(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(e) => Err(StoreError::io(
+                format!("lstat lockfile '{}'", path.display()),
+                e,
+            )),
+        }
     }
 
     /// Validate schema version and reject duplicate or case-colliding module entries.

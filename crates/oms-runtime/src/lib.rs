@@ -28,8 +28,8 @@ pub mod kernel_bridge;
 pub mod tool_host;
 
 pub use coordinator::{
-    mint_kernel_approval, revalidate_approval_for_args, static_module_digest,
-    ApprovalPolicyConfig, AutoApproveTrustedChannel, ContributionBlobLoader,
+    mint_kernel_approval, revalidate_approval_for_args, static_module_digest, ActiveRunHandle,
+    ApprovalPolicyConfig, AutoApproveTrustedChannel, CompactionResult, ContributionBlobLoader,
     DenyAllApprovalChannel, InMemoryBlobLoader, PreToolIoHook, RecoveredEffect, RecoveryReport,
     SessionCoordinator, SessionCoordinatorBuilder, SessionCoordinatorConfig, TurnSummary,
     DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_MAX_TURN_STEPS, DEFAULT_PROMPT_BUDGET_BYTES,
@@ -50,4 +50,6 @@ pub use kernel_bridge::{
     unbounded_authority_layers, validate_json_schema,
 };
 pub use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError};
-pub use tool_host::{ConfinedRpcToolHandle, RegisteredTool, ToolBackend, ToolHost, ToolRegistry};
+pub use tool_host::{
+    ConfinedRpcToolHandle, LoadedStoreModule, RegisteredTool, ToolBackend, ToolHost, ToolRegistry,
+};

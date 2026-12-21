@@ -126,6 +126,7 @@ impl WasmHostError {
                 SdkError::CapabilityDenied("missing host authorization binding".to_owned())
             }
             Self::Cancelled => SdkError::Cancelled(self.to_string()),
+            Self::ExecutionTimedOut { .. } => SdkError::TimedOut(self.to_string()),
             Self::GuestError {
                 message,
                 last_broker_error,
@@ -141,6 +142,12 @@ impl WasmHostError {
                 }
                 Some(SdkError::InvalidArgument(reason)) => {
                     SdkError::InvalidArgument(format!("{reason} (guest: {message})"))
+                }
+                Some(SdkError::Cancelled(reason)) => {
+                    SdkError::Cancelled(format!("{reason} (guest: {message})"))
+                }
+                Some(SdkError::TimedOut(reason)) => {
+                    SdkError::TimedOut(format!("{reason} (guest: {message})"))
                 }
                 Some(SdkError::Contract(contract_err)) => SdkError::Contract(contract_err),
                 _ => SdkError::Internal(format!("wasm guest returned error: {message}")),

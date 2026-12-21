@@ -1,21 +1,25 @@
 //! `SqliteSessionStore` — Fenced transactional SQLite WAL implementation of
 //! `oms_sdk::SessionStore` and extended runtime storage APIs (RFC-0001 §2.1, §4.4 Slot 4).
 
+use crate::jsonl_migration::collect_message_blob_refs;
 use crate::schema::{
-    configure_pragmas, delivery_state_to_db, i64_to_u64, initialize_schema, lifecycle_state_to_db,
-    now_unix_ms, retention_status_to_db, session_blob_scope, sqlite_err, u64_to_i64,
+    blob_ref_for_digest, configure_pragmas, context_blob_scope, delivery_state_to_db, i64_to_u64,
+    initialize_schema, lifecycle_state_to_db, now_unix_ms, retention_status_to_db,
+    session_blob_scope, sha256_hex_from_blob_ref, sqlite_err, u64_to_i64,
     validate_delivery_transition, verify_digest_and_blob_ref, MoveState, UNSCOPED_BLOB_SCOPE,
 };
 use async_trait::async_trait;
 use oms_contracts::{
-    BlobRef, BranchId, CanonicalMessage, ContentDigest, ContractError, DeliveryState,
-    EffectLifecycleState, EngineId, ExecutionContextScope, IdempotencyKey, InjectionReceipt,
-    JournalEntry, LeaseEpoch, RetentionRecord, RetentionStatus, SessionHeader, SessionId,
-    StorageFence,
+    BlobRef, BranchId, CanonicalMessage, ContentDigest, Continuation, ContractError, DeliveryState,
+    EffectId, EffectLifecycleState, EngineId, ExecutionContextScope, IdempotencyKey,
+    InjectionReceipt, JournalEntry, LeaseEpoch, RetentionRecord, RetentionStatus, SessionHeader,
+    SessionId, StorageFence,
 };
 use oms_sdk::{SdkError, SessionStore};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +29,61 @@ pub struct StoredInjectionReceipt {
     pub receipt: InjectionReceipt,
     pub erased: bool,
     pub erased_at_unix_ms: Option<u64>,
+}
+
+/// Durable monotonic high-water ID counters stored on `sessions` (Astra `H9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionIdCounters {
+    pub next_run_id: u64,
+    pub next_attempt_id: u64,
+    pub next_batch_id: u64,
+    pub next_trajectory_seq: u64,
+}
+
+impl Default for SessionIdCounters {
+    fn default() -> Self {
+        Self {
+            next_run_id: 1,
+            next_attempt_id: 1,
+            next_batch_id: 1,
+            next_trajectory_seq: 1,
+        }
+    }
+}
+
+/// Atomic multi-message exchange, journal, targeted receipt adoption, retention outbox,
+/// continuation, and ID-counter commit bundle (Astra `C1`, `C2`, `H12`, `H13`).
+#[derive(Debug, Clone)]
+pub struct GroupedExchangeCommit {
+    pub fence: StorageFence,
+    pub terminal_journal_entries: Vec<JournalEntry>,
+    pub canonical_messages: Vec<CanonicalMessage>,
+    pub adopted_injection_ids: Vec<String>,
+    pub retention_records: Vec<RetentionRecord>,
+    pub continuation_update: Option<Option<Continuation>>,
+    pub id_counters: Option<SessionIdCounters>,
+}
+
+/// Parent fork lineage metadata recorded on a session created via
+/// [`SqliteSessionStore::fork_session`] (Astra `H22`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionForkLineage {
+    pub parent_session_id: SessionId,
+    pub from_branch_id: BranchId,
+    pub label: Option<String>,
+}
+
+/// Paginated session summary returned by [`SqliteSessionStore::list_sessions`] (Astra `L2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListItem {
+    pub session_id: SessionId,
+    pub active_branch_id: BranchId,
+    pub revision: u64,
+    pub lease_epoch: LeaseEpoch,
+    pub move_state: String,
+    pub message_count: u64,
+    pub created_at_unix_ms: u64,
+    pub updated_at_unix_ms: u64,
 }
 
 /// SQLite WAL fenced transactional session, journal, transcript, outbox, receipt, and blob store.
@@ -509,6 +568,18 @@ impl SqliteSessionStore {
         receipt: &InjectionReceipt,
         content_bytes: &[u8],
     ) -> Result<u64, SdkError> {
+        self.store_frozen_receipt_for_effect(fence, receipt, content_bytes, None)
+    }
+
+    /// Variant of [`Self::store_frozen_receipt`] that optionally binds the receipt to a specific
+    /// `provider_effect_id` (Astra `C2`, `H12`).
+    pub fn store_frozen_receipt_for_effect(
+        &self,
+        fence: &StorageFence,
+        receipt: &InjectionReceipt,
+        content_bytes: &[u8],
+        provider_effect_id: Option<EffectId>,
+    ) -> Result<u64, SdkError> {
         if receipt.delivery_state != DeliveryState::Frozen {
             return Err(SdkError::Contract(ContractError::InvalidDeliveryState(
                 format!(
@@ -543,7 +614,14 @@ impl SqliteSessionStore {
         persist_verified_blob_tx(&tx, &expected_blob_ref, &scope, content_bytes, &sha256_hex)?;
         verify_blob_persisted_tx(&tx, &expected_blob_ref, &sha256_hex)?;
 
-        insert_injection_receipt_tx(&tx, fence.session_id, fence.branch_id, receipt, &receipt_json)?;
+        insert_injection_receipt_for_effect_tx(
+            &tx,
+            fence.session_id,
+            fence.branch_id,
+            receipt,
+            &receipt_json,
+            provider_effect_id,
+        )?;
 
         tx.commit().map_err(sqlite_err)?;
         Ok(new_rev)
@@ -557,6 +635,17 @@ impl SqliteSessionStore {
         &self,
         fence: &StorageFence,
         receipt: &InjectionReceipt,
+    ) -> Result<u64, SdkError> {
+        self.record_injection_receipt_for_effect(fence, receipt, None)
+    }
+
+    /// Variant of [`Self::record_injection_receipt`] that optionally records the associated
+    /// `provider_effect_id` on `injection_receipts` (Astra `C2`, `H12`).
+    pub fn record_injection_receipt_for_effect(
+        &self,
+        fence: &StorageFence,
+        receipt: &InjectionReceipt,
+        provider_effect_id: Option<EffectId>,
     ) -> Result<u64, SdkError> {
         receipt.validate_delivery_invariants()?;
 
@@ -577,7 +666,14 @@ impl SqliteSessionStore {
             receipt.rendered_content_digest.as_hex(),
         )?;
 
-        insert_injection_receipt_tx(&tx, fence.session_id, fence.branch_id, receipt, &receipt_json)?;
+        insert_injection_receipt_for_effect_tx(
+            &tx,
+            fence.session_id,
+            fence.branch_id,
+            receipt,
+            &receipt_json,
+            provider_effect_id,
+        )?;
 
         tx.commit().map_err(sqlite_err)?;
         Ok(new_rev)
@@ -596,8 +692,31 @@ impl SqliteSessionStore {
         new_state: DeliveryState,
         delivered_at_unix_ms: Option<u64>,
     ) -> Result<(u64, InjectionReceipt), SdkError> {
+        self.transition_injection_receipt_for_effect(
+            fence,
+            injection_id,
+            new_state,
+            delivered_at_unix_ms,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::transition_injection_receipt`] that optionally records or updates
+    /// `provider_effect_id` on the receipt row in the same atomic transaction (Astra `C2`, `H12`).
+    pub fn transition_injection_receipt_for_effect(
+        &self,
+        fence: &StorageFence,
+        injection_id: &str,
+        new_state: DeliveryState,
+        delivered_at_unix_ms: Option<u64>,
+        provider_effect_id: Option<EffectId>,
+    ) -> Result<(u64, InjectionReceipt), SdkError> {
         let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
         let branch_id_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
+        let effect_id_i64 = match provider_effect_id {
+            Some(eid) => Some(u64_to_i64(eid.as_u64(), "provider_effect_id")?),
+            None => None,
+        };
 
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -649,12 +768,16 @@ impl SqliteSessionStore {
 
         tx.execute(
             "UPDATE injection_receipts
-             SET receipt_json = ?1, delivery_state = ?2, delivered_at = ?3
-             WHERE injection_id = ?4 AND session_id = ?5 AND branch_id = ?6",
+             SET receipt_json = ?1,
+                 delivery_state = ?2,
+                 delivered_at = ?3,
+                 provider_effect_id = COALESCE(?4, provider_effect_id)
+             WHERE injection_id = ?5 AND session_id = ?6 AND branch_id = ?7",
             params![
                 updated_json,
                 delivery_state_to_db(new_state),
                 delivered_at_i64,
+                effect_id_i64,
                 injection_id,
                 session_id_i64,
                 branch_id_i64
@@ -664,6 +787,39 @@ impl SqliteSessionStore {
 
         tx.commit().map_err(sqlite_err)?;
         Ok((new_rev, receipt))
+    }
+
+    /// Load all [`InjectionReceipt`]s bound to `(session_id, provider_effect_id)`,
+    /// ordered deterministically by `(ordering_key, injection_id)`.
+    pub fn load_receipts_for_effect(
+        &self,
+        session_id: SessionId,
+        provider_effect_id: EffectId,
+    ) -> Result<Vec<InjectionReceipt>, SdkError> {
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let effect_id_i64 = u64_to_i64(provider_effect_id.as_u64(), "provider_effect_id")?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT receipt_json
+                 FROM injection_receipts
+                 WHERE session_id = ?1 AND provider_effect_id = ?2
+                 ORDER BY ordering_key ASC, injection_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![session_id_i64, effect_id_i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(sqlite_err)?;
+            let receipt: InjectionReceipt = serde_json::from_str(&json)
+                .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+            out.push(receipt);
+        }
+        Ok(out)
     }
 
     /// Load a single [`InjectionReceipt`] by ID.
@@ -936,6 +1092,888 @@ impl SqliteSessionStore {
         Ok(pending.into_iter().map(|(_, entry)| entry).collect())
     }
 
+    /// Crash-recovery query returning completed provider response journal entries
+    /// (`logical_call_id IS NULL`, `effect_id IS NOT NULL`, `state == Completed`) that have NOT
+    /// yet been canonically adopted by a subsequent `Recorded` (or terminal error) journal entry
+    /// (Astra `C2`).
+    ///
+    /// Allows `SessionCoordinator::recover_session` to reconstruct and adopt completed-but-unadopted
+    /// provider turns without re-invoking the provider.
+    pub fn load_pending_provider_outcomes(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<JournalEntry>, SdkError> {
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let conn = self.lock_conn()?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, entry_json FROM execution_journal
+                 WHERE session_id = ?1
+                 ORDER BY seq ASC",
+            )
+            .map_err(sqlite_err)?;
+
+        let rows = stmt
+            .query_map(params![session_id_i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(sqlite_err)?;
+
+        let mut completed_provider: Vec<(i64, u64, JournalEntry)> = Vec::new();
+        let mut adopted_effects: HashSet<u64> = HashSet::new();
+        let mut adopted_turns: HashSet<u64> = HashSet::new();
+
+        for row in rows {
+            let (seq, json) = row.map_err(sqlite_err)?;
+            let entry: JournalEntry = serde_json::from_str(&json)
+                .map_err(|e| SdkError::Internal(format!("corrupt entry_json: {e}")))?;
+
+            let kind = entry
+                .payload_json
+                .get("kind")
+                .and_then(serde_json::Value::as_str);
+
+            match entry.state {
+                EffectLifecycleState::Completed
+                    if entry.logical_call_id.is_none()
+                        && entry.effect_id.is_some()
+                        && matches!(
+                            kind,
+                            Some(
+                                "provider_response_received"
+                                    | "ProviderResponseReceived"
+                                    | "provider_turn_completed"
+                                    | "provider_outcome"
+                            ) | None
+                        ) =>
+                {
+                    if let Some(eid) = entry.effect_id {
+                        completed_provider.push((seq, eid.as_u64(), entry));
+                    }
+                }
+                EffectLifecycleState::Recorded => {
+                    if let Some(eid) = entry.effect_id {
+                        adopted_effects.insert(eid.as_u64());
+                    }
+                    if let Some(peid) = entry
+                        .payload_json
+                        .get("provider_effect_id")
+                        .and_then(serde_json::Value::as_u64)
+                    {
+                        adopted_effects.insert(peid);
+                    }
+                    if matches!(
+                        kind,
+                        Some(
+                            "assistant_turn_recorded"
+                                | "assistant_tool_call_turn_recorded"
+                                | "grouped_exchange_recorded"
+                                | "provider_outcome_adopted"
+                        )
+                    ) {
+                        adopted_turns.insert(entry.turn_id.as_u64());
+                    }
+                }
+                EffectLifecycleState::Failed
+                | EffectLifecycleState::Denied
+                | EffectLifecycleState::Cancelled
+                | EffectLifecycleState::OutcomeUnknown => {
+                    if let Some(eid) = entry.effect_id {
+                        adopted_effects.insert(eid.as_u64());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut pending: Vec<(i64, JournalEntry)> = completed_provider
+            .into_iter()
+            .filter(|(_, eid, entry)| {
+                !adopted_effects.contains(eid) && !adopted_turns.contains(&entry.turn_id.as_u64())
+            })
+            .map(|(seq, _, entry)| (seq, entry))
+            .collect();
+
+        pending.sort_by_key(|(seq, _)| *seq);
+        Ok(pending.into_iter().map(|(_, e)| e).collect())
+    }
+
+    /// Load durable monotonic high-water ID counters for `session_id` (Astra `H9`).
+    ///
+    /// For legacy databases where the counter columns defaulted to `1`, conservatively takes
+    /// `max(stored, derived_max_from_journal + 1)` so IDs never regress after recovery.
+    pub fn load_session_id_counters(
+        &self,
+        session_id: SessionId,
+    ) -> Result<SessionIdCounters, SdkError> {
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let conn = self.lock_conn()?;
+
+        let row: Option<(i64, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT next_run_id, next_attempt_id, next_batch_id, next_trajectory_seq
+                 FROM sessions WHERE session_id = ?1",
+                params![session_id_i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let (stored_run, stored_attempt, stored_batch, stored_traj) = row
+            .ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
+
+        let mut max_run: u64 = 0;
+        let mut max_attempt: u64 = 0;
+        let mut max_batch: u64 = 0;
+        let mut max_traj: u64 = 0;
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT entry_json FROM execution_journal
+                     WHERE session_id = ?1
+                     ORDER BY seq ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+                .map_err(sqlite_err)?;
+            for row in rows {
+                let json = row.map_err(sqlite_err)?;
+                let entry: JournalEntry = serde_json::from_str(&json)
+                    .map_err(|e| SdkError::Internal(format!("corrupt entry_json: {e}")))?;
+                if let Some(v) = entry
+                    .payload_json
+                    .get("run_id")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    max_run = max_run.max(v);
+                }
+                if let Some(v) = entry
+                    .payload_json
+                    .get("attempt_id")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    max_attempt = max_attempt.max(v);
+                }
+                if let Some(v) = entry
+                    .payload_json
+                    .get("batch_id")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    max_batch = max_batch.max(v);
+                }
+                if let Some(v) = entry
+                    .payload_json
+                    .get("trajectory_seq")
+                    .or_else(|| entry.payload_json.get("trajectory_event_id"))
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    max_traj = max_traj.max(v);
+                }
+            }
+        }
+
+        let derived_run = max_run
+            .checked_add(1)
+            .ok_or(SdkError::Contract(ContractError::IdOverflow("next_run_id")))?;
+        let derived_attempt = max_attempt
+            .checked_add(1)
+            .ok_or(SdkError::Contract(ContractError::IdOverflow(
+                "next_attempt_id",
+            )))?;
+        let derived_batch = max_batch
+            .checked_add(1)
+            .ok_or(SdkError::Contract(ContractError::IdOverflow(
+                "next_batch_id",
+            )))?;
+        let derived_traj = max_traj
+            .checked_add(1)
+            .ok_or(SdkError::Contract(ContractError::IdOverflow(
+                "next_trajectory_seq",
+            )))?;
+
+        Ok(SessionIdCounters {
+            next_run_id: i64_to_u64(stored_run, "next_run_id")?
+                .max(derived_run)
+                .max(1),
+            next_attempt_id: i64_to_u64(stored_attempt, "next_attempt_id")?
+                .max(derived_attempt)
+                .max(1),
+            next_batch_id: i64_to_u64(stored_batch, "next_batch_id")?
+                .max(derived_batch)
+                .max(1),
+            next_trajectory_seq: i64_to_u64(stored_traj, "next_trajectory_seq")?
+                .max(derived_traj)
+                .max(1),
+        })
+    }
+
+    /// Monotonically advance persistent session ID counters inside `BEGIN IMMEDIATE` after
+    /// validating `fence` (`lease_valid`, `lease_holder`, `lease_epoch`, `expected_rev`, `Active`
+    /// move state), without modifying `sessions.revision` (Astra `H9`).
+    pub fn advance_session_id_counters(
+        &self,
+        session_id: SessionId,
+        fence: &StorageFence,
+        counters: SessionIdCounters,
+    ) -> Result<(), SdkError> {
+        if fence.session_id != session_id {
+            return Err(SdkError::InvalidArgument(format!(
+                "fence session_id {} does not match target session_id {}",
+                fence.session_id, session_id
+            )));
+        }
+        validate_id_counters(counters)?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        validate_fence_readonly_tx(&tx, fence)?;
+        advance_id_counters_tx(&tx, session_id, counters)?;
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Read the optional persisted provider [`Continuation`] for `session_id` (Astra `C1`/`C2`).
+    pub fn load_continuation(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<Continuation>, SdkError> {
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let conn = self.lock_conn()?;
+        let row: Option<Option<String>> = conn
+            .query_row(
+                "SELECT continuation_json FROM sessions WHERE session_id = ?1",
+                params![session_id_i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let opt_json =
+            row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
+        match opt_json {
+            Some(json) => serde_json::from_str(&json)
+                .map(Some)
+                .map_err(|e| SdkError::Internal(format!("corrupt continuation_json: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    /// Atomically commit a grouped exchange — multiple terminal journal entries, multiple
+    /// canonical messages (each serialized once with its scoped content-addressed blob persisted
+    /// in the same transaction), targeted adoption of ONLY `adopted_injection_ids`, verified
+    /// retention outbox records, optional continuation update, and monotonic ID counters — inside
+    /// a single `BEGIN IMMEDIATE` transaction (Astra `C1`, `C2`, `H12`, `H13`).
+    pub fn commit_grouped_exchange_atomic(
+        &self,
+        mut commit: GroupedExchangeCommit,
+    ) -> Result<u64, SdkError> {
+        let fence = commit.fence.clone();
+
+        for entry in &commit.terminal_journal_entries {
+            if entry.session_id != fence.session_id || entry.branch_id != fence.branch_id {
+                return Err(SdkError::InvalidArgument(format!(
+                    "journal entry ({}, {}) does not match storage fence ({}, {})",
+                    entry.session_id, entry.branch_id, fence.session_id, fence.branch_id
+                )));
+            }
+        }
+
+        let mut seen_entry_ids: HashSet<u64> = HashSet::with_capacity(commit.canonical_messages.len());
+        for message in &commit.canonical_messages {
+            if message.entry_id == 0 {
+                return Err(SdkError::InvalidArgument(
+                    "canonical message entry_id must be >= 1".to_owned(),
+                ));
+            }
+            if !seen_entry_ids.insert(message.entry_id) {
+                return Err(SdkError::InvalidArgument(format!(
+                    "duplicate canonical message entry_id {} in grouped commit",
+                    message.entry_id
+                )));
+            }
+            if let Some(parent_id) = message.parent_entry_id {
+                if parent_id >= message.entry_id {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "canonical transcript acyclicity violated: parent_entry_id ({parent_id}) must be < entry_id ({})",
+                        message.entry_id
+                    )));
+                }
+            }
+            for receipt in &message.injection_receipts {
+                receipt.validate_delivery_invariants()?;
+                if !matches!(
+                    receipt.delivery_state,
+                    DeliveryState::Acknowledged | DeliveryState::CanonicallyAdopted
+                ) {
+                    return Err(SdkError::Contract(ContractError::InvalidDeliveryState(
+                        format!(
+                            "cannot canonically adopt injection receipt `{}` in state {:?}; requires Acknowledged",
+                            receipt.injection_id, receipt.delivery_state
+                        ),
+                    )));
+                }
+            }
+        }
+
+        for record in &commit.retention_records {
+            if record.session_id != fence.session_id {
+                return Err(SdkError::InvalidArgument(format!(
+                    "retention record `{}` session_id {} does not match fence {}",
+                    record.idempotency_key, record.session_id, fence.session_id
+                )));
+            }
+            if record.status == RetentionStatus::BackendAcknowledged
+                && record.acknowledged_at_unix_ms.is_none()
+            {
+                return Err(SdkError::InvalidArgument(format!(
+                    "retention record `{}` is BackendAcknowledged without acknowledged_at_unix_ms",
+                    record.idempotency_key
+                )));
+            }
+        }
+
+        if let Some(counters) = commit.id_counters {
+            validate_id_counters(counters)?;
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        // 1. Validate StorageFence & bump sessions.revision atomically.
+        let new_rev = check_and_bump_fence_tx(&tx, &fence, true)?;
+
+        let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+        let branch_id_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
+        let sess_scope = session_blob_scope(fence.session_id);
+        let ctx_scope = load_session_context_scope_tx(&tx, session_id_i64)?;
+
+        // 2. Promote ONLY the exact `adopted_injection_ids` (NEVER blanket-promoting other branch receipts!).
+        let mut seen_adopted: HashSet<String> = HashSet::with_capacity(commit.adopted_injection_ids.len());
+        for inj_id in &commit.adopted_injection_ids {
+            if !seen_adopted.insert(inj_id.clone()) {
+                continue;
+            }
+            promote_single_receipt_by_id_tx(&tx, session_id_i64, branch_id_i64, inj_id)?;
+        }
+
+        // 3. Insert ALL terminal journal entries.
+        for entry in commit.terminal_journal_entries {
+            insert_journal_entry_tx(&tx, entry)?;
+        }
+
+        // 4. For EVERY canonical message: promote any explicitly attached inline receipts,
+        //    serialize the message ONCE, persist its scoped content-addressed blob matching
+        //    `blob:sha256:<sha256(bytes)>`, and insert into `canonical_transcript`.
+        for message in &mut commit.canonical_messages {
+            for receipt in &mut message.injection_receipts {
+                promote_inline_receipt_tx(&tx, fence.session_id, fence.branch_id, receipt)?;
+            }
+
+            let message_json = serde_json::to_string(message).map_err(|e| {
+                SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+            })?;
+            let msg_bytes = message_json.as_bytes();
+            let msg_digest = ContentDigest::sha256_of(msg_bytes);
+            let msg_blob_ref = blob_ref_for_digest(&msg_digest)?;
+            persist_verified_blob_tx(
+                &tx,
+                &msg_blob_ref,
+                &sess_scope,
+                msg_bytes,
+                msg_digest.as_hex(),
+            )?;
+            verify_blob_persisted_tx(&tx, &msg_blob_ref, msg_digest.as_hex())?;
+
+            insert_canonical_message_tx(
+                &tx,
+                fence.session_id,
+                fence.branch_id,
+                message,
+                &message_json,
+            )?;
+        }
+
+        // 5. Verify EVERY retention record's `payload_ref` matches a persisted & authorized blob,
+        //    then insert idempotently into `retention_outbox`.
+        for record in commit.retention_records {
+            if record.status != RetentionStatus::Deleted {
+                verify_retention_blob_authorized_tx(
+                    &tx,
+                    &record.payload_ref,
+                    &sess_scope,
+                    &ctx_scope,
+                )?;
+            }
+            insert_retention_record_tx(&tx, &record)?;
+        }
+
+        // 6. Optional continuation update.
+        if let Some(cont_opt) = commit.continuation_update {
+            let cont_json = match cont_opt {
+                Some(cont) => Some(serde_json::to_string(&cont).map_err(|e| {
+                    SdkError::Internal(format!("failed to serialize Continuation: {e}"))
+                })?),
+                None => None,
+            };
+            tx.execute(
+                "UPDATE sessions SET continuation_json = ?1 WHERE session_id = ?2",
+                params![cont_json, session_id_i64],
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        // 7. Optional monotonic ID counter update.
+        if let Some(counters) = commit.id_counters {
+            advance_id_counters_tx(&tx, fence.session_id, counters)?;
+        }
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(new_rev)
+    }
+
+    /// Fork an existing session/branch into a brand-new independent `new_session_id` inside a
+    /// single `BEGIN IMMEDIATE` transaction (Astra `H22`).
+    ///
+    /// Copies canonical messages from `(parent_session_id, from_branch_id)` in order into
+    /// `(new_session_id, BranchId::initial())`, authorizes all referenced scoped blobs for the
+    /// child session, and copies `CanonicallyAdopted` injection receipts with fresh child-scoped
+    /// `injection_id`s so `H10` PK collisions are impossible.
+    pub fn fork_session(
+        &self,
+        parent_session_id: SessionId,
+        from_branch_id: BranchId,
+        new_session_id: SessionId,
+        label: Option<&str>,
+    ) -> Result<SessionHeader, SdkError> {
+        if parent_session_id.as_u64() == 0 {
+            return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+                "parent_session_id",
+            )));
+        }
+        if from_branch_id.as_u64() == 0 {
+            return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+                "from_branch_id",
+            )));
+        }
+        if new_session_id.as_u64() == 0 {
+            return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+                "new_session_id",
+            )));
+        }
+
+        let parent_sid_i64 = u64_to_i64(parent_session_id.as_u64(), "parent_session_id")?;
+        let from_bid_i64 = u64_to_i64(from_branch_id.as_u64(), "from_branch_id")?;
+        let new_sid_i64 = u64_to_i64(new_session_id.as_u64(), "new_session_id")?;
+        let child_branch = BranchId::initial();
+        let child_bid_i64 = u64_to_i64(child_branch.as_u64(), "branch_id")?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        // 1. Verify parent_session_id exists.
+        let parent_row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT header_json, title FROM sessions WHERE session_id = ?1",
+                params![parent_sid_i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let (parent_header_json, parent_title) = parent_row.ok_or_else(|| {
+            SdkError::NotFound(format!("parent session {parent_session_id} not found"))
+        })?;
+        let parent_header: SessionHeader = serde_json::from_str(&parent_header_json)
+            .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+
+        // 2. Verify from_branch_id exists on parent_session_id.
+        let branch_exists = if parent_header.active_branch_id == from_branch_id {
+            true
+        } else {
+            let ct_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM canonical_transcript WHERE session_id = ?1 AND branch_id = ?2",
+                    params![parent_sid_i64, from_bid_i64],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            let ej_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM execution_journal WHERE session_id = ?1 AND branch_id = ?2",
+                    params![parent_sid_i64, from_bid_i64],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            let ir_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM injection_receipts WHERE session_id = ?1 AND branch_id = ?2",
+                    params![parent_sid_i64, from_bid_i64],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            ct_count > 0 || ej_count > 0 || ir_count > 0
+        };
+        if !branch_exists {
+            return Err(SdkError::NotFound(format!(
+                "branch {from_branch_id} not found in parent session {parent_session_id}"
+            )));
+        }
+
+        // 3. Ensure new_session_id does not already exist.
+        let child_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM sessions WHERE session_id = ?1",
+                params![new_sid_i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if child_exists.is_some() {
+            return Err(SdkError::FenceConflict(format!(
+                "session {new_session_id} already exists"
+            )));
+        }
+
+        // 4. Create independent child session header & row.
+        let now = now_unix_ms();
+        let child_context_scope = match &parent_header.context_scope {
+            ExecutionContextScope::Session { .. } => ExecutionContextScope::Session {
+                session_id: new_session_id,
+                branch_id: child_branch,
+            },
+            other => other.clone(),
+        };
+        let child_header = SessionHeader {
+            session_id: new_session_id,
+            active_branch_id: child_branch,
+            revision: 0,
+            lease_holder: parent_header.lease_holder,
+            lease_epoch: LeaseEpoch::initial(),
+            context_scope: child_context_scope,
+            schema_version: parent_header.schema_version.clone(),
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+        };
+        let child_header_json = serde_json::to_string(&child_header)
+            .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+        let child_title = label.map(str::to_owned).or(parent_title);
+
+        tx.execute(
+            "INSERT INTO sessions
+                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid,
+                 move_state, parent_session_id, fork_from_branch_id, fork_label)
+             VALUES (?1, ?2, ?3, 0, ?4, 1, 1, 'Active', ?5, ?6, ?7)",
+            params![
+                new_sid_i64,
+                child_header_json,
+                child_title.as_deref(),
+                u64_to_i64(child_header.lease_holder.as_u64(), "lease_holder")?,
+                parent_sid_i64,
+                from_bid_i64,
+                label
+            ],
+        )
+        .map_err(sqlite_err)?;
+
+        let parent_sess_scope = session_blob_scope(parent_session_id);
+        let parent_ctx_scope = context_blob_scope(&parent_header.context_scope);
+        let child_sess_scope = session_blob_scope(new_session_id);
+
+        // 5. Copy adopted contribution receipts with fresh child-scoped `injection_id`s & scoped blobs.
+        let mut parent_receipts: Vec<(String, i64, Option<i64>)> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT receipt_json, erased, erased_at
+                     FROM injection_receipts
+                     WHERE session_id = ?1
+                       AND branch_id = ?2
+                       AND delivery_state = 'CanonicallyAdopted'
+                     ORDER BY ordering_key ASC, injection_id ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![parent_sid_i64, from_bid_i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                parent_receipts.push(row.map_err(sqlite_err)?);
+            }
+        }
+
+        let mut receipt_id_remap: HashMap<String, String> =
+            HashMap::with_capacity(parent_receipts.len());
+
+        for (json, erased_int, erased_at_opt) in parent_receipts {
+            let mut receipt: InjectionReceipt = serde_json::from_str(&json)
+                .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+            let old_id = receipt.injection_id.clone();
+            let child_id =
+                compute_forked_injection_id(new_session_id, child_branch, &old_id, &receipt);
+            receipt_id_remap.insert(old_id, child_id.clone());
+
+            receipt.injection_id = child_id;
+            if matches!(
+                &receipt.visibility_scope,
+                ExecutionContextScope::Session { session_id, .. } if *session_id == parent_session_id
+            ) {
+                receipt.visibility_scope = ExecutionContextScope::Session {
+                    session_id: new_session_id,
+                    branch_id: child_branch,
+                };
+            }
+
+            if erased_int == 0 {
+                verify_blob_persisted_tx(
+                    &tx,
+                    &receipt.rendered_content_ref,
+                    receipt.rendered_content_digest.as_hex(),
+                )?;
+                authorize_blob_for_child_tx(
+                    &tx,
+                    receipt.rendered_content_ref.as_str(),
+                    &parent_sess_scope,
+                    &parent_ctx_scope,
+                    &child_sess_scope,
+                )?;
+            }
+
+            let child_receipt_json = serde_json::to_string(&receipt).map_err(|e| {
+                SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+            })?;
+            insert_injection_receipt_for_effect_tx(
+                &tx,
+                new_session_id,
+                child_branch,
+                &receipt,
+                &child_receipt_json,
+                None,
+            )?;
+            if erased_int != 0 {
+                tx.execute(
+                    "UPDATE injection_receipts SET erased = 1, erased_at = ?1 WHERE injection_id = ?2",
+                    params![erased_at_opt, receipt.injection_id],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+
+        // 6. Copy canonical messages in order and authorize their referenced scoped blobs for child.
+        let mut parent_messages: Vec<(i64, Option<i64>, String, i64)> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT entry_id, parent_entry_id, message_json, created_at
+                     FROM canonical_transcript
+                     WHERE session_id = ?1 AND branch_id = ?2
+                     ORDER BY entry_id ASC, seq ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![parent_sid_i64, from_bid_i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            for row in rows {
+                parent_messages.push(row.map_err(sqlite_err)?);
+            }
+        }
+
+        let mut referenced_blobs: BTreeSet<String> = BTreeSet::new();
+        let mut entry_id_to_child_seq: HashMap<u64, i64> =
+            HashMap::with_capacity(parent_messages.len());
+
+        for (entry_id_i64, parent_entry_opt, msg_json, created_i64) in parent_messages {
+            let mut msg: CanonicalMessage = serde_json::from_str(&msg_json)
+                .map_err(|e| SdkError::Internal(format!("corrupt message_json: {e}")))?;
+
+            collect_message_blob_refs(&msg, &mut referenced_blobs);
+
+            for receipt in &mut msg.injection_receipts {
+                if let Some(mapped) = receipt_id_remap.get(&receipt.injection_id) {
+                    receipt.injection_id = mapped.clone();
+                } else {
+                    receipt.injection_id = compute_forked_injection_id(
+                        new_session_id,
+                        child_branch,
+                        &receipt.injection_id,
+                        receipt,
+                    );
+                }
+                if matches!(
+                    &receipt.visibility_scope,
+                    ExecutionContextScope::Session { session_id, .. } if *session_id == parent_session_id
+                ) {
+                    receipt.visibility_scope = ExecutionContextScope::Session {
+                        session_id: new_session_id,
+                        branch_id: child_branch,
+                    };
+                }
+            }
+
+            let child_parent_seq = match msg.parent_entry_id {
+                Some(pe) => entry_id_to_child_seq.get(&pe).copied(),
+                None => None,
+            };
+            let child_msg_json = serde_json::to_string(&msg).map_err(|e| {
+                SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+            })?;
+
+            tx.execute(
+                "INSERT INTO canonical_transcript
+                    (session_id, branch_id, entry_id, parent_seq, parent_entry_id, message_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    new_sid_i64,
+                    child_bid_i64,
+                    entry_id_i64,
+                    child_parent_seq,
+                    parent_entry_opt,
+                    child_msg_json,
+                    created_i64
+                ],
+            )
+            .map_err(sqlite_err)?;
+            entry_id_to_child_seq.insert(msg.entry_id, tx.last_insert_rowid());
+        }
+
+        for blob_ref_str in referenced_blobs {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM blobs WHERE blob_ref = ?1",
+                    params![blob_ref_str],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if exists.is_some() {
+                authorize_blob_for_child_tx(
+                    &tx,
+                    &blob_ref_str,
+                    &parent_sess_scope,
+                    &parent_ctx_scope,
+                    &child_sess_scope,
+                )?;
+            }
+        }
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(child_header)
+    }
+
+    /// Read the optional parent fork lineage metadata for `session_id` (Astra `H22`).
+    pub fn load_session_fork_lineage(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<SessionForkLineage>, SdkError> {
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let conn = self.lock_conn()?;
+        let row: Option<(Option<i64>, Option<i64>, Option<String>)> = conn
+            .query_row(
+                "SELECT parent_session_id, fork_from_branch_id, fork_label
+                 FROM sessions WHERE session_id = ?1",
+                params![sid_i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let (parent_opt, branch_opt, label) =
+            row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
+
+        match (parent_opt, branch_opt) {
+            (Some(p), Some(b)) => Ok(Some(SessionForkLineage {
+                parent_session_id: SessionId::new(i64_to_u64(p, "parent_session_id")?),
+                from_branch_id: BranchId::new(i64_to_u64(b, "fork_from_branch_id")?),
+                label,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Paginated indexed listing of sessions ordered by `session_id ASC` with accurate
+    /// aggregated canonical message counts (works for sparse IDs and IDs `> 10_000`) (Astra `L2`).
+    pub fn list_sessions(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SessionListItem>, SdkError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
+
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                     s.session_id,
+                     s.header_json,
+                     s.revision,
+                     s.lease_epoch,
+                     s.move_state,
+                     COUNT(ct.seq) AS message_count
+                 FROM sessions s
+                 LEFT JOIN canonical_transcript ct
+                     ON ct.session_id = s.session_id
+                 GROUP BY s.session_id
+                 ORDER BY s.session_id ASC
+                 LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(sqlite_err)?;
+
+        let rows = stmt
+            .query_map(params![limit_i64, offset_i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (sid_i64, header_json, rev_i64, epoch_i64, move_state, msg_count_i64) =
+                row.map_err(sqlite_err)?;
+            let header: SessionHeader = serde_json::from_str(&header_json)
+                .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+            out.push(SessionListItem {
+                session_id: SessionId::new(i64_to_u64(sid_i64, "session_id")?),
+                active_branch_id: header.active_branch_id,
+                revision: i64_to_u64(rev_i64, "revision")?,
+                lease_epoch: LeaseEpoch::new(i64_to_u64(epoch_i64, "lease_epoch")?),
+                move_state,
+                message_count: i64_to_u64(msg_count_i64, "message_count")?,
+                created_at_unix_ms: header.created_at_unix_ms,
+                updated_at_unix_ms: header.updated_at_unix_ms,
+            });
+        }
+
+        Ok(out)
+    }
+
     /// Load all unacknowledged (`Requested`) retention outbox records for `session_id`.
     pub fn load_pending_retention(
         &self,
@@ -1005,6 +2043,10 @@ impl SqliteSessionStore {
     }
 
     /// Deterministic-timestamp variant of [`Self::ack_retention`].
+    ///
+    /// Enforces Astra `H15`: runs inside `BEGIN IMMEDIATE` and fails closed with
+    /// [`SdkError::FenceConflict`] whenever the session's `move_state` is not `Active`
+    /// (e.g. `PreparingMove`, `MovedOut`, `Frozen`, `PreparedInbound`, `AbortedInbound`).
     pub fn ack_retention_at(
         &self,
         idempotency_key: &IdempotencyKey,
@@ -1016,20 +2058,41 @@ impl SqliteSessionStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let row: Option<(String, String)> = tx
+        let row: Option<(i64, String, String)> = tx
             .query_row(
-                "SELECT status, record_json FROM retention_outbox WHERE idempotency_key = ?1",
+                "SELECT session_id, status, record_json FROM retention_outbox WHERE idempotency_key = ?1",
                 params![idempotency_key.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
 
-        let (status, record_json) = row.ok_or_else(|| {
+        let (session_id_i64, status, record_json) = row.ok_or_else(|| {
             SdkError::NotFound(format!(
                 "retention outbox record `{idempotency_key}` not found"
             ))
         })?;
+
+        let move_state_str: String = tx
+            .query_row(
+                "SELECT move_state FROM sessions WHERE session_id = ?1",
+                params![session_id_i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?
+            .ok_or_else(|| {
+                SdkError::NotFound(format!(
+                    "session {session_id_i64} for retention record `{idempotency_key}` not found"
+                ))
+            })?;
+        let move_state = MoveState::from_db_str(&move_state_str)?;
+        if !move_state.permits_mutation() {
+            return Err(SdkError::FenceConflict(format!(
+                "cannot acknowledge retention while session move is in progress or moved out (session {session_id_i64}, move_state={})",
+                move_state.as_str()
+            )));
+        }
 
         if status == "Acknowledged" {
             tx.commit().map_err(sqlite_err)?;
@@ -1048,13 +2111,24 @@ impl SqliteSessionStore {
         let updated_json = serde_json::to_string(&record)
             .map_err(|e| SdkError::Internal(format!("failed to serialize RetentionRecord: {e}")))?;
 
-        tx.execute(
-            "UPDATE retention_outbox
-             SET status = 'Acknowledged', acked_at = ?1, record_json = ?2
-             WHERE idempotency_key = ?3 AND status = 'Requested'",
-            params![acked_at_i64, updated_json, idempotency_key.as_str()],
-        )
-        .map_err(sqlite_err)?;
+        let changed = tx
+            .execute(
+                "UPDATE retention_outbox
+                 SET status = 'Acknowledged', acked_at = ?1, record_json = ?2
+                 WHERE idempotency_key = ?3
+                   AND status = 'Requested'
+                   AND EXISTS (
+                       SELECT 1 FROM sessions WHERE session_id = ?4 AND move_state = 'Active'
+                   )",
+                params![acked_at_i64, updated_json, idempotency_key.as_str(), session_id_i64],
+            )
+            .map_err(sqlite_err)?;
+        if changed != 1 {
+            return Err(SdkError::FenceConflict(
+                "cannot acknowledge retention while session move is in progress or moved out"
+                    .to_owned(),
+            ));
+        }
 
         tx.commit().map_err(sqlite_err)?;
         Ok(true)
@@ -1333,185 +2407,64 @@ impl SqliteSessionStore {
 
         let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
         let branch_id_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
+        let sess_scope = session_blob_scope(fence.session_id);
+        let ctx_scope = load_session_context_scope_tx(&tx, session_id_i64)?;
 
         // 2. Validate & adopt explicitly referenced injection receipts on the message.
+        //    When `message.injection_receipts` is non-empty, promote ONLY those specific receipt
+        //    IDs (Astra `H12`). Keep fallback branch promotion ONLY when `injection_receipts` is
+        //    empty for backwards compatibility with callers not yet on `commit_grouped_exchange_atomic`.
+        let has_explicit_receipts = !message.injection_receipts.is_empty();
         for receipt in &mut message.injection_receipts {
-            verify_blob_persisted_tx(
-                &tx,
-                &receipt.rendered_content_ref,
-                receipt.rendered_content_digest.as_hex(),
-            )?;
-
-            let existing_state: Option<String> = tx
-                .query_row(
-                    "SELECT delivery_state FROM injection_receipts
-                     WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
-                    params![receipt.injection_id, session_id_i64, branch_id_i64],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-
-            match existing_state.as_deref() {
-                Some("Acknowledged") | Some("CanonicallyAdopted") => {
-                    receipt.delivery_state = DeliveryState::CanonicallyAdopted;
-                    receipt.validate_delivery_invariants()?;
-                    let updated_json = serde_json::to_string(receipt).map_err(|e| {
-                        SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
-                    })?;
-                    let delivered_at_i64 = u64_to_i64(
-                        receipt.delivered_at_unix_ms.unwrap_or(0),
-                        "delivered_at_unix_ms",
-                    )?;
-                    tx.execute(
-                        "UPDATE injection_receipts
-                         SET delivery_state = 'CanonicallyAdopted',
-                             delivered_at = ?1,
-                             receipt_json = ?2
-                         WHERE injection_id = ?3 AND session_id = ?4 AND branch_id = ?5",
-                        params![
-                            delivered_at_i64,
-                            updated_json,
-                            receipt.injection_id,
-                            session_id_i64,
-                            branch_id_i64
-                        ],
-                    )
-                    .map_err(sqlite_err)?;
-                }
-                Some(other) => {
-                    return Err(SdkError::Contract(ContractError::InvalidDeliveryState(
-                        format!(
-                            "stored injection receipt `{}` is in state `{other}`, cannot transition to CanonicallyAdopted",
-                            receipt.injection_id
-                        ),
-                    )));
-                }
-                None => {
-                    receipt.delivery_state = DeliveryState::CanonicallyAdopted;
-                    receipt.validate_delivery_invariants()?;
-                    let receipt_json = serde_json::to_string(receipt).map_err(|e| {
-                        SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
-                    })?;
-                    insert_injection_receipt_tx(
-                        &tx,
-                        fence.session_id,
-                        fence.branch_id,
-                        receipt,
-                        &receipt_json,
-                    )?;
-                }
-            }
+            promote_inline_receipt_tx(&tx, fence.session_id, fence.branch_id, receipt)?;
         }
 
-        // 3. Transition ALL remaining `Acknowledged` injection receipts for this session/branch
-        //    to `CanonicallyAdopted` in the same atomic transaction (RFC-0001 B1).
-        adopt_acknowledged_receipts_tx(&tx, session_id_i64, branch_id_i64)?;
+        // 3. Backwards-compatible adoption only when no explicit receipt list was supplied.
+        if !has_explicit_receipts {
+            adopt_acknowledged_receipts_tx(&tx, session_id_i64, branch_id_i64)?;
+        }
 
-        // 4. Resolve parent_seq and insert into `canonical_transcript` (enforcing parent_seq < seq).
-        let parent_seq_i64: Option<i64> = if let Some(parent_entry_id) = message.parent_entry_id {
-            let parent_entry_i64 = u64_to_i64(parent_entry_id, "parent_entry_id")?;
-            let found: Option<i64> = tx
-                .query_row(
-                    "SELECT seq FROM canonical_transcript
-                     WHERE session_id = ?1 AND branch_id = ?2 AND entry_id = ?3",
-                    params![session_id_i64, branch_id_i64, parent_entry_i64],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-
-            match found {
-                Some(seq) => Some(seq),
-                None => {
-                    // Fallback for cross-branch forks referencing an ancestor entry in the same session.
-                    let cross_branch: Option<i64> = tx
-                        .query_row(
-                            "SELECT seq FROM canonical_transcript
-                             WHERE session_id = ?1 AND entry_id = ?2
-                             ORDER BY seq ASC LIMIT 1",
-                            params![session_id_i64, parent_entry_i64],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(sqlite_err)?;
-                    Some(cross_branch.ok_or_else(|| {
-                        SdkError::InvalidArgument(format!(
-                            "parent_entry_id {parent_entry_id} not found in canonical_transcript for session {}",
-                            fence.session_id
-                        ))
-                    })?)
-                }
-            }
-        } else {
-            None
-        };
-
-        let entry_id_i64 = u64_to_i64(message.entry_id, "entry_id")?;
-        let parent_entry_i64 = match message.parent_entry_id {
-            Some(p) => Some(u64_to_i64(p, "parent_entry_id")?),
-            None => None,
-        };
-        let msg_created_i64 = u64_to_i64(message.created_at_unix_ms, "created_at_unix_ms")?;
+        // 4. Serialize canonical message ONCE, persist its scoped blob when retention records are
+        //    enqueued (Astra `H13`), and insert into `canonical_transcript`.
         let message_json = serde_json::to_string(&message)
             .map_err(|e| SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}")))?;
 
-        tx.execute(
-            "INSERT INTO canonical_transcript
-                (session_id, branch_id, entry_id, parent_seq, parent_entry_id, message_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                session_id_i64,
-                branch_id_i64,
-                entry_id_i64,
-                parent_seq_i64,
-                parent_entry_i64,
-                message_json,
-                msg_created_i64
-            ],
-        )
-        .map_err(|e| match &e {
-            rusqlite::Error::SqliteFailure(err, _)
-                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                SdkError::FenceConflict(format!(
-                    "canonical transcript constraint violation (duplicate entry_id or invalid parent): {e}"
-                ))
-            }
-            _ => sqlite_err(e),
-        })?;
+        if !retention_outbox.is_empty() {
+            let msg_bytes = message_json.as_bytes();
+            let msg_digest = ContentDigest::sha256_of(msg_bytes);
+            let msg_blob_ref = blob_ref_for_digest(&msg_digest)?;
+            persist_verified_blob_tx(
+                &tx,
+                &msg_blob_ref,
+                &sess_scope,
+                msg_bytes,
+                msg_digest.as_hex(),
+            )?;
+            verify_blob_persisted_tx(&tx, &msg_blob_ref, msg_digest.as_hex())?;
+        }
+
+        insert_canonical_message_tx(
+            &tx,
+            fence.session_id,
+            fence.branch_id,
+            &message,
+            &message_json,
+        )?;
 
         // 5. Insert terminal journal entry into `execution_journal`.
         insert_journal_entry_tx(&tx, journal_entry)?;
 
-        // 6. Enqueue retention outbox records idempotently (duplicate idempotency_key is a no-op).
+        // 6. Verify referenced payload blobs and enqueue retention outbox records idempotently.
         for record in retention_outbox {
-            let rec_session_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
-            let rec_branch_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
-            let created_at_i64 = u64_to_i64(record.created_at_unix_ms, "created_at_unix_ms")?;
-            let acked_at_i64 = match record.acknowledged_at_unix_ms {
-                Some(ts) => Some(u64_to_i64(ts, "acknowledged_at_unix_ms")?),
-                None => None,
-            };
-            let record_json = serde_json::to_string(&record).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize RetentionRecord: {e}"))
-            })?;
-            tx.execute(
-                "INSERT OR IGNORE INTO retention_outbox
-                    (idempotency_key, session_id, branch_id, module_id, record_json, status, created_at, acked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    record.idempotency_key.as_str(),
-                    rec_session_i64,
-                    rec_branch_i64,
-                    record.module_id.as_str(),
-                    record_json,
-                    retention_status_to_db(record.status),
-                    created_at_i64,
-                    acked_at_i64
-                ],
-            )
-            .map_err(sqlite_err)?;
+            if record.status != RetentionStatus::Deleted {
+                verify_retention_blob_authorized_tx(
+                    &tx,
+                    &record.payload_ref,
+                    &sess_scope,
+                    &ctx_scope,
+                )?;
+            }
+            insert_retention_record_tx(&tx, &record)?;
         }
 
         tx.commit().map_err(sqlite_err)?;
@@ -1966,17 +2919,32 @@ pub(crate) fn insert_injection_receipt_tx(
     receipt: &InjectionReceipt,
     receipt_json: &str,
 ) -> Result<(), SdkError> {
+    insert_injection_receipt_for_effect_tx(tx, session_id, branch_id, receipt, receipt_json, None)
+}
+
+pub(crate) fn insert_injection_receipt_for_effect_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    branch_id: BranchId,
+    receipt: &InjectionReceipt,
+    receipt_json: &str,
+    provider_effect_id: Option<EffectId>,
+) -> Result<(), SdkError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let branch_id_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
     let delivered_at_i64 = match receipt.delivered_at_unix_ms {
         Some(ts) => Some(u64_to_i64(ts, "delivered_at_unix_ms")?),
         None => None,
     };
+    let effect_id_i64 = match provider_effect_id {
+        Some(eid) => Some(u64_to_i64(eid.as_u64(), "provider_effect_id")?),
+        None => None,
+    };
 
     tx.execute(
         "INSERT INTO injection_receipts
-            (injection_id, session_id, branch_id, ordering_key, receipt_json, delivery_state, delivered_at, erased, erased_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL)",
+            (injection_id, session_id, branch_id, ordering_key, receipt_json, delivery_state, delivered_at, erased, erased_at, provider_effect_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, NULL, ?8)",
         params![
             receipt.injection_id,
             session_id_i64,
@@ -1984,7 +2952,8 @@ pub(crate) fn insert_injection_receipt_tx(
             receipt.ordering_key,
             receipt_json,
             delivery_state_to_db(receipt.delivery_state),
-            delivered_at_i64
+            delivered_at_i64,
+            effect_id_i64
         ],
     )
     .map_err(|e| match &e {
@@ -2000,6 +2969,488 @@ pub(crate) fn insert_injection_receipt_tx(
     })?;
 
     Ok(())
+}
+
+fn validate_id_counters(counters: SessionIdCounters) -> Result<(), SdkError> {
+    if counters.next_run_id == 0 {
+        return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+            "next_run_id",
+        )));
+    }
+    if counters.next_attempt_id == 0 {
+        return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+            "next_attempt_id",
+        )));
+    }
+    if counters.next_batch_id == 0 {
+        return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+            "next_batch_id",
+        )));
+    }
+    if counters.next_trajectory_seq == 0 {
+        return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+            "next_trajectory_seq",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_fence_readonly_tx(tx: &Transaction<'_>, fence: &StorageFence) -> Result<(), SdkError> {
+    let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+    let row: Option<(i64, i64, i64, i64, String)> = tx
+        .query_row(
+            "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state
+             FROM sessions WHERE session_id = ?1",
+            params![session_id_i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let (rev_i64, holder_i64, epoch_i64, lease_valid, move_state_str) = row
+        .ok_or_else(|| SdkError::NotFound(format!("session {} not found", fence.session_id)))?;
+
+    let observed_rev = i64_to_u64(rev_i64, "revision")?;
+    let observed_holder = EngineId::new(i64_to_u64(holder_i64, "lease_holder")?);
+    let observed_epoch = LeaseEpoch::new(i64_to_u64(epoch_i64, "lease_epoch")?);
+    let move_state = MoveState::from_db_str(&move_state_str)?;
+
+    if lease_valid != 1 {
+        return Err(SdkError::StaleEpoch(format!(
+            "fence rejected for session {}: lease is invalidated",
+            fence.session_id
+        )));
+    }
+    if observed_epoch != fence.expected_lease_epoch {
+        return Err(SdkError::StaleEpoch(format!(
+            "fence rejected for session {}: stale lease_epoch (expected {}, active {})",
+            fence.session_id,
+            fence.expected_lease_epoch.as_u64(),
+            observed_epoch.as_u64()
+        )));
+    }
+    if observed_holder != fence.writer_id {
+        return Err(SdkError::StaleEpoch(format!(
+            "fence rejected for session {}: lease_holder mismatch (writer {}, active holder {})",
+            fence.session_id, fence.writer_id, observed_holder
+        )));
+    }
+
+    match oms_move_kernel::validate_fenced_write_on_node(
+        move_state.to_kernel_node_mode(),
+        oms_move_kernel::SessionRev::new(observed_rev),
+        oms_move_kernel::WriterId::new(observed_holder.as_u64()),
+        oms_move_kernel::LeaseEpoch::new(observed_epoch.as_u64()),
+        lease_valid == 1,
+        oms_move_kernel::SessionRev::new(fence.expected_rev),
+        oms_move_kernel::WriterId::new(fence.writer_id.as_u64()),
+        oms_move_kernel::LeaseEpoch::new(fence.expected_lease_epoch.as_u64()),
+    ) {
+        Ok(_) => Ok(()),
+        Err(oms_move_kernel::MoveKernelError::SplitBrainBlocked) => {
+            Err(SdkError::FenceConflict(format!(
+                "fence rejected for session {}: move_state is {}",
+                fence.session_id,
+                move_state.as_str()
+            )))
+        }
+        Err(oms_move_kernel::MoveKernelError::RevisionMismatch) => {
+            Err(SdkError::FenceConflict(format!(
+                "fence rejected for session {}: revision CAS mismatch (expected {}, observed {})",
+                fence.session_id, fence.expected_rev, observed_rev
+            )))
+        }
+        Err(oms_move_kernel::MoveKernelError::CounterOverflow) => {
+            Err(SdkError::Contract(ContractError::IdOverflow("revision")))
+        }
+        Err(other) => Err(SdkError::StaleEpoch(format!(
+            "fence rejected for session {} by verified move kernel: {other:?}",
+            fence.session_id
+        ))),
+    }
+}
+
+fn advance_id_counters_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    counters: SessionIdCounters,
+) -> Result<(), SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let run_i64 = u64_to_i64(counters.next_run_id, "next_run_id")?;
+    let attempt_i64 = u64_to_i64(counters.next_attempt_id, "next_attempt_id")?;
+    let batch_i64 = u64_to_i64(counters.next_batch_id, "next_batch_id")?;
+    let traj_i64 = u64_to_i64(counters.next_trajectory_seq, "next_trajectory_seq")?;
+
+    let changed = tx
+        .execute(
+            "UPDATE sessions
+             SET next_run_id         = MAX(next_run_id, ?1),
+                 next_attempt_id     = MAX(next_attempt_id, ?2),
+                 next_batch_id       = MAX(next_batch_id, ?3),
+                 next_trajectory_seq = MAX(next_trajectory_seq, ?4)
+             WHERE session_id = ?5",
+            params![run_i64, attempt_i64, batch_i64, traj_i64, session_id_i64],
+        )
+        .map_err(sqlite_err)?;
+
+    if changed != 1 {
+        return Err(SdkError::NotFound(format!("session {session_id} not found")));
+    }
+    Ok(())
+}
+
+fn load_session_context_scope_tx(
+    tx: &Transaction<'_>,
+    session_id_i64: i64,
+) -> Result<String, SdkError> {
+    let header_json: String = tx
+        .query_row(
+            "SELECT header_json FROM sessions WHERE session_id = ?1",
+            params![session_id_i64],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_err)?;
+    let header: SessionHeader = serde_json::from_str(&header_json)
+        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+    Ok(context_blob_scope(&header.context_scope))
+}
+
+fn promote_single_receipt_by_id_tx(
+    tx: &Transaction<'_>,
+    session_id_i64: i64,
+    branch_id_i64: i64,
+    injection_id: &str,
+) -> Result<(), SdkError> {
+    let row: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT delivery_state, receipt_json, erased
+             FROM injection_receipts
+             WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
+            params![injection_id, session_id_i64, branch_id_i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let (state_str, json, erased) = row.ok_or_else(|| {
+        SdkError::NotFound(format!(
+            "injection receipt `{injection_id}` not found for session {session_id_i64} branch {branch_id_i64}"
+        ))
+    })?;
+
+    if !matches!(state_str.as_str(), "Acknowledged" | "CanonicallyAdopted") {
+        return Err(SdkError::Contract(ContractError::InvalidDeliveryState(
+            format!(
+                "stored injection receipt `{injection_id}` is in state `{state_str}`, cannot transition to CanonicallyAdopted"
+            ),
+        )));
+    }
+
+    let mut receipt: InjectionReceipt = serde_json::from_str(&json)
+        .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+    if erased == 0 {
+        verify_blob_persisted_tx(
+            tx,
+            &receipt.rendered_content_ref,
+            receipt.rendered_content_digest.as_hex(),
+        )?;
+    }
+
+    if state_str == "Acknowledged" {
+        receipt.delivery_state = DeliveryState::CanonicallyAdopted;
+        receipt.validate_delivery_invariants()?;
+        let updated_json = serde_json::to_string(&receipt)
+            .map_err(|e| SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}")))?;
+        let delivered_at_i64 = u64_to_i64(
+            receipt.delivered_at_unix_ms.unwrap_or(0),
+            "delivered_at_unix_ms",
+        )?;
+        tx.execute(
+            "UPDATE injection_receipts
+             SET delivery_state = 'CanonicallyAdopted',
+                 delivered_at = ?1,
+                 receipt_json = ?2
+             WHERE injection_id = ?3 AND session_id = ?4 AND branch_id = ?5",
+            params![
+                delivered_at_i64,
+                updated_json,
+                injection_id,
+                session_id_i64,
+                branch_id_i64
+            ],
+        )
+        .map_err(sqlite_err)?;
+    }
+
+    Ok(())
+}
+
+fn promote_inline_receipt_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    branch_id: BranchId,
+    receipt: &mut InjectionReceipt,
+) -> Result<(), SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let branch_id_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+
+    verify_blob_persisted_tx(
+        tx,
+        &receipt.rendered_content_ref,
+        receipt.rendered_content_digest.as_hex(),
+    )?;
+
+    let existing_state: Option<String> = tx
+        .query_row(
+            "SELECT delivery_state FROM injection_receipts
+             WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
+            params![receipt.injection_id, session_id_i64, branch_id_i64],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    match existing_state.as_deref() {
+        Some("Acknowledged") | Some("CanonicallyAdopted") => {
+            receipt.delivery_state = DeliveryState::CanonicallyAdopted;
+            receipt.validate_delivery_invariants()?;
+            let updated_json = serde_json::to_string(receipt).map_err(|e| {
+                SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+            })?;
+            let delivered_at_i64 = u64_to_i64(
+                receipt.delivered_at_unix_ms.unwrap_or(0),
+                "delivered_at_unix_ms",
+            )?;
+            tx.execute(
+                "UPDATE injection_receipts
+                 SET delivery_state = 'CanonicallyAdopted',
+                     delivered_at = ?1,
+                     receipt_json = ?2
+                 WHERE injection_id = ?3 AND session_id = ?4 AND branch_id = ?5",
+                params![
+                    delivered_at_i64,
+                    updated_json,
+                    receipt.injection_id,
+                    session_id_i64,
+                    branch_id_i64
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        Some(other) => {
+            return Err(SdkError::Contract(ContractError::InvalidDeliveryState(
+                format!(
+                    "stored injection receipt `{}` is in state `{other}`, cannot transition to CanonicallyAdopted",
+                    receipt.injection_id
+                ),
+            )));
+        }
+        None => {
+            receipt.delivery_state = DeliveryState::CanonicallyAdopted;
+            receipt.validate_delivery_invariants()?;
+            let receipt_json = serde_json::to_string(receipt).map_err(|e| {
+                SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+            })?;
+            insert_injection_receipt_tx(tx, session_id, branch_id, receipt, &receipt_json)?;
+        }
+    }
+    Ok(())
+}
+
+fn insert_canonical_message_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    branch_id: BranchId,
+    message: &CanonicalMessage,
+    message_json: &str,
+) -> Result<(), SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let branch_id_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+
+    let parent_seq_i64: Option<i64> = if let Some(parent_entry_id) = message.parent_entry_id {
+        let parent_entry_i64 = u64_to_i64(parent_entry_id, "parent_entry_id")?;
+        let found: Option<i64> = tx
+            .query_row(
+                "SELECT seq FROM canonical_transcript
+                 WHERE session_id = ?1 AND branch_id = ?2 AND entry_id = ?3",
+                params![session_id_i64, branch_id_i64, parent_entry_i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        match found {
+            Some(seq) => Some(seq),
+            None => {
+                // Fallback for cross-branch forks referencing an ancestor entry in the same session.
+                let cross_branch: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM canonical_transcript
+                         WHERE session_id = ?1 AND entry_id = ?2
+                         ORDER BY seq ASC LIMIT 1",
+                        params![session_id_i64, parent_entry_i64],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?;
+                Some(cross_branch.ok_or_else(|| {
+                    SdkError::InvalidArgument(format!(
+                        "parent_entry_id {parent_entry_id} not found in canonical_transcript for session {session_id}"
+                    ))
+                })?)
+            }
+        }
+    } else {
+        None
+    };
+
+    let entry_id_i64 = u64_to_i64(message.entry_id, "entry_id")?;
+    let parent_entry_i64 = match message.parent_entry_id {
+        Some(p) => Some(u64_to_i64(p, "parent_entry_id")?),
+        None => None,
+    };
+    let msg_created_i64 = u64_to_i64(message.created_at_unix_ms, "created_at_unix_ms")?;
+
+    tx.execute(
+        "INSERT INTO canonical_transcript
+            (session_id, branch_id, entry_id, parent_seq, parent_entry_id, message_json, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            session_id_i64,
+            branch_id_i64,
+            entry_id_i64,
+            parent_seq_i64,
+            parent_entry_i64,
+            message_json,
+            msg_created_i64
+        ],
+    )
+    .map_err(|e| match &e {
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            SdkError::FenceConflict(format!(
+                "canonical transcript constraint violation (duplicate entry_id or invalid parent): {e}"
+            ))
+        }
+        _ => sqlite_err(e),
+    })?;
+
+    Ok(())
+}
+
+fn verify_retention_blob_authorized_tx(
+    tx: &Transaction<'_>,
+    payload_ref: &BlobRef,
+    sess_scope: &str,
+    ctx_scope: &str,
+) -> Result<(), SdkError> {
+    let expected_hex = sha256_hex_from_blob_ref(payload_ref)?;
+    verify_blob_persisted_tx(tx, payload_ref, &expected_hex)?;
+
+    let authorized: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM blob_scopes
+             WHERE blob_ref = ?1 AND session_scope IN (?2, ?3, ?4)
+             LIMIT 1",
+            params![payload_ref.as_str(), sess_scope, ctx_scope, UNSCOPED_BLOB_SCOPE],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    if authorized.is_none() {
+        return Err(SdkError::CapabilityDenied(format!(
+            "retention payload blob `{payload_ref}` is not authorized for scope `{sess_scope}`"
+        )));
+    }
+    Ok(())
+}
+
+fn insert_retention_record_tx(
+    tx: &Transaction<'_>,
+    record: &RetentionRecord,
+) -> Result<(), SdkError> {
+    let rec_session_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
+    let rec_branch_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
+    let created_at_i64 = u64_to_i64(record.created_at_unix_ms, "created_at_unix_ms")?;
+    let acked_at_i64 = match record.acknowledged_at_unix_ms {
+        Some(ts) => Some(u64_to_i64(ts, "acknowledged_at_unix_ms")?),
+        None => None,
+    };
+    let record_json = serde_json::to_string(record)
+        .map_err(|e| SdkError::Internal(format!("failed to serialize RetentionRecord: {e}")))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO retention_outbox
+            (idempotency_key, session_id, branch_id, module_id, record_json, status, created_at, acked_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            record.idempotency_key.as_str(),
+            rec_session_i64,
+            rec_branch_i64,
+            record.module_id.as_str(),
+            record_json,
+            retention_status_to_db(record.status),
+            created_at_i64,
+            acked_at_i64
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn authorize_blob_for_child_tx(
+    tx: &Transaction<'_>,
+    blob_ref_str: &str,
+    parent_sess_scope: &str,
+    parent_ctx_scope: &str,
+    child_sess_scope: &str,
+) -> Result<(), SdkError> {
+    let parent_authorized: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM blob_scopes
+             WHERE blob_ref = ?1 AND session_scope IN (?2, ?3, ?4)
+             LIMIT 1",
+            params![blob_ref_str, parent_sess_scope, parent_ctx_scope, UNSCOPED_BLOB_SCOPE],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    if parent_authorized.is_none() {
+        return Err(SdkError::CapabilityDenied(format!(
+            "parent session scope `{parent_sess_scope}` is not authorized to fork blob `{blob_ref_str}`"
+        )));
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO blob_scopes (blob_ref, session_scope) VALUES (?1, ?2)",
+        params![blob_ref_str, child_sess_scope],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn compute_forked_injection_id(
+    child_session_id: SessionId,
+    child_branch_id: BranchId,
+    parent_injection_id: &str,
+    receipt: &InjectionReceipt,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oms-fork-injection-receipt:v1\n");
+    hasher.update(child_session_id.as_u64().to_be_bytes());
+    hasher.update(child_branch_id.as_u64().to_be_bytes());
+    hasher.update((parent_injection_id.len() as u64).to_be_bytes());
+    hasher.update(parent_injection_id.as_bytes());
+    hasher.update(receipt.ordering_key.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(receipt.rendered_content_digest.as_hex().as_bytes());
+    let hex_str = hex::encode(hasher.finalize());
+    format!(
+        "inj:s{}:b{}:{}",
+        child_session_id.as_u64(),
+        child_branch_id.as_u64(),
+        &hex_str[..32]
+    )
 }
 
 fn adopt_acknowledged_receipts_tx(

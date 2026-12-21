@@ -39,4 +39,7 @@ pub use oms_move_kernel::{
 pub use schema::{
     blob_ref_for_digest, context_blob_scope, session_blob_scope, MoveState, UNSCOPED_BLOB_SCOPE,
 };
-pub use store::{SqliteSessionStore, StoredInjectionReceipt};
+pub use store::{
+    GroupedExchangeCommit, SessionForkLineage, SessionIdCounters, SessionListItem,
+    SqliteSessionStore, StoredInjectionReceipt,
+};

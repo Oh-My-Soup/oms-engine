@@ -17,7 +17,7 @@ mod planner;
 
 pub use memory::{scope_key, LocalMemorySystem, MemoryNote};
 pub use planner::{
-    canonical_ordering_key, placement_region_rank, render_contribution_canonical, FrozenPromptPlan,
-    PromptPlanner, PromptPlannerConfig, RenderedPromptSegment, ReplayResult,
-    UnauthorizedSystemPlacementPolicy,
+    canonical_ordering_key, compute_scoped_injection_id, placement_region_rank,
+    render_contribution_canonical, FrozenPromptPlan, PromptPlanner, PromptPlannerConfig,
+    RenderedPromptSegment, ReplayResult, UnauthorizedSystemPlacementPolicy,
 };

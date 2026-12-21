@@ -1585,6 +1585,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
 ]
 
@@ -1620,6 +1621,7 @@ dependencies = [
  "async-trait",
  "hex",
  "oms-contracts",
+ "oms-mnemopi-kernel",
  "oms-sdk",
  "rusqlite",
  "semver",
@@ -1636,6 +1638,7 @@ name = "oms-middleware-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "oms-compaction-kernel",
  "oms-contracts",
  "oms-sdk",
  "regex",
@@ -1759,6 +1762,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "hex",
+ "oms-compaction-kernel",
  "oms-confinement",
  "oms-contracts",
  "oms-kernel",
@@ -1895,6 +1899,7 @@ dependencies = [
  "base64 0.22.1",
  "crc32fast",
  "flate2",
+ "oms-compaction-kernel",
  "oms-contracts",
  "oms-sdk",
  "oms-wire",

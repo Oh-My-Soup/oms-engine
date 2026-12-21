@@ -11,8 +11,10 @@
 //! 7. Run **Confined Handshake Smoke-Test** (`oms_confinement::spawn_confined` with ZERO FS paths,
 //!    `allow_network = false`, `allow_subprocess = false`, + `oms_sdk::RpcToolClient` with deny-all `HostCapProxy`).
 //! 8. Publish immutable read-only generation `generations/<artifact_digest>/` + host receipt
-//!    `manifests/<artifact_digest>.json`, update resolution-only `oms.lock`, and (iff authorized)
-//!    atomically flip single authoritative activation pointer `active/<context_hash>/<module_key>.json`.
+//!    `manifests/<artifact_digest>.json`, and (iff authorized and activating) atomically update
+//!    BOTH the single authoritative activation pointer `active/<context_hash>/<module_key>.json`
+//!    AND the active context's resolution-only `oms.lock`. Staging without activation leaves both
+//!    the active pointer and the active context lockfile completely untouched.
 
 use crate::error::StoreError;
 use crate::fs_util::{
@@ -774,29 +776,14 @@ impl StoreManager {
             }
         }
 
-        // Update resolution-only `oms.lock` for this context (ZERO authority conferred!).
-        let lockfile_path = self.lockfile_path_for_context(context);
-        let mut lockfile = if lockfile_path.exists() {
-            ProjectLockfile::load_from_path(&lockfile_path)?
-        } else {
-            ProjectLockfile::new()
-        };
-        lockfile.upsert_entry(LockedModuleEntry::from_signed_target(&target));
-        lockfile.save_atomic(&lockfile_path)?;
-
-        // Atomically flip the single authoritative activation pointer ONLY when authorized.
+        // Atomically update BOTH the single authoritative activation pointer AND the active
+        // context's resolution-only `oms.lock` ONLY when activating (`should_activate == true`).
+        // When staging without activation (`allow_ungranted == true`, `should_activate == false`),
+        // the immutable generation + receipt stay cleanly under `generations/<digest>/` and
+        // `manifests/<digest>.json`, leaving any currently active generation and its lockfile
+        // completely untouched!
         if should_activate {
-            let pointer = ActiveModulePointer {
-                identity: identity.clone(),
-                trust_class: target.trust_class,
-                entrypoint_rel_path: target.entrypoint_rel_path.clone(),
-                manifest_sha256: target.manifest_sha256.clone(),
-                requested_capabilities: target.requested_capabilities.clone(),
-                discovered_tools: discovered_tools.clone(),
-                policy_epoch,
-                activated_at_unix_secs: now_unix_secs(),
-            };
-            self.write_active_pointer(&pointer, context)?;
+            self.activate_generation_in_context(&receipt, context, policy_epoch)?;
         }
 
         let entrypoint_path = generation_dir.join(target.entrypoint_rel_path.as_str());
@@ -814,7 +801,8 @@ impl StoreManager {
 
     /// Activate a previously staged/published immutable generation (`generations/<digest>/`)
     /// in `context` after verifying both on-disk generation integrity AND an explicit
-    /// context-bound grant in [`HostGrantStore`].
+    /// context-bound grant in [`HostGrantStore`], updating BOTH the active pointer and the
+    /// active context lockfile consistently.
     pub fn activate_installed(
         &self,
         artifact_digest: &ArtifactDigest,
@@ -824,6 +812,14 @@ impl StoreManager {
         let receipt_path = self.receipt_path(artifact_digest);
         let receipt: GenerationReceipt = load_json_no_symlink(&receipt_path)?;
         let generation_dir = self.generation_dir(artifact_digest);
+
+        if receipt.identity != receipt.target.module_identity() {
+            return Err(StoreError::TamperDetected {
+                module_id: receipt.identity.module_id.as_str().to_owned(),
+                reason: "generation receipt identity disagrees with signed target entry".to_owned(),
+            });
+        }
+        validate_manifest_against_target(&receipt.manifest, &receipt.target)?;
 
         // Verify zero post-install tampering before activating.
         verify_generation_integrity(&generation_dir, &receipt)?;
@@ -842,17 +838,7 @@ impl StoreManager {
             policy_epoch,
         )?;
 
-        let pointer = ActiveModulePointer {
-            identity: receipt.identity.clone(),
-            trust_class: receipt.target.trust_class,
-            entrypoint_rel_path: receipt.target.entrypoint_rel_path.clone(),
-            manifest_sha256: receipt.target.manifest_sha256.clone(),
-            requested_capabilities: receipt.target.requested_capabilities.clone(),
-            discovered_tools: receipt.discovered_tools.clone(),
-            policy_epoch,
-            activated_at_unix_secs: now_unix_secs(),
-        };
-        self.write_active_pointer(&pointer, context)?;
+        self.activate_generation_in_context(&receipt, context, policy_epoch)?;
 
         let entrypoint_path = generation_dir.join(receipt.target.entrypoint_rel_path.as_str());
         Ok(InstalledModule {
@@ -1082,6 +1068,73 @@ impl StoreManager {
             active_modules,
             context_grants,
         })
+    }
+
+    /// Consistently update BOTH the active module pointer and the active context's
+    /// resolution-only `oms.lock` for a verified generation receipt.
+    fn activate_generation_in_context(
+        &self,
+        receipt: &GenerationReceipt,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+    ) -> Result<(), StoreError> {
+        // Prepare and validate the updated resolution-only `oms.lock` in memory BEFORE
+        // mutating either on-disk state file.
+        let lockfile_path = self.lockfile_path_for_context(context);
+        let mut lockfile = ProjectLockfile::load_or_new(&lockfile_path)?;
+        lockfile.upsert_entry(LockedModuleEntry::from_signed_target(&receipt.target));
+        let lockfile_toml = lockfile.to_toml_string()?;
+
+        let pointer = ActiveModulePointer {
+            identity: receipt.identity.clone(),
+            trust_class: receipt.target.trust_class,
+            entrypoint_rel_path: receipt.target.entrypoint_rel_path.clone(),
+            manifest_sha256: receipt.target.manifest_sha256.clone(),
+            requested_capabilities: receipt.target.requested_capabilities.clone(),
+            discovered_tools: receipt.discovered_tools.clone(),
+            policy_epoch,
+            activated_at_unix_secs: now_unix_secs(),
+        };
+
+        let active_dir = self.active_dir_for_context(context);
+        ensure_private_dir(&active_dir)?;
+        let pointer_path = self.active_pointer_path(pointer.identity.module_id.as_str(), context);
+        let previous_pointer_bytes = match fs::symlink_metadata(&pointer_path) {
+            Ok(meta) if !meta.file_type().is_symlink() => Some(fs::read(&pointer_path).map_err(
+                |e| StoreError::io(format!("read previous active pointer '{}'", pointer_path.display()), e),
+            )?),
+            Ok(_) => {
+                return Err(StoreError::TamperDetected {
+                    module_id: pointer.identity.module_id.as_str().to_owned(),
+                    reason: format!(
+                        "refusing symlink active pointer '{}'",
+                        pointer_path.display()
+                    ),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(StoreError::io(
+                    format!("lstat active pointer '{}'", pointer_path.display()),
+                    e,
+                ));
+            }
+        };
+
+        self.write_active_pointer(&pointer, context)?;
+        if let Err(lock_err) = atomic_write_file(&lockfile_path, lockfile_toml.as_bytes(), 0o600) {
+            // Best-effort rollback of the active pointer if persisting the lockfile fails.
+            match previous_pointer_bytes {
+                Some(prev) => {
+                    let _ = atomic_write_file(&pointer_path, &prev, 0o600);
+                }
+                None => {
+                    let _ = fs::remove_file(&pointer_path);
+                }
+            }
+            return Err(lock_err);
+        }
+        Ok(())
     }
 
     fn write_active_pointer(

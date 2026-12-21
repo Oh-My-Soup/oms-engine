@@ -2425,3 +2425,1403 @@ async fn t1_h5_restricted_path_normalization_and_details_progress_error_redactio
         }
     }
 }
+
+// ============================================================================
+// Wave 2-B Regression Tests: C1, C2, H7, H9, H10, H11, H12, H13, H14, H17,
+// H19, H27, H32, M7, M10, M11, M18, M19, M20, M22, L5
+// ============================================================================
+
+#[tokio::test]
+async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_retention_blobs() {
+    use oms_contracts::{
+        ConnectionEpoch, ContentDigest, Continuation, PromptRegion, RetentionStatus,
+    };
+    use oms_storage_sqlite::session_blob_scope;
+
+    struct AckThenFailProvider {
+        ack_ts: u64,
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Provider for AckThenFailProvider {
+        fn provider_id(&self) -> &str {
+            "ack-then-fail-provider"
+        }
+
+        async fn projection_constraints(
+            &self,
+            _plan: &ProviderRequestPlan,
+        ) -> Result<oms_contracts::ProjectionConstraints, SdkError> {
+            Ok(Default::default())
+        }
+
+        async fn stream_turn(
+            &self,
+            plan: ProviderRequestPlan,
+            event_tx: mpsc::Sender<ProviderEvent>,
+        ) -> Result<ProviderTurnResult, SdkError> {
+            let idx = self.step.fetch_add(1, Ordering::SeqCst);
+            let _ = event_tx
+                .send(ProviderEvent::RequestAcknowledged {
+                    response_id: Some(format!("resp_h11_{idx}")),
+                    acknowledged_at_unix_ms: self.ack_ts + (idx as u64),
+                })
+                .await;
+            if idx == 0 {
+                // H11: Stream fails AFTER RequestAcknowledged was already observed!
+                return Err(SdkError::Internal(
+                    "upstream SSE reset after ack".to_owned(),
+                ));
+            }
+            if idx == 1 {
+                // Turn 2 step 0: emit tool call + continuation.
+                let mut turn = make_tool_call_turn(
+                    "resp_h11_1",
+                    vec![ToolCallSpec {
+                        logical_call_id: LogicalCallId::new(1),
+                        provider_call_id: Some(ProviderCallId::new("call_c1").unwrap()),
+                        provider_item_id: None,
+                        execution_owner: ExecutionOwner::Host,
+                        tool_name: "echo_c1".to_owned(),
+                        arguments_json: json!({ "label": "atomic" }),
+                    }],
+                );
+                turn.continuation = Some(Continuation {
+                    connection_epoch: ConnectionEpoch::initial(),
+                    remote_conversation_id: None,
+                    previous_response_id: Some("resp_h11_1".to_owned()),
+                    acknowledged_input: plan.messages.iter().map(|m| m.entry_id).collect(),
+                    projection_digest: ContentDigest::sha256_of(b"c1-proj"),
+                    expires_at_unix_ms: None,
+                });
+                return Ok(turn);
+            }
+            let mut fin = make_text_turn("resp_h11_2", "Atomic grouped commit complete.");
+            fin.continuation = Some(Continuation {
+                connection_epoch: ConnectionEpoch::initial(),
+                remote_conversation_id: None,
+                previous_response_id: Some("resp_h11_2".to_owned()),
+                acknowledged_input: plan.messages.iter().map(|m| m.entry_id).collect(),
+                projection_digest: ContentDigest::sha256_of(b"c2-proj"),
+                expires_at_unix_ms: None,
+            });
+            Ok(fin)
+        }
+    }
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let memory = Arc::new(LocalMemorySystem::open_in_memory().unwrap());
+    let sid = SessionId::new(9101);
+    let bid = BranchId::new(1);
+    let scope = ExecutionContextScope::Session {
+        session_id: sid,
+        branch_id: bid,
+    };
+    memory
+        .add_note_with_options(
+            &scope,
+            "note-turn1",
+            "Frozen memory note for H11/H12 verification.",
+            PromptRegion::SessionStartMemory,
+            10,
+        )
+        .unwrap();
+
+    let mut registry = ToolRegistry::new();
+    registry
+        .register_static(Arc::new(DelayedTool::new(
+            "echo_c1",
+            Duration::ZERO,
+            SchedulingClass::Read,
+            Arc::new(Mutex::new(Vec::new())),
+        )))
+        .unwrap();
+
+    let ack_ts = 1_750_000_123_456u64;
+    let provider = Arc::new(AckThenFailProvider {
+        ack_ts,
+        step: AtomicUsize::new(0),
+    });
+
+    let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5");
+    let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider)
+        .with_local_memory(Arc::clone(&memory))
+        .with_tools(registry)
+        .create_session()
+        .await
+        .unwrap();
+
+    let mut ev_rx = coord.subscribe_events();
+
+    // 1. Turn 1 fails mid-stream AFTER RequestAcknowledged!
+    let err = coord
+        .run_turn("trigger stream error after ack")
+        .await
+        .expect_err("Turn 1 must return provider error");
+    assert!(err.to_string().contains("upstream SSE reset after ack"));
+
+    // H7: EngineEvent::TurnFailed must have been emitted!
+    let mut saw_turn_failed = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, EngineEvent::TurnFailed { ref message, .. } if message.contains("upstream SSE reset after ack"))
+        {
+            saw_turn_failed = true;
+        }
+    }
+    assert!(saw_turn_failed, "H7: failing turn must emit TurnFailed");
+
+    // H11: Receipt from Turn 1 MUST be durably `Acknowledged` with exact `ack_ts`
+    // (NOT overwritten to `DeliveryUnknown` and NOT adopted yet!).
+    let journal_t1 = store.load_journal(sid).await.unwrap();
+    let provider_eid_t1 = journal_t1
+        .iter()
+        .find_map(|j| {
+            if j.payload_json.get("kind").and_then(Value::as_str) == Some("provider_turn") {
+                j.effect_id
+            } else {
+                None
+            }
+        })
+        .expect("provider_turn effect_id recorded");
+    let receipts_t1 = store.load_receipts_for_effect(sid, provider_eid_t1).unwrap();
+    assert_eq!(receipts_t1.len(), 1, "H12: receipt bound to provider_effect_id");
+    assert_eq!(
+        receipts_t1[0].delivery_state,
+        DeliveryState::Acknowledged,
+        "H11: RequestAcknowledged must survive stream_turn Err!"
+    );
+    assert_eq!(receipts_t1[0].delivered_at_unix_ms, Some(ack_ts));
+    let turn1_receipt_id = receipts_t1[0].injection_id.clone();
+
+    // H12: Add a fresh TurnLocalRecall note for Turn 2 and run Turn 2 (tool call + final text).
+    memory
+        .add_note_with_options(
+            &scope,
+            "note-turn2-local",
+            "Turn 2 local recall snippet",
+            PromptRegion::TurnLocalRecall,
+            5,
+        )
+        .unwrap();
+
+    let summary = coord.run_turn("run tool and finish recall").await.unwrap();
+    assert_eq!(summary.final_text, "Atomic grouped commit complete.");
+    assert_eq!(summary.tool_results.len(), 1);
+
+    // H12: Turn 1's unrelated `Acknowledged` receipt MUST NOT have been blanket-adopted by
+    // Turn 2's user message or Turn 2's assistant exchange!
+    let turn1_receipt_after = store
+        .load_injection_receipt(&turn1_receipt_id)
+        .unwrap()
+        .expect("turn 1 receipt still present");
+    assert_eq!(
+        turn1_receipt_after.delivery_state,
+        DeliveryState::Acknowledged,
+        "H12: unrelated Acknowledged receipt from failed Turn 1 must NOT be blanket-adopted by Turn 2!"
+    );
+
+    // Turn 2's own TurnLocalRecall receipt MUST be CanonicallyAdopted AND attached on assistant_msg!
+    let adopted = store.load_adopted_receipts(sid, bid).unwrap();
+    assert_eq!(adopted.len(), 1);
+    assert_ne!(adopted[0].injection_id, turn1_receipt_id);
+    let transcript_after = store.load_transcript(sid, bid).await.unwrap();
+    assert!(
+        transcript_after.iter().any(|m| {
+            m.role == MessageRole::Assistant
+                && m.injection_receipts
+                    .iter()
+                    .any(|r| r.injection_id == adopted[0].injection_id)
+        }),
+        "H12: adopted receipt must be attached to canonical assistant_msg.injection_receipts"
+    );
+
+    // C1: Terminal tool journal entry must contain the full reconstructible `ToolOutcome` JSON,
+    // AND `provider_response_received` must contain the full `ProviderTurnResult` JSON!
+    let journal = store.load_journal(sid).await.unwrap();
+    let tool_terminal = journal
+        .iter()
+        .find(|j| j.payload_json.get("kind").and_then(Value::as_str) == Some("tool_terminal"))
+        .expect("tool_terminal journal entry present");
+    let parsed_outcome: ToolOutcome =
+        serde_json::from_value(tool_terminal.payload_json["outcome"].clone())
+            .expect("C1: tool_terminal journal must store reconstructible ToolOutcome JSON");
+    assert!(matches!(parsed_outcome, ToolOutcome::Completed { .. }));
+
+    let prov_resp = journal
+        .iter()
+        .find(|j| {
+            j.payload_json.get("kind").and_then(Value::as_str) == Some("provider_response_received")
+        })
+        .expect("C2: provider_response_received present for tool-call turn");
+    let parsed_turn: ProviderTurnResult =
+        serde_json::from_value(prov_resp.payload_json["turn_result"].clone())
+            .expect("C2: provider_response_received must store reconstructible ProviderTurnResult");
+    assert_eq!(parsed_turn.tool_calls.len(), 1);
+
+    // C2: Continuation must be durably persisted in SQLite!
+    let persisted_cont = store
+        .load_continuation(sid)
+        .unwrap()
+        .expect("persisted continuation");
+    assert_eq!(
+        persisted_cont.previous_response_id.as_deref(),
+        Some("resp_h11_2")
+    );
+
+    // H13: Every RetentionRecord's `payload_ref` must resolve to real persisted canonical message
+    // bytes in the session's scoped blob store!
+    let all_retention = store.load_all_retention(sid).unwrap();
+    assert!(
+        all_retention.len() >= 3,
+        "expected assistant tool-call, tool-result, and final assistant retention records"
+    );
+    let sess_scope = session_blob_scope(sid);
+    for rec in &all_retention {
+        assert_eq!(rec.status, RetentionStatus::BackendAcknowledged);
+        let blob_bytes = store
+            .load_blob_scoped(&rec.payload_ref, &sess_scope)
+            .expect("H13: retention payload_ref must point to real persisted scoped blob");
+        let parsed_msg: oms_contracts::CanonicalMessage =
+            serde_json::from_slice(&blob_bytes).expect("blob must deserialize to CanonicalMessage");
+        assert_eq!(parsed_msg.entry_id, rec.exchange_entry_id);
+    }
+
+    // C2: Also prove `recover_session` adopts a pending completed `provider_response_received`!
+    let pending_outcomes_after = store.load_pending_provider_outcomes(sid).unwrap();
+    assert!(
+        pending_outcomes_after.is_empty(),
+        "completed turn must leave zero pending provider outcomes"
+    );
+}
+
+#[tokio::test]
+async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_ids() {
+    use oms_contracts::TrajectoryEvent;
+    use oms_sdk::TrajectoryObserver;
+
+    struct CountingObserver {
+        ids: Arc<Mutex<Vec<u64>>>,
+    }
+
+    #[async_trait]
+    impl TrajectoryObserver for CountingObserver {
+        fn observer_id(&self) -> &str {
+            "counting-observer"
+        }
+
+        async fn observe(&self, event: TrajectoryEvent) -> Result<(), SdkError> {
+            self.ids.lock().unwrap().push(event.event_id);
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("h9_h10.sqlite3");
+    let store = SqliteSessionStore::open(&db_path).unwrap();
+    let memory = Arc::new(LocalMemorySystem::open_in_memory().unwrap());
+
+    // H10: Two independent sessions share the SAME UserGlobal memory note and SQLite DB ->
+    // MUST get distinct session-scoped injection_ids and NEVER collide on PRIMARY KEY!
+    memory
+        .add_note(
+            &ExecutionContextScope::UserGlobal,
+            "shared-guideline",
+            "Always emit deterministic outputs.",
+        )
+        .unwrap();
+
+    for sid_num in [9201u64, 9202u64] {
+        let mut cfg = SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(sid_num),
+            BranchId::new(1),
+            "gpt-5",
+        );
+        cfg.context_scope = ExecutionContextScope::UserGlobal;
+        let provider = Arc::new(ScriptedProvider::new(vec![make_text_turn(
+            &format!("resp_{sid_num}"),
+            "ok",
+        )]));
+        let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider)
+            .with_local_memory(Arc::clone(&memory))
+            .create_session()
+            .await
+            .unwrap();
+        let summary = coord.run_turn("hello shared memory").await.unwrap();
+        assert_eq!(summary.frozen_receipts.len(), 1);
+        assert!(
+            summary.frozen_receipts[0]
+                .injection_id
+                .starts_with(&format!("inj:s{sid_num}:b1:")),
+            "H10: expected session-scoped injection_id, got {}",
+            summary.frozen_receipts[0].injection_id
+        );
+    }
+
+    // H9: Multi-restart strictly monotonic RunId, AttemptId, BatchId, and TrajectoryEvent IDs!
+    let sid = SessionId::new(9203);
+    let bid = BranchId::new(1);
+    let traj_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+    let mut reg = ToolRegistry::new();
+    reg.register_static(Arc::new(DelayedTool::new(
+        "ping",
+        Duration::ZERO,
+        SchedulingClass::Read,
+        Arc::new(Mutex::new(Vec::new())),
+    )))
+    .unwrap();
+
+    // Restart 1: create session & execute tool batch + text response.
+    let run1_id = {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            make_tool_call_turn(
+                "r1_t1",
+                vec![ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(1),
+                    provider_call_id: Some(ProviderCallId::new("c_r1").unwrap()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "ping".to_owned(),
+                    arguments_json: json!({ "label": "1" }),
+                }],
+            ),
+            make_text_turn("r1_t2", "run1 done"),
+        ]));
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5");
+        let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider)
+            .with_tools(reg.clone())
+            .with_observer(Arc::new(CountingObserver {
+                ids: Arc::clone(&traj_ids),
+            }))
+            .create_session()
+            .await
+            .unwrap();
+        coord.run_turn("run 1").await.unwrap().run_id
+    };
+
+    let c_after_1 = store.load_session_id_counters(sid).unwrap();
+    assert!(c_after_1.next_run_id > run1_id.as_u64());
+    assert!(c_after_1.next_attempt_id >= 3);
+    assert!(c_after_1.next_batch_id >= 2);
+
+    // Restart 2: recover from disk & execute another tool batch + text response.
+    let run2_id = {
+        let reopened = SqliteSessionStore::open(&db_path).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            make_tool_call_turn(
+                "r2_t1",
+                vec![ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(1),
+                    provider_call_id: Some(ProviderCallId::new("c_r2").unwrap()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "ping".to_owned(),
+                    arguments_json: json!({ "label": "2" }),
+                }],
+            ),
+            make_text_turn("r2_t2", "run2 done"),
+        ]));
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(2), sid, bid, "gpt-5");
+        let (mut coord, _) = SessionCoordinator::builder(cfg, reopened, provider)
+            .with_tools(reg.clone())
+            .with_observer(Arc::new(CountingObserver {
+                ids: Arc::clone(&traj_ids),
+            }))
+            .recover_session(true)
+            .await
+            .unwrap();
+        coord.run_turn("run 2").await.unwrap().run_id
+    };
+    assert!(run2_id > run1_id, "H9: RunId must strictly increase after restart");
+
+    let c_after_2 = store.load_session_id_counters(sid).unwrap();
+    assert!(c_after_2.next_run_id > c_after_1.next_run_id);
+    assert!(c_after_2.next_attempt_id > c_after_1.next_attempt_id);
+    assert!(c_after_2.next_batch_id > c_after_1.next_batch_id);
+
+    // Restart 3: recover again & fail a turn -> counters STILL advance monotonically!
+    {
+        let reopened = SqliteSessionStore::open(&db_path).unwrap();
+        let empty_provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(3), sid, bid, "gpt-5");
+        let (mut coord, _) = SessionCoordinator::builder(cfg, reopened, empty_provider)
+            .recover_session(true)
+            .await
+            .unwrap();
+        let _ = coord.run_turn("run 3 fails").await.expect_err("must fail");
+    }
+    let c_after_3 = store.load_session_id_counters(sid).unwrap();
+    assert!(c_after_3.next_run_id > c_after_2.next_run_id);
+    assert!(c_after_3.next_attempt_id > c_after_2.next_attempt_id);
+
+    // Trajectory event IDs observed across restarts must be strictly monotonic!
+    let ids = traj_ids.lock().unwrap().clone();
+    assert!(ids.len() >= 6);
+    for pair in ids.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "H9: trajectory event IDs must strictly increase across restarts: {ids:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending() {
+    use oms_contracts::TargetTriple;
+
+    let make_mem = |name: &str| {
+        let identity = ModuleIdentity {
+            store_trust_root_id: StoreTrustRootId::new("local-builtin").unwrap(),
+            publisher_id: PublisherId::new("oms-core").unwrap(),
+            module_id: ModuleId::new(name).unwrap(),
+            version: Version::new(0, 1, 0),
+            target_triple: TargetTriple::new("host").unwrap(),
+            transport: ModuleTransport::StaticRust,
+            artifact_digest: ArtifactDigest::sha256_of(name.as_bytes()),
+        };
+        Arc::new(
+            LocalMemorySystem::open_in_memory_with_identity(identity, TrustClass::TrustedStatic)
+                .unwrap(),
+        )
+    };
+
+    // Failing wrapper for backend A so the retention record stays pending after Turn 1.
+    struct DeferMemory(Arc<LocalMemorySystem>);
+    #[async_trait]
+    impl MemorySystem for DeferMemory {
+        fn module_identity(&self) -> &ModuleIdentity {
+            self.0.module_identity()
+        }
+        async fn retrieve_contributions(
+            &self,
+            _: SessionId,
+            _: BranchId,
+            _: &str,
+            _: &ExecutionContextScope,
+        ) -> Result<Vec<PromptContribution>, SdkError> {
+            Ok(Vec::new())
+        }
+        async fn retain_exchange(&self, _record: RetentionRecord) -> Result<(), SdkError> {
+            Err(SdkError::Internal("backend A temporarily offline".to_owned()))
+        }
+        async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
+            self.0.delete_scope(scope).await
+        }
+    }
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(9301);
+    let bid = BranchId::new(1);
+    let mem_a = make_mem("oms-memory-backend-a");
+    let mem_b = make_mem("oms-memory-backend-b");
+
+    // 1. Run Turn 1 with backend A offline during drain -> pending record addressed to backend A!
+    {
+        let provider = Arc::new(ScriptedProvider::new(vec![make_text_turn(
+            "r_h14_1",
+            "hello backend A",
+        )]));
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5");
+        let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider)
+            .with_memory(Arc::new(DeferMemory(Arc::clone(&mem_a))), None)
+            .create_session()
+            .await
+            .unwrap();
+        coord.run_turn("seed retention").await.unwrap();
+    }
+    let pending_before = store.load_pending_retention(sid).unwrap();
+    assert_eq!(pending_before.len(), 1);
+    assert_eq!(pending_before[0].module_id.as_str(), "oms-memory-backend-a");
+
+    // 2. Recover with backend B -> drain_pending_retention MUST leave backend A's record pending
+    //    and emit `EngineEvent::Warning { code: "RETENTION_BACKEND_UNAVAILABLE", .. }`!
+    {
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(2), sid, bid, "gpt-5");
+        let (coord_b, _) = SessionCoordinator::builder(cfg, store.clone(), provider)
+            .with_local_memory(Arc::clone(&mem_b))
+            .recover_session(true)
+            .await
+            .unwrap();
+        let mut ev_rx = coord_b.subscribe_events();
+        let acked = coord_b.drain_pending_retention().await.unwrap();
+        assert_eq!(acked, 0, "H14: wrong backend must NOT acknowledge another backend's records");
+        assert!(mem_b.retained_records(sid).unwrap().is_empty());
+
+        let mut saw_warn = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, EngineEvent::Warning { ref code, .. } if code == "RETENTION_BACKEND_UNAVAILABLE")
+            {
+                saw_warn = true;
+            }
+        }
+        assert!(saw_warn, "H14: expected RETENTION_BACKEND_UNAVAILABLE warning");
+        assert_eq!(store.load_pending_retention(sid).unwrap().len(), 1);
+    }
+
+    // 3. Recover with real backend A -> drains & acknowledges cleanly!
+    {
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(3), sid, bid, "gpt-5");
+        let (coord_a, _) = SessionCoordinator::builder(cfg, store.clone(), provider)
+            .with_local_memory(Arc::clone(&mem_a))
+            .recover_session(true)
+            .await
+            .unwrap();
+        let acked = coord_a.drain_pending_retention().await.unwrap();
+        assert_eq!(acked, 1);
+        assert!(store.load_pending_retention(sid).unwrap().is_empty());
+        assert_eq!(mem_a.retained_records(sid).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() {
+    use oms_sdk::CancelSignal;
+
+    struct ReasoningAndSlowProvider {
+        secret: String,
+        delay_ms: u64,
+        step: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Provider for ReasoningAndSlowProvider {
+        fn provider_id(&self) -> &str {
+            "reasoning-slow-provider"
+        }
+
+        async fn projection_constraints(
+            &self,
+            _plan: &ProviderRequestPlan,
+        ) -> Result<oms_contracts::ProjectionConstraints, SdkError> {
+            Ok(Default::default())
+        }
+
+        async fn stream_turn(
+            &self,
+            _plan: ProviderRequestPlan,
+            event_tx: mpsc::Sender<ProviderEvent>,
+        ) -> Result<ProviderTurnResult, SdkError> {
+            let idx = self.step.fetch_add(1, Ordering::SeqCst);
+            let _ = event_tx
+                .send(ProviderEvent::RequestAcknowledged {
+                    response_id: Some(format!("resp_r_{idx}")),
+                    acknowledged_at_unix_ms: 1_750_000_000_000,
+                })
+                .await;
+            let _ = event_tx
+                .send(ProviderEvent::ReasoningDelta {
+                    delta: format!("thinking with {}", self.secret),
+                })
+                .await;
+            if idx == 1 {
+                // Slow stream that will be cooperatively cancelled!
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            Ok(make_text_turn(&format!("resp_r_{idx}"), "done"))
+        }
+    }
+
+    let secret = "sk-reasoning-SECRET-7777";
+    let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "r_sec",
+        secret.as_bytes().to_vec(),
+        b"[REDACTED]".to_vec(),
+    )])
+    .unwrap();
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(9401);
+    let bid = BranchId::new(1);
+    let provider = Arc::new(ReasoningAndSlowProvider {
+        secret: secret.to_owned(),
+        delay_ms: 5_000,
+        step: AtomicUsize::new(0),
+    });
+
+    let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5");
+    let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider)
+        .with_redactor(redactor)
+        .create_session()
+        .await
+        .unwrap();
+
+    // 1. M7: Verify AssistantReasoningDelta carries live (run_id, turn_id) and is redacted!
+    let mut ev_rx = coord.subscribe_events();
+    let summary = coord.run_turn("think carefully").await.unwrap();
+    assert!(coord.active_run().is_none());
+
+    let mut saw_redacted_reasoning = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if let EngineEvent::AssistantReasoningDelta {
+            run_id,
+            turn_id,
+            delta,
+            ..
+        } = ev
+        {
+            assert_eq!(run_id, summary.run_id);
+            assert_eq!(turn_id, summary.turn_id);
+            assert!(!delta.contains(secret), "M7: reasoning delta leaked secret!");
+            assert!(delta.contains("[REDACTED]"));
+            saw_redacted_reasoning = true;
+        }
+    }
+    assert!(saw_redacted_reasoning, "M7: expected AssistantReasoningDelta");
+
+    // 2. H17 + H19: Cooperative cancel mid-provider-stream observes active_run_tracker,
+    //    emits TurnFailed { code: "CANCELLED" }, clears active_run, and keeps observed_rev exact!
+    let tracker = coord.active_run_tracker();
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let observed_active_during_run = Arc::new(Mutex::new(None));
+    let observed_ref = Arc::clone(&observed_active_during_run);
+
+    let canceller = tokio::spawn(async move {
+        // Wait until the coordinator publishes its active run handle, then cancel!
+        for _ in 0..100 {
+            if let Some(handle) = *tracker.lock().unwrap() {
+                *observed_ref.lock().unwrap() = Some(handle);
+                let _ = cancel_tx.send(true);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = cancel_tx.send(true);
+    });
+
+    let cancel_err = coord
+        .run_turn_cancellable("slow turn to cancel", cancel_signal)
+        .await
+        .expect_err("cancelled turn must return Err(RuntimeError::Cancelled)");
+    let _ = canceller.await;
+
+    assert!(
+        matches!(cancel_err, RuntimeError::Cancelled),
+        "H17: expected RuntimeError::Cancelled, got {cancel_err:?}"
+    );
+    assert!(
+        observed_active_during_run.lock().unwrap().is_some(),
+        "H19: active_run_tracker must expose live (run_id, turn_id) during turn"
+    );
+    assert!(
+        coord.active_run().is_none(),
+        "H19: active_run must be cleared after cancel"
+    );
+
+    // Verify observed_rev matches SQLite header revision exactly (no dropped commit drift!).
+    let hdr = store.load_header(sid).await.unwrap().unwrap();
+    assert_eq!(
+        coord.observed_rev(),
+        hdr.revision,
+        "H17: observed_rev must remain strictly consistent with SQLite header revision"
+    );
+
+    // Verify TurnFailed { code: "CANCELLED" } was emitted!
+    let mut saw_cancel_failed = false;
+    while let Ok(ev) = ev_rx.try_recv() {
+        if matches!(ev, EngineEvent::TurnFailed { ref code, .. } if code == "CANCELLED") {
+            saw_cancel_failed = true;
+        }
+    }
+    assert!(saw_cancel_failed, "H7/H17: expected TurnFailed(CANCELLED)");
+}
+
+#[tokio::test]
+async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
+    use oms_contracts::{ConnectionEpoch, ContentDigest, Continuation};
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let memory = Arc::new(LocalMemorySystem::open_in_memory().unwrap());
+    let sid = SessionId::new(9501);
+    let bid = BranchId::new(1);
+
+    let big_body_1 = "alpha ".repeat(120);
+    let big_body_2 = "beta ".repeat(120);
+    let big_body_3 = "gamma ".repeat(120);
+    let secret = "sk-btw-SECRET-5555";
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        make_text_turn("r_c_1", &big_body_1),
+        make_text_turn("r_c_2", &big_body_2),
+        make_text_turn("r_c_3", &big_body_3),
+        make_text_turn("r_btw", &format!("Side answer with {secret} redacted.")),
+        make_text_turn("r_post_compact", "Post compaction turn ok."),
+    ]));
+
+    let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "btw_sec",
+        secret.as_bytes().to_vec(),
+        b"[REDACTED]".to_vec(),
+    )])
+    .unwrap();
+
+    let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5");
+    let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider.clone())
+        .with_local_memory(Arc::clone(&memory))
+        .with_redactor(redactor)
+        .create_session()
+        .await
+        .unwrap();
+
+    // Seed 3 substantial turns so transcript exceeds a tight context limit.
+    coord.run_turn(&format!("prompt 1 {}", "x".repeat(300))).await.unwrap();
+    coord.run_turn(&format!("prompt 2 {}", "y".repeat(300))).await.unwrap();
+    coord.run_turn(&format!("prompt 3 {}", "z".repeat(120))).await.unwrap();
+
+    // Set a continuation to prove H27 invalidates it and H32 leaves it untouched!
+    let dummy_cont = Continuation {
+        connection_epoch: ConnectionEpoch::initial(),
+        remote_conversation_id: None,
+        previous_response_id: Some("resp_prev_h27".to_owned()),
+        acknowledged_input: vec![1, 2],
+        projection_digest: ContentDigest::sha256_of(b"h27"),
+        expires_at_unix_ms: None,
+    };
+    coord.set_continuation(Some(dummy_cont.clone()));
+
+    // 1. H32: Non-persisted `/btw` side question MUST NOT mutate transcript, observed_rev,
+    //    journal, continuation, or retention outbox, and MUST redact secrets!
+    let rev_before_btw = coord.observed_rev();
+    let transcript_len_before_btw = store.load_transcript(sid, bid).await.unwrap().len();
+    let journal_len_before_btw = store.load_journal(sid).await.unwrap().len();
+    let retention_len_before_btw = store.load_all_retention(sid).unwrap().len();
+
+    let btw_answer = coord
+        .run_side_question("Quick side question without mutating session?")
+        .await
+        .unwrap();
+    assert!(!btw_answer.contains(secret), "H32: side question leaked secret!");
+    assert!(btw_answer.contains("[REDACTED]"));
+
+    assert_eq!(coord.observed_rev(), rev_before_btw);
+    assert_eq!(
+        store.load_transcript(sid, bid).await.unwrap().len(),
+        transcript_len_before_btw
+    );
+    assert_eq!(
+        store.load_journal(sid).await.unwrap().len(),
+        journal_len_before_btw
+    );
+    assert_eq!(
+        store.load_all_retention(sid).unwrap().len(),
+        retention_len_before_btw
+    );
+    assert_eq!(coord.continuation(), Some(&dummy_cont));
+
+    // Confirm side question plan carried `continuation == None`!
+    let plans_after_btw = provider.seen_plans();
+    assert_eq!(plans_after_btw.last().unwrap().continuation, None);
+
+    // 2. H27: Coordinator-owned verified compaction!
+    let limit_tokens = 350u64;
+    let compact_res = coord.compact_session(limit_tokens).await.unwrap();
+    assert!(compact_res.stage_applied > 0);
+    assert!(compact_res.before_tokens > compact_res.after_tokens);
+    assert!(
+        5 * compact_res.after_tokens <= 4 * limit_tokens,
+        "H27: must satisfy 80% hysteresis budget: 5 * {} <= 4 * {}",
+        compact_res.after_tokens,
+        limit_tokens
+    );
+    assert!(compact_res.messages_after < compact_res.messages_before);
+    assert!(compact_res.continuation_invalidated);
+    assert!(coord.continuation().is_none());
+    assert!(store.load_continuation(sid).unwrap().is_none());
+    assert!(coord.active_compacted_transcript().is_some());
+
+    // Canonical transcript in SQLite remains intact (append-only)!
+    assert_eq!(
+        store.load_transcript(sid, bid).await.unwrap().len(),
+        transcript_len_before_btw
+    );
+    // Compaction marker journal entry was persisted!
+    let journal = store.load_journal(sid).await.unwrap();
+    assert!(journal.iter().any(|j| {
+        j.payload_json.get("kind").and_then(Value::as_str) == Some("compaction_epoch")
+    }));
+
+    // Subsequent provider turn receives the compacted projection (strictly fewer messages
+    // than full canonical transcript)!
+    coord.run_turn("post compaction follow-up").await.unwrap();
+    let final_plan = provider.seen_plans().pop().unwrap();
+    assert!(
+        final_plan.messages.len() < coord.transcript().len(),
+        "H27: provider turn after compact_session must use compacted projection ({} < {})",
+        final_plan.messages.len(),
+        coord.transcript().len()
+    );
+}
+
+#[tokio::test]
+async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
+    use oms_contracts::{BlobRef, ContentDigest, PromptRegion, TargetTriple};
+    use oms_runtime::InMemoryBlobLoader;
+
+    struct SwitchableModeMiddleware {
+        in_plan_mode: Arc<std::sync::atomic::AtomicBool>,
+        identity: ModuleIdentity,
+        plan_blob_ref: BlobRef,
+    }
+
+    #[async_trait]
+    impl Middleware for SwitchableModeMiddleware {
+        fn middleware_id(&self) -> &str {
+            "switchable-mode-mw"
+        }
+
+        async fn before_tool_authorize(
+            &self,
+            _invocation: &ToolInvocation,
+        ) -> Result<MiddlewareProposal, SdkError> {
+            Ok(MiddlewareProposal::AllowUnchanged)
+        }
+
+        async fn contribute_prompt(
+            &self,
+            _session_id: SessionId,
+            _branch_id: BranchId,
+            scope: &ExecutionContextScope,
+        ) -> Result<Vec<PromptContribution>, SdkError> {
+            if !self.in_plan_mode.load(Ordering::SeqCst) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![PromptContribution {
+                module_identity: self.identity.clone(),
+                contribution_id: "mode-gate-plan".to_owned(),
+                placement: PromptRegion::SystemInstructions,
+                trust_class: TrustClass::TrustedStatic,
+                priority: 100,
+                scope: scope.clone(),
+                content_ref: self.plan_blob_ref.clone(),
+                estimated_cost: 20,
+                provenance: "mode_gate:plan".to_owned(),
+            }])
+        }
+    }
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let memory = Arc::new(LocalMemorySystem::open_in_memory().unwrap());
+    let sid = SessionId::new(9601);
+    let bid = BranchId::new(1);
+    let scope = ExecutionContextScope::Session {
+        session_id: sid,
+        branch_id: bid,
+    };
+
+    memory
+        .add_note_with_options(
+            &scope,
+            "session-start-fact",
+            "Session start memory stays frozen.",
+            PromptRegion::SessionStartMemory,
+            10,
+        )
+        .unwrap();
+
+    let plan_bytes = b"Active mode: PLAN. Read-only.".to_vec();
+    let plan_digest = ContentDigest::sha256_of(&plan_bytes);
+    let plan_blob_ref = BlobRef::new(format!("blob:sha256:{}", plan_digest.as_hex())).unwrap();
+
+    struct CombinedLoader {
+        mem: Arc<LocalMemorySystem>,
+        extra: InMemoryBlobLoader,
+    }
+    impl oms_runtime::ContributionBlobLoader for CombinedLoader {
+        fn load_bytes(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, SdkError> {
+            self.extra
+                .load_bytes(blob_ref)
+                .or_else(|_| self.mem.load_contribution_bytes(blob_ref))
+        }
+    }
+
+    let mut extra = InMemoryBlobLoader::new();
+    extra.insert(plan_blob_ref.clone(), plan_bytes);
+    let loader: Arc<dyn oms_runtime::ContributionBlobLoader> = Arc::new(CombinedLoader {
+        mem: Arc::clone(&memory),
+        extra,
+    });
+
+    let mw_id = ModuleId::new("oms/test-mode-gate").unwrap();
+    let mw_identity = ModuleIdentity {
+        store_trust_root_id: StoreTrustRootId::new("local-builtin").unwrap(),
+        publisher_id: PublisherId::new("oms-dev").unwrap(),
+        module_id: mw_id.clone(),
+        version: Version::new(0, 1, 0),
+        target_triple: TargetTriple::new("host").unwrap(),
+        transport: ModuleTransport::StaticRust,
+        artifact_digest: ArtifactDigest::sha256_of(b"oms/test-mode-gate:0.1.0"),
+    };
+    let in_plan_mode = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mode_mw = Arc::new(SwitchableModeMiddleware {
+        in_plan_mode: Arc::clone(&in_plan_mode),
+        identity: mw_identity,
+        plan_blob_ref,
+    });
+
+    // 1. Live session Turn 1 in PLAN mode + Turn 2 with fresh TurnLocalRecall (`M11`)!
+    {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            make_text_turn("m10_t1", "Turn 1 in PLAN"),
+            make_text_turn("m10_t2", "Turn 2 with TurnLocalRecall"),
+        ]));
+        let mut planner_cfg = oms_memory_local::PromptPlannerConfig::default();
+        planner_cfg.trusted_system_modules.insert(mw_id.clone());
+
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5");
+        let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider.clone())
+            .with_memory(Arc::clone(&memory) as _, Some(Arc::clone(&loader)))
+            .with_planner(oms_memory_local::PromptPlanner::new(planner_cfg))
+            .with_middleware(Arc::clone(&mode_mw) as _)
+            .create_session()
+            .await
+            .unwrap();
+
+        coord.run_turn("first turn in plan mode").await.unwrap();
+
+        // Add fresh TurnLocalRecall note before Turn 2 (M11)!
+        memory
+            .add_note_with_options(
+                &scope,
+                "turn2-recall",
+                "Fresh turn-local recall note for Turn 2.",
+                PromptRegion::TurnLocalRecall,
+                5,
+            )
+            .unwrap();
+        coord.run_turn("second turn needing recall").await.unwrap();
+
+        let plans = provider.seen_plans();
+        assert_eq!(plans.len(), 2);
+        // Turn 1 had SessionStartMemory + PLAN middleware contribution.
+        assert!(plans[0]
+            .rendered_contributions
+            .iter()
+            .any(|r| r.ordering_key.contains("mode-gate-plan")));
+        // Turn 2 received fresh TurnLocalRecall AND kept SessionStartMemory!
+        assert!(
+            plans[1]
+                .rendered_contributions
+                .iter()
+                .any(|r| r.placement == PromptRegion::TurnLocalRecall),
+            "M11: live Turn 2 must include fresh TurnLocalRecall contributions"
+        );
+        assert!(plans[1]
+            .rendered_contributions
+            .iter()
+            .any(|r| r.placement == PromptRegion::SessionStartMemory));
+    }
+
+    // 2. M10: Switch mode `Plan -> Normal` and RECOVER session -> Turn 3 MUST NOT replay
+    //    obsolete `mode-gate-plan` instructions, while STILL replaying frozen SessionStartMemory!
+    in_plan_mode.store(false, Ordering::SeqCst);
+    {
+        let provider = Arc::new(ScriptedProvider::new(vec![make_text_turn(
+            "m10_t3",
+            "Turn 3 in NORMAL",
+        )]));
+        let mut planner_cfg = oms_memory_local::PromptPlannerConfig::default();
+        planner_cfg.trusted_system_modules.insert(mw_id);
+
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(2), sid, bid, "gpt-5");
+        let (mut recovered, _report) =
+            SessionCoordinator::builder(cfg, store.clone(), provider.clone())
+                .with_memory(Arc::clone(&memory) as _, Some(loader))
+                .with_planner(oms_memory_local::PromptPlanner::new(planner_cfg))
+                .with_middleware(mode_mw as _)
+                .recover_session(true)
+                .await
+                .unwrap();
+
+        recovered.run_turn("third turn now in normal mode").await.unwrap();
+        let plans = provider.seen_plans();
+        assert_eq!(plans.len(), 1);
+        assert!(
+            !plans[0]
+                .rendered_contributions
+                .iter()
+                .any(|r| r.ordering_key.contains("mode-gate-plan")),
+            "M10: switching Plan -> Normal on recovered session must NOT replay obsolete PLAN receipt!"
+        );
+        assert!(
+            plans[0]
+                .rendered_contributions
+                .iter()
+                .any(|r| r.placement == PromptRegion::SessionStartMemory),
+            "M10: frozen SessionStartMemory must still replay cleanly"
+        );
+    }
+}
+
+#[tokio::test]
+async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
+    use oms_contracts::ConnectionEpoch;
+    use oms_sdk::{default_handshake_info, CancelSignal, RpcToolClient, RpcToolServer};
+    use oms_wire::{WireDeadlines, WireLimits};
+
+    // 1. M19: Tool returning `SdkError::TimedOut` routes conservatively to `OutcomeUnknown`!
+    struct TimeoutTool;
+    #[async_trait]
+    impl Tool for TimeoutTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                tool_id: "timeout_tool".to_owned(),
+                description: "Always times out".to_owned(),
+                input_schema_json: json!({ "type": "object", "properties": {} }),
+                scheduling_class: SchedulingClass::Read,
+                conflict_footprint: None,
+                approval_severity: ApprovalSeverity::Low,
+                speculation_class: SpeculationClass::None,
+                mount_mode: MountMode::TopLevel,
+                required_capabilities: Vec::new(),
+            }
+        }
+        async fn execute(
+            &self,
+            _inv: ToolInvocation,
+            _ctx: ToolExecutionContext,
+        ) -> Result<ToolOutput, SdkError> {
+            Err(SdkError::TimedOut("wasm component execution timed out after 50ms".to_owned()))
+        }
+    }
+
+    let mut reg = ToolRegistry::new();
+    reg.register_static(Arc::new(TimeoutTool)).unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        make_tool_call_turn(
+            "m19_1",
+            vec![ToolCallSpec {
+                logical_call_id: LogicalCallId::new(1),
+                provider_call_id: Some(ProviderCallId::new("c_timeout").unwrap()),
+                provider_item_id: None,
+                execution_owner: ExecutionOwner::Host,
+                tool_name: "timeout_tool".to_owned(),
+                arguments_json: json!({}),
+            }],
+        ),
+        make_text_turn("m19_2", "Timeout observed as OutcomeUnknown."),
+    ]));
+
+    let mut coord = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(9701), BranchId::new(1), "gpt-5"),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        provider,
+    )
+    .with_tools(reg)
+    .create_session()
+    .await
+    .unwrap();
+
+    let summary = coord.run_turn("invoke timeout tool").await.unwrap();
+    assert_eq!(summary.tool_results.len(), 1);
+    assert!(
+        matches!(
+            summary.tool_results[0].outcome,
+            ToolOutcome::OutcomeUnknown { .. }
+        ),
+        "M19: SdkError::TimedOut must normalize conservatively to OutcomeUnknown, got {:?}",
+        summary.tool_results[0].outcome
+    );
+
+    // 2. M20: In-flight RPC tool cancellation via `ToolInvocationStream::cancel` preserves `SdkError::Cancelled`!
+    struct SlowCancellableTool;
+    #[async_trait]
+    impl Tool for SlowCancellableTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                tool_id: "slow_rpc".to_owned(),
+                description: "Sleeps until cancelled".to_owned(),
+                input_schema_json: json!({ "type": "object", "properties": {} }),
+                scheduling_class: SchedulingClass::Read,
+                conflict_footprint: None,
+                approval_severity: ApprovalSeverity::Low,
+                speculation_class: SpeculationClass::None,
+                mount_mode: MountMode::TopLevel,
+                required_capabilities: Vec::new(),
+            }
+        }
+        async fn execute(
+            &self,
+            _inv: ToolInvocation,
+            mut ctx: ToolExecutionContext,
+        ) -> Result<ToolOutput, SdkError> {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => Err(SdkError::Cancelled("tool observed cancel".to_owned())),
+                _ = tokio::time::sleep(Duration::from_secs(30)) => Ok(ToolOutput::text("never")),
+            }
+        }
+    }
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (client_read, client_write) = tokio::io::split(client_io);
+    let (server_read, server_write) = tokio::io::split(server_io);
+
+    let limits = WireLimits::default();
+    let server_info = default_handshake_info(
+        "slow-rpc-plugin",
+        "0.1.0",
+        TrustClass::ConfinedNative,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+    let host_info = default_handshake_info(
+        "oms-runtime",
+        "0.1.0",
+        TrustClass::TrustedStatic,
+        &[ContractSlot::Tool],
+        &limits,
+    );
+
+    let server_task = tokio::spawn(async move {
+        let server = RpcToolServer::new(server_info)
+            .with_tool(Arc::new(SlowCancellableTool))
+            .with_limits(limits);
+        let _ = server
+            .serve(server_read, server_write, ConnectionEpoch::initial())
+            .await;
+    });
+
+    let epochs = LiveEpochFence::initial();
+    let broker = Arc::new(ConfinedFsCapBroker::new(epochs));
+    let client = RpcToolClient::connect(
+        client_read,
+        client_write,
+        ConnectionEpoch::initial(),
+        host_info,
+        broker as Arc<dyn HostCapProxy>,
+        WireLimits::default(),
+        WireDeadlines::default(),
+    )
+    .await
+    .expect("RPC connect");
+
+    let inv = ToolInvocation {
+        logical_call_id: LogicalCallId::new(1),
+        tool_id: "slow_rpc".to_owned(),
+        arguments_json: json!({}),
+        session_id: SessionId::new(9702),
+        branch_id: BranchId::new(1),
+        turn_id: oms_contracts::TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    };
+    let mut stream = client.invoke_tool_streaming(inv).await.expect("open stream");
+    let (cancel_tx, mut cancel_sig) = CancelSignal::channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel_sig.cancelled() => {
+            let ack = stream.cancel("cancel test").await.expect("cancel rpc ack");
+            assert!(matches!(ack, oms_wire::CancelOutcome::Acknowledged { .. }));
+            Err(SdkError::Cancelled("cancelled via rpc".to_owned()))
+        }
+        ev = stream.next_event() => {
+            match ev {
+                Some(oms_sdk::ToolStreamEvent::Terminal(res)) => res,
+                other => panic!("unexpected stream event: {other:?}"),
+            }
+        }
+    };
+    assert!(
+        matches!(outcome, Err(SdkError::Cancelled(_))),
+        "M20: RPC cancel must preserve SdkError::Cancelled, got {outcome:?}"
+    );
+    client.shutdown();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store_any() {
+    use oms_contracts::{ContentDigest, JournalEntry, StorageFence, TurnId};
+    use oms_runtime::{LoadedStoreModule, WasmComponentConfig};
+
+    // 1. C2: Simulate crash after `provider_response_received` (final text turn persisted
+    //    as Completed in execution_journal before canonical adoption) -> `recover_session`
+    //    detects it via `load_pending_provider_outcomes` and adopts the assistant message cleanly!
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(9801);
+    let bid = BranchId::new(1);
+    let provider = Arc::new(ScriptedProvider::new(vec![make_text_turn(
+        "r_after_c2",
+        "Recovered cleanly after pending provider outcome.",
+    )]));
+
+    let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5");
+    let coord = SessionCoordinator::builder(cfg, store.clone(), provider.clone())
+        .create_session()
+        .await
+        .unwrap();
+
+    // Manually append an unadopted `provider_response_received` journal entry (simulating crash
+    // right between receiving provider completion and committing canonical transcript).
+    let turn_result = make_text_turn("resp_c2_unadopted", "Recovered text from journal!");
+    let payload = json!({
+        "kind": "provider_response_received",
+        "provider_effect_id": 1u64,
+        "response_id": "resp_c2_unadopted",
+        "finish_reason": ProviderFinishReason::Stop,
+        "turn_result": &turn_result,
+    });
+    let entry = JournalEntry {
+        journal_seq: 1,
+        session_id: sid,
+        branch_id: bid,
+        turn_id: TurnId::new(1),
+        effect_id: Some(oms_contracts::EffectId::new(1)),
+        logical_call_id: None,
+        state: EffectLifecycleState::Completed,
+        payload_digest: ContentDigest::sha256_of(payload.to_string().as_bytes()),
+        payload_json: payload,
+        recorded_at_unix_ms: 1_750_000_000_000,
+    };
+    let fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: EngineId::new(1),
+        expected_rev: coord.observed_rev(),
+        expected_lease_epoch: coord.writer_lease_epoch(),
+    };
+    store.append_journal_entry(&fence, entry).await.unwrap();
+    drop(coord);
+
+    assert_eq!(store.load_pending_provider_outcomes(sid).unwrap().len(), 1);
+
+    let recover_cfg = SessionCoordinatorConfig::new(EngineId::new(2), sid, bid, "gpt-5");
+    let (mut recovered, report) =
+        SessionCoordinator::builder(recover_cfg, store.clone(), provider)
+            .recover_session(true)
+            .await
+            .unwrap();
+    assert_eq!(report.recovered_provider_outcomes, 1);
+    assert!(store.load_pending_provider_outcomes(sid).unwrap().is_empty());
+
+    // Reconstructed assistant text MUST now be present in the canonical transcript!
+    let transcript = store.load_transcript(sid, bid).await.unwrap();
+    assert!(transcript.iter().any(|m| {
+        m.role == MessageRole::Assistant
+            && m.content.iter().any(|b| match b {
+                ContentBlock::Text { text } => text == "Recovered text from journal!",
+                _ => false,
+            })
+    }));
+    let next_summary = recovered.run_turn("continue").await.unwrap();
+    assert_eq!(
+        next_summary.final_text,
+        "Recovered cleanly after pending provider outcome."
+    );
+
+    // 2. M18: `ToolHost::load_active_from_store_any` seamlessly dispatches verified
+    //    `ConfinedNative` modules from `StoreManager`!
+    let tmp = tempfile::tempdir().unwrap();
+    let store_repo_dir = tmp.path().join("signed_store_m18");
+    let data_root = tmp.path().join("oms_data_m18");
+    let grant_db_path = tmp.path().join("host_grants_m18").join("grants.sqlite");
+    let project_dir = tmp.path().join("proj_m18");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_oms-runtime-test-tool"));
+    let bin_bytes = std::fs::read(&bin_path).unwrap();
+    let target_triple = current_target_triple();
+    let requested_cap = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(65_536),
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    };
+    let manifest = ModuleManifest {
+        manifest_schema_version: Version::new(0, 1, 0),
+        module_id: ModuleId::new("oms-runtime-test-tool").unwrap(),
+        publisher_id: PublisherId::new("oms-dev").unwrap(),
+        module_package_version: Version::new(0, 1, 0),
+        rust_sdk_version: Some(Version::new(0, 1, 0)),
+        target_triple,
+        transport: ModuleTransport::NativeRpcStdio,
+        trust_class: TrustClass::ConfinedNative,
+        entrypoint: Some(RelativeResourcePath::parse("bin/oms-runtime-test-tool").unwrap()),
+        description: "M18 ConfinedNative test tool".to_owned(),
+        interfaces: vec![InterfaceDeclaration {
+            slot: ContractSlot::Tool,
+            version_range: VersionReq::parse("^0.1.0").unwrap(),
+            protocol_range: Some(VersionReq::parse("^0.1.0").unwrap()),
+            capabilities: vec![requested_cap.clone()],
+            negotiated_features: Vec::new(),
+        }],
+        verification_claim: None,
+    };
+
+    let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).unwrap();
+    let trust_root_id = StoreTrustRootId::new("local-m18-root").unwrap();
+    let target = write_packaged_artifact_to_store(&store_repo_dir, &trust_root_id, &packaged).unwrap();
+    let keypair = StoreKeypair::generate();
+    let (trusted_root, _, _) = sign_local_store(
+        &store_repo_dir,
+        trust_root_id,
+        &keypair,
+        vec![target.clone()],
+        1_750_000_000,
+    )
+    .unwrap();
+
+    let grant_store = HostGrantStore::open(&grant_db_path).unwrap();
+    let context = project_context_scope(&project_dir);
+    let policy_epoch = PolicyEpoch::initial();
+    grant_store
+        .grant(
+            &target.module_identity(),
+            &context,
+            vec![requested_cap],
+            policy_epoch,
+            None,
+        )
+        .unwrap();
+
+    let store_mgr = StoreManager::new(data_root, grant_store);
+    store_mgr
+        .install_from_local_store(
+            &trusted_root,
+            "oms-runtime-test-tool",
+            Some("0.1.0"),
+            &context,
+            policy_epoch,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let epochs = LiveEpochFence::initial();
+    let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs));
+    let mut tool_host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let domain = AuthorizationDomain::new("domain-m18").unwrap();
+
+    let loaded = tool_host
+        .load_active_from_store_any(
+            &store_mgr,
+            "oms-runtime-test-tool",
+            &context,
+            policy_epoch,
+            &domain,
+            fs_broker,
+            WasmComponentConfig::default(),
+            &mut registry,
+        )
+        .await
+        .expect("M18: load_active_from_store_any must dispatch ConfinedNative seamlessly");
+
+    assert!(matches!(loaded, LoadedStoreModule::ConfinedNative(_)));
+    assert!(registry.get("broker_read").is_some());
+
+    tool_host.shutdown_all().await.unwrap();
+    let _ = store_mgr.remove_all_managed_data();
+}

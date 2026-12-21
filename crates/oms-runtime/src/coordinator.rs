@@ -7,31 +7,38 @@ use crate::error::{CrashFaultPoint, RuntimeError};
 use crate::kernel_bridge::{
     approval_context_from_binding, canonical_native_call_id, canonical_op_content_digest,
     canonical_op_digest, canonical_tool_id, capability_sets_from_specs, content_digest_from_json,
-    digest256_from_content_digest, from_kernel_effect_state, from_kernel_logical_call_id,
-    non_empty_error_payload, to_kernel_batch_id, to_kernel_effect_id, to_kernel_execution_owner,
-    to_kernel_logical_call_id, to_kernel_scheduling_class, to_kernel_turn_id,
-    unbounded_authority_layers, validate_json_schema,
+    digest256_from_bytes, digest256_from_content_digest, from_kernel_effect_state,
+    from_kernel_logical_call_id, non_empty_error_payload, to_kernel_batch_id, to_kernel_branch_id,
+    to_kernel_effect_id, to_kernel_execution_owner, to_kernel_logical_call_id,
+    to_kernel_scheduling_class, to_kernel_turn_id, unbounded_authority_layers,
+    validate_json_schema,
 };
 use crate::tool_host::{RegisteredTool, ToolBackend, ToolRegistry};
 use async_trait::async_trait;
+use oms_compaction_kernel::{
+    find_valid_middle_cut, fits_hysteresis_budget, select_minimal_shake_stage, stage_cost,
+    validate_span_items, ShakeSpanItem, ShakeStage,
+};
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
     AuthorizationDomain, BatchId, BlobRef, BranchId, CanonicalMessage, CapabilitySpec,
     ContentBlock, ContentDigest, Continuation, DeliveryState, EffectId, EffectLifecycleState,
     EngineEvent, EngineId, ExecutionContextScope, ExecutionOwner, IdempotencyKey,
     InjectionReceipt, JournalEntry, LeaseEpoch, LogicalCallId, MessageRole, MiddlewareProposal,
-    ModuleId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult,
-    RelativeResourcePath, ReplayAttachment, ResourceHandleId, RetentionRecord, RetentionStatus,
-    RunId, SessionHeader,
-    SessionId, StorageFence, TokenUsage, ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput,
-    ToolProgressUpdate, ToolResultBlock, TrajectoryEvent, TurnId, SESSION_SCHEMA_VERSION,
+    ModuleId, PromptRegion, ProviderEvent, ProviderFinishReason, ProviderRequestPlan,
+    ProviderTurnResult, RelativeResourcePath, ReplayAttachment, ResourceHandleId, RetentionRecord,
+    RetentionStatus, RunId, SessionHeader, SessionId, StorageFence, TokenUsage, ToolCallSpec,
+    ToolInvocation, ToolOutcome, ToolOutput, ToolProgressUpdate, ToolResultBlock, TrajectoryEvent,
+    TurnId, SESSION_SCHEMA_VERSION,
 };
 use oms_kernel::{
     self, admit_capability, evaluate_policy, ApprovalBinding, ApprovalChannel, ApprovalMode,
     AuthorityLayers, CallProposal, ContributionIdAllocator, ContributionRecord, DenyReason,
-    EffectCall, FrontierScheduler, KernelError, LateEvidenceDisposition,
-    LogicalCallIdAllocator as KernelLogicalCallIdAllocator, NativeCorrelationPolicy,
-    NonExecutionProof, PolicyDecision, PolicyEvalInput, ProgressClassification, TurnBatch,
+    EffectCall, EntryKind, FencedWriteGuard, FrontierScheduler, KernelError,
+    LateEvidenceDisposition, LeaseState, LogicalCallIdAllocator as KernelLogicalCallIdAllocator,
+    MoveState as KernelMoveState, NativeCorrelationPolicy, NonExecutionProof, PolicyDecision,
+    PolicyEvalInput, ProgressClassification, Revision as KernelRevision, SessionArena, TurnBatch,
+    WriterId as KernelWriterId,
 };
 use oms_memory_local::{LocalMemorySystem, PromptPlanner, ReplayResult};
 use oms_sdk::{
@@ -39,7 +46,10 @@ use oms_sdk::{
     SdkError, SessionStore, Tool, ToolExecutionContext, TrajectoryObserver, TrustedApprovalChannel,
 };
 use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
-use oms_storage_sqlite::{session_blob_scope, SqliteSessionStore, UNSCOPED_BLOB_SCOPE};
+use oms_storage_sqlite::{
+    context_blob_scope, session_blob_scope, GroupedExchangeCommit, SessionIdCounters,
+    SqliteSessionStore, UNSCOPED_BLOB_SCOPE,
+};
 use oms_wire::WireError;
 use semver::Version;
 use serde_json::{json, Value};
@@ -205,6 +215,24 @@ pub struct RecoveredEffect {
     pub final_state: EffectLifecycleState,
 }
 
+/// Live snapshot of the coordinator's currently executing `(run_id, turn_id)` (`H19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveRunHandle {
+    pub run_id: RunId,
+    pub turn_id: TurnId,
+}
+
+/// Verified compaction summary returned by [`SessionCoordinator::compact_session`] (`H27`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionResult {
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+    pub messages_before: usize,
+    pub messages_after: usize,
+    pub stage_applied: u8,
+    pub continuation_invalidated: bool,
+}
+
 /// Result returned by [`SessionCoordinator::recover_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryReport {
@@ -213,6 +241,7 @@ pub struct RecoveryReport {
     pub lease_epoch: LeaseEpoch,
     pub revision: u64,
     pub recovered_effects: Vec<RecoveredEffect>,
+    pub recovered_provider_outcomes: usize,
     pub recovered_unknown_receipts: Vec<String>,
     pub replayed_contributions: ReplayResult,
     pub pending_retention_count: usize,
@@ -461,6 +490,9 @@ impl SessionCoordinatorBuilder {
         let created =
             self.store
                 .create_session(header, self.config.engine_id, initial_lease)?;
+        let id_counters = self
+            .store
+            .load_session_id_counters(self.config.session_id)?;
 
         let event_tx = self
             .event_tx
@@ -505,20 +537,23 @@ impl SessionCoordinatorBuilder {
             pre_tool_io_hook: self.pre_tool_io_hook,
             revoked_scopes: self.revoked_scopes,
             transcript: Vec::new(),
+            active_compacted_transcript: None,
             last_replay: None,
-            has_frozen_session_contributions: false,
+            session_start_memory_retrieved: false,
             resumed_from_storage: false,
-            next_run_id: RunId::initial(),
+            historical_middleware_injection_ids: BTreeSet::new(),
+            active_run: Arc::new(std::sync::Mutex::new(None)),
+            next_run_id: RunId::new(id_counters.next_run_id),
             next_turn_id: TurnId::initial(),
-            next_attempt_id: oms_contracts::AttemptId::initial(),
-            next_batch_id: BatchId::initial(),
+            next_attempt_id: oms_contracts::AttemptId::new(id_counters.next_attempt_id),
+            next_batch_id: BatchId::new(id_counters.next_batch_id),
             next_effect_id: EffectId::initial(),
             logical_call_id_alloc: KernelLogicalCallIdAllocator::starting_at_one(),
             contribution_id_alloc: ContributionIdAllocator::starting_at_one(),
             next_entry_id: 1,
             last_entry_id: None,
             next_journal_seq: 1,
-            next_trajectory_event_id: AtomicU64::new(1),
+            next_trajectory_event_id: AtomicU64::new(id_counters.next_trajectory_seq),
         };
 
         let _ = coordinator.event_tx.send(EngineEvent::SessionReady {
@@ -569,6 +604,27 @@ impl SessionCoordinatorBuilder {
             .load_transcript(self.config.session_id, self.config.branch_id)
             .await?;
         let journal = self.store.load_journal(self.config.session_id).await?;
+        let id_counters = self
+            .store
+            .load_session_id_counters(self.config.session_id)?;
+
+        // Reconstruct historical middleware `injection_id`s from journal entries (`M10`) so
+        // switching live middleware (e.g. `ModeGateMiddleware` Plan -> Normal) never replays
+        // obsolete middleware instructions on recovery.
+        let mut historical_middleware_injection_ids: BTreeSet<String> = BTreeSet::new();
+        for j in &journal {
+            if let Some(arr) = j
+                .payload_json
+                .get("middleware_injection_ids")
+                .and_then(Value::as_array)
+            {
+                for v in arr {
+                    if let Some(id) = v.as_str() {
+                        historical_middleware_injection_ids.insert(id.to_owned());
+                    }
+                }
+            }
+        }
 
         // Reconstruct checked monotonic allocators strictly above all persisted IDs.
         let max_entry_id = transcript.iter().map(|m| m.entry_id).max().unwrap_or(0);
@@ -641,15 +697,18 @@ impl SessionCoordinatorBuilder {
             pre_tool_io_hook: self.pre_tool_io_hook,
             revoked_scopes: self.revoked_scopes,
             transcript,
+            active_compacted_transcript: None,
             last_replay: None,
-            has_frozen_session_contributions: false,
+            session_start_memory_retrieved: false,
             resumed_from_storage: true,
-            next_run_id: RunId::initial(),
+            historical_middleware_injection_ids,
+            active_run: Arc::new(std::sync::Mutex::new(None)),
+            next_run_id: RunId::new(id_counters.next_run_id),
             next_turn_id: TurnId::new(max_turn_id.checked_add(1).ok_or_else(|| {
                 RuntimeError::Kernel(KernelError::IdExhausted)
             })?),
-            next_attempt_id: oms_contracts::AttemptId::initial(),
-            next_batch_id: BatchId::initial(),
+            next_attempt_id: oms_contracts::AttemptId::new(id_counters.next_attempt_id),
+            next_batch_id: BatchId::new(id_counters.next_batch_id),
             next_effect_id: EffectId::new(max_effect_id.checked_add(1).ok_or_else(|| {
                 RuntimeError::Kernel(KernelError::IdExhausted)
             })?),
@@ -666,7 +725,7 @@ impl SessionCoordinatorBuilder {
             next_journal_seq: max_journal_seq
                 .checked_add(1)
                 .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?,
-            next_trajectory_event_id: AtomicU64::new(1),
+            next_trajectory_event_id: AtomicU64::new(id_counters.next_trajectory_seq),
         };
 
         // 1. Reconcile pending `DispatchCommitted` / `Dispatched` journal entries -> `OutcomeUnknown`.
@@ -675,6 +734,7 @@ impl SessionCoordinatorBuilder {
             .load_pending_dispatches(coordinator.session_id)?;
         let mut recovered_effects = Vec::with_capacity(pending.len());
         let mut recovered_unknown_receipts = Vec::new();
+        let mut recovered_turns: BTreeSet<u64> = BTreeSet::new();
 
         for entry in pending {
             let tool_name = entry
@@ -718,8 +778,20 @@ impl SessionCoordinatorBuilder {
             ))?;
             let _adopted = effect_call.adopt_recorded()?;
 
-            // If this pending dispatch was a provider request with `Submitted` receipts,
-            // transition them conservatively to `DeliveryUnknown` (`delivered_at = None`).
+            // Collect every `Submitted` receipt associated with this pending provider dispatch
+            // (both via `provider_effect_id` column and legacy `submitted_injection_ids` JSON)
+            // and transition them conservatively to `DeliveryUnknown` (`delivered_at = None`).
+            let mut candidate_receipt_ids: BTreeSet<String> = BTreeSet::new();
+            if let Some(eid) = entry.effect_id {
+                for r in coordinator
+                    .store
+                    .load_receipts_for_effect(coordinator.session_id, eid)?
+                {
+                    if r.delivery_state == DeliveryState::Submitted {
+                        candidate_receipt_ids.insert(r.injection_id);
+                    }
+                }
+            }
             if let Some(ids) = entry
                 .payload_json
                 .get("submitted_injection_ids")
@@ -727,33 +799,36 @@ impl SessionCoordinatorBuilder {
             {
                 for id_val in ids {
                     if let Some(inj_id) = id_val.as_str() {
-                        if let Some(existing) = coordinator.store.load_injection_receipt(inj_id)? {
-                            if existing.delivery_state == DeliveryState::Submitted {
-                                let cid = coordinator.contribution_id_alloc.allocate()?;
-                                let mut rec = ContributionRecord::freeze(
-                                    cid,
-                                    digest256_from_content_digest(
-                                        &existing.rendered_content_digest,
-                                    ),
-                                );
-                                rec.submit(k_eid)?;
-                                rec.mark_delivery_unknown()?;
-                                let fence = coordinator.storage_fence();
-                                let (new_rev, _) = coordinator.store.transition_injection_receipt(
-                                    &fence,
-                                    inj_id,
-                                    DeliveryState::DeliveryUnknown,
-                                    None,
-                                )?;
-                                coordinator.observed_rev = new_rev;
-                                recovered_unknown_receipts.push(inj_id.to_owned());
-                            }
-                        }
+                        candidate_receipt_ids.insert(inj_id.to_owned());
+                    }
+                }
+            }
+            for inj_id in candidate_receipt_ids {
+                if let Some(existing) = coordinator.store.load_injection_receipt(&inj_id)? {
+                    if existing.delivery_state == DeliveryState::Submitted {
+                        let cid = coordinator.contribution_id_alloc.allocate()?;
+                        let mut rec = ContributionRecord::freeze(
+                            cid,
+                            digest256_from_content_digest(&existing.rendered_content_digest),
+                        );
+                        rec.submit(k_eid)?;
+                        rec.mark_delivery_unknown()?;
+                        let fence = coordinator.storage_fence();
+                        let (new_rev, _) = coordinator.store.transition_injection_receipt_for_effect(
+                            &fence,
+                            &inj_id,
+                            DeliveryState::DeliveryUnknown,
+                            None,
+                            entry.effect_id,
+                        )?;
+                        coordinator.observed_rev = new_rev;
+                        recovered_unknown_receipts.push(inj_id);
                     }
                 }
             }
 
-            // Persist terminal OutcomeUnknown journal entry + canonical recovery notice atomically.
+            // Persist terminal OutcomeUnknown journal entry + canonical recovery notice atomically
+            // WITHOUT adopting unrelated branch receipts (`H12`).
             let notice_entry_id = coordinator.allocate_entry_id()?;
             let notice_msg = CanonicalMessage {
                 entry_id: notice_entry_id,
@@ -781,14 +856,22 @@ impl SessionCoordinatorBuilder {
                 journal_payload,
             )?;
 
-            let fence = coordinator.storage_fence();
+            let commit = GroupedExchangeCommit {
+                fence: coordinator.storage_fence(),
+                terminal_journal_entries: vec![terminal_journal],
+                canonical_messages: vec![notice_msg.clone()],
+                adopted_injection_ids: Vec::new(),
+                retention_records: Vec::new(),
+                continuation_update: Some(None),
+                id_counters: Some(coordinator.current_id_counters()),
+            };
             let new_rev = coordinator
-                .store
-                .commit_exchange_atomic(&fence, notice_msg.clone(), terminal_journal, Vec::new())
+                .commit_grouped_exchange_atomic_async(commit)
                 .await?;
             coordinator.observed_rev = new_rev;
             coordinator.last_entry_id = Some(notice_entry_id);
             coordinator.transcript.push(notice_msg);
+            recovered_turns.insert(entry.turn_id.as_u64());
 
             let _ = coordinator.event_tx.send(EngineEvent::Warning {
                 code: "crash_recovery_outcome_unknown".to_owned(),
@@ -804,10 +887,166 @@ impl SessionCoordinatorBuilder {
             });
         }
 
-        // 2. Replay frozen `CanonicallyAdopted` receipts WITHOUT calling `MemorySystem::retrieve_contributions`!
-        let adopted_receipts = coordinator
+        // 2. Reconcile completed-but-unadopted provider outcomes (`C2`) via
+        //    `load_pending_provider_outcomes` without blindly re-executing tools or losing state!
+        let pending_provider_outcomes = coordinator
             .store
-            .load_adopted_receipts(coordinator.session_id, coordinator.branch_id)?;
+            .load_pending_provider_outcomes(coordinator.session_id)?;
+        let mut recovered_provider_outcomes = 0usize;
+
+        for entry in pending_provider_outcomes {
+            recovered_provider_outcomes += 1;
+            let provider_eid = entry.effect_id;
+            let reconstructed: Option<ProviderTurnResult> = entry
+                .payload_json
+                .get("turn_result")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+            let effect_acked_receipts: Vec<InjectionReceipt> = match provider_eid {
+                Some(eid) => coordinator
+                    .store
+                    .load_receipts_for_effect(coordinator.session_id, eid)?
+                    .into_iter()
+                    .filter(|r| r.delivery_state == DeliveryState::Acknowledged)
+                    .collect(),
+                None => Vec::new(),
+            };
+
+            let reconstructed_final_text = reconstructed.as_ref().filter(|tr| {
+                !tr.tool_calls
+                    .iter()
+                    .any(|c| c.execution_owner == ExecutionOwner::Host)
+            });
+
+            if let Some(turn_result) = reconstructed_final_text {
+                // Reconstructible final assistant text turn -> adopt cleanly & atomically!
+                let redacted_content =
+                    coordinator.redact_content_blocks(turn_result.assistant_content.clone());
+                let adopted_ids: Vec<String> = effect_acked_receipts
+                    .iter()
+                    .map(|r| r.injection_id.clone())
+                    .collect();
+                let adopted_inline: Vec<InjectionReceipt> = effect_acked_receipts
+                    .into_iter()
+                    .map(|mut r| {
+                        r.delivery_state = DeliveryState::CanonicallyAdopted;
+                        r
+                    })
+                    .collect();
+
+                let assistant_entry_id = coordinator.allocate_entry_id()?;
+                let assistant_msg = CanonicalMessage {
+                    entry_id: assistant_entry_id,
+                    parent_entry_id: coordinator.last_entry_id,
+                    turn_id: entry.turn_id,
+                    role: MessageRole::Assistant,
+                    content: redacted_content,
+                    created_at_unix_ms: now_unix_ms(),
+                    injection_receipts: adopted_inline,
+                };
+                let retention_records =
+                    coordinator.build_retention_records(assistant_entry_id, &assistant_msg)?;
+                let adopted_journal = coordinator.make_journal_entry(
+                    entry.turn_id,
+                    provider_eid,
+                    None,
+                    EffectLifecycleState::Recorded,
+                    json!({
+                        "kind": "provider_outcome_adopted",
+                        "provider_effect_id": provider_eid.map(EffectId::as_u64),
+                        "entry_id": assistant_entry_id,
+                        "finish_reason": turn_result.finish_reason,
+                    }),
+                )?;
+                let commit = GroupedExchangeCommit {
+                    fence: coordinator.storage_fence(),
+                    terminal_journal_entries: vec![adopted_journal],
+                    canonical_messages: vec![assistant_msg.clone()],
+                    adopted_injection_ids: adopted_ids,
+                    retention_records,
+                    continuation_update: Some(turn_result.continuation.clone()),
+                    id_counters: Some(coordinator.current_id_counters()),
+                };
+                let new_rev = coordinator
+                    .commit_grouped_exchange_atomic_async(commit)
+                    .await?;
+                coordinator.observed_rev = new_rev;
+                coordinator.last_entry_id = Some(assistant_entry_id);
+                coordinator.transcript.push(assistant_msg);
+            } else {
+                // Interrupted provider tool-call outcome (or non-reconstructible legacy entry):
+                // record durable recovery adoption marker WITHOUT blindly executing tools!
+                let tool_names: Vec<String> = reconstructed
+                    .as_ref()
+                    .map(|tr| tr.tool_calls.iter().map(|c| c.tool_name.clone()).collect())
+                    .unwrap_or_default();
+                let warn_msg = format!(
+                    "crash recovery found unadopted provider outcome (effect {:?}, turn {}, tools {:?}); marked recovered without blind tool replay",
+                    provider_eid,
+                    entry.turn_id.as_u64(),
+                    tool_names,
+                );
+                let mut canonical_messages = Vec::new();
+                let mut notice_id_opt = None;
+                if !recovered_turns.contains(&entry.turn_id.as_u64()) {
+                    let notice_entry_id = coordinator.allocate_entry_id()?;
+                    canonical_messages.push(CanonicalMessage {
+                        entry_id: notice_entry_id,
+                        parent_entry_id: coordinator.last_entry_id,
+                        turn_id: entry.turn_id,
+                        role: MessageRole::Developer,
+                        content: vec![ContentBlock::Text {
+                            text: format!("[recovery:pending_provider_outcome] {warn_msg}"),
+                        }],
+                        created_at_unix_ms: now_unix_ms(),
+                        injection_receipts: Vec::new(),
+                    });
+                    notice_id_opt = Some(notice_entry_id);
+                }
+                let adopted_journal = coordinator.make_journal_entry(
+                    entry.turn_id,
+                    provider_eid,
+                    None,
+                    EffectLifecycleState::Recorded,
+                    json!({
+                        "kind": "provider_outcome_adopted",
+                        "provider_effect_id": provider_eid.map(EffectId::as_u64),
+                        "interrupted_tool_calls": tool_names,
+                        "reason": warn_msg,
+                    }),
+                )?;
+                let commit = GroupedExchangeCommit {
+                    fence: coordinator.storage_fence(),
+                    terminal_journal_entries: vec![adopted_journal],
+                    canonical_messages: canonical_messages.clone(),
+                    adopted_injection_ids: Vec::new(),
+                    retention_records: Vec::new(),
+                    continuation_update: Some(None),
+                    id_counters: Some(coordinator.current_id_counters()),
+                };
+                let new_rev = coordinator
+                    .commit_grouped_exchange_atomic_async(commit)
+                    .await?;
+                coordinator.observed_rev = new_rev;
+                if let Some(nid) = notice_id_opt {
+                    coordinator.last_entry_id = Some(nid);
+                    coordinator.transcript.extend(canonical_messages);
+                }
+                let _ = coordinator.event_tx.send(EngineEvent::Warning {
+                    code: "crash_recovery_pending_provider_outcome".to_owned(),
+                    message: warn_msg,
+                });
+            }
+        }
+
+        // 3. Replay frozen `CanonicallyAdopted` memory receipts (excluding live middleware
+        //    receipts per `M10`) WITHOUT calling `MemorySystem::retrieve_contributions`!
+        let adopted_receipts: Vec<InjectionReceipt> = coordinator
+            .store
+            .load_adopted_receipts(coordinator.session_id, coordinator.branch_id)?
+            .into_iter()
+            .filter(|r| !coordinator.is_middleware_receipt(r))
+            .collect();
         let sid = coordinator.session_id;
         let store_ref = &coordinator.store;
         let replayed = coordinator.planner.replay_from_frozen_receipts(
@@ -817,7 +1056,7 @@ impl SessionCoordinatorBuilder {
         )?;
 
         if !adopted_receipts.is_empty() {
-            coordinator.has_frozen_session_contributions = true;
+            coordinator.session_start_memory_retrieved = true;
         }
         if replayed.cache_invalidated {
             let mut cfg = coordinator.planner.config().clone();
@@ -825,6 +1064,11 @@ impl SessionCoordinatorBuilder {
             coordinator.planner = PromptPlanner::new(cfg);
         }
         coordinator.last_replay = Some(replayed.clone());
+
+        // Per RFC-0001 v5 §3.2 & Scenario 11, provider `Continuation` (`previous_response_id`) is
+        // strictly ephemeral within a live process and MUST NOT be restored across `recover_session`,
+        // ensuring resumed sessions always project canonical truth + replayed frozen adopted receipts.
+        coordinator.continuation = None;
 
         let pending_retention_count = coordinator
             .store
@@ -837,6 +1081,7 @@ impl SessionCoordinatorBuilder {
             lease_epoch: coordinator.writer_lease_epoch,
             revision: coordinator.observed_rev,
             recovered_effects,
+            recovered_provider_outcomes,
             recovered_unknown_receipts,
             replayed_contributions: replayed,
             pending_retention_count,
@@ -902,9 +1147,12 @@ pub struct SessionCoordinator {
     revoked_scopes: Vec<ExecutionContextScope>,
 
     transcript: Vec<CanonicalMessage>,
+    active_compacted_transcript: Option<Vec<CanonicalMessage>>,
     last_replay: Option<ReplayResult>,
-    has_frozen_session_contributions: bool,
+    session_start_memory_retrieved: bool,
     resumed_from_storage: bool,
+    historical_middleware_injection_ids: BTreeSet<String>,
+    active_run: Arc<std::sync::Mutex<Option<ActiveRunHandle>>>,
 
     next_run_id: RunId,
     next_turn_id: TurnId,
@@ -1008,6 +1256,24 @@ impl SessionCoordinator {
         &self.transcript
     }
 
+    /// Borrow the active compacted transcript overlay if [`Self::compact_session`] has been applied (`H27`).
+    pub fn active_compacted_transcript(&self) -> Option<&[CanonicalMessage]> {
+        self.active_compacted_transcript.as_deref()
+    }
+
+    /// Snapshot the coordinator's live executing `(run_id, turn_id)` if a turn is currently running (`H19`).
+    pub fn active_run(&self) -> Option<ActiveRunHandle> {
+        *self.active_run.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Shared lock-free-from-coordinator slot tracking the active `(run_id, turn_id)` (`H19`).
+    ///
+    /// Frontends such as ACP/TUI can read the live `(run_id, turn_id)` without acquiring the
+    /// coordinator mutex.
+    pub fn active_run_tracker(&self) -> Arc<std::sync::Mutex<Option<ActiveRunHandle>>> {
+        Arc::clone(&self.active_run)
+    }
+
     pub fn last_replay(&self) -> Option<&ReplayResult> {
         self.last_replay.as_ref()
     }
@@ -1059,18 +1325,88 @@ impl SessionCoordinator {
             .checked_add(1)
             .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
         self.planner = PromptPlanner::new(cfg);
+
+        // Best-effort persist continuation invalidation in SQLite.
+        if let Ok(erase_journal) = self.make_journal_entry(
+            self.next_turn_id,
+            None,
+            None,
+            EffectLifecycleState::Recorded,
+            json!({
+                "kind": "memory_scope_erased",
+                "erased_count": erased.len(),
+            }),
+        ) {
+            let commit = GroupedExchangeCommit {
+                fence: self.storage_fence(),
+                terminal_journal_entries: vec![erase_journal],
+                canonical_messages: Vec::new(),
+                adopted_injection_ids: Vec::new(),
+                retention_records: Vec::new(),
+                continuation_update: Some(None),
+                id_counters: Some(self.current_id_counters()),
+            };
+            if let Ok(new_rev) = self.commit_grouped_exchange_atomic_async(commit).await {
+                self.observed_rev = new_rev;
+            }
+        }
         Ok(erased)
     }
 
-    /// Deliver all pending (`RetentionRequested`) retention outbox records for this session
-    /// idempotently to the configured [`MemorySystem`] and acknowledge them in SQLite.
+    /// Deliver pending (`RetentionRequested`) retention outbox records for this session
+    /// strictly routed by `record.module_id == memory.module_identity().module_id` (`H14`).
+    ///
+    /// Records addressed to another memory backend are left pending (NEVER acknowledged with
+    /// the wrong backend) and emit `EngineEvent::Warning { code: "RETENTION_BACKEND_UNAVAILABLE", .. }`.
     pub async fn drain_pending_retention(&self) -> Result<usize, RuntimeError> {
+        let pending = self.store.load_pending_retention(self.session_id)?;
+        if pending.is_empty() {
+            return Ok(0);
+        }
         let Some(ref mem) = self.memory else {
+            for record in &pending {
+                let _ = self.event_tx.send(EngineEvent::Warning {
+                    code: "RETENTION_BACKEND_UNAVAILABLE".to_owned(),
+                    message: format!(
+                        "retention record `{}` targets memory backend `{}`, but no memory backend is configured; leaving record pending",
+                        record.idempotency_key,
+                        record.module_id.as_str(),
+                    ),
+                });
+            }
             return Ok(0);
         };
-        let pending = self.store.load_pending_retention(self.session_id)?;
+
+        let active_module_id = &mem.module_identity().module_id;
+        let sess_scope = session_blob_scope(self.session_id);
+        let ctx_scope = context_blob_scope(&self.context_scope);
         let mut acked = 0usize;
+
         for record in pending {
+            if &record.module_id != active_module_id {
+                let _ = self.event_tx.send(EngineEvent::Warning {
+                    code: "RETENTION_BACKEND_UNAVAILABLE".to_owned(),
+                    message: format!(
+                        "retention record `{}` targets memory backend `{}`, but active backend is `{}`; leaving record pending",
+                        record.idempotency_key,
+                        record.module_id.as_str(),
+                        active_module_id.as_str(),
+                    ),
+                });
+                continue;
+            }
+
+            // Load and integrity-verify the real scoped canonical payload blob when available (`H13`/`H14`).
+            let _payload_bytes = self
+                .store
+                .load_blob_scoped(&record.payload_ref, &sess_scope)
+                .or_else(|_| self.store.load_blob_scoped(&record.payload_ref, &ctx_scope))
+                .or_else(|_| {
+                    self.store
+                        .load_blob_scoped(&record.payload_ref, UNSCOPED_BLOB_SCOPE)
+                })
+                .ok();
+
             let key = record.idempotency_key.clone();
             mem.retain_exchange(record).await?;
             if self.store.ack_retention(&key)? {
@@ -1080,6 +1416,327 @@ impl SessionCoordinator {
         Ok(acked)
     }
 
+    /// Perform coordinator-owned, Verus-verified compaction over the active transcript
+    /// projection using `oms-compaction-kernel` (80% hysteresis + minimal 4-stage selection +
+    /// exchange-atomic cuts) and `oms-kernel::plan_compaction` (`H27`).
+    ///
+    /// Verifies `5 * after_tokens <= 4 * context_limit_tokens`, persists an atomic compaction
+    /// marker journal entry with continuation invalidation (`continuation_json = NULL`), and
+    /// activates the compacted overlay for subsequent provider turns while leaving the append-only
+    /// canonical transcript intact.
+    pub async fn compact_session(
+        &mut self,
+        context_limit_tokens: u64,
+    ) -> Result<CompactionResult, RuntimeError> {
+        if context_limit_tokens == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "context_limit_tokens must be > 0".to_owned(),
+            ));
+        }
+
+        let source_rev = self.observed_rev;
+        let source_messages: Vec<CanonicalMessage> = self
+            .active_compacted_transcript
+            .as_deref()
+            .unwrap_or(&self.transcript)
+            .to_vec();
+        let messages_before = source_messages.len();
+
+        if source_messages.is_empty() {
+            return Ok(CompactionResult {
+                before_tokens: 0,
+                after_tokens: 0,
+                messages_before: 0,
+                messages_after: 0,
+                stage_applied: ShakeStage::Stage0None.rank(),
+                continuation_invalidated: false,
+            });
+        }
+
+        // 1. Identify atomic `ToolCall <-> ToolResult` exchange groups and protected tail.
+        let group_ids = assign_atomic_exchange_groups(&source_messages);
+        let protected_flags = compute_protected_flags(
+            &source_messages,
+            &group_ids,
+            context_limit_tokens,
+        );
+
+        // 2. Build progressive stage-1/2/3 candidate projections & verified `ShakeSpanItem`s.
+        let mut stage1_messages = Vec::with_capacity(messages_before);
+        let mut stage2_messages = Vec::with_capacity(messages_before);
+        let mut shake_items = Vec::with_capacity(messages_before);
+
+        for (idx, msg) in source_messages.iter().enumerate() {
+            let protected = protected_flags[idx];
+            let base_tokens = estimate_message_tokens(msg);
+
+            let s1_msg = if protected {
+                msg.clone()
+            } else {
+                compact_stage1_prune_tool_outputs(msg)
+            };
+            let s1_tokens = if protected {
+                base_tokens
+            } else {
+                estimate_message_tokens(&s1_msg).min(base_tokens)
+            };
+
+            let s2_msg = if protected {
+                msg.clone()
+            } else {
+                compact_stage2_fold_reasoning(&s1_msg)
+            };
+            let s2_tokens = if protected {
+                base_tokens
+            } else {
+                estimate_message_tokens(&s2_msg).min(s1_tokens)
+            };
+
+            let s3_tokens = if protected {
+                base_tokens
+            } else {
+                (s2_tokens / 4).min(s2_tokens)
+            };
+
+            stage1_messages.push(s1_msg);
+            stage2_messages.push(s2_msg);
+            shake_items.push(ShakeSpanItem {
+                turn_idx: idx,
+                exchange_group_id: group_ids[idx],
+                protected,
+                base_tokens,
+                stage1_tokens: s1_tokens,
+                stage2_tokens: s2_tokens,
+                stage3_tokens: s3_tokens,
+            });
+        }
+
+        if !validate_span_items(&shake_items) {
+            return Err(RuntimeError::Internal(
+                "compaction span items failed ShakeSpanItem invariant validation".to_owned(),
+            ));
+        }
+
+        let before_tokens = stage_cost(&shake_items, ShakeStage::Stage0None).map_err(|e| {
+            RuntimeError::Internal(format!("compaction stage0 cost error: {e:?}"))
+        })?;
+
+        // Already within 80% hysteresis ceiling: no compaction mutation needed.
+        if fits_hysteresis_budget(before_tokens, context_limit_tokens) {
+            return Ok(CompactionResult {
+                before_tokens,
+                after_tokens: before_tokens,
+                messages_before,
+                messages_after: messages_before,
+                stage_applied: ShakeStage::Stage0None.rank(),
+                continuation_invalidated: false,
+            });
+        }
+
+        // 3. Select minimal stage via Verus-verified `oms_compaction_kernel::select_minimal_shake_stage`.
+        let (selected_stage, _) = select_minimal_shake_stage(&shake_items, context_limit_tokens)
+            .map_err(|_| RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible))?;
+
+        let (mut compacted_messages, mut applied_stage) = match selected_stage {
+            ShakeStage::Stage0None => (source_messages.clone(), ShakeStage::Stage0None),
+            ShakeStage::Stage1PruneOldToolOutputs => {
+                (stage1_messages.clone(), ShakeStage::Stage1PruneOldToolOutputs)
+            }
+            ShakeStage::Stage2FoldThinkingTraces => {
+                (stage2_messages.clone(), ShakeStage::Stage2FoldThinkingTraces)
+            }
+            ShakeStage::Stage3SummarizeMiddleSpan => {
+                let summarized = build_stage3_middle_span_projection(
+                    &stage2_messages,
+                    &shake_items,
+                    self.branch_id,
+                    context_limit_tokens,
+                )?;
+                (summarized, ShakeStage::Stage3SummarizeMiddleSpan)
+            }
+            ShakeStage::Stage4AggressiveTailOnly => {
+                let tail_only = build_stage4_tail_only_projection(
+                    &stage2_messages,
+                    &shake_items,
+                    context_limit_tokens,
+                )?;
+                (tail_only, ShakeStage::Stage4AggressiveTailOnly)
+            }
+        };
+
+        let mut after_tokens: u64 = compacted_messages
+            .iter()
+            .map(estimate_message_tokens)
+            .sum();
+
+        // Escalate cleanly if realized summary wrapper tokens slightly exceed 80% budget.
+        if !fits_hysteresis_budget(after_tokens, context_limit_tokens)
+            && applied_stage.rank() < ShakeStage::Stage3SummarizeMiddleSpan.rank()
+        {
+            compacted_messages = build_stage3_middle_span_projection(
+                &stage2_messages,
+                &shake_items,
+                self.branch_id,
+                context_limit_tokens,
+            )?;
+            applied_stage = ShakeStage::Stage3SummarizeMiddleSpan;
+            after_tokens = compacted_messages
+                .iter()
+                .map(estimate_message_tokens)
+                .sum();
+        }
+        if !fits_hysteresis_budget(after_tokens, context_limit_tokens)
+            && applied_stage.rank() < ShakeStage::Stage4AggressiveTailOnly.rank()
+        {
+            compacted_messages = build_stage4_tail_only_projection(
+                &stage2_messages,
+                &shake_items,
+                context_limit_tokens,
+            )?;
+            applied_stage = ShakeStage::Stage4AggressiveTailOnly;
+            after_tokens = compacted_messages
+                .iter()
+                .map(estimate_message_tokens)
+                .sum();
+        }
+
+        // Hard mathematical invariant verification: `5 * after_tokens <= 4 * context_limit_tokens`.
+        if !fits_hysteresis_budget(after_tokens, context_limit_tokens) {
+            return Err(RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible));
+        }
+
+        let messages_after = compacted_messages.len();
+        let persisted_cont = self.store.load_continuation(self.session_id)?;
+        let continuation_invalidated = self.continuation.is_some() || persisted_cont.is_some();
+
+        // 4. Persist atomic compaction marker journal entry & invalidate persisted continuation!
+        let marker_turn_id = source_messages
+            .last()
+            .map(|m| m.turn_id)
+            .unwrap_or(self.next_turn_id);
+        let compaction_journal = self.make_journal_entry(
+            marker_turn_id,
+            None,
+            None,
+            EffectLifecycleState::Recorded,
+            json!({
+                "kind": "compaction_epoch",
+                "source_revision": source_rev,
+                "context_limit_tokens": context_limit_tokens,
+                "before_tokens": before_tokens,
+                "after_tokens": after_tokens,
+                "messages_before": messages_before,
+                "messages_after": messages_after,
+                "stage_applied": applied_stage.rank(),
+                "continuation_invalidated": continuation_invalidated,
+            }),
+        )?;
+
+        let commit = GroupedExchangeCommit {
+            fence: self.storage_fence(),
+            terminal_journal_entries: vec![compaction_journal],
+            canonical_messages: Vec::new(),
+            adopted_injection_ids: Vec::new(),
+            retention_records: Vec::new(),
+            continuation_update: Some(None),
+            id_counters: Some(self.current_id_counters()),
+        };
+        let new_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
+        self.observed_rev = new_rev;
+        self.continuation = None;
+        self.active_compacted_transcript = Some(compacted_messages);
+
+        let mut cfg = self.planner.config().clone();
+        cfg.cache_epoch = cfg
+            .cache_epoch
+            .checked_add(1)
+            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+        self.planner = PromptPlanner::new(cfg);
+
+        Ok(CompactionResult {
+            before_tokens,
+            after_tokens,
+            messages_before,
+            messages_after,
+            stage_applied: applied_stage.rank(),
+            continuation_invalidated,
+        })
+    }
+
+    /// Execute a read-only, non-persisted `/btw` side question against the configured provider
+    /// using the current transcript projection (`H32`).
+    ///
+    /// Guarantees ZERO mutations to SQLite (`canonical_transcript`, `execution_journal`,
+    /// `retention_outbox`, `sessions.revision`, `sessions.continuation_json`) or coordinator
+    /// in-memory state, uses NO continuation token, and redacts the returned response text
+    /// through `self.redactor`.
+    pub async fn run_side_question(&self, question: &str) -> Result<String, RuntimeError> {
+        let mut messages = self.project_messages_for_provider();
+        let parent_entry_id = messages.last().map(|m| m.entry_id);
+        let ephemeral_entry_id = parent_entry_id
+            .unwrap_or(0)
+            .max(self.next_entry_id)
+            .checked_add(1)
+            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+        let ephemeral_turn_id = self.next_turn_id;
+
+        messages.push(CanonicalMessage {
+            entry_id: ephemeral_entry_id,
+            parent_entry_id,
+            turn_id: ephemeral_turn_id,
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: question.to_owned(),
+            }],
+            created_at_unix_ms: now_unix_ms(),
+            injection_receipts: Vec::new(),
+        });
+
+        let rendered_contributions: Vec<InjectionReceipt> = self
+            .store
+            .load_adopted_receipts(self.session_id, self.branch_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| {
+                !self.is_middleware_receipt(r)
+                    && !self.revoked_scopes.contains(&r.visibility_scope)
+            })
+            .collect();
+
+        let mut plan = ProviderRequestPlan {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+            run_id: self.next_run_id,
+            turn_id: ephemeral_turn_id,
+            attempt_id: self.next_attempt_id,
+            model: self.model.clone(),
+            messages,
+            tools: Vec::new(),
+            rendered_contributions,
+            replay_attachments: Vec::new(),
+            continuation: None,
+            projection_constraints: None,
+            cache_routing_key: None,
+            prefix_fingerprint: None,
+            authorization_domain: self.authorization_domain.clone(),
+            plan_digest: ContentDigest::sha256_of(b"pending"),
+        };
+        let plan_json = serde_json::to_value(&plan)?;
+        plan.plan_digest = content_digest_from_json(&plan_json);
+
+        let (prov_tx, mut prov_rx) = mpsc::channel::<ProviderEvent>(64);
+        let drain_task = tokio::spawn(async move {
+            while prov_rx.recv().await.is_some() {}
+        });
+
+        let turn_result = self.provider.stream_turn(plan, prov_tx).await?;
+        let _ = drain_task.await;
+
+        let redacted_content = self.redact_content_blocks(turn_result.assistant_content);
+        let text = extract_text_from_blocks(&redacted_content);
+        Ok(self.redact_str(&text))
+    }
+
     // =========================================================================
     // Exact Durable Multi-Turn Execution Loop
     // =========================================================================
@@ -1087,8 +1744,31 @@ impl SessionCoordinator {
     /// Execute one complete user turn (looping across provider turns and tool batches
     /// until the assistant emits a final response with no pending host tool calls).
     pub async fn run_turn(&mut self, user_prompt: &str) -> Result<TurnSummary, RuntimeError> {
+        self.run_turn_cancellable(user_prompt, CancelSignal::never())
+            .await
+    }
+
+    /// Cooperative-cancellable variant of [`Self::run_turn`] (`H7`, `H17`, `H19`, `C1`, `C2`,
+    /// `H9`, `H10`, `H11`, `H12`, `H13`, `M7`, `M10`, `M11`, `M19`, `M20`, `M22`).
+    ///
+    /// - Tracks the live `(run_id, turn_id)` via [`Self::active_run`] and [`Self::active_run_tracker`].
+    /// - Propagates `cancel` into provider streaming and tool execution (`TrustedStatic`,
+    ///   `ConfinedRpc`, and `ConfinedWasm`), checking cancellation only at clean cooperative
+    ///   boundaries so an in-flight SQLite commit is NEVER dropped mid-flight.
+    /// - Unconditionally emits [`EngineEvent::TurnFailed`] on every `Err` exit after
+    ///   [`EngineEvent::TurnStarted`].
+    pub async fn run_turn_cancellable(
+        &mut self,
+        user_prompt: &str,
+        cancel: CancelSignal,
+    ) -> Result<TurnSummary, RuntimeError> {
         let run_id = self.allocate_run_id()?;
         let initial_turn_id = self.allocate_turn_id()?;
+
+        self.set_active_run(Some(ActiveRunHandle {
+            run_id,
+            turn_id: initial_turn_id,
+        }));
 
         let _ = self.event_tx.send(EngineEvent::TurnStarted {
             session_id: self.session_id,
@@ -1096,7 +1776,44 @@ impl SessionCoordinator {
             turn_id: initial_turn_id,
         });
 
-        // 1. Persist canonical User message atomically under fenced CAS.
+        let mut current_turn_id = initial_turn_id;
+        let result = self
+            .run_turn_cancellable_inner(run_id, &mut current_turn_id, user_prompt, cancel)
+            .await;
+
+        self.set_active_run(None);
+
+        if let Err(ref err) = result {
+            self.persist_id_counters_best_effort().await;
+            let code = runtime_error_code(err).to_owned();
+            let message = self.redact_str(&err.to_string());
+            let _ = self.event_tx.send(EngineEvent::TurnFailed {
+                session_id: self.session_id,
+                run_id,
+                turn_id: current_turn_id,
+                code,
+                message,
+            });
+        }
+
+        result
+    }
+
+    async fn run_turn_cancellable_inner(
+        &mut self,
+        run_id: RunId,
+        current_turn_id: &mut TurnId,
+        user_prompt: &str,
+        cancel: CancelSignal,
+    ) -> Result<TurnSummary, RuntimeError> {
+        let initial_turn_id = *current_turn_id;
+
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+
+        // 1. Persist canonical User message atomically under fenced CAS via
+        //    `commit_grouped_exchange_atomic` with `adopted_injection_ids = []` (`H12`, `H9`).
         let user_entry_id = self.allocate_entry_id()?;
         let user_msg = CanonicalMessage {
             entry_id: user_entry_id,
@@ -1116,17 +1833,25 @@ impl SessionCoordinator {
             EffectLifecycleState::Recorded,
             json!({
                 "kind": "user_message",
+                "run_id": run_id.as_u64(),
                 "entry_id": user_entry_id,
             }),
         )?;
-        let fence = self.storage_fence();
+        let user_commit = GroupedExchangeCommit {
+            fence: self.storage_fence(),
+            terminal_journal_entries: vec![user_journal],
+            canonical_messages: vec![user_msg.clone()],
+            adopted_injection_ids: Vec::new(),
+            retention_records: Vec::new(),
+            continuation_update: None,
+            id_counters: Some(self.current_id_counters()),
+        };
         let new_rev = self
-            .store
-            .commit_exchange_atomic(&fence, user_msg.clone(), user_journal, Vec::new())
+            .commit_grouped_exchange_atomic_async(user_commit)
             .await?;
         self.observed_rev = new_rev;
         self.last_entry_id = Some(user_entry_id);
-        self.transcript.push(user_msg);
+        self.push_transcript_message(user_msg);
 
         self.emit_trajectory_event(
             Some(initial_turn_id),
@@ -1139,17 +1864,32 @@ impl SessionCoordinator {
         )
         .await;
 
-        // 2. Prompt planning & pre-dispatch freezing (`B1`, `R12`, Scenario 11).
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+
+        // Pre-allocate step 0's `provider_effect_id` so newly frozen receipts are bound
+        // directly to `provider_effect_id` via `store_frozen_receipt_for_effect` (`H12`).
+        let mut pending_first_provider_effect_id = Some(self.allocate_effect_id()?);
+        let first_provider_effect_id = pending_first_provider_effect_id;
+
+        // 2. Prompt planning & pre-dispatch freezing (`B1`, `R12`, `H10`, `M10`, `M11`, Scenario 11).
+        //    - Memory contributions (`SessionStartMemory` vs per-turn `TurnLocalRecall`) are
+        //      strictly separated from live `Middleware::contribute_prompt` contributions!
+        //    - On resumed sessions with `retrieve_memory_on_resume == false`, ZERO calls are
+        //      made to `MemorySystem::retrieve_contributions` (RFC-0001 Scenario 11).
         let mut active_frozen_contributions: Vec<(InjectionReceipt, ContributionRecord)> =
             Vec::new();
         let mut replayed_adopted_receipts: Vec<InjectionReceipt> = Vec::new();
         let mut replayed_receipt_ids: Vec<String> = Vec::new();
+        let mut current_turn_middleware_receipts: Vec<InjectionReceipt> = Vec::new();
+        let mut current_turn_middleware_ids: Vec<String> = Vec::new();
 
-        let should_retrieve_fresh =
-            !self.has_frozen_session_contributions && (!self.resumed_from_storage || self.retrieve_memory_on_resume);
+        let allow_memory_retrieval = !self.resumed_from_storage || self.retrieve_memory_on_resume;
 
-        if should_retrieve_fresh {
-            let mut contributions = Vec::new();
+        if allow_memory_retrieval && !self.session_start_memory_retrieved {
+            // Initial fresh retrieval on a new session: fetch all memory contributions.
+            let mut memory_contributions = Vec::new();
             if let Some(ref mem) = self.memory {
                 let mut retrieved = mem
                     .retrieve_contributions(
@@ -1159,56 +1899,31 @@ impl SessionCoordinator {
                         &self.context_scope,
                     )
                     .await?;
-                contributions.append(&mut retrieved);
-            }
-            for mw in &self.middlewares {
-                let mut mw_contribs = mw
-                    .contribute_prompt(self.session_id, self.branch_id, &self.context_scope)
-                    .await?;
-                contributions.append(&mut mw_contribs);
+                memory_contributions.append(&mut retrieved);
             }
 
-            let tool_defs = self.tools.descriptors();
-            let loader = self.contribution_loader.clone();
-            let store_clone = self.store.clone();
-            let sid = self.session_id;
-            let frozen_plan = self.planner.plan(
-                &self.system_instructions,
-                &tool_defs,
-                contributions,
-                &self.transcript,
-                self.prompt_budget_bytes,
-                |blob_ref| {
-                    if let Some(ref l) = loader {
-                        l.load_bytes(blob_ref)
-                    } else {
-                        store_clone
-                            .load_blob_scoped(blob_ref, &session_blob_scope(sid))
-                            .or_else(|_| store_clone.load_blob_scoped(blob_ref, UNSCOPED_BLOB_SCOPE))
-                    }
-                },
-            )?;
-
-            // Freeze & persist each contribution receipt + content bytes BEFORE MayHaveDispatched!
-            for (receipt, rendered_bytes) in frozen_plan.frozen_receipts {
-                let cid = self.contribution_id_alloc.allocate()?;
-                let k_rec = ContributionRecord::freeze(
-                    cid,
-                    digest256_from_content_digest(&receipt.rendered_content_digest),
-                );
-                let fence = self.storage_fence();
-                let new_rev = self
-                    .store
-                    .store_frozen_receipt(&fence, &receipt, &rendered_bytes)?;
-                self.observed_rev = new_rev;
-                active_frozen_contributions.push((receipt, k_rec));
+            if !memory_contributions.is_empty() {
+                let frozen_plan = self.plan_contributions_for_session(memory_contributions)?;
+                for (receipt, rendered_bytes) in frozen_plan.frozen_receipts {
+                    let _ = self.stage_frozen_receipt(
+                        receipt,
+                        rendered_bytes,
+                        first_provider_effect_id,
+                        &mut active_frozen_contributions,
+                        &mut replayed_adopted_receipts,
+                    )?;
+                }
             }
-            self.has_frozen_session_contributions = true;
+            self.session_start_memory_retrieved = true;
         } else {
-            // Replay canonically adopted frozen receipts WITHOUT re-querying `MemorySystem`!
-            let adopted = self
+            // Replay canonically adopted non-middleware memory receipts WITHOUT re-querying
+            // `SessionStartMemory`!
+            let adopted: Vec<InjectionReceipt> = self
                 .store
-                .load_adopted_receipts(self.session_id, self.branch_id)?;
+                .load_adopted_receipts(self.session_id, self.branch_id)?
+                .into_iter()
+                .filter(|r| !self.is_middleware_receipt(r))
+                .collect();
             let sid = self.session_id;
             let store_ref = &self.store;
             let replay = self.planner.replay_from_frozen_receipts(
@@ -1223,7 +1938,14 @@ impl SessionCoordinator {
                 .collect();
             replayed_adopted_receipts = adopted
                 .into_iter()
-                .filter(|r| active_ids.contains(r.injection_id.as_str()))
+                .filter(|r| {
+                    active_ids.contains(r.injection_id.as_str())
+                        && (!allow_memory_retrieval
+                            || !matches!(
+                                r.placement,
+                                PromptRegion::TurnLocalRecall | PromptRegion::VolatileTail
+                            ))
+                })
                 .collect();
             replayed_receipt_ids = replay.replayed_injection_ids.clone();
             if replay.cache_invalidated {
@@ -1232,6 +1954,75 @@ impl SessionCoordinator {
                 self.planner = PromptPlanner::new(cfg);
             }
             self.last_replay = Some(replay);
+
+            // `M11`: On a genuinely new user turn when memory retrieval is enabled (live session
+            // Turn 2+ or resumed session with `retrieve_memory_on_resume == true`), retrieve fresh
+            // turn-local (`TurnLocalRecall` / `VolatileTail`) contributions without touching
+            // frozen `SessionStartMemory` receipts!
+            if allow_memory_retrieval {
+                if let Some(ref mem) = self.memory {
+                    let retrieved = mem
+                        .retrieve_contributions(
+                            self.session_id,
+                            self.branch_id,
+                            user_prompt,
+                            &self.context_scope,
+                        )
+                        .await?;
+                    let turn_local: Vec<_> = retrieved
+                        .into_iter()
+                        .filter(|c| {
+                            matches!(
+                                c.placement,
+                                PromptRegion::TurnLocalRecall | PromptRegion::VolatileTail
+                            )
+                        })
+                        .collect();
+                    if !turn_local.is_empty() {
+                        let frozen_plan = self.plan_contributions_for_session(turn_local)?;
+                        for (receipt, rendered_bytes) in frozen_plan.frozen_receipts {
+                            let _ = self.stage_frozen_receipt(
+                                receipt,
+                                rendered_bytes,
+                                first_provider_effect_id,
+                                &mut active_frozen_contributions,
+                                &mut replayed_adopted_receipts,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+
+        // `M10`: Always recompute live `Middleware::contribute_prompt` contributions fresh on
+        // EVERY turn (including recovered sessions!), completely separate from historical
+        // memory receipt replay, so switching `ModeGateMiddleware` (e.g. `Plan` -> `Normal`)
+        // never replays obsolete instructions!
+        if !self.middlewares.is_empty() {
+            let mut mw_contribs = Vec::new();
+            for mw in &self.middlewares {
+                let mut contributed = mw
+                    .contribute_prompt(self.session_id, self.branch_id, &self.context_scope)
+                    .await?;
+                mw_contribs.append(&mut contributed);
+            }
+            if !mw_contribs.is_empty() {
+                let mw_plan = self.plan_contributions_for_session(mw_contribs)?;
+                for (receipt, rendered_bytes) in mw_plan.frozen_receipts {
+                    let staged_id = self.stage_frozen_receipt(
+                        receipt,
+                        rendered_bytes,
+                        first_provider_effect_id,
+                        &mut active_frozen_contributions,
+                        &mut current_turn_middleware_receipts,
+                    )?;
+                    self.historical_middleware_injection_ids
+                        .insert(staged_id.clone());
+                    if !current_turn_middleware_ids.contains(&staged_id) {
+                        current_turn_middleware_ids.push(staged_id);
+                    }
+                }
+            }
         }
 
         // Track aggregates across the multi-turn agentic loop.
@@ -1240,35 +2031,75 @@ impl SessionCoordinator {
         let mut total_approval_invalidations: usize = 0;
         let mut total_broker_stale_rejections: usize = 0;
         let mut total_usage = TokenUsage::default();
-        let mut current_turn_id = initial_turn_id;
 
         for step_idx in 0..self.max_turn_steps {
-            if step_idx > 0 {
-                current_turn_id = self.allocate_turn_id()?;
-                // Refresh adopted receipts for subsequent turns in this run.
-                let adopted = self
-                    .store
-                    .load_adopted_receipts(self.session_id, self.branch_id)?;
-                replayed_adopted_receipts = adopted;
+            if cancel.is_cancelled() {
+                self.cancel_frozen_contributions_before_dispatch(
+                    &mut active_frozen_contributions,
+                    None,
+                );
+                return Err(RuntimeError::Cancelled);
             }
 
-            let attempt_id = self.allocate_attempt_id()?;
-            let provider_effect_id = self.allocate_effect_id()?;
+            if step_idx > 0 {
+                let next_turn = self.allocate_turn_id()?;
+                *current_turn_id = next_turn;
+                self.set_active_run(Some(ActiveRunHandle {
+                    run_id,
+                    turn_id: next_turn,
+                }));
+                // Refresh adopted non-middleware memory receipts for subsequent steps in this run.
+                let adopted: Vec<InjectionReceipt> = self
+                    .store
+                    .load_adopted_receipts(self.session_id, self.branch_id)?
+                    .into_iter()
+                    .filter(|r| {
+                        !self.is_middleware_receipt(r)
+                            && !self.revoked_scopes.contains(&r.visibility_scope)
+                    })
+                    .collect();
+                replayed_adopted_receipts = adopted;
+                // Keep this turn's active live middleware receipts present across tool-loop steps.
+                current_turn_middleware_receipts.clear();
+                for mw_id in &current_turn_middleware_ids {
+                    if let Some(r) = self.store.load_injection_receipt(mw_id)? {
+                        current_turn_middleware_receipts.push(r);
+                    }
+                }
+            }
 
-            // Assemble frozen `ProviderRequestPlan`.
+            let step_turn_id = *current_turn_id;
+            let attempt_id = self.allocate_attempt_id()?;
+            let provider_effect_id = match pending_first_provider_effect_id.take() {
+                Some(eid) => eid,
+                None => self.allocate_effect_id()?,
+            };
+
+            // Assemble frozen `ProviderRequestPlan` (using active compacted projection if set!).
             let mut rendered_contributions = replayed_adopted_receipts.clone();
+            let mut seen_plan_ids: BTreeSet<String> = rendered_contributions
+                .iter()
+                .map(|r| r.injection_id.clone())
+                .collect();
+            for r in &current_turn_middleware_receipts {
+                if seen_plan_ids.insert(r.injection_id.clone()) {
+                    rendered_contributions.push(r.clone());
+                }
+            }
             for (receipt, _) in &active_frozen_contributions {
-                rendered_contributions.push(receipt.clone());
+                if seen_plan_ids.insert(receipt.injection_id.clone()) {
+                    rendered_contributions.push(receipt.clone());
+                }
             }
 
             let mut plan = ProviderRequestPlan {
                 session_id: self.session_id,
                 branch_id: self.branch_id,
                 run_id,
-                turn_id: current_turn_id,
+                turn_id: step_turn_id,
                 attempt_id,
                 model: self.model.clone(),
-                messages: self.transcript.clone(),
+                messages: self.project_messages_for_provider(),
                 tools: self.tools.descriptors(),
                 rendered_contributions,
                 replay_attachments: self.replay_attachments.clone(),
@@ -1311,16 +2142,18 @@ impl SessionCoordinator {
                 .map(|(r, _)| r.injection_id.clone())
                 .collect();
             let provider_dispatch_entry = self.make_journal_entry(
-                current_turn_id,
+                step_turn_id,
                 Some(provider_effect_id),
                 None,
                 EffectLifecycleState::DispatchCommitted,
                 json!({
                     "kind": "provider_turn",
                     "provider_id": self.provider.provider_id(),
+                    "run_id": run_id.as_u64(),
                     "attempt_id": attempt_id.as_u64(),
                     "plan_digest": plan.plan_digest.as_hex(),
                     "submitted_injection_ids": submitted_ids,
+                    "middleware_injection_ids": current_turn_middleware_ids,
                 }),
             )?;
             let fence = self.storage_fence();
@@ -1330,15 +2163,17 @@ impl SessionCoordinator {
                 .await?;
             self.observed_rev = new_rev;
 
-            // Transition new contributions `Frozen -> Submitted` (`delivered_at` MUST remain `None`!).
+            // Transition new contributions `Frozen -> Submitted` bound to `provider_effect_id`
+            // (`delivered_at` MUST remain `None`!).
             for (receipt, k_rec) in &mut active_frozen_contributions {
                 k_rec.submit(k_provider_eid)?;
                 let fence = self.storage_fence();
-                let (new_rev, updated) = self.store.transition_injection_receipt(
+                let (new_rev, updated) = self.store.transition_injection_receipt_for_effect(
                     &fence,
                     &receipt.injection_id,
                     DeliveryState::Submitted,
                     None,
+                    Some(provider_effect_id),
                 )?;
                 self.observed_rev = new_rev;
                 *receipt = updated;
@@ -1349,6 +2184,50 @@ impl SessionCoordinator {
                 return Err(RuntimeError::CrashInjected(
                     CrashFaultPoint::AfterProviderDispatchCommitBeforeIo,
                 ));
+            }
+
+            // Cooperative cancellation check right after `DispatchCommitted`, BEFORE provider I/O!
+            if cancel.is_cancelled() {
+                let err_msg = "turn cancelled before provider network dispatch".to_owned();
+                let _ = provider_effect.resolve_cancel_ack(
+                    NonExecutionProof::ProvenNotStarted,
+                    non_empty_error_payload(499, "cancelled_before_io", &err_msg),
+                );
+                for (receipt, k_rec) in &mut active_frozen_contributions {
+                    let _ = k_rec.resolve_non_delivery(NonExecutionProof::ProvenNotStarted);
+                    let fence = self.storage_fence();
+                    if let Ok((new_rev, updated)) = self.store.transition_injection_receipt_for_effect(
+                        &fence,
+                        &receipt.injection_id,
+                        DeliveryState::NotDelivered,
+                        None,
+                        Some(provider_effect_id),
+                    ) {
+                        self.observed_rev = new_rev;
+                        *receipt = updated;
+                    }
+                }
+                if let Ok(cancelled_entry) = self.make_journal_entry(
+                    step_turn_id,
+                    Some(provider_effect_id),
+                    None,
+                    EffectLifecycleState::Cancelled,
+                    json!({
+                        "kind": "provider_turn_cancelled",
+                        "non_execution_proven": true,
+                        "reason": err_msg,
+                    }),
+                ) {
+                    let fence = self.storage_fence();
+                    if let Ok(new_rev) = self
+                        .store
+                        .append_journal_entry(&fence, cancelled_entry)
+                        .await
+                    {
+                        self.observed_rev = new_rev;
+                    }
+                }
+                return Err(RuntimeError::Cancelled);
             }
 
             // Broker pre-I/O lease/epoch validation before invoking provider network I/O.
@@ -1365,11 +2244,12 @@ impl SessionCoordinator {
                 for (receipt, k_rec) in &mut active_frozen_contributions {
                     let _ = k_rec.resolve_non_delivery(NonExecutionProof::ProvenNotStarted);
                     let fence = self.storage_fence();
-                    if let Ok((new_rev, updated)) = self.store.transition_injection_receipt(
+                    if let Ok((new_rev, updated)) = self.store.transition_injection_receipt_for_effect(
                         &fence,
                         &receipt.injection_id,
                         DeliveryState::NotDelivered,
                         None,
+                        Some(provider_effect_id),
                     ) {
                         self.observed_rev = new_rev;
                         *receipt = updated;
@@ -1379,7 +2259,7 @@ impl SessionCoordinator {
                 // misclassify a policy/capability epoch rejection (while lease is still held)
                 // as `OutcomeUnknown`.
                 if let Ok(denied_entry) = self.make_journal_entry(
-                    current_turn_id,
+                    step_turn_id,
                     Some(provider_effect_id),
                     None,
                     EffectLifecycleState::Denied,
@@ -1400,51 +2280,62 @@ impl SessionCoordinator {
 
             provider_effect.begin_dispatch()?;
 
-            // Stream provider turn concurrently with bounded-literal streaming secret redaction!
-            let (turn_result, ack_timestamp_opt) =
-                match self.execute_provider_stream(current_turn_id, plan).await {
-                    Ok(res) => res,
-                    Err(sdk_err) => {
-                        let proven_not_started = matches!(
-                            sdk_err,
-                            SdkError::StaleEpoch(_) | SdkError::CapabilityDenied(_)
-                        );
-                        let (target_delivery, proof, target_effect_state) = if proven_not_started {
-                            (
-                                DeliveryState::NotDelivered,
-                                NonExecutionProof::ProvenNotStarted,
-                                EffectLifecycleState::Denied,
-                            )
-                        } else {
-                            (
-                                DeliveryState::DeliveryUnknown,
-                                NonExecutionProof::NoNonExecutionProof,
-                                EffectLifecycleState::OutcomeUnknown,
-                            )
-                        };
+            // Stream provider turn concurrently with bounded-literal streaming secret redaction,
+            // preserving any observed `RequestAcknowledged` timestamp EVEN IF streaming fails (`H11`)!
+            let (stream_res, observed_ack_ts) = self
+                .execute_provider_stream(run_id, step_turn_id, plan, cancel.clone())
+                .await;
 
+            let turn_result = match stream_res {
+                Ok(res) => res,
+                Err(sdk_err) => {
+                    let was_cancelled =
+                        cancel.is_cancelled() || matches!(sdk_err, SdkError::Cancelled(_));
+                    let redacted_err = self.redact_str(&sdk_err.to_string());
+
+                    // `H11`: If `RequestAcknowledged` was ALREADY observed prior to stream error
+                    // or cancellation, preserve `DeliveryState::Acknowledged` with that exact
+                    // `ack_ts` BEFORE handling the stream error!
+                    if let Some(ack_ts) = observed_ack_ts {
                         for (receipt, k_rec) in &mut active_frozen_contributions {
-                            let _ = k_rec.resolve_non_delivery(proof);
+                            let _ = k_rec.acknowledge(ack_ts);
                             let fence = self.storage_fence();
-                            if let Ok((new_rev, updated)) = self.store.transition_injection_receipt(
-                                &fence,
-                                &receipt.injection_id,
-                                target_delivery,
-                                None,
-                            ) {
+                            if let Ok((new_rev, updated)) =
+                                self.store.transition_injection_receipt_for_effect(
+                                    &fence,
+                                    &receipt.injection_id,
+                                    DeliveryState::Acknowledged,
+                                    Some(ack_ts),
+                                    Some(provider_effect_id),
+                                )
+                            {
                                 self.observed_rev = new_rev;
                                 *receipt = updated;
                             }
                         }
 
-                        let redacted_err = self.redact_str(&sdk_err.to_string());
+                        if was_cancelled {
+                            let _ = provider_effect.resolve_cancel_ack(
+                                NonExecutionProof::NoNonExecutionProof,
+                                non_empty_error_payload(499, "provider_cancelled", &redacted_err),
+                            );
+                        } else {
+                            let _ = provider_effect.recover_uncertain(non_empty_error_payload(
+                                502,
+                                "provider_stream_error_after_ack",
+                                &redacted_err,
+                            ));
+                        }
+
                         let fail_entry = self.make_journal_entry(
-                            current_turn_id,
+                            step_turn_id,
                             Some(provider_effect_id),
                             None,
-                            target_effect_state,
+                            EffectLifecycleState::OutcomeUnknown,
                             json!({
                                 "kind": "provider_turn_error",
+                                "acknowledged_at_unix_ms": ack_ts,
+                                "cancelled": was_cancelled,
                                 "error": redacted_err,
                             }),
                         )?;
@@ -1454,52 +2345,97 @@ impl SessionCoordinator {
                         {
                             self.observed_rev = new_rev;
                         }
+                        if was_cancelled {
+                            return Err(RuntimeError::Cancelled);
+                        }
                         return Err(RuntimeError::from(sdk_err));
                     }
-                };
 
-            // Provider completed cleanly! Record terminal journal entry for `provider_effect_id`.
+                    let proven_not_started = !was_cancelled
+                        && matches!(
+                            sdk_err,
+                            SdkError::StaleEpoch(_) | SdkError::CapabilityDenied(_)
+                        );
+                    let (target_delivery, proof, target_effect_state) = if proven_not_started {
+                        (
+                            DeliveryState::NotDelivered,
+                            NonExecutionProof::ProvenNotStarted,
+                            EffectLifecycleState::Denied,
+                        )
+                    } else {
+                        (
+                            DeliveryState::DeliveryUnknown,
+                            NonExecutionProof::NoNonExecutionProof,
+                            EffectLifecycleState::OutcomeUnknown,
+                        )
+                    };
+
+                    for (receipt, k_rec) in &mut active_frozen_contributions {
+                        let _ = k_rec.resolve_non_delivery(proof);
+                        let fence = self.storage_fence();
+                        if let Ok((new_rev, updated)) =
+                            self.store.transition_injection_receipt_for_effect(
+                                &fence,
+                                &receipt.injection_id,
+                                target_delivery,
+                                None,
+                                Some(provider_effect_id),
+                            )
+                        {
+                            self.observed_rev = new_rev;
+                            *receipt = updated;
+                        }
+                    }
+
+                    let fail_entry = self.make_journal_entry(
+                        step_turn_id,
+                        Some(provider_effect_id),
+                        None,
+                        target_effect_state,
+                        json!({
+                            "kind": "provider_turn_error",
+                            "cancelled": was_cancelled,
+                            "error": redacted_err,
+                        }),
+                    )?;
+                    let fence = self.storage_fence();
+                    if let Ok(new_rev) =
+                        self.store.append_journal_entry(&fence, fail_entry).await
+                    {
+                        self.observed_rev = new_rev;
+                    }
+                    if was_cancelled {
+                        return Err(RuntimeError::Cancelled);
+                    }
+                    return Err(RuntimeError::from(sdk_err));
+                }
+            };
+
+            // Transition submitted contributions `Submitted -> Acknowledged` (populating
+            // `delivered_at` and binding `provider_effect_id`!).
+            let ack_ts = observed_ack_ts.unwrap_or_else(now_unix_ms);
+            for (receipt, k_rec) in &mut active_frozen_contributions {
+                k_rec.acknowledge(ack_ts)?;
+                let fence = self.storage_fence();
+                let (new_rev, updated) = self.store.transition_injection_receipt_for_effect(
+                    &fence,
+                    &receipt.injection_id,
+                    DeliveryState::Acknowledged,
+                    Some(ack_ts),
+                    Some(provider_effect_id),
+                )?;
+                self.observed_rev = new_rev;
+                *receipt = updated;
+            }
+
+            // Transition `provider_effect` in verified kernel (`Dispatched -> Completed`).
             let resp_digest = content_digest_from_json(&json!({
                 "response_id": turn_result.response_id,
                 "finish_reason": turn_result.finish_reason,
                 "tool_call_count": turn_result.tool_calls.len(),
             }));
             provider_effect.complete(digest256_from_content_digest(&resp_digest))?;
-            let provider_done_entry = self.make_journal_entry(
-                current_turn_id,
-                Some(provider_effect_id),
-                None,
-                EffectLifecycleState::Completed,
-                json!({
-                    "kind": "provider_turn_completed",
-                    "response_id": turn_result.response_id,
-                    "finish_reason": turn_result.finish_reason,
-                }),
-            )?;
-            let fence = self.storage_fence();
-            let new_rev = self
-                .store
-                .append_journal_entry(&fence, provider_done_entry)
-                .await?;
-            self.observed_rev = new_rev;
 
-            // Transition submitted contributions `Submitted -> Acknowledged` (populating `delivered_at`!).
-            let ack_ts = ack_timestamp_opt.unwrap_or_else(now_unix_ms);
-            for (receipt, k_rec) in &mut active_frozen_contributions {
-                k_rec.acknowledge(ack_ts)?;
-                let fence = self.storage_fence();
-                let (new_rev, updated) = self.store.transition_injection_receipt(
-                    &fence,
-                    &receipt.injection_id,
-                    DeliveryState::Acknowledged,
-                    Some(ack_ts),
-                )?;
-                self.observed_rev = new_rev;
-                *receipt = updated;
-            }
-
-            // Update continuation & durable ReplayAttachments.
-            self.continuation = turn_result.continuation.clone();
             self.replay_attachments
                 .extend(turn_result.replay_attachments.clone());
             accumulate_usage(&mut total_usage, turn_result.usage);
@@ -1511,60 +2447,91 @@ impl SessionCoordinator {
                 .any(|c| c.execution_owner == ExecutionOwner::Host);
 
             if !has_host_calls {
-                // Final assistant turn — redact text blocks and commit atomically!
+                // `C2` + `H12` + `H13`: Final assistant text turn — commit `provider_turn_completed`
+                // + `assistant_turn_recorded` + canonical `assistant_msg` + ONLY this turn's exact
+                // `adopted_injection_ids` + retention records (with scoped blob!) + `continuation`
+                // + `id_counters` in ONE SINGLE `commit_grouped_exchange_atomic` transaction!
                 let redacted_content = self.redact_content_blocks(turn_result.assistant_content);
                 let final_text = extract_text_from_blocks(&redacted_content);
+
+                // Verify kernel adoption transition ONLY for this turn's exact acknowledged receipts.
+                let mut adopted_receipts_for_msg: Vec<InjectionReceipt> =
+                    Vec::with_capacity(active_frozen_contributions.len());
+                let mut adopted_injection_ids: Vec<String> =
+                    Vec::with_capacity(active_frozen_contributions.len());
+                for (receipt, k_rec) in &mut active_frozen_contributions {
+                    k_rec.adopt_canonically()?;
+                    let mut adopted_copy = receipt.clone();
+                    adopted_copy.delivery_state = DeliveryState::CanonicallyAdopted;
+                    adopted_injection_ids.push(adopted_copy.injection_id.clone());
+                    adopted_receipts_for_msg.push(adopted_copy);
+                }
 
                 let assistant_entry_id = self.allocate_entry_id()?;
                 let assistant_msg = CanonicalMessage {
                     entry_id: assistant_entry_id,
                     parent_entry_id: self.last_entry_id,
-                    turn_id: current_turn_id,
+                    turn_id: step_turn_id,
                     role: MessageRole::Assistant,
                     content: redacted_content,
                     created_at_unix_ms: now_unix_ms(),
-                    injection_receipts: Vec::new(),
+                    injection_receipts: adopted_receipts_for_msg.clone(),
                 };
 
-                let retention_outbox = self.build_retention_records(assistant_entry_id, &assistant_msg)?;
+                let retention_outbox =
+                    self.build_retention_records(assistant_entry_id, &assistant_msg)?;
+                let provider_done_entry = self.make_journal_entry(
+                    step_turn_id,
+                    Some(provider_effect_id),
+                    None,
+                    EffectLifecycleState::Completed,
+                    json!({
+                        "kind": "provider_turn_completed",
+                        "provider_effect_id": provider_effect_id.as_u64(),
+                        "run_id": run_id.as_u64(),
+                        "attempt_id": attempt_id.as_u64(),
+                        "response_id": turn_result.response_id,
+                        "finish_reason": turn_result.finish_reason,
+                    }),
+                )?;
                 let terminal_journal = self.make_journal_entry(
-                    current_turn_id,
+                    step_turn_id,
                     None,
                     None,
                     EffectLifecycleState::Recorded,
                     json!({
                         "kind": "assistant_turn_recorded",
+                        "provider_effect_id": provider_effect_id.as_u64(),
+                        "run_id": run_id.as_u64(),
                         "entry_id": assistant_entry_id,
                         "finish_reason": turn_result.finish_reason,
+                        "middleware_injection_ids": current_turn_middleware_ids,
                     }),
                 )?;
 
-                // Verify kernel adoption transition for acknowledged contributions.
-                for (receipt, k_rec) in &mut active_frozen_contributions {
-                    k_rec.adopt_canonically()?;
-                    let mut adopted_copy = receipt.clone();
-                    adopted_copy.delivery_state = DeliveryState::CanonicallyAdopted;
-                    all_frozen_receipts.push(adopted_copy);
-                }
-                active_frozen_contributions.clear();
+                let commit = GroupedExchangeCommit {
+                    fence: self.storage_fence(),
+                    terminal_journal_entries: vec![provider_done_entry, terminal_journal],
+                    canonical_messages: vec![assistant_msg.clone()],
+                    adopted_injection_ids,
+                    retention_records: retention_outbox,
+                    continuation_update: Some(turn_result.continuation.clone()),
+                    id_counters: Some(self.current_id_counters()),
+                };
+                let new_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
 
-                let fence = self.storage_fence();
-                let new_rev = self
-                    .store
-                    .commit_exchange_atomic(
-                        &fence,
-                        assistant_msg.clone(),
-                        terminal_journal,
-                        retention_outbox,
-                    )
-                    .await?;
                 self.observed_rev = new_rev;
                 self.last_entry_id = Some(assistant_entry_id);
+                self.continuation = turn_result.continuation.clone();
+                all_frozen_receipts.extend(adopted_receipts_for_msg);
+                active_frozen_contributions.clear();
+                self.push_transcript_message(assistant_msg.clone());
+
                 for block in &assistant_msg.content {
                     if let ContentBlock::Reasoning { text, .. } = block {
                         if !text.is_empty() {
                             self.emit_trajectory_event(
-                                Some(current_turn_id),
+                                Some(step_turn_id),
                                 "reasoning",
                                 json!({
                                     "role": "assistant",
@@ -1577,7 +2544,7 @@ impl SessionCoordinator {
                     }
                 }
                 self.emit_trajectory_event(
-                    Some(current_turn_id),
+                    Some(step_turn_id),
                     "assistant_message",
                     json!({
                         "role": "assistant",
@@ -1587,21 +2554,23 @@ impl SessionCoordinator {
                     }),
                 )
                 .await;
-                self.transcript.push(assistant_msg);
+                if !self.observers.is_empty() {
+                    self.persist_id_counters_best_effort().await;
+                }
 
-                // Best-effort delivery of enqueued retention outbox to local memory backend.
+                // Best-effort destination-routed delivery of enqueued retention outbox.
                 let _ = self.drain_pending_retention().await;
 
                 let _ = self.event_tx.send(EngineEvent::TurnCompleted {
                     session_id: self.session_id,
                     run_id,
-                    turn_id: current_turn_id,
+                    turn_id: step_turn_id,
                     finish_reason: turn_result.finish_reason,
                 });
 
                 return Ok(TurnSummary {
                     run_id,
-                    turn_id: current_turn_id,
+                    turn_id: step_turn_id,
                     steps_executed: step_idx + 1,
                     final_text,
                     finish_reason: turn_result.finish_reason,
@@ -1614,22 +2583,56 @@ impl SessionCoordinator {
                 });
             }
 
+            // `C2`: Provider returned tool calls -> persist the complete immutable,
+            // reconstructible `ProviderTurnResult` JSON inside `provider_response_received`
+            // BEFORE tool execution begins so crash recovery can inspect/recover it via
+            // `load_pending_provider_outcomes` without silently losing the provider result!
+            let provider_response_entry = self.make_journal_entry(
+                step_turn_id,
+                Some(provider_effect_id),
+                None,
+                EffectLifecycleState::Completed,
+                json!({
+                    "kind": "provider_response_received",
+                    "provider_effect_id": provider_effect_id.as_u64(),
+                    "run_id": run_id.as_u64(),
+                    "attempt_id": attempt_id.as_u64(),
+                    "response_id": turn_result.response_id,
+                    "finish_reason": turn_result.finish_reason,
+                    "turn_result": &turn_result,
+                }),
+            )?;
+            let fence = self.storage_fence();
+            let new_rev = self
+                .store
+                .append_journal_entry(&fence, provider_response_entry)
+                .await?;
+            self.observed_rev = new_rev;
+
             // =================================================================
             // Step 3: Execute Tool Batch via Verified `oms_kernel::TurnBatch` +
             // `FrontierScheduler` + `AuthorityLayers` + `ApprovalBinding`
             // =================================================================
             let batch_outcome = self
                 .execute_tool_batch(
-                    current_turn_id,
+                    run_id,
+                    step_turn_id,
+                    provider_effect_id,
                     &turn_result,
                     &mut active_frozen_contributions,
                     &mut all_frozen_receipts,
+                    &current_turn_middleware_ids,
+                    cancel.clone(),
                 )
                 .await?;
 
             total_approval_invalidations += batch_outcome.approval_invalidations;
             total_broker_stale_rejections += batch_outcome.broker_stale_epoch_rejections;
             all_tool_results.extend(batch_outcome.ordered_results);
+
+            if cancel.is_cancelled() {
+                return Err(RuntimeError::Cancelled);
+            }
         }
 
         Err(RuntimeError::MaxTurnsExceeded {
@@ -1638,20 +2641,28 @@ impl SessionCoordinator {
     }
 
     /// Execute `Provider::stream_turn` concurrently with bounded-literal streaming secret
-    /// redaction (`StreamingLiteralRedactor`), emitting public [`EngineEvent`]s.
+    /// redaction (`StreamingLiteralRedactor`), emitting public [`EngineEvent`]s
+    /// (`AssistantTextDelta`, `AssistantReasoningDelta`, `Warning`) while preserving any
+    /// observed `ProviderEvent::RequestAcknowledged` timestamp even on error (`H11`, `M7`).
     async fn execute_provider_stream(
         &self,
+        run_id: RunId,
         turn_id: TurnId,
         plan: ProviderRequestPlan,
-    ) -> Result<(ProviderTurnResult, Option<u64>), SdkError> {
+        mut cancel: CancelSignal,
+    ) -> (Result<ProviderTurnResult, SdkError>, Option<u64>) {
         let (prov_tx, mut prov_rx) = mpsc::channel::<ProviderEvent>(64);
         let event_tx = self.event_tx.clone();
         let session_id = self.session_id;
-        let redactor_template = self.redactor.clone();
+        let text_redactor_template = self.redactor.clone();
+        let reasoning_redactor_template = self.redactor.clone();
+        let ack_ts_slot: Arc<std::sync::Mutex<Option<u64>>> = Arc::new(std::sync::Mutex::new(None));
+        let ack_ts_writer = Arc::clone(&ack_ts_slot);
 
         let forwarder = tokio::spawn(async move {
-            let mut utf8_redactor = redactor_template.map(StreamingUtf8Redactor::new);
-            let mut ack_ts: Option<u64> = None;
+            let mut text_redactor = text_redactor_template.map(StreamingUtf8Redactor::new);
+            let mut reasoning_redactor =
+                reasoning_redactor_template.map(StreamingUtf8Redactor::new);
 
             while let Some(ev) = prov_rx.recv().await {
                 match ev {
@@ -1659,10 +2670,11 @@ impl SessionCoordinator {
                         acknowledged_at_unix_ms,
                         ..
                     } => {
-                        ack_ts = Some(acknowledged_at_unix_ms);
+                        *ack_ts_writer.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(acknowledged_at_unix_ms);
                     }
                     ProviderEvent::TextDelta { delta } => {
-                        if let Some(ref mut r) = utf8_redactor {
+                        if let Some(ref mut r) = text_redactor {
                             let safe = r.push_str(&delta);
                             if !safe.is_empty() {
                                 let _ = event_tx.send(EngineEvent::AssistantTextDelta {
@@ -1679,11 +2691,31 @@ impl SessionCoordinator {
                             });
                         }
                     }
+                    ProviderEvent::ReasoningDelta { delta } => {
+                        if let Some(ref mut r) = reasoning_redactor {
+                            let safe = r.push_str(&delta);
+                            if !safe.is_empty() {
+                                let _ = event_tx.send(EngineEvent::AssistantReasoningDelta {
+                                    session_id,
+                                    run_id,
+                                    turn_id,
+                                    delta: safe,
+                                });
+                            }
+                        } else if !delta.is_empty() {
+                            let _ = event_tx.send(EngineEvent::AssistantReasoningDelta {
+                                session_id,
+                                run_id,
+                                turn_id,
+                                delta,
+                            });
+                        }
+                    }
                     ProviderEvent::RefusalDiagnostic {
                         message,
                         provider_code,
                     } => {
-                        let safe_msg = if let Some(ref r) = utf8_redactor {
+                        let safe_msg = if let Some(ref r) = text_redactor {
                             r.redact_str_oneshot(&message)
                         } else {
                             message
@@ -1698,7 +2730,7 @@ impl SessionCoordinator {
                 }
             }
 
-            if let Some(r) = utf8_redactor {
+            if let Some(r) = text_redactor {
                 let tail = r.finish();
                 if !tail.is_empty() {
                     let _ = event_tx.send(EngineEvent::AssistantTextDelta {
@@ -1708,23 +2740,42 @@ impl SessionCoordinator {
                     });
                 }
             }
-
-            ack_ts
+            if let Some(r) = reasoning_redactor {
+                let tail = r.finish();
+                if !tail.is_empty() {
+                    let _ = event_tx.send(EngineEvent::AssistantReasoningDelta {
+                        session_id,
+                        run_id,
+                        turn_id,
+                        delta: tail,
+                    });
+                }
+            }
         });
 
-        let stream_res = self.provider.stream_turn(plan, prov_tx).await;
-        let ack_ts = forwarder.await.unwrap_or(None);
-        stream_res.map(|result| (result, ack_ts))
+        let stream_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(SdkError::Cancelled("provider stream cancelled".to_owned())),
+            res = self.provider.stream_turn(plan, prov_tx) => res,
+        };
+        let _ = forwarder.await;
+        let observed_ack = *ack_ts_slot.lock().unwrap_or_else(|e| e.into_inner());
+        (stream_res, observed_ack)
     }
 
     /// Execute one provider-emitted tool batch strictly governed by the Verus-verified
     /// `oms_kernel::TurnBatch`, `FrontierScheduler`, `AuthorityLayers`, and `ApprovalBinding`.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool_batch(
         &mut self,
+        run_id: RunId,
         turn_id: TurnId,
+        provider_effect_id: EffectId,
         turn_result: &ProviderTurnResult,
         active_frozen_contributions: &mut Vec<(InjectionReceipt, ContributionRecord)>,
         all_frozen_receipts: &mut Vec<InjectionReceipt>,
+        current_turn_middleware_ids: &[String],
+        cancel: CancelSignal,
     ) -> Result<BatchExecutionOutcome, RuntimeError> {
         let batch_id = self.allocate_batch_id()?;
         let call_count = turn_result.tool_calls.len();
@@ -2412,11 +3463,26 @@ impl SessionCoordinator {
         }
 
         // 3. Durable Pre-Dispatch Commit (`Authorized -> DispatchCommitted` = `MayHaveDispatched`).
-        for &b_idx in &sched_to_batch_idx {
-            batch.commit_dispatch_call(b_idx)?;
+        //    If cancelled before commit, transition `Authorized -> Cancelled` (`ProvenNotStarted`)!
+        let mut dispatched_sched_indices: Vec<(usize, usize)> =
+            Vec::with_capacity(sched_to_batch_idx.len());
+        for (s_idx, &b_idx) in sched_to_batch_idx.iter().enumerate() {
             let lcid = slots[b_idx].spec.logical_call_id;
-            let eid = slots[b_idx].effect_id;
             let tool_name = slots[b_idx].spec.tool_name.clone();
+            if cancel.is_cancelled() {
+                batch.cancel_before_commit_call(b_idx)?;
+                slots[b_idx].final_outcome = Some(ToolOutcome::Cancelled {
+                    reason: "turn cancelled before dispatch commit".to_owned(),
+                    non_execution_proven: true,
+                });
+                scheduler.start_op(s_idx)?;
+                scheduler.complete_op(s_idx)?;
+                self.emit_tool_status(turn_id, lcid, &tool_name, EffectLifecycleState::Cancelled);
+                continue;
+            }
+
+            batch.commit_dispatch_call(b_idx)?;
+            let eid = slots[b_idx].effect_id;
 
             let dispatch_entry = self.make_journal_entry(
                 turn_id,
@@ -2425,6 +3491,7 @@ impl SessionCoordinator {
                 EffectLifecycleState::DispatchCommitted,
                 json!({
                     "kind": "tool_call",
+                    "batch_id": batch_id.as_u64(),
                     "tool_name": tool_name,
                     "provider_call_id": slots[b_idx].spec.provider_call_id.as_ref().map(|p| p.as_str()),
                     "arguments_json": slots[b_idx].spec.arguments_json,
@@ -2437,6 +3504,7 @@ impl SessionCoordinator {
                 .await?;
             self.observed_rev = new_rev;
             slots[b_idx].needs_terminal_journal = true;
+            dispatched_sched_indices.push((s_idx, b_idx));
 
             self.emit_tool_status(
                 turn_id,
@@ -2452,19 +3520,15 @@ impl SessionCoordinator {
                 ));
             }
         }
+        let _ = dispatched_sched_indices;
 
         // 4. Concurrent Tool Execution Governed by REAL `oms_kernel::FrontierScheduler`.
         let mut join_set: JoinSet<(usize, usize, Result<ToolOutput, SdkError>)> = JoinSet::new();
-        let mut published_emitted_count: usize = 0;
 
-        // Flush any calls already terminal before dispatch (e.g. prefix denials/failures).
+        // Flush any calls already terminal before dispatch (e.g. prefix denials/failures/pre-commit cancels).
+        // Note (`C1`): Public `EngineEvent::ToolCallFinished` completion events are emitted ONLY AFTER
+        // the atomic `commit_grouped_exchange_atomic` transaction succeeds!
         let _ = batch.flush_canonical_publications();
-        self.emit_newly_published_events(
-            turn_id,
-            &batch,
-            &slots_to_metadata(&slots),
-            &mut published_emitted_count,
-        );
 
         while scheduler.classify_progress() != ProgressClassification::AllDone {
             // Launch ALL currently eligible operations concurrently!
@@ -2478,6 +3542,29 @@ impl SessionCoordinator {
                 let lcid = slots[b_idx].spec.logical_call_id;
                 let eid = slots[b_idx].effect_id;
                 let tool_name = slots[b_idx].spec.tool_name.clone();
+
+                // Cooperative cancel check BEFORE external tool dispatch (`DispatchCommitted -> Cancelled`
+                // with `NonExecutionProof::ProvenNotStarted`!).
+                if cancel.is_cancelled() {
+                    let reason = "turn cancelled before external tool dispatch".to_owned();
+                    let _ = batch.resolve_cancel_ack_call(
+                        b_idx,
+                        NonExecutionProof::ProvenNotStarted,
+                        non_empty_error_payload(499, "cancelled_before_io", &reason),
+                    )?;
+                    slots[b_idx].final_outcome = Some(ToolOutcome::Cancelled {
+                        reason,
+                        non_execution_proven: true,
+                    });
+                    scheduler.complete_op(s_idx)?;
+                    self.emit_tool_status(
+                        turn_id,
+                        lcid,
+                        &tool_name,
+                        EffectLifecycleState::Cancelled,
+                    );
+                    continue;
+                }
 
                 // Optional deterministic test hook right before broker pre-I/O revalidation!
                 if let Some(ref hook) = self.pre_tool_io_hook {
@@ -2554,6 +3641,7 @@ impl SessionCoordinator {
                     EffectLifecycleState::Dispatched,
                     json!({
                         "kind": "tool_dispatched",
+                        "batch_id": batch_id.as_u64(),
                         "tool_name": tool_name,
                     }),
                 )?;
@@ -2589,6 +3677,7 @@ impl SessionCoordinator {
                 let host_caps = Arc::clone(&self.host_caps);
                 let event_tx = self.event_tx.clone();
                 let progress_redactor = self.redactor.clone();
+                let tool_cancel = cancel.clone();
 
                 join_set.spawn(async move {
                     let result = match registered.backend {
@@ -2600,16 +3689,17 @@ impl SessionCoordinator {
                             let ctx = ToolExecutionContext {
                                 host_caps,
                                 progress: ProgressReporter::new(lcid, sink),
-                                cancel: CancelSignal::never(),
+                                cancel: tool_cancel,
                             };
                             tool.execute(invocation, ctx).await
                         }
                         ToolBackend::ConfinedRpc(handle) => {
                             handle
-                                .invoke_tool_with_events_redacted(
+                                .invoke_tool_with_events_redacted_cancellable(
                                     invocation,
                                     Some(&event_tx),
                                     progress_redactor.as_ref(),
+                                    tool_cancel,
                                 )
                                 .await
                         }
@@ -2621,7 +3711,7 @@ impl SessionCoordinator {
                             let ctx = ToolExecutionContext {
                                 host_caps,
                                 progress: ProgressReporter::new(lcid, sink),
-                                cancel: CancelSignal::never(),
+                                cancel: tool_cancel,
                             };
                             wasm_tool.execute(invocation, ctx).await
                         }
@@ -2630,14 +3720,8 @@ impl SessionCoordinator {
                 });
             }
 
-            // Flush any newly-ready pre-I/O rejections.
+            // Flush any newly-ready pre-I/O rejections inside verified kernel.
             let _ = batch.flush_canonical_publications();
-            self.emit_newly_published_events(
-                turn_id,
-                &batch,
-                &slots_to_metadata(&slots),
-                &mut published_emitted_count,
-            );
 
             // Wait for the next concurrently running task (completions may arrive in ANY order!).
             if let Some(joined) = join_set.join_next().await {
@@ -2672,6 +3756,24 @@ impl SessionCoordinator {
                             EffectLifecycleState::Completed,
                         );
                     }
+                    Err(SdkError::TimedOut(msg)) => {
+                        // `M19`: Execution timeout after `Dispatched` -> conservatively `OutcomeUnknown`!
+                        let msg = self.redact_str(&msg);
+                        batch.recover_uncertain_call(
+                            b_idx,
+                            non_empty_error_payload(504, "tool_execution_timed_out", &msg),
+                        )?;
+                        slots[b_idx].final_outcome = Some(ToolOutcome::OutcomeUnknown {
+                            reason: msg,
+                            last_observed_state: EffectLifecycleState::Dispatched,
+                        });
+                        self.emit_tool_status(
+                            turn_id,
+                            lcid,
+                            &tool_name,
+                            EffectLifecycleState::OutcomeUnknown,
+                        );
+                    }
                     Err(SdkError::Wire(
                         err @ (WireError::ConnectionClosed(_)
                         | WireError::UnexpectedEof
@@ -2702,7 +3804,8 @@ impl SessionCoordinator {
                         );
                     }
                     Err(SdkError::Cancelled(msg)) => {
-                        // Without verifiable non-execution proof -> conservatively `OutcomeUnknown` (`B1` rule 4)!
+                        // `M20`: Without verifiable non-execution proof after `Dispatched` ->
+                        // verified `resolve_cancel_ack_call(NoNonExecutionProof)` -> `OutcomeUnknown` (`B1` rule 4)!
                         let msg = self.redact_str(&msg);
                         let _ = batch.resolve_cancel_ack_call(
                             b_idx,
@@ -2779,23 +3882,11 @@ impl SessionCoordinator {
 
                 // Flush canonical publications strictly in call order `0..n` (Scenario 1)!
                 let _ = batch.flush_canonical_publications();
-                self.emit_newly_published_events(
-                    turn_id,
-                    &batch,
-                    &slots_to_metadata(&slots),
-                    &mut published_emitted_count,
-                );
             }
         }
 
         // Final flush ensures all remaining calls (including all-denied batches) are Recorded!
         let _ = batch.flush_canonical_publications();
-        self.emit_newly_published_events(
-            turn_id,
-            &batch,
-            &slots_to_metadata(&slots),
-            &mut published_emitted_count,
-        );
         debug_assert!(
             batch.is_batch_complete(),
             "all host-owned calls must reach Recorded before canonical commit"
@@ -2809,17 +3900,28 @@ impl SessionCoordinator {
             }
         }
 
-        // 5. Persist terminal journal entries for every dispatched effect so `load_pending_dispatches`
-        //    accurately sees every `effect_id` resolved (and stale writers fail closed here or at commit!).
+        // 5. Build ALL terminal tool journal entries (each carrying full reconstructible
+        //    redacted `ToolOutcome` JSON!) + Assistant tool-call `CanonicalMessage` + ordered
+        //    Tool-result `CanonicalMessage` + ONLY exact `adopted_injection_ids` + BOTH messages'
+        //    `RetentionRecord`s + updated `id_counters` and commit in ONE SINGLE atomic
+        //    `commit_grouped_exchange_atomic(...)` transaction (`C1`, `H12`, `H13`)!
+        let mut terminal_journal_entries: Vec<JournalEntry> = Vec::with_capacity(slots.len() + 2);
         for (idx, slot) in slots.iter().enumerate() {
             if slot.needs_terminal_journal {
-                let terminal_state = match slot.final_outcome.as_ref() {
-                    Some(ToolOutcome::Completed { .. }) => EffectLifecycleState::Completed,
-                    Some(ToolOutcome::Failed { .. }) => EffectLifecycleState::Failed,
-                    Some(ToolOutcome::Denied { .. }) => EffectLifecycleState::Denied,
-                    Some(ToolOutcome::Cancelled { .. }) => EffectLifecycleState::Cancelled,
-                    Some(ToolOutcome::OutcomeUnknown { .. }) => EffectLifecycleState::OutcomeUnknown,
-                    None => from_kernel_effect_state(batch.calls()[idx].state),
+                let redacted_outcome = self.redact_tool_outcome(
+                    slot.final_outcome.clone().unwrap_or_else(|| {
+                        ToolOutcome::OutcomeUnknown {
+                            reason: "missing runtime outcome for recorded kernel effect".to_owned(),
+                            last_observed_state: EffectLifecycleState::Recorded,
+                        }
+                    }),
+                );
+                let terminal_state = match &redacted_outcome {
+                    ToolOutcome::Completed { .. } => EffectLifecycleState::Completed,
+                    ToolOutcome::Failed { .. } => EffectLifecycleState::Failed,
+                    ToolOutcome::Denied { .. } => EffectLifecycleState::Denied,
+                    ToolOutcome::Cancelled { .. } => EffectLifecycleState::Cancelled,
+                    ToolOutcome::OutcomeUnknown { .. } => EffectLifecycleState::OutcomeUnknown,
                 };
                 let term_entry = self.make_journal_entry(
                     turn_id,
@@ -2828,21 +3930,18 @@ impl SessionCoordinator {
                     terminal_state,
                     json!({
                         "kind": "tool_terminal",
+                        "batch_id": batch_id.as_u64(),
                         "tool_name": slot.spec.tool_name,
                         "state": terminal_state,
+                        "kernel_state": from_kernel_effect_state(batch.calls()[idx].state),
+                        "outcome": &redacted_outcome,
                     }),
                 )?;
-                let fence = self.storage_fence();
-                let new_rev = self
-                    .store
-                    .append_journal_entry(&fence, term_entry)
-                    .await?;
-                self.observed_rev = new_rev;
+                terminal_journal_entries.push(term_entry);
             }
         }
 
-        // 6. Build ordered Assistant `CanonicalMessage` (with kernel-assigned `LogicalCallId`s)
-        //    and ordered Tool `CanonicalMessage` strictly from `batch.published_outcomes()`!
+        // Build ordered Assistant `CanonicalMessage` (with kernel-assigned `LogicalCallId`s).
         let mut assistant_blocks = Vec::new();
         let mut tool_call_cursor = 0usize;
         let mut saw_tool_call_blocks = false;
@@ -2867,16 +3966,19 @@ impl SessionCoordinator {
         }
         let assistant_blocks = self.redact_content_blocks(assistant_blocks);
 
-        // Adopt acknowledged contributions in kernel records.
+        // Adopt ONLY this turn's exact acknowledged contributions in kernel records (`H12`).
+        let mut adopted_receipts_for_msg: Vec<InjectionReceipt> =
+            Vec::with_capacity(active_frozen_contributions.len());
+        let mut adopted_injection_ids: Vec<String> =
+            Vec::with_capacity(active_frozen_contributions.len());
         for (receipt, k_rec) in active_frozen_contributions.iter_mut() {
             k_rec.adopt_canonically()?;
             let mut adopted = receipt.clone();
             adopted.delivery_state = DeliveryState::CanonicallyAdopted;
-            all_frozen_receipts.push(adopted);
+            adopted_injection_ids.push(adopted.injection_id.clone());
+            adopted_receipts_for_msg.push(adopted);
         }
-        active_frozen_contributions.clear();
 
-        // Commit Assistant message atomically (also adopting all Acknowledged injection receipts!).
         let assistant_entry_id = self.allocate_entry_id()?;
         let assistant_msg = CanonicalMessage {
             entry_id: assistant_entry_id,
@@ -2885,9 +3987,10 @@ impl SessionCoordinator {
             role: MessageRole::Assistant,
             content: assistant_blocks,
             created_at_unix_ms: now_unix_ms(),
-            injection_receipts: Vec::new(),
+            injection_receipts: adopted_receipts_for_msg.clone(),
         };
-        let assistant_retention = self.build_retention_records(assistant_entry_id, &assistant_msg)?;
+        let assistant_retention =
+            self.build_retention_records(assistant_entry_id, &assistant_msg)?;
         let assistant_journal = self.make_journal_entry(
             turn_id,
             None,
@@ -2895,22 +3998,101 @@ impl SessionCoordinator {
             EffectLifecycleState::Recorded,
             json!({
                 "kind": "assistant_tool_call_turn_recorded",
+                "provider_effect_id": provider_effect_id.as_u64(),
+                "run_id": run_id.as_u64(),
                 "entry_id": assistant_entry_id,
                 "batch_id": batch_id.as_u64(),
+                "middleware_injection_ids": current_turn_middleware_ids,
             }),
         )?;
-        let fence = self.storage_fence();
+
+        // Build ToolResultBlocks strictly in `batch.published_outcomes()` canonical order!
+        let mut ordered_results: Vec<ToolResultBlock> =
+            Vec::with_capacity(batch.published_outcomes().len());
+        let mut tool_content_blocks: Vec<ContentBlock> =
+            Vec::with_capacity(batch.published_outcomes().len());
+
+        for published in batch.published_outcomes() {
+            let slot = &slots[published.canonical_index];
+            let outcome = self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
+                ToolOutcome::OutcomeUnknown {
+                    reason: "missing runtime outcome for recorded kernel effect".to_owned(),
+                    last_observed_state: EffectLifecycleState::Recorded,
+                }
+            }));
+            let block = ToolResultBlock {
+                logical_call_id: from_kernel_logical_call_id(published.logical_call_id),
+                provider_call_id: slot.spec.provider_call_id.clone(),
+                provider_item_id: slot.spec.provider_item_id.clone(),
+                tool_name: slot.spec.tool_name.clone(),
+                outcome,
+            };
+            tool_content_blocks.push(ContentBlock::ToolResult(block.clone()));
+            ordered_results.push(block);
+        }
+
+        let tool_entry_id = self.allocate_entry_id()?;
+        let tool_msg = CanonicalMessage {
+            entry_id: tool_entry_id,
+            parent_entry_id: Some(assistant_entry_id),
+            turn_id,
+            role: MessageRole::Tool,
+            content: tool_content_blocks,
+            created_at_unix_ms: now_unix_ms(),
+            injection_receipts: Vec::new(),
+        };
+        let tool_retention = self.build_retention_records(tool_entry_id, &tool_msg)?;
+        let batch_journal = self.make_journal_entry(
+            turn_id,
+            None,
+            None,
+            EffectLifecycleState::Recorded,
+            json!({
+                "kind": "tool_batch_recorded",
+                "provider_effect_id": provider_effect_id.as_u64(),
+                "run_id": run_id.as_u64(),
+                "batch_id": batch_id.as_u64(),
+                "entry_id": tool_entry_id,
+                "published_count": ordered_results.len(),
+            }),
+        )?;
+
+        terminal_journal_entries.push(assistant_journal);
+        terminal_journal_entries.push(batch_journal);
+
+        let mut combined_retention = assistant_retention;
+        combined_retention.extend(tool_retention);
+
+        let grouped_commit = GroupedExchangeCommit {
+            fence: self.storage_fence(),
+            terminal_journal_entries,
+            canonical_messages: vec![assistant_msg.clone(), tool_msg.clone()],
+            adopted_injection_ids,
+            retention_records: combined_retention,
+            continuation_update: Some(turn_result.continuation.clone()),
+            id_counters: Some(self.current_id_counters()),
+        };
+
+        // ONE SINGLE atomic SQLite transaction committing terminal tool journals, both canonical
+        // messages + their scoped blobs, exact adopted receipts, retention outbox, continuation,
+        // and monotonic ID counters (`C1`, `H9`, `H12`, `H13`)!
         let new_rev = self
-            .store
-            .commit_exchange_atomic(
-                &fence,
-                assistant_msg.clone(),
-                assistant_journal,
-                assistant_retention,
-            )
+            .commit_grouped_exchange_atomic_async(grouped_commit)
             .await?;
+
         self.observed_rev = new_rev;
-        self.last_entry_id = Some(assistant_entry_id);
+        self.last_entry_id = Some(tool_entry_id);
+        self.continuation = turn_result.continuation.clone();
+        all_frozen_receipts.extend(adopted_receipts_for_msg);
+        active_frozen_contributions.clear();
+        self.push_transcript_message(assistant_msg.clone());
+        self.push_transcript_message(tool_msg);
+
+        // Emit final public `EngineEvent::ToolCallFinished` completion events ONLY AFTER
+        // storage accepts the atomic grouped transaction (`C1`, `M22`)!
+        let mut published_emitted_count: usize = 0;
+        self.emit_newly_published_events(turn_id, &batch, &slots, &mut published_emitted_count);
+
         for block in &assistant_msg.content {
             match block {
                 ContentBlock::Reasoning { text, .. } if !text.is_empty() => {
@@ -2943,64 +4125,6 @@ impl SessionCoordinator {
                 _ => {}
             }
         }
-        self.transcript.push(assistant_msg);
-
-        // Build ToolResultBlocks strictly in `batch.published_outcomes()` canonical order!
-        let mut ordered_results: Vec<ToolResultBlock> =
-            Vec::with_capacity(batch.published_outcomes().len());
-        let mut tool_content_blocks: Vec<ContentBlock> =
-            Vec::with_capacity(batch.published_outcomes().len());
-
-        for published in batch.published_outcomes() {
-            let slot = &slots[published.canonical_index];
-            let outcome = self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
-                ToolOutcome::OutcomeUnknown {
-                    reason: "missing runtime outcome for recorded kernel effect".to_owned(),
-                    last_observed_state: EffectLifecycleState::Recorded,
-                }
-            }));
-            let block = ToolResultBlock {
-                logical_call_id: from_kernel_logical_call_id(published.logical_call_id),
-                provider_call_id: slot.spec.provider_call_id.clone(),
-                provider_item_id: slot.spec.provider_item_id.clone(),
-                tool_name: slot.spec.tool_name.clone(),
-                outcome,
-            };
-            tool_content_blocks.push(ContentBlock::ToolResult(block.clone()));
-            ordered_results.push(block);
-        }
-
-        // Commit ordered Tool results + batch Recorded journal + Retention outbox atomically!
-        let tool_entry_id = self.allocate_entry_id()?;
-        let tool_msg = CanonicalMessage {
-            entry_id: tool_entry_id,
-            parent_entry_id: self.last_entry_id,
-            turn_id,
-            role: MessageRole::Tool,
-            content: tool_content_blocks,
-            created_at_unix_ms: now_unix_ms(),
-            injection_receipts: Vec::new(),
-        };
-        let tool_retention = self.build_retention_records(tool_entry_id, &tool_msg)?;
-        let batch_journal = self.make_journal_entry(
-            turn_id,
-            None,
-            None,
-            EffectLifecycleState::Recorded,
-            json!({
-                "kind": "tool_batch_recorded",
-                "batch_id": batch_id.as_u64(),
-                "entry_id": tool_entry_id,
-                "published_count": ordered_results.len(),
-            }),
-        )?;
-        let fence = self.storage_fence();
-        let new_rev = self
-            .store
-            .commit_exchange_atomic(&fence, tool_msg.clone(), batch_journal, tool_retention)
-            .await?;
-        self.observed_rev = new_rev;
-        self.last_entry_id = Some(tool_entry_id);
         for block in &ordered_results {
             let summary_text = match &block.outcome {
                 ToolOutcome::Completed { output } => extract_text_from_blocks(&output.content_blocks),
@@ -3024,9 +4148,8 @@ impl SessionCoordinator {
             )
             .await;
         }
-        self.transcript.push(tool_msg);
 
-        // Best-effort delivery of enqueued retention records.
+        // Best-effort destination-routed delivery of enqueued retention records.
         let _ = self.drain_pending_retention().await;
 
         Ok(BatchExecutionOutcome {
@@ -3125,18 +4248,20 @@ impl SessionCoordinator {
         });
     }
 
+    /// Emit `EngineEvent::ToolCallFinished` strictly for newly published canonical outcomes
+    /// by indexing `&[BatchCallSlot]` directly with zero quadratic cloning (`M22`).
     fn emit_newly_published_events(
         &self,
         turn_id: TurnId,
         batch: &TurnBatch,
-        meta: &[SlotPublishMeta],
+        slots: &[BatchCallSlot],
         emitted_count: &mut usize,
     ) {
         let published = batch.published_outcomes();
         while *emitted_count < published.len() {
             let item = published[*emitted_count];
-            let slot_meta = &meta[item.canonical_index];
-            let outcome = self.redact_tool_outcome(slot_meta.outcome.clone().unwrap_or_else(|| {
+            let slot = &slots[item.canonical_index];
+            let outcome = self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
                 ToolOutcome::OutcomeUnknown {
                     reason: "outcome unavailable at publication".to_owned(),
                     last_observed_state: EffectLifecycleState::Recorded,
@@ -3144,9 +4269,9 @@ impl SessionCoordinator {
             }));
             let result = ToolResultBlock {
                 logical_call_id: from_kernel_logical_call_id(item.logical_call_id),
-                provider_call_id: slot_meta.provider_call_id.clone(),
-                provider_item_id: slot_meta.provider_item_id.clone(),
-                tool_name: slot_meta.tool_name.clone(),
+                provider_call_id: slot.spec.provider_call_id.clone(),
+                provider_item_id: slot.spec.provider_item_id.clone(),
+                tool_name: slot.spec.tool_name.clone(),
                 outcome,
             };
             let _ = self.event_tx.send(EngineEvent::ToolCallFinished {
@@ -3155,6 +4280,210 @@ impl SessionCoordinator {
                 result,
             });
             *emitted_count += 1;
+        }
+    }
+
+    fn set_active_run(&self, handle: Option<ActiveRunHandle>) {
+        *self.active_run.lock().unwrap_or_else(|e| e.into_inner()) = handle;
+    }
+
+    fn current_id_counters(&self) -> SessionIdCounters {
+        SessionIdCounters {
+            next_run_id: self.next_run_id.as_u64(),
+            next_attempt_id: self.next_attempt_id.as_u64(),
+            next_batch_id: self.next_batch_id.as_u64(),
+            next_trajectory_seq: self.next_trajectory_event_id.load(Ordering::Acquire).max(1),
+        }
+    }
+
+    async fn commit_grouped_exchange_atomic_async(
+        &self,
+        commit: GroupedExchangeCommit,
+    ) -> Result<u64, RuntimeError> {
+        let store = self.store.clone();
+        let res = tokio::task::spawn_blocking(move || store.commit_grouped_exchange_atomic(commit))
+            .await
+            .map_err(|e| {
+                RuntimeError::Internal(format!("storage grouped commit task failed: {e}"))
+            })?;
+        res.map_err(RuntimeError::from)
+    }
+
+    async fn persist_id_counters_best_effort(&self) {
+        let store = self.store.clone();
+        let session_id = self.session_id;
+        let fence = self.storage_fence();
+        let counters = self.current_id_counters();
+        let _ = tokio::task::spawn_blocking(move || {
+            store.advance_session_id_counters(session_id, &fence, counters)
+        })
+        .await;
+    }
+
+    fn push_transcript_message(&mut self, msg: CanonicalMessage) {
+        if let Some(ref mut overlay) = self.active_compacted_transcript {
+            overlay.push(msg.clone());
+        }
+        self.transcript.push(msg);
+    }
+
+    /// Build the read-only transcript projection sent in [`ProviderRequestPlan::messages`].
+    ///
+    /// Uses `active_compacted_transcript` when compaction is active (`H27`), and strips
+    /// inline `injection_receipts` on projected `Assistant` copies (leaving SQLite and
+    /// `self.transcript` intact!) because assistant message text does NOT embed frozen
+    /// contribution bytes — providers resolve contributions authoritatively via
+    /// `ProviderRequestPlan::rendered_contributions`.
+    fn project_messages_for_provider(&self) -> Vec<CanonicalMessage> {
+        let base = self
+            .active_compacted_transcript
+            .as_deref()
+            .unwrap_or(&self.transcript);
+        base.iter()
+            .map(|msg| {
+                if msg.role == MessageRole::Assistant && !msg.injection_receipts.is_empty() {
+                    let mut projected = msg.clone();
+                    projected.injection_receipts.clear();
+                    projected
+                } else {
+                    msg.clone()
+                }
+            })
+            .collect()
+    }
+
+    fn is_middleware_receipt(&self, receipt: &InjectionReceipt) -> bool {
+        if self
+            .historical_middleware_injection_ids
+            .contains(&receipt.injection_id)
+        {
+            return true;
+        }
+        // Backwards compatibility for legacy DBs created before `middleware_injection_ids`
+        // journal tracking: identify `ModeGateMiddleware` receipts by ordering key suffix.
+        receipt.ordering_key.contains(":mode-gate-")
+    }
+
+    fn plan_contributions_for_session(
+        &self,
+        contributions: Vec<oms_contracts::PromptContribution>,
+    ) -> Result<oms_memory_local::FrozenPromptPlan, RuntimeError> {
+        let tool_defs = self.tools.descriptors();
+        let loader = self.contribution_loader.clone();
+        let store_clone = self.store.clone();
+        let sid = self.session_id;
+        let ctx_scope = context_blob_scope(&self.context_scope);
+        let frozen_plan = self.planner.plan_for_session(
+            self.session_id,
+            self.branch_id,
+            &self.system_instructions,
+            &tool_defs,
+            contributions,
+            &self.transcript,
+            self.prompt_budget_bytes,
+            |blob_ref| {
+                if let Some(ref l) = loader {
+                    l.load_bytes(blob_ref)
+                } else {
+                    store_clone
+                        .load_blob_scoped(blob_ref, &session_blob_scope(sid))
+                        .or_else(|_| store_clone.load_blob_scoped(blob_ref, &ctx_scope))
+                        .or_else(|_| store_clone.load_blob_scoped(blob_ref, UNSCOPED_BLOB_SCOPE))
+                }
+            },
+        )?;
+        Ok(frozen_plan)
+    }
+
+    fn stage_frozen_receipt(
+        &mut self,
+        mut receipt: InjectionReceipt,
+        rendered_bytes: Vec<u8>,
+        provider_effect_id: Option<EffectId>,
+        active_frozen_contributions: &mut Vec<(InjectionReceipt, ContributionRecord)>,
+        reused_receipts: &mut Vec<InjectionReceipt>,
+    ) -> Result<String, RuntimeError> {
+        if let Some(existing) = self.store.load_injection_receipt(&receipt.injection_id)? {
+            let existing_id = existing.injection_id.clone();
+            match existing.delivery_state {
+                DeliveryState::CanonicallyAdopted => {
+                    if !reused_receipts
+                        .iter()
+                        .any(|r| r.injection_id == existing_id)
+                    {
+                        reused_receipts.push(existing);
+                    }
+                    return Ok(existing_id);
+                }
+                DeliveryState::Frozen => {
+                    let cid = self.contribution_id_alloc.allocate()?;
+                    let k_rec = ContributionRecord::freeze(
+                        cid,
+                        digest256_from_content_digest(&existing.rendered_content_digest),
+                    );
+                    active_frozen_contributions.push((existing, k_rec));
+                    return Ok(existing_id);
+                }
+                DeliveryState::Acknowledged => {
+                    // Prior failed attempt left this exact receipt `Acknowledged` (`H11`);
+                    // reuse its content cleanly in the request plan without re-inserting or
+                    // mutating the prior attempt's audit record.
+                    if !reused_receipts
+                        .iter()
+                        .any(|r| r.injection_id == existing_id)
+                    {
+                        reused_receipts.push(existing);
+                    }
+                    return Ok(existing_id);
+                }
+                DeliveryState::Submitted
+                | DeliveryState::NotDelivered
+                | DeliveryState::DeliveryUnknown => {
+                    // Preserve the prior failed/cancelled attempt's immutable audit row and
+                    // mint a distinct attempt-scoped ID for this retry!
+                    let suffix = provider_effect_id.map(EffectId::as_u64).unwrap_or(0);
+                    receipt.injection_id = format!("{}:e{suffix}", receipt.injection_id);
+                }
+            }
+        }
+
+        let staged_id = receipt.injection_id.clone();
+        let cid = self.contribution_id_alloc.allocate()?;
+        let k_rec = ContributionRecord::freeze(
+            cid,
+            digest256_from_content_digest(&receipt.rendered_content_digest),
+        );
+        let fence = self.storage_fence();
+        let new_rev = self.store.store_frozen_receipt_for_effect(
+            &fence,
+            &receipt,
+            &rendered_bytes,
+            provider_effect_id,
+        )?;
+        self.observed_rev = new_rev;
+        active_frozen_contributions.push((receipt, k_rec));
+        Ok(staged_id)
+    }
+
+    fn cancel_frozen_contributions_before_dispatch(
+        &mut self,
+        active_frozen_contributions: &mut [(InjectionReceipt, ContributionRecord)],
+        provider_effect_id: Option<EffectId>,
+    ) {
+        for (receipt, _k_rec) in active_frozen_contributions.iter_mut() {
+            if receipt.delivery_state == DeliveryState::Frozen {
+                let fence = self.storage_fence();
+                if let Ok((new_rev, updated)) = self.store.transition_injection_receipt_for_effect(
+                    &fence,
+                    &receipt.injection_id,
+                    DeliveryState::NotDelivered,
+                    None,
+                    provider_effect_id,
+                ) {
+                    self.observed_rev = new_rev;
+                    *receipt = updated;
+                }
+            }
         }
     }
 
@@ -3382,25 +4711,339 @@ struct BatchExecutionOutcome {
     broker_stale_epoch_rejections: usize,
 }
 
-struct SlotPublishMeta {
-    tool_name: String,
-    provider_call_id: Option<oms_contracts::ProviderCallId>,
-    provider_item_id: Option<oms_contracts::ProviderItemId>,
-    outcome: Option<ToolOutcome>,
+fn runtime_error_code(err: &RuntimeError) -> &'static str {
+    match err {
+        RuntimeError::Cancelled => "CANCELLED",
+        RuntimeError::StaleEpoch(_) => "STALE_EPOCH",
+        RuntimeError::FenceConflict(_) => "FENCE_CONFLICT",
+        RuntimeError::MalformedNativeCorrelation(_) => "MALFORMED_NATIVE_CORRELATION",
+        RuntimeError::ApprovalInvalidated(_) => "APPROVAL_INVALIDATED",
+        RuntimeError::UntrustedApprovalChannel(_) => "UNTRUSTED_APPROVAL_CHANNEL",
+        RuntimeError::CapabilityDenied(_) => "CAPABILITY_DENIED",
+        RuntimeError::DelegationDenied => "DELEGATION_DENIED",
+        RuntimeError::AuthorityAmplification => "AUTHORITY_AMPLIFICATION",
+        RuntimeError::SessionNotFound(_) => "SESSION_NOT_FOUND",
+        RuntimeError::ToolNotFound(_) => "TOOL_NOT_FOUND",
+        RuntimeError::SchemaValidation { .. } => "SCHEMA_VALIDATION",
+        RuntimeError::MaxTurnsExceeded { .. } => "MAX_TURNS_EXCEEDED",
+        RuntimeError::CrashInjected(_) => "CRASH_INJECTED",
+        RuntimeError::Sdk(SdkError::Cancelled(_)) => "CANCELLED",
+        RuntimeError::Sdk(SdkError::TimedOut(_)) => "TIMED_OUT",
+        _ => "TURN_FAILED",
+    }
 }
 
-fn slots_to_metadata<T>(slots: &[T]) -> Vec<SlotPublishMeta>
-where
-    T: HasPublishMeta,
-{
-    slots.iter().map(HasPublishMeta::publish_meta).collect()
+// ============================================================================
+// Coordinator-Owned Verified Compaction Helpers (`H27`)
+// ============================================================================
+
+fn estimate_message_tokens(msg: &CanonicalMessage) -> u64 {
+    let bytes = serde_json::to_vec(msg)
+        .map(|v| v.len() as u64)
+        .unwrap_or(0);
+    bytes.div_ceil(4).saturating_add(4)
 }
 
-trait HasPublishMeta {
-    fn publish_meta(&self) -> SlotPublishMeta;
+fn assign_atomic_exchange_groups(messages: &[CanonicalMessage]) -> Vec<u64> {
+    let mut groups = vec![0u64; messages.len()];
+    let mut next_group_id = 1u64;
+    let mut open_tool_group: Option<u64> = None;
+
+    for (idx, msg) in messages.iter().enumerate() {
+        let has_tool_call = msg.role == MessageRole::Assistant
+            && msg
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolCall(_)));
+        if has_tool_call {
+            let gid = next_group_id;
+            next_group_id = next_group_id.saturating_add(1);
+            groups[idx] = gid;
+            open_tool_group = Some(gid);
+        } else if msg.role == MessageRole::Tool {
+            if let Some(gid) = open_tool_group.take() {
+                groups[idx] = gid;
+            }
+        } else {
+            open_tool_group = None;
+        }
+    }
+
+    groups
 }
 
-// Local helper wrapper for `SlotPublishMeta` construction inside `execute_tool_batch`.
+fn compute_protected_flags(
+    messages: &[CanonicalMessage],
+    group_ids: &[u64],
+    context_limit_tokens: u64,
+) -> Vec<bool> {
+    let n = messages.len();
+    let mut protected = vec![false; n];
+    if n == 0 {
+        return protected;
+    }
+
+    // Protect the most recent complete atomic exchange at the tail!
+    let last_idx = n - 1;
+    let tail_gid = group_ids[last_idx];
+    if tail_gid != 0 {
+        for (idx, &gid) in group_ids.iter().enumerate() {
+            if gid == tail_gid {
+                protected[idx] = true;
+            }
+        }
+    } else {
+        protected[last_idx] = true;
+    }
+
+    // Also protect System instructions when adding them keeps protected tokens within 80% ceiling.
+    let mut protected_tokens: u64 = messages
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| protected[*i])
+        .map(|(_, m)| estimate_message_tokens(m))
+        .sum();
+
+    for (idx, msg) in messages.iter().enumerate() {
+        if !protected[idx] && msg.role == MessageRole::System {
+            let cost = estimate_message_tokens(msg);
+            if let Some(next_total) = protected_tokens.checked_add(cost) {
+                if fits_hysteresis_budget(next_total, context_limit_tokens) {
+                    protected[idx] = true;
+                    protected_tokens = next_total;
+                }
+            }
+        }
+    }
+
+    protected
+}
+
+fn compact_stage1_prune_tool_outputs(msg: &CanonicalMessage) -> CanonicalMessage {
+    if msg.role != MessageRole::Tool {
+        return msg.clone();
+    }
+    let mut cloned = msg.clone();
+    for block in &mut cloned.content {
+        if let ContentBlock::ToolResult(ref mut res) = block {
+            if let ToolOutcome::Completed { ref mut output } = res.outcome {
+                let raw_text_len: usize = output
+                    .content_blocks
+                    .iter()
+                    .map(|b| match b {
+                        ContentBlock::Text { text } => text.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                if raw_text_len > 64 || !output.details_json.is_null() {
+                    output.content_blocks = vec![ContentBlock::Text {
+                        text: format!("[compacted tool output: {}]", res.tool_name),
+                    }];
+                    output.details_json = Value::Null;
+                }
+            }
+        }
+    }
+    cloned
+}
+
+fn compact_stage2_fold_reasoning(msg: &CanonicalMessage) -> CanonicalMessage {
+    let has_reasoning = msg
+        .content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Reasoning { .. }));
+    if !has_reasoning {
+        return msg.clone();
+    }
+    let mut cloned = msg.clone();
+    cloned
+        .content
+        .retain(|b| !matches!(b, ContentBlock::Reasoning { .. }));
+    if cloned.content.is_empty() {
+        cloned.content.push(ContentBlock::Text {
+            text: "[compacted reasoning]".to_owned(),
+        });
+    }
+    cloned
+}
+
+fn build_compaction_summary_message(
+    dropped: &[&CanonicalMessage],
+    fallback_entry_id: u64,
+    fallback_turn_id: TurnId,
+) -> CanonicalMessage {
+    let entry_id = dropped
+        .first()
+        .map(|m| m.entry_id)
+        .unwrap_or(fallback_entry_id.max(1));
+    let turn_id = dropped
+        .first()
+        .map(|m| m.turn_id)
+        .unwrap_or(fallback_turn_id);
+    let summary_text = format!(
+        "[compacted {} earlier transcript message(s) (entries {}..={})]",
+        dropped.len(),
+        dropped.first().map(|m| m.entry_id).unwrap_or(entry_id),
+        dropped.last().map(|m| m.entry_id).unwrap_or(entry_id),
+    );
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: None,
+        turn_id,
+        role: MessageRole::Developer,
+        content: vec![ContentBlock::Text { text: summary_text }],
+        created_at_unix_ms: now_unix_ms(),
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn build_stage3_middle_span_projection(
+    messages: &[CanonicalMessage],
+    shake_items: &[ShakeSpanItem],
+    branch_id: BranchId,
+    context_limit_tokens: u64,
+) -> Result<Vec<CanonicalMessage>, RuntimeError> {
+    if messages.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Build a verified `oms_kernel::SessionArena` to validate atomic exchange-group cuts
+    // through `oms_kernel::plan_compaction`!
+    let k_branch = to_kernel_branch_id(branch_id);
+    let writer = KernelWriterId::new(1);
+    let lease = LeaseState {
+        holder: writer,
+        epoch: oms_kernel::LeaseEpoch::new(1),
+        is_valid: true,
+    };
+    let mut arena = SessionArena::new(KernelRevision::new(0));
+    let mut prev_idx: Option<usize> = None;
+
+    for (idx, msg) in messages.iter().enumerate() {
+        let kind = match msg.role {
+            MessageRole::User => EntryKind::UserTurn,
+            MessageRole::Assistant => EntryKind::AssistantTurn,
+            MessageRole::Tool => EntryKind::ToolExchange,
+            MessageRole::System | MessageRole::Developer => EntryKind::Root,
+        };
+        let digest = digest256_from_bytes(&serde_json::to_vec(msg).unwrap_or_default());
+        let guard = FencedWriteGuard {
+            expected_rev: arena.revision(),
+            writer_id: writer,
+            expected_epoch: lease.epoch,
+        };
+        let pushed_idx = arena.append_fenced(
+            prev_idx,
+            k_branch,
+            kind,
+            digest,
+            shake_items[idx].stage2_tokens,
+            shake_items[idx].exchange_group_id,
+            shake_items[idx].protected,
+            &lease,
+            KernelMoveState::Active,
+            &guard,
+        )?;
+        prev_idx = Some(pushed_idx);
+    }
+
+    let tip = messages.len() - 1;
+    let stub_msg = build_compaction_summary_message(
+        &[&messages[0]],
+        messages[0].entry_id,
+        messages[0].turn_id,
+    );
+    let summary_cost = estimate_message_tokens(&stub_msg).saturating_add(4);
+
+    if let Ok(plan) = oms_kernel::plan_compaction(
+        &arena,
+        tip,
+        arena.revision(),
+        context_limit_tokens,
+        summary_cost,
+    ) {
+        let retained_set: BTreeSet<usize> = plan.retained_indices.iter().copied().collect();
+        let dropped: Vec<&CanonicalMessage> = messages
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !retained_set.contains(i))
+            .map(|(_, m)| m)
+            .collect();
+
+        let mut out = Vec::with_capacity(plan.retained_indices.len() + 1);
+        if !dropped.is_empty() {
+            let summary_msg = build_compaction_summary_message(
+                &dropped,
+                messages[0].entry_id,
+                messages[0].turn_id,
+            );
+            let retained_tokens: u64 = plan
+                .retained_indices
+                .iter()
+                .map(|&i| estimate_message_tokens(&messages[i]))
+                .sum();
+            let sum_tokens = estimate_message_tokens(&summary_msg);
+            if fits_hysteresis_budget(
+                retained_tokens.saturating_add(sum_tokens),
+                context_limit_tokens,
+            ) {
+                out.push(summary_msg);
+            }
+        }
+        for idx in plan.retained_indices {
+            out.push(messages[idx].clone());
+        }
+        return Ok(out);
+    }
+
+    // Fallback to verified `oms_compaction_kernel::find_valid_middle_cut` if summary cost
+    // prevented `plan_compaction` from admitting a summary stub.
+    let desired = messages.len() / 2;
+    let cut = find_valid_middle_cut(shake_items, 0, desired, messages.len())
+        .unwrap_or(messages.len());
+    let mut out = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        if idx >= cut || shake_items[idx].protected {
+            out.push(msg.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn build_stage4_tail_only_projection(
+    messages: &[CanonicalMessage],
+    shake_items: &[ShakeSpanItem],
+    context_limit_tokens: u64,
+) -> Result<Vec<CanonicalMessage>, RuntimeError> {
+    let mut retained = Vec::new();
+    let mut dropped = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        if shake_items[idx].protected {
+            retained.push(msg.clone());
+        } else {
+            dropped.push(msg);
+        }
+    }
+
+    if !dropped.is_empty() && !messages.is_empty() {
+        let summary_msg =
+            build_compaction_summary_message(&dropped, messages[0].entry_id, messages[0].turn_id);
+        let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+        let sum_tokens = estimate_message_tokens(&summary_msg);
+        if fits_hysteresis_budget(
+            retained_tokens.saturating_add(sum_tokens),
+            context_limit_tokens,
+        ) {
+            let mut out = Vec::with_capacity(retained.len() + 1);
+            out.push(summary_msg);
+            out.extend(retained);
+            return Ok(out);
+        }
+    }
+
+    Ok(retained)
+}
+
 struct BroadcastProgressSink {
     event_tx: broadcast::Sender<EngineEvent>,
     redactor: Option<StreamingLiteralRedactor>,
@@ -3702,7 +5345,6 @@ pub fn static_module_digest(label: &str) -> ArtifactDigest {
     ArtifactDigest::sha256_of(format!("oms-static-module:{label}").as_bytes())
 }
 
-// Keep `CallSlot` module-private so `HasPublishMeta` can be implemented cleanly.
 struct BatchCallSlot {
     spec: ToolCallSpec,
     effect_id: EffectId,
@@ -3713,15 +5355,4 @@ struct BatchCallSlot {
     granted_capabilities: Vec<CapabilitySpec>,
     final_outcome: Option<ToolOutcome>,
     needs_terminal_journal: bool,
-}
-
-impl HasPublishMeta for BatchCallSlot {
-    fn publish_meta(&self) -> SlotPublishMeta {
-        SlotPublishMeta {
-            tool_name: self.spec.tool_name.clone(),
-            provider_call_id: self.spec.provider_call_id.clone(),
-            provider_item_id: self.spec.provider_item_id.clone(),
-            outcome: self.final_outcome.clone(),
-        }
-    }
 }

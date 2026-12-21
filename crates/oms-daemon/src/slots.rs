@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// Format a canonical provider concurrency lane key `shared:<provider>:<cred_sha256>`.
 pub fn format_lane_key(provider: &str, credential_material: &[u8]) -> Result<String, DaemonError> {
@@ -75,6 +75,7 @@ pub struct SlotLaneSnapshot {
 }
 
 struct SlotWaiter {
+    waiter_id: u64,
     conn_id: u64,
     max_concurrency: usize,
     tx: oneshot::Sender<Result<SlotGrant, DaemonError>>,
@@ -90,6 +91,7 @@ struct LaneState {
 
 struct BrokerState {
     next_lease_id: u64,
+    next_waiter_id: u64,
     lanes: BTreeMap<String, LaneState>,
     lease_to_lane: BTreeMap<u64, String>,
 }
@@ -110,22 +112,19 @@ impl ProviderSlotBroker {
         Self {
             state: Mutex::new(BrokerState {
                 next_lease_id: 1,
+                next_waiter_id: 1,
                 lanes: BTreeMap::new(),
                 lease_to_lane: BTreeMap::new(),
             }),
         }
     }
 
-    /// Enqueue a slot acquisition for `conn_id` on `lane_key` with caller limit `max_concurrency`.
-    ///
-    /// Returns a `oneshot::Receiver` that resolves immediately if `active_count < max_concurrency`
-    /// or as soon as slots free up according to FIFO fairness + higher-limit pass-through.
-    pub fn enqueue_acquire(
+    fn enqueue_acquire_with_id(
         &self,
         lane_key: &str,
         conn_id: u64,
         max_concurrency: usize,
-    ) -> Result<oneshot::Receiver<Result<SlotGrant, DaemonError>>, DaemonError> {
+    ) -> Result<(u64, oneshot::Receiver<Result<SlotGrant, DaemonError>>), DaemonError> {
         validate_lane_key(lane_key)?;
         if max_concurrency == 0 {
             return Err(DaemonError::InvalidArgument(
@@ -138,13 +137,50 @@ impl ProviderSlotBroker {
             .state
             .lock()
             .map_err(|_| DaemonError::Internal("slot broker mutex poisoned".to_owned()))?;
+        let waiter_id = guard.next_waiter_id;
+        guard.next_waiter_id = guard.next_waiter_id.saturating_add(1);
         let lane = guard.lanes.entry(lane_key.to_owned()).or_default();
         lane.waiters.push_back(SlotWaiter {
+            waiter_id,
             conn_id,
             max_concurrency,
             tx,
         });
         dispatch_lane_waiters(&mut guard, lane_key);
+        Ok((waiter_id, rx))
+    }
+
+    /// Remove a specific queued waiter from `lane_key` immediately (used on disconnect
+    /// or future cancellation) and dispatch any waiters that may now be eligible.
+    fn cancel_waiter(&self, lane_key: &str, waiter_id: u64) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = if let Some(lane) = guard.lanes.get_mut(lane_key) {
+            let before = lane.waiters.len();
+            lane.waiters.retain(|w| w.waiter_id != waiter_id);
+            lane.waiters.len() != before
+        } else {
+            false
+        };
+        if removed {
+            dispatch_lane_waiters(&mut guard, lane_key);
+        }
+        removed
+    }
+
+    /// Enqueue a slot acquisition for `conn_id` on `lane_key` with caller limit `max_concurrency`.
+    ///
+    /// Returns a `oneshot::Receiver` that resolves immediately if `active_count < max_concurrency`
+    /// or as soon as slots free up according to FIFO fairness + higher-limit pass-through.
+    pub fn enqueue_acquire(
+        &self,
+        lane_key: &str,
+        conn_id: u64,
+        max_concurrency: usize,
+    ) -> Result<oneshot::Receiver<Result<SlotGrant, DaemonError>>, DaemonError> {
+        let (_, rx) = self.enqueue_acquire_with_id(lane_key, conn_id, max_concurrency)?;
         Ok(rx)
     }
 
@@ -158,6 +194,64 @@ impl ProviderSlotBroker {
         let rx = self.enqueue_acquire(lane_key, conn_id, max_concurrency)?;
         rx.await
             .map_err(|_| DaemonError::Io("slot waiter channel closed".to_owned()))?
+    }
+
+    /// Acquire a concurrency slot on `lane_key` for `conn_id`, cancelling immediately if
+    /// `disconnect_rx` observes `true` (or its sender drops) while the request is queued.
+    ///
+    /// Note on serialized connections: if a single connection already holds slots on
+    /// `lane_key` and queues for another slot on the same lane, the wait remains cancellable
+    /// via `disconnect_rx` so peer disconnect immediately removes the queued waiter and
+    /// allows the connection's RAII guard to reclaim all held slots without stranding them.
+    pub async fn acquire_slot_cancellable(
+        &self,
+        lane_key: &str,
+        conn_id: u64,
+        max_concurrency: usize,
+        mut disconnect_rx: watch::Receiver<bool>,
+    ) -> Result<SlotGrant, DaemonError> {
+        if *disconnect_rx.borrow() {
+            return Err(DaemonError::Disconnected);
+        }
+
+        let (waiter_id, mut rx) =
+            self.enqueue_acquire_with_id(lane_key, conn_id, max_concurrency)?;
+
+        let mut cleanup = WaiterCleanupGuard {
+            broker: self,
+            lane_key,
+            waiter_id,
+            armed: true,
+        };
+
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_disconnect(&mut disconnect_rx) => {
+                self.cancel_waiter(lane_key, waiter_id);
+                cleanup.armed = false;
+                // Reclaim a lease if a grant raced concurrently right as disconnect fired.
+                if let Ok(Ok(grant)) = rx.try_recv() {
+                    let _ = self.release(grant.lease_id, conn_id);
+                }
+                Err(DaemonError::Disconnected)
+            }
+            grant = &mut rx => {
+                cleanup.armed = false;
+                match grant {
+                    Ok(Ok(g)) => {
+                        if *disconnect_rx.borrow() {
+                            let _ = self.release(g.lease_id, conn_id);
+                            return Err(DaemonError::Disconnected);
+                        }
+                        Ok(g)
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(DaemonError::Io("slot waiter channel closed".to_owned())),
+                }
+            }
+        };
+
+        result
     }
 
     /// Explicitly release a granted slot lease owned by `conn_id`, waking eligible waiters.
@@ -296,6 +390,32 @@ fn dispatch_lane_waiters(state: &mut BrokerState, lane_key: &str) {
                 lane.active.remove(&lease_id);
             }
             state.lease_to_lane.remove(&lease_id);
+        }
+    }
+}
+
+struct WaiterCleanupGuard<'a> {
+    broker: &'a ProviderSlotBroker,
+    lane_key: &'a str,
+    waiter_id: u64,
+    armed: bool,
+}
+
+impl Drop for WaiterCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.broker.cancel_waiter(self.lane_key, self.waiter_id);
+        }
+    }
+}
+
+async fn wait_for_disconnect(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
         }
     }
 }

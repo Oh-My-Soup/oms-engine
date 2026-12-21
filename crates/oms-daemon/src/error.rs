@@ -67,6 +67,9 @@ pub enum DaemonError {
         message: String,
     },
 
+    #[error("client disconnected")]
+    Disconnected,
+
     #[error("I/O error: {0}")]
     Io(String),
 
@@ -91,7 +94,7 @@ impl DaemonError {
             Self::RefreshFailed(_) => DaemonErrorCode::RefreshFailed,
             Self::InvalidArgument(_) => DaemonErrorCode::InvalidArgument,
             Self::Remote { code, .. } => *code,
-            Self::Io(_) | Self::Internal(_) => DaemonErrorCode::Internal,
+            Self::Disconnected | Self::Io(_) | Self::Internal(_) => DaemonErrorCode::Internal,
         }
     }
 

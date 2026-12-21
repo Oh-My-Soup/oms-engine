@@ -8,6 +8,7 @@ use oms_sdk::SdkError;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 /// Scope identifier used by unscoped `SessionStore::store_blob` / `load_blob`.
 ///
@@ -101,16 +102,17 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
     conn.execute_batch(
         "BEGIN IMMEDIATE;
 
-        -- 1. Session headers, optimistic revision, write lease fencing, and move state.
+        -- 1. Session headers, optimistic revision, write lease fencing, move state,
+        --    durable high-water ID counters, continuation state, and fork lineage.
         CREATE TABLE IF NOT EXISTS sessions (
-            session_id      INTEGER PRIMARY KEY,
-            header_json     TEXT NOT NULL,
-            title           TEXT,
-            revision        INTEGER NOT NULL CHECK (revision >= 0),
-            lease_holder    INTEGER NOT NULL,
-            lease_epoch     INTEGER NOT NULL CHECK (lease_epoch >= 1),
-            lease_valid     INTEGER NOT NULL CHECK (lease_valid IN (0, 1)),
-            move_state      TEXT NOT NULL CHECK (
+            session_id          INTEGER PRIMARY KEY,
+            header_json         TEXT NOT NULL,
+            title               TEXT,
+            revision            INTEGER NOT NULL CHECK (revision >= 0),
+            lease_holder        INTEGER NOT NULL,
+            lease_epoch         INTEGER NOT NULL CHECK (lease_epoch >= 1),
+            lease_valid         INTEGER NOT NULL CHECK (lease_valid IN (0, 1)),
+            move_state          TEXT NOT NULL CHECK (
                 move_state IN (
                     'Active',
                     'Frozen',
@@ -119,7 +121,16 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
                     'PreparedInbound',
                     'AbortedInbound'
                 )
-            )
+            ),
+            move_tx_id          INTEGER CHECK (move_tx_id IS NULL OR move_tx_id >= 1),
+            next_run_id         INTEGER NOT NULL DEFAULT 1 CHECK (next_run_id >= 1),
+            next_attempt_id     INTEGER NOT NULL DEFAULT 1 CHECK (next_attempt_id >= 1),
+            next_batch_id       INTEGER NOT NULL DEFAULT 1 CHECK (next_batch_id >= 1),
+            next_trajectory_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_trajectory_seq >= 1),
+            continuation_json   TEXT,
+            parent_session_id   INTEGER CHECK (parent_session_id IS NULL OR parent_session_id >= 1),
+            fork_from_branch_id INTEGER CHECK (fork_from_branch_id IS NULL OR fork_from_branch_id >= 1),
+            fork_label          TEXT
         );
 
         -- 2. History #1: Durable Execution Journal (crash recovery, MayHaveDispatched, outcomes).
@@ -189,12 +200,12 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
 
         -- 5. Durable Prompt Injection Receipts enforcing RFC-0001 §2.2 rule 6 / R12 delivery invariants.
         CREATE TABLE IF NOT EXISTS injection_receipts (
-            injection_id    TEXT PRIMARY KEY,
-            session_id      INTEGER NOT NULL,
-            branch_id       INTEGER NOT NULL,
-            ordering_key    TEXT NOT NULL,
-            receipt_json    TEXT NOT NULL,
-            delivery_state  TEXT NOT NULL CHECK (
+            injection_id       TEXT PRIMARY KEY,
+            session_id         INTEGER NOT NULL,
+            branch_id          INTEGER NOT NULL,
+            ordering_key       TEXT NOT NULL,
+            receipt_json       TEXT NOT NULL,
+            delivery_state     TEXT NOT NULL CHECK (
                 delivery_state IN (
                     'Frozen',
                     'Submitted',
@@ -204,9 +215,10 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
                     'DeliveryUnknown'
                 )
             ),
-            delivered_at    INTEGER,
-            erased          INTEGER NOT NULL DEFAULT 0 CHECK (erased IN (0, 1)),
-            erased_at       INTEGER,
+            delivered_at       INTEGER,
+            erased             INTEGER NOT NULL DEFAULT 0 CHECK (erased IN (0, 1)),
+            erased_at          INTEGER,
+            provider_effect_id INTEGER,
             FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
             CHECK (
                 (delivery_state IN ('Acknowledged', 'CanonicallyAdopted') AND delivered_at IS NOT NULL)
@@ -250,7 +262,119 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
     )
     .map_err(sqlite_err)?;
 
+    run_idempotent_migrations(conn)?;
     Ok(())
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, SdkError> {
+    let pragma = format!("PRAGMA table_info({table});");
+    let mut stmt = conn.prepare(&pragma).map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(sqlite_err)?;
+    let mut cols = HashSet::new();
+    for row in rows {
+        cols.insert(row.map_err(sqlite_err)?);
+    }
+    Ok(cols)
+}
+
+/// Apply idempotent `ALTER TABLE` schema migrations for pre-existing SQLite databases.
+fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
+    let session_cols = table_columns(conn, "sessions")?;
+    let receipt_cols = table_columns(conn, "injection_receipts")?;
+
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(sqlite_err)?;
+    let res = (|| -> Result<(), SdkError> {
+        let session_migrations: &[(&str, &str)] = &[
+            (
+                "move_tx_id",
+                "ALTER TABLE sessions ADD COLUMN move_tx_id INTEGER CHECK (move_tx_id IS NULL OR move_tx_id >= 1);",
+            ),
+            (
+                "next_run_id",
+                "ALTER TABLE sessions ADD COLUMN next_run_id INTEGER NOT NULL DEFAULT 1 CHECK (next_run_id >= 1);",
+            ),
+            (
+                "next_attempt_id",
+                "ALTER TABLE sessions ADD COLUMN next_attempt_id INTEGER NOT NULL DEFAULT 1 CHECK (next_attempt_id >= 1);",
+            ),
+            (
+                "next_batch_id",
+                "ALTER TABLE sessions ADD COLUMN next_batch_id INTEGER NOT NULL DEFAULT 1 CHECK (next_batch_id >= 1);",
+            ),
+            (
+                "next_trajectory_seq",
+                "ALTER TABLE sessions ADD COLUMN next_trajectory_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_trajectory_seq >= 1);",
+            ),
+            (
+                "continuation_json",
+                "ALTER TABLE sessions ADD COLUMN continuation_json TEXT;",
+            ),
+            (
+                "parent_session_id",
+                "ALTER TABLE sessions ADD COLUMN parent_session_id INTEGER CHECK (parent_session_id IS NULL OR parent_session_id >= 1);",
+            ),
+            (
+                "fork_from_branch_id",
+                "ALTER TABLE sessions ADD COLUMN fork_from_branch_id INTEGER CHECK (fork_from_branch_id IS NULL OR fork_from_branch_id >= 1);",
+            ),
+            (
+                "fork_label",
+                "ALTER TABLE sessions ADD COLUMN fork_label TEXT;",
+            ),
+        ];
+
+        for &(col, ddl) in session_migrations {
+            if !session_cols.contains(col) {
+                conn.execute_batch(ddl).map_err(sqlite_err)?;
+            }
+        }
+
+        if !receipt_cols.contains("provider_effect_id") {
+            conn.execute_batch(
+                "ALTER TABLE injection_receipts ADD COLUMN provider_effect_id INTEGER;",
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_injection_receipts_provider_effect
+                ON injection_receipts (session_id, provider_effect_id);",
+        )
+        .map_err(sqlite_err)?;
+
+        // Backfill `sessions.move_tx_id` for legacy DBs mid-2PC move from `session_move_node_state`.
+        conn.execute(
+            "UPDATE sessions
+             SET move_tx_id = (
+                 SELECT m.active_tx_id
+                 FROM session_move_node_state m
+                 WHERE m.session_id = sessions.session_id
+             )
+             WHERE move_tx_id IS NULL
+               AND move_state IN ('PreparingMove', 'PreparedInbound', 'MovedOut', 'AbortedInbound')
+               AND EXISTS (
+                   SELECT 1 FROM session_move_node_state m
+                   WHERE m.session_id = sessions.session_id AND m.active_tx_id IS NOT NULL
+               )",
+            [],
+        )
+        .map_err(sqlite_err)?;
+
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(sqlite_err)?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 /// Canonical session scope key for blob authorization (`"session:<id>"`).
@@ -281,6 +405,18 @@ pub fn context_blob_scope(scope: &ExecutionContextScope) -> String {
 /// Build the canonical content-addressed [`BlobRef`] (`blob:sha256:<hex>`).
 pub fn blob_ref_for_digest(digest: &ContentDigest) -> Result<BlobRef, SdkError> {
     BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).map_err(SdkError::from)
+}
+
+/// Extract and validate the lowercase 64-char SHA-256 hex digest from a canonical [`BlobRef`].
+pub(crate) fn sha256_hex_from_blob_ref(blob_ref: &BlobRef) -> Result<String, SdkError> {
+    let raw = blob_ref.as_str();
+    let hex_part = raw.strip_prefix("blob:sha256:").ok_or_else(|| {
+        SdkError::InvalidArgument(format!(
+            "blob_ref `{raw}` must use canonical `blob:sha256:<hex>` format"
+        ))
+    })?;
+    let digest = ContentDigest::from_hex(hex_part)?;
+    Ok(digest.as_hex().to_owned())
 }
 
 /// Compute lowercase hex SHA-256 of `bytes`.

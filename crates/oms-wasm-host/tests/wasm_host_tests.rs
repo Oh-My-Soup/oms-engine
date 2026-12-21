@@ -529,7 +529,7 @@ async fn test_fuel_exhaustion_traps_infinite_loop() {
             "wasm_infinite_loop",
             "{}",
             WasmInvocationContext::new(
-                broker,
+                broker.clone(),
                 live.lease_epoch,
                 live.policy_epoch,
                 live.capability_epoch,
@@ -696,7 +696,7 @@ async fn test_epoch_deadline_interrupts_stall() {
             "wasm_infinite_loop",
             "{}",
             WasmInvocationContext::new(
-                broker,
+                broker.clone(),
                 live.lease_epoch,
                 live.policy_epoch,
                 live.capability_epoch,
@@ -710,6 +710,33 @@ async fn test_epoch_deadline_interrupts_stall() {
     assert!(
         elapsed < Duration::from_secs(2),
         "epoch deadline interruption should fire promptly (~60-120ms), took {elapsed:?}"
+    );
+
+    // M19: WasmComponentTool::execute must preserve SdkError::TimedOut (NOT SdkError::Internal)!
+    let tools = host.load_tools().await.expect("load_tools");
+    let loop_tool = tools
+        .into_iter()
+        .find(|t| t.descriptor().tool_id == "wasm_infinite_loop")
+        .expect("wasm_infinite_loop tool");
+    let inv = make_tool_invocation(
+        "wasm_infinite_loop",
+        serde_json::json!({}),
+        live.lease_epoch,
+        live.policy_epoch,
+        live.capability_epoch,
+    );
+    let ctx = ToolExecutionContext {
+        host_caps: broker.clone(),
+        progress: ProgressReporter::noop(LogicalCallId::new(1)),
+        cancel: CancelSignal::never(),
+    };
+    let tool_err = loop_tool
+        .execute(inv, ctx)
+        .await
+        .expect_err("timed-out WasmComponentTool::execute must fail");
+    assert!(
+        matches!(tool_err, SdkError::TimedOut(_)),
+        "M19: expected SdkError::TimedOut, got {tool_err:?}"
     );
 }
 

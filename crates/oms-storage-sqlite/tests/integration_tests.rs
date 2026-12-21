@@ -1,15 +1,16 @@
 //! Integration & acceptance tests for `oms-storage-sqlite` (RFC-0001 Scenarios 4 & 10, B1, R12, R14).
 
 use oms_contracts::{
-    ArtifactDigest, BlobRef, BranchId, CanonicalMessage, ContentBlock, ContentDigest,
-    ContractError, DeliveryState, EffectId, EffectLifecycleState, EngineId, ExecutionContextScope,
-    IdempotencyKey, InjectionReceipt, JournalEntry, LeaseEpoch, LogicalCallId, MessageRole,
-    ModuleId, PromptRegion, RetentionRecord, RetentionStatus, SessionHeader, SessionId,
-    StorageFence, TurnId,
+    ArtifactDigest, BlobRef, BranchId, CanonicalMessage, ConnectionEpoch, ContentBlock,
+    ContentDigest, Continuation, ContractError, DeliveryState, EffectId, EffectLifecycleState,
+    EngineId, ExecutionContextScope, IdempotencyKey, InjectionReceipt, JournalEntry, LeaseEpoch,
+    LogicalCallId, MessageRole, ModuleId, PromptRegion, RetentionRecord, RetentionStatus,
+    SessionHeader, SessionId, StorageFence, TurnId,
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
-    blob_ref_for_digest, session_blob_scope, MoveState, SqliteSessionStore,
+    blob_ref_for_digest, session_blob_scope, GroupedExchangeCommit, MoveState, SessionForkLineage,
+    SessionIdCounters, SqliteSessionStore,
 };
 use semver::Version;
 use std::path::PathBuf;
@@ -1010,5 +1011,757 @@ fn t1_h4_sqlite_open_enforces_0700_private_parent_and_0600_db_file() {
     );
 
     let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+/// Astra C1, C2, H12, H13:
+/// - `commit_grouped_exchange_atomic` commits multiple canonical messages + terminal journal
+///   entries + continuation + counters atomically in one `BEGIN IMMEDIATE` transaction,
+/// - persists real scoped blobs for every canonical message matching `retention_records.payload_ref`
+///   (and rejects dangling retention payload refs),
+/// - promotes ONLY the exact `adopted_injection_ids` (never blanket-promoting unrelated Acknowledged
+///   receipts on the same branch!),
+/// - `record_injection_receipt_for_effect` / `store_frozen_receipt_for_effect` / `load_receipts_for_effect`
+///   bind receipts to `provider_effect_id`,
+/// - `load_pending_provider_outcomes` recovers completed-but-unadopted provider turns cleanly.
+#[tokio::test]
+async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provider_outcomes() {
+    let store = SqliteSessionStore::open_in_memory().expect("open store");
+    let sid = SessionId::new(201);
+    let bid = BranchId::new(1);
+    let writer = EngineId::new(7);
+    let epoch = LeaseEpoch::new(1);
+    let scope = ExecutionContextScope::Session {
+        session_id: sid,
+        branch_id: bid,
+    };
+
+    store
+        .create_session(sample_header(sid, bid, writer, epoch), writer, epoch)
+        .expect("create session");
+
+    let fence = |rev: u64| StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer,
+        expected_rev: rev,
+        expected_lease_epoch: epoch,
+    };
+
+    // Persist two separate Acknowledged receipts bound to distinct provider effects (10 and 20).
+    let bytes_target = b"<memory>Targeted receipt for effect 10</memory>";
+    let bytes_other = b"<memory>Unrelated acknowledged receipt for effect 20</memory>";
+    let r_target = sample_receipt("inj-target-10", bytes_target, scope.clone(), DeliveryState::Frozen, None);
+    let r_other = sample_receipt("inj-other-20", bytes_other, scope.clone(), DeliveryState::Frozen, None);
+
+    let rev = store
+        .store_frozen_receipt_for_effect(&fence(0), &r_target, bytes_target, Some(EffectId::new(10)))
+        .expect("store target frozen receipt");
+    let (rev, _) = store
+        .transition_injection_receipt_for_effect(
+            &fence(rev),
+            "inj-target-10",
+            DeliveryState::Submitted,
+            None,
+            Some(EffectId::new(10)),
+        )
+        .unwrap();
+    let (rev, _) = store
+        .transition_injection_receipt_for_effect(
+            &fence(rev),
+            "inj-target-10",
+            DeliveryState::Acknowledged,
+            Some(1_700_000_000_100),
+            Some(EffectId::new(10)),
+        )
+        .unwrap();
+
+    // Also exercise `record_injection_receipt_for_effect` with pre-stored blob.
+    let other_digest = ContentDigest::sha256_of(bytes_other);
+    store
+        .store_blob_scoped(&session_blob_scope(sid), &other_digest, bytes_other)
+        .unwrap();
+    let rev = store
+        .record_injection_receipt_for_effect(&fence(rev), &r_other, Some(EffectId::new(20)))
+        .expect("record other receipt for effect 20");
+    let (rev, _) = store
+        .transition_injection_receipt(&fence(rev), "inj-other-20", DeliveryState::Submitted, None)
+        .unwrap();
+    let (rev, _) = store
+        .transition_injection_receipt(
+            &fence(rev),
+            "inj-other-20",
+            DeliveryState::Acknowledged,
+            Some(1_700_000_000_200),
+        )
+        .unwrap();
+
+    assert_eq!(store.load_receipts_for_effect(sid, EffectId::new(10)).unwrap().len(), 1);
+    assert_eq!(store.load_receipts_for_effect(sid, EffectId::new(20)).unwrap().len(), 1);
+
+    // Simulate C2: provider response completed (effect 10) BEFORE canonical adoption.
+    let prov_resp_payload = serde_json::json!({
+        "kind": "provider_response_received",
+        "response_id": "resp-10",
+        "text": "Calling tool and replying"
+    });
+    let prov_resp_entry = JournalEntry {
+        journal_seq: 1,
+        session_id: sid,
+        branch_id: bid,
+        turn_id: TurnId::new(1),
+        effect_id: Some(EffectId::new(10)),
+        logical_call_id: None,
+        state: EffectLifecycleState::Completed,
+        payload_digest: ContentDigest::sha256_of(prov_resp_payload.to_string().as_bytes()),
+        payload_json: prov_resp_payload,
+        recorded_at_unix_ms: 1_700_000_000_150,
+    };
+    let rev = store
+        .append_journal_entry(&fence(rev), prov_resp_entry)
+        .await
+        .expect("append provider response");
+
+    // Completed tool call (has logical_call_id = Some) must NOT appear as a pending provider outcome.
+    let tool_done = sample_journal_entry(
+        sid,
+        bid,
+        2,
+        Some(EffectId::new(11)),
+        Some(LogicalCallId::new(1)),
+        EffectLifecycleState::Completed,
+    );
+    let rev = store.append_journal_entry(&fence(rev), tool_done).await.unwrap();
+
+    let pending_outcomes = store.load_pending_provider_outcomes(sid).unwrap();
+    assert_eq!(pending_outcomes.len(), 1);
+    assert_eq!(pending_outcomes[0].effect_id, Some(EffectId::new(10)));
+
+    // Build two paired canonical messages (assistant tool call + tool result) + matching retention records
+    // WITHOUT calling `store_blob` manually (H13: persisted atomically in the grouped commit!).
+    let msg1 = sample_message(1, None, "Assistant tool call", vec![]);
+    let msg2 = sample_message(2, Some(1), "Tool result", vec![]);
+    let msg1_bytes = serde_json::to_vec(&msg1).unwrap();
+    let msg2_bytes = serde_json::to_vec(&msg2).unwrap();
+    let msg1_ref = blob_ref_for_digest(&ContentDigest::sha256_of(&msg1_bytes)).unwrap();
+    let msg2_ref = blob_ref_for_digest(&ContentDigest::sha256_of(&msg2_bytes)).unwrap();
+
+    let ret1 = RetentionRecord {
+        idempotency_key: IdempotencyKey::new("ret:201:1:1:oms-memory-local").unwrap(),
+        exchange_entry_id: 1,
+        module_id: ModuleId::new("oms-memory-local").unwrap(),
+        session_id: sid,
+        branch_id: bid,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: msg1_ref.clone(),
+        created_at_unix_ms: 1_700_000_001_000,
+        acknowledged_at_unix_ms: None,
+    };
+    let ret2 = RetentionRecord {
+        idempotency_key: IdempotencyKey::new("ret:201:1:2:oms-memory-local").unwrap(),
+        exchange_entry_id: 2,
+        module_id: ModuleId::new("oms-memory-local").unwrap(),
+        session_id: sid,
+        branch_id: bid,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: msg2_ref.clone(),
+        created_at_unix_ms: 1_700_000_001_001,
+        acknowledged_at_unix_ms: None,
+    };
+
+    // First verify rollback on dangling retention payload_ref (H13 fail-closed!).
+    let dangling_ret = RetentionRecord {
+        idempotency_key: IdempotencyKey::new("ret:201:dangling").unwrap(),
+        payload_ref: blob_ref_for_digest(&ContentDigest::sha256_of(b"never-stored-bytes")).unwrap(),
+        ..ret1.clone()
+    };
+    let err_dangling = store
+        .commit_grouped_exchange_atomic(GroupedExchangeCommit {
+            fence: fence(rev),
+            terminal_journal_entries: vec![],
+            canonical_messages: vec![msg1.clone()],
+            adopted_injection_ids: vec!["inj-target-10".to_owned()],
+            retention_records: vec![dangling_ret],
+            continuation_update: None,
+            id_counters: None,
+        })
+        .expect_err("dangling retention payload_ref must fail closed");
+    assert!(matches!(err_dangling, SdkError::NotFound(_)));
+    assert!(store.load_transcript(sid, bid).await.unwrap().is_empty());
+    assert_eq!(
+        store.load_injection_receipt("inj-target-10").unwrap().unwrap().delivery_state,
+        DeliveryState::Acknowledged
+    );
+
+    // Verify rollback when requesting an unknown injection_id in `adopted_injection_ids` (H12).
+    let err_missing_inj = store
+        .commit_grouped_exchange_atomic(GroupedExchangeCommit {
+            fence: fence(rev),
+            terminal_journal_entries: vec![],
+            canonical_messages: vec![msg1.clone()],
+            adopted_injection_ids: vec!["inj-does-not-exist".to_owned()],
+            retention_records: vec![],
+            continuation_update: None,
+            id_counters: None,
+        })
+        .expect_err("missing adopted_injection_id must fail closed");
+    assert!(matches!(err_missing_inj, SdkError::NotFound(_)));
+    assert!(store.load_transcript(sid, bid).await.unwrap().is_empty());
+
+    // Now perform the real atomic grouped commit (C1 + C2 + H12 + H13 + H9)!
+    let cont = Continuation {
+        connection_epoch: ConnectionEpoch::new(1),
+        remote_conversation_id: None,
+        previous_response_id: Some("resp-10".to_owned()),
+        acknowledged_input: vec![1, 2],
+        projection_digest: ContentDigest::sha256_of(b"proj-1"),
+        expires_at_unix_ms: Some(1_700_000_060_000),
+    };
+    let adopt_journal = JournalEntry {
+        journal_seq: 3,
+        session_id: sid,
+        branch_id: bid,
+        turn_id: TurnId::new(1),
+        effect_id: Some(EffectId::new(10)),
+        logical_call_id: None,
+        state: EffectLifecycleState::Recorded,
+        payload_digest: ContentDigest::sha256_of(b"adopted-10"),
+        payload_json: serde_json::json!({
+            "kind": "grouped_exchange_recorded",
+            "provider_effect_id": 10
+        }),
+        recorded_at_unix_ms: 1_700_000_001_005,
+    };
+
+    let new_rev = store
+        .commit_grouped_exchange_atomic(GroupedExchangeCommit {
+            fence: fence(rev),
+            terminal_journal_entries: vec![adopt_journal],
+            canonical_messages: vec![msg1, msg2],
+            adopted_injection_ids: vec!["inj-target-10".to_owned()],
+            retention_records: vec![ret1, ret2],
+            continuation_update: Some(Some(cont.clone())),
+            id_counters: Some(SessionIdCounters {
+                next_run_id: 2,
+                next_attempt_id: 3,
+                next_batch_id: 2,
+                next_trajectory_seq: 5,
+            }),
+        })
+        .expect("grouped atomic exchange commit succeeds");
+    assert_eq!(new_rev, rev + 1);
+
+    // 1. Both paired messages committed atomically with parent_seq < seq!
+    let arena = store.load_transcript_arena(sid).unwrap();
+    assert_eq!(arena.len(), 2);
+    assert_eq!(arena[0].entry_id, 1);
+    assert_eq!(arena[1].entry_id, 2);
+    assert_eq!(arena[1].parent_seq, Some(arena[0].seq));
+
+    // 2. Real scoped canonical message blobs persisted matching retention payload_refs!
+    assert_eq!(
+        store.load_blob_scoped(&msg1_ref, &session_blob_scope(sid)).unwrap(),
+        msg1_bytes
+    );
+    assert_eq!(
+        store.load_blob_scoped(&msg2_ref, &session_blob_scope(sid)).unwrap(),
+        msg2_bytes
+    );
+    assert_eq!(store.load_pending_retention(sid).unwrap().len(), 2);
+
+    // 3. H12: ONLY `inj-target-10` promoted to CanonicallyAdopted; `inj-other-20` stayed Acknowledged!
+    assert_eq!(
+        store.load_injection_receipt("inj-target-10").unwrap().unwrap().delivery_state,
+        DeliveryState::CanonicallyAdopted
+    );
+    assert_eq!(
+        store.load_injection_receipt("inj-other-20").unwrap().unwrap().delivery_state,
+        DeliveryState::Acknowledged
+    );
+
+    // 4. C2: Pending provider outcome for effect 10 is now resolved!
+    assert!(store.load_pending_provider_outcomes(sid).unwrap().is_empty());
+
+    // 5. Continuation and ID counters persisted atomically!
+    assert_eq!(store.load_continuation(sid).unwrap(), Some(cont));
+    assert_eq!(
+        store.load_session_id_counters(sid).unwrap(),
+        SessionIdCounters {
+            next_run_id: 2,
+            next_attempt_id: 3,
+            next_batch_id: 2,
+            next_trajectory_seq: 5,
+        }
+    );
+
+    // Clearing continuation via `Some(None)` works cleanly.
+    let cleared_rev = store
+        .commit_grouped_exchange_atomic(GroupedExchangeCommit {
+            fence: fence(new_rev),
+            terminal_journal_entries: vec![],
+            canonical_messages: vec![],
+            adopted_injection_ids: vec![],
+            retention_records: vec![],
+            continuation_update: Some(None),
+            id_counters: None,
+        })
+        .expect("clear continuation");
+    assert_eq!(cleared_rev, new_rev + 1);
+    assert_eq!(store.load_continuation(sid).unwrap(), None);
+}
+
+/// Astra H9:
+/// Durable monotonic high-water ID counters survive restart, never regress, validate StorageFence
+/// without desyncing revision, and migrate cleanly on pre-existing legacy SQLite databases.
+#[tokio::test]
+async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
+    let tmp = TempDbPath::new("h9_legacy_counters");
+    let sid = SessionId::new(909);
+    let bid = BranchId::new(1);
+    let writer = EngineId::new(1);
+    let epoch = LeaseEpoch::new(1);
+
+    // 1. Hand-create a legacy SQLite DB WITHOUT the new columns on `sessions` / `injection_receipts`.
+    {
+        let conn = rusqlite::Connection::open(&tmp.db_path).expect("open raw legacy sqlite");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE sessions (
+                 session_id      INTEGER PRIMARY KEY,
+                 header_json     TEXT NOT NULL,
+                 title           TEXT,
+                 revision        INTEGER NOT NULL,
+                 lease_holder    INTEGER NOT NULL,
+                 lease_epoch     INTEGER NOT NULL,
+                 lease_valid     INTEGER NOT NULL,
+                 move_state      TEXT NOT NULL
+             );
+             CREATE TABLE execution_journal (
+                 seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id      INTEGER NOT NULL,
+                 branch_id       INTEGER NOT NULL,
+                 journal_seq     INTEGER NOT NULL,
+                 entry_json      TEXT NOT NULL,
+                 effect_id       INTEGER,
+                 logical_call_id INTEGER,
+                 lifecycle_state TEXT NOT NULL,
+                 created_at      INTEGER NOT NULL
+             );
+             CREATE TABLE injection_receipts (
+                 injection_id    TEXT PRIMARY KEY,
+                 session_id      INTEGER NOT NULL,
+                 branch_id       INTEGER NOT NULL,
+                 ordering_key    TEXT NOT NULL,
+                 receipt_json    TEXT NOT NULL,
+                 delivery_state  TEXT NOT NULL,
+                 delivered_at    INTEGER,
+                 erased          INTEGER NOT NULL DEFAULT 0,
+                 erased_at       INTEGER
+             );",
+        )
+        .expect("create legacy schema");
+
+        let hdr = sample_header(sid, bid, writer, epoch);
+        conn.execute(
+            "INSERT INTO sessions VALUES (?1, ?2, NULL, 0, 1, 1, 1, 'Active')",
+            rusqlite::params![sid.as_u64() as i64, serde_json::to_string(&hdr).unwrap()],
+        )
+        .unwrap();
+
+        let legacy_payload = serde_json::json!({
+            "kind": "provider_turn",
+            "run_id": 3,
+            "attempt_id": 5,
+            "batch_id": 2,
+            "trajectory_seq": 9
+        });
+        let legacy_entry = JournalEntry {
+            journal_seq: 1,
+            session_id: sid,
+            branch_id: bid,
+            turn_id: TurnId::new(1),
+            effect_id: Some(EffectId::new(1)),
+            logical_call_id: None,
+            state: EffectLifecycleState::Recorded,
+            payload_digest: ContentDigest::sha256_of(legacy_payload.to_string().as_bytes()),
+            payload_json: legacy_payload,
+            recorded_at_unix_ms: 1000,
+        };
+        conn.execute(
+            "INSERT INTO execution_journal (session_id, branch_id, journal_seq, entry_json, effect_id, logical_call_id, lifecycle_state, created_at)
+             VALUES (?1, 1, 1, ?2, 1, NULL, 'recorded', 1000)",
+            rusqlite::params![sid.as_u64() as i64, serde_json::to_string(&legacy_entry).unwrap()],
+        )
+        .unwrap();
+    }
+
+    // 2. Open with `SqliteSessionStore::open` -> idempotent ALTER TABLE migration runs!
+    {
+        let store = SqliteSessionStore::open(&tmp.db_path).expect("migrate legacy DB");
+        let counters = store
+            .load_session_id_counters(sid)
+            .expect("load counters from migrated legacy DB");
+        assert_eq!(
+            counters,
+            SessionIdCounters {
+                next_run_id: 4,
+                next_attempt_id: 6,
+                next_batch_id: 3,
+                next_trajectory_seq: 10,
+            }
+        );
+
+        let fence = StorageFence {
+            session_id: sid,
+            branch_id: bid,
+            writer_id: writer,
+            expected_rev: 0,
+            expected_lease_epoch: epoch,
+        };
+
+        // Advance monotonically to higher values.
+        store
+            .advance_session_id_counters(
+                sid,
+                &fence,
+                SessionIdCounters {
+                    next_run_id: 10,
+                    next_attempt_id: 20,
+                    next_batch_id: 30,
+                    next_trajectory_seq: 40,
+                },
+            )
+            .expect("advance counters");
+
+        // Attempting to regress counters is clamped monotonically (non-decreasing!).
+        store
+            .advance_session_id_counters(
+                sid,
+                &fence,
+                SessionIdCounters {
+                    next_run_id: 2,
+                    next_attempt_id: 25,
+                    next_batch_id: 5,
+                    next_trajectory_seq: 1,
+                },
+            )
+            .expect("monotonic non-decreasing advance");
+
+        // Revision remains 0 so caller fence stays in sync!
+        assert_eq!(store.load_header(sid).await.unwrap().unwrap().revision, 0);
+
+        // Stale epoch is rejected!
+        let stale_fence = StorageFence {
+            expected_lease_epoch: LeaseEpoch::new(99),
+            ..fence
+        };
+        assert!(matches!(
+            store.advance_session_id_counters(
+                sid,
+                &stale_fence,
+                SessionIdCounters {
+                    next_run_id: 99,
+                    next_attempt_id: 99,
+                    next_batch_id: 99,
+                    next_trajectory_seq: 99,
+                }
+            ),
+            Err(SdkError::StaleEpoch(_))
+        ));
+    }
+
+    // 3. Reopen from disk -> durable high-water counters persist!
+    let reopened = SqliteSessionStore::open(&tmp.db_path).expect("reopen migrated DB");
+    assert_eq!(
+        reopened.load_session_id_counters(sid).unwrap(),
+        SessionIdCounters {
+            next_run_id: 10,
+            next_attempt_id: 25,
+            next_batch_id: 30,
+            next_trajectory_seq: 40,
+        }
+    );
+}
+
+/// Astra H22:
+/// `fork_session` atomically creates an independent child session inheriting ordered canonical
+/// messages, scoped blobs, and adopted receipts with fresh child-scoped `injection_id`s.
+#[tokio::test]
+async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_receipts() {
+    let store = SqliteSessionStore::open_in_memory().expect("open store");
+    let parent_sid = SessionId::new(301);
+    let child_sid = SessionId::new(302);
+    let bid1 = BranchId::new(1);
+    let bid2 = BranchId::new(2);
+    let writer = EngineId::new(5);
+    let epoch = LeaseEpoch::new(1);
+    let parent_scope = ExecutionContextScope::Session {
+        session_id: parent_sid,
+        branch_id: bid1,
+    };
+
+    store
+        .create_session(sample_header(parent_sid, bid1, writer, epoch), writer, epoch)
+        .unwrap();
+
+    let fence = |branch: BranchId, rev: u64| StorageFence {
+        session_id: parent_sid,
+        branch_id: branch,
+        writer_id: writer,
+        expected_rev: rev,
+        expected_lease_epoch: epoch,
+    };
+
+    // Persist a scoped artifact blob + an adopted receipt + an unadopted receipt on branch 1.
+    let artifact_bytes = b"parent-scoped-artifact-bytes";
+    let artifact_ref = store
+        .store_blob_scoped(
+            &session_blob_scope(parent_sid),
+            &ContentDigest::sha256_of(artifact_bytes),
+            artifact_bytes,
+        )
+        .unwrap();
+
+    let adopted_bytes = b"<memory>Parent adopted memory block</memory>";
+    let r_adopted = sample_receipt(
+        "inj-parent-adopted",
+        adopted_bytes,
+        parent_scope.clone(),
+        DeliveryState::Frozen,
+        None,
+    );
+    let rev = store
+        .store_frozen_receipt(&fence(bid1, 0), &r_adopted, adopted_bytes)
+        .unwrap();
+    let (rev, _) = store
+        .transition_injection_receipt(&fence(bid1, rev), "inj-parent-adopted", DeliveryState::Submitted, None)
+        .unwrap();
+    let (rev, acked) = store
+        .transition_injection_receipt(
+            &fence(bid1, rev),
+            "inj-parent-adopted",
+            DeliveryState::Acknowledged,
+            Some(1_700_000_000_500),
+        )
+        .unwrap();
+
+    let sub_bytes = b"<memory>Unadopted submitted block</memory>";
+    let r_sub = sample_receipt(
+        "inj-parent-submitted",
+        sub_bytes,
+        parent_scope,
+        DeliveryState::Frozen,
+        None,
+    );
+    let rev = store
+        .store_frozen_receipt(&fence(bid1, rev), &r_sub, sub_bytes)
+        .unwrap();
+    let (rev, _) = store
+        .transition_injection_receipt(&fence(bid1, rev), "inj-parent-submitted", DeliveryState::Submitted, None)
+        .unwrap();
+
+    let mut msg1 = sample_message(1, None, "Parent message 1", vec![acked]);
+    msg1.content.push(ContentBlock::ArtifactRef {
+        blob_ref: artifact_ref.clone(),
+        media_type: "text/plain".to_owned(),
+        label: Some("spec.txt".to_owned()),
+    });
+    let rev = store
+        .commit_exchange_atomic(
+            &fence(bid1, rev),
+            msg1,
+            sample_journal_entry(parent_sid, bid1, 1, None, None, EffectLifecycleState::Recorded),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let rev = store
+        .commit_exchange_atomic(
+            &fence(bid1, rev),
+            sample_message(2, Some(1), "Parent message 2", vec![]),
+            sample_journal_entry(parent_sid, bid1, 2, None, None, EffectLifecycleState::Recorded),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Also add an unrelated message on branch 2 of parent.
+    let _rev = store
+        .commit_exchange_atomic(
+            &fence(bid2, rev),
+            sample_message(1, None, "Other branch message", vec![]),
+            sample_journal_entry(parent_sid, bid2, 3, None, None, EffectLifecycleState::Recorded),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    // Missing parent or missing branch fails with NotFound!
+    assert!(matches!(
+        store.fork_session(SessionId::new(9999), bid1, child_sid, None),
+        Err(SdkError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.fork_session(parent_sid, BranchId::new(99), child_sid, None),
+        Err(SdkError::NotFound(_))
+    ));
+
+    // Fork branch 1 into child_sid!
+    let child_hdr = store
+        .fork_session(parent_sid, bid1, child_sid, Some("forked-branch-1"))
+        .expect("fork_session succeeds");
+
+    assert_eq!(child_hdr.session_id, child_sid);
+    assert_eq!(child_hdr.active_branch_id, BranchId::initial());
+    assert_eq!(child_hdr.revision, 0);
+    assert_eq!(child_hdr.lease_epoch, LeaseEpoch::initial());
+    assert_eq!(
+        store.get_title(child_sid).unwrap().as_deref(),
+        Some("forked-branch-1")
+    );
+    assert_eq!(
+        store.load_session_fork_lineage(child_sid).unwrap(),
+        Some(SessionForkLineage {
+            parent_session_id: parent_sid,
+            from_branch_id: bid1,
+            label: Some("forked-branch-1".to_owned()),
+        })
+    );
+
+    // Child inherited exact branch 1 transcript (2 messages, NOT branch 2).
+    let child_tx = store.load_transcript(child_sid, BranchId::initial()).await.unwrap();
+    assert_eq!(child_tx.len(), 2);
+    assert_eq!(child_tx[0].entry_id, 1);
+    assert_eq!(child_tx[1].entry_id, 2);
+
+    // Child inherited adopted receipts with FRESH child-scoped injection_id (no H10 collision!).
+    let child_adopted = store.load_adopted_receipts(child_sid, BranchId::initial()).unwrap();
+    assert_eq!(child_adopted.len(), 1);
+    assert_ne!(child_adopted[0].injection_id, "inj-parent-adopted");
+    assert_eq!(
+        child_tx[0].injection_receipts[0].injection_id,
+        child_adopted[0].injection_id
+    );
+    assert_eq!(
+        store
+            .load_receipt_content(&child_adopted[0].injection_id, child_sid)
+            .unwrap(),
+        adopted_bytes
+    );
+
+    // Child can read copied scoped artifact blob.
+    assert_eq!(
+        store
+            .load_blob_scoped(&artifact_ref, &session_blob_scope(child_sid))
+            .unwrap(),
+        artifact_bytes
+    );
+
+    // Erasing parent's receipt does NOT affect child's independent receipt blob!
+    store.erase_receipt_content("inj-parent-adopted").unwrap();
+    assert!(matches!(
+        store.load_receipt_content("inj-parent-adopted", parent_sid),
+        Err(SdkError::NotFound(_))
+    ));
+    assert_eq!(
+        store
+            .load_receipt_content(&child_adopted[0].injection_id, child_sid)
+            .unwrap(),
+        adopted_bytes
+    );
+
+    // Child mutates independently without altering parent!
+    let child_rev1 = store
+        .commit_exchange_atomic(
+            &StorageFence {
+                session_id: child_sid,
+                branch_id: BranchId::initial(),
+                writer_id: child_hdr.lease_holder,
+                expected_rev: 0,
+                expected_lease_epoch: child_hdr.lease_epoch,
+            },
+            sample_message(3, Some(2), "Child-only message 3", vec![]),
+            sample_journal_entry(child_sid, BranchId::initial(), 1, None, None, EffectLifecycleState::Recorded),
+            vec![],
+        )
+        .await
+        .expect("child appends independently");
+    assert_eq!(child_rev1, 1);
+    assert_eq!(store.load_transcript(child_sid, BranchId::initial()).await.unwrap().len(), 3);
+    assert_eq!(store.load_transcript(parent_sid, bid1).await.unwrap().len(), 2);
+
+    // Forking into an already existing session_id fails with FenceConflict.
+    assert!(matches!(
+        store.fork_session(parent_sid, bid1, child_sid, None),
+        Err(SdkError::FenceConflict(_))
+    ));
+}
+
+/// Astra L2:
+/// Paginated indexed `list_sessions(limit, offset)` works across sparse IDs (`> 10_000`, e.g.
+/// `99_999`) with exact ascending ordering and aggregated `message_count`.
+#[tokio::test]
+async fn l2_list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
+    let store = SqliteSessionStore::open_in_memory().expect("open store");
+    let writer = EngineId::new(1);
+    let epoch = LeaseEpoch::new(1);
+    let bid = BranchId::new(1);
+
+    let fixtures: &[(u64, usize)] = &[(99_999, 3), (42, 0), (10_500, 1), (1, 2)];
+
+    for &(sid_raw, msg_count) in fixtures {
+        let sid = SessionId::new(sid_raw);
+        store
+            .create_session(sample_header(sid, bid, writer, epoch), writer, epoch)
+            .unwrap();
+        let mut rev = 0u64;
+        for idx in 1..=(msg_count as u64) {
+            let parent = if idx == 1 { None } else { Some(idx - 1) };
+            rev = store
+                .commit_exchange_atomic(
+                    &StorageFence {
+                        session_id: sid,
+                        branch_id: bid,
+                        writer_id: writer,
+                        expected_rev: rev,
+                        expected_lease_epoch: epoch,
+                    },
+                    sample_message(idx, parent, &format!("msg {idx}"), vec![]),
+                    sample_journal_entry(sid, bid, idx, None, None, EffectLifecycleState::Recorded),
+                    vec![],
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    // Full listing ordered by `session_id ASC` including sparse ID 99_999!
+    let all = store.list_sessions(10, 0).expect("list all sessions");
+    assert_eq!(all.len(), 4);
+    assert_eq!(
+        all.iter()
+            .map(|s| (s.session_id.as_u64(), s.message_count, s.revision, s.move_state.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (1, 2, 2, "Active"),
+            (42, 0, 0, "Active"),
+            (10_500, 1, 1, "Active"),
+            (99_999, 3, 3, "Active"),
+        ]
+    );
+
+    // Pagination slices!
+    let page1 = store.list_sessions(2, 0).unwrap();
+    assert_eq!(
+        page1.iter().map(|s| s.session_id.as_u64()).collect::<Vec<_>>(),
+        vec![1, 42]
+    );
+    let page2 = store.list_sessions(2, 2).unwrap();
+    assert_eq!(
+        page2.iter().map(|s| s.session_id.as_u64()).collect::<Vec<_>>(),
+        vec![10_500, 99_999]
+    );
+    assert!(store.list_sessions(2, 4).unwrap().is_empty());
+    assert!(store.list_sessions(0, 0).unwrap().is_empty());
 }
 

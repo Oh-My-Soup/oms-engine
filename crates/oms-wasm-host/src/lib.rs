@@ -115,5 +115,13 @@ mod tests {
             WasmHostError::Cancelled.into_sdk_error(),
             SdkError::Cancelled(_)
         ));
+
+        assert!(matches!(
+            WasmHostError::ExecutionTimedOut {
+                timeout: Duration::from_millis(250),
+            }
+            .into_sdk_error(),
+            SdkError::TimedOut(ref msg) if msg.contains("250ms")
+        ));
     }
 }

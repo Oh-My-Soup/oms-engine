@@ -1645,6 +1645,135 @@ pub open spec fn has_bead_priority_ancestor_spec(
             && val == (#[trigger] beads[u]).priority
 }
 
+/// Pure specification: `p` is a lower bound on `beads[u].priority.0` across `{v} ∪ dependents*(v)`
+/// (every in-bounds node `u` reaching `v` within `beads.len()` steps along `child -> blocker` edges).
+pub open spec fn is_lower_bound_of_dependents_spec(
+    edges: Seq<DepEdge>,
+    beads: Seq<BeadNode>,
+    v: int,
+    p: u8,
+) -> bool {
+    forall|u: int|
+        0 <= u < beads.len()
+            && reaches_within_steps_spec(edges, u, v, beads.len() as nat)
+            ==> p <= (#[trigger] beads[u]).priority.0
+}
+
+/// Pure specification: `eff` is a valid priority-inheritance assignment on `(beads, edges)`
+/// (every node is at least as urgent as its original priority and every blocker is at least
+/// as urgent as its dependent child).
+pub open spec fn is_valid_priority_assignment_spec(
+    beads: Seq<BeadNode>,
+    edges: Seq<DepEdge>,
+    eff: Seq<BeadPriority>,
+) -> bool {
+    &&& eff.len() == beads.len()
+    &&& forall|i: int|
+        0 <= i < eff.len() ==> (#[trigger] eff[i]).0 <= beads[i].priority.0
+    &&& forall|k: int|
+        0 <= k < edges.len()
+            && ((#[trigger] edges[k]).child_idx as int) < eff.len()
+            && (edges[k].blocker_idx as int) < eff.len() ==> (
+            eff[edges[k].blocker_idx as int].0 <= eff[edges[k].child_idx as int].0
+        )
+}
+
+/// Proof helper: any valid priority-inheritance assignment `eff` satisfies
+/// `eff[v].0 <= beads[u].priority.0` whenever `u` reaches `v` in `<= steps` hops.
+pub proof fn lemma_valid_priority_assignment_le_reaches(
+    beads: Seq<BeadNode>,
+    edges: Seq<DepEdge>,
+    eff: Seq<BeadPriority>,
+    u: int,
+    v: int,
+    steps: nat,
+)
+    requires
+        all_edges_in_bounds_spec(beads.len() as int, edges),
+        is_valid_priority_assignment_spec(beads, edges, eff),
+        0 <= u < beads.len(),
+        0 <= v < beads.len(),
+        reaches_within_steps_spec(edges, u, v, steps),
+    ensures
+        eff[v].0 <= beads[u].priority.0,
+    decreases steps,
+{
+    if steps == 0 {
+        assert(u == v);
+        assert(eff[v].0 <= beads[v].priority.0);
+    } else if reaches_within_steps_spec(edges, u, v, (steps - 1) as nat) {
+        lemma_valid_priority_assignment_le_reaches(
+            beads,
+            edges,
+            eff,
+            u,
+            v,
+            (steps - 1) as nat,
+        );
+    } else {
+        let k = choose|k: int|
+            0 <= k < edges.len()
+                && (edges[k].blocker_idx as int) == v
+                && reaches_within_steps_spec(
+                    edges,
+                    u,
+                    (#[trigger] edges[k]).child_idx as int,
+                    (steps - 1) as nat,
+                );
+        let c = edges[k].child_idx as int;
+        assert(0 <= c < beads.len());
+        lemma_valid_priority_assignment_le_reaches(
+            beads,
+            edges,
+            eff,
+            u,
+            c,
+            (steps - 1) as nat,
+        );
+        assert(eff[v].0 <= eff[c].0);
+    }
+}
+
+/// Proof helper (**Least-Change Fixed Point / Exact Minimum**):
+/// If every `eff[v]` matches some ancestor `u` reaching `v` (`has_bead_priority_ancestor_spec`),
+/// then ANY valid priority-inheritance assignment `alt` (including trivial all-zero assignments)
+/// satisfies `alt[v].0 <= eff[v].0` for every node `v`.
+pub proof fn lemma_effective_priority_least_change_fixed_point(
+    beads: Seq<BeadNode>,
+    edges: Seq<DepEdge>,
+    eff: Seq<BeadPriority>,
+    alt: Seq<BeadPriority>,
+)
+    requires
+        all_edges_in_bounds_spec(beads.len() as int, edges),
+        eff.len() == beads.len(),
+        forall|v: int|
+            0 <= v < eff.len() ==> has_bead_priority_ancestor_spec(
+                edges,
+                beads,
+                #[trigger] eff[v],
+                beads.len() as int,
+                v,
+            ),
+        is_valid_priority_assignment_spec(beads, edges, alt),
+    ensures
+        forall|v: int|
+            0 <= v < eff.len() ==> (#[trigger] alt[v]).0 <= eff[v].0,
+{
+    let n = beads.len() as int;
+    assert forall|v: int|
+        0 <= v < eff.len()
+        implies (#[trigger] alt[v]).0 <= eff[v].0 by {
+        assert(has_bead_priority_ancestor_spec(edges, beads, eff[v], n, v));
+        let u = choose|u: int|
+            0 <= u < n
+                && reaches_within_steps_spec(edges, u, v, n as nat)
+                && eff[v] == (#[trigger] beads[u]).priority;
+        lemma_valid_priority_assignment_le_reaches(beads, edges, alt, u, v, n as nat);
+        assert(alt[v].0 <= beads[u].priority.0);
+    };
+}
+
 /// Proof helper isolating ancestor-provenance preservation for a single priority update along
 /// edge `edges[k]`.
 proof fn lemma_priority_update_preserves_ancestors(
@@ -2681,8 +2810,16 @@ impl BeadsGraphState {
     /// - `eff.len() == self.beads.len()`.
     /// - Every `eff[i]` stays valid in `0..=4`.
     /// - Every `eff[i].0 <= self.beads[i].priority.0` (never less urgent).
-    /// - Fixed-point critical-path optimality: for EVERY edge `(child -> blocker)` in `self.edges`,
-    ///   `eff[blocker].0 <= eff[child].0`!
+    /// - Fixed-point critical-path inheritance: for EVERY edge `(child -> blocker)` in `self.edges`,
+    ///   `eff[blocker].0 <= eff[child].0`.
+    /// - Transitive upper bound: `eff[v].0 <= self.beads[u].priority.0` for EVERY `u` reaching `v`.
+    /// - Exact witness attainment (rules out trivial all-zero solutions): for EVERY `v`,
+    ///   there exists `u` reaching `v` (`u == v` or `u` transitively depends on `v`) such that
+    ///   `eff[v] == self.beads[u].priority`.
+    /// - Exact minimum / greatest lower bound: any `p` bounding `self.beads[u].priority.0` over
+    ///   `{v} ∪ dependents*(v)` obeys `p <= eff[v].0`.
+    /// - Least-change (maximal) fixed point: ANY valid priority-inheritance assignment `alt`
+    ///   satisfies `alt[v].0 <= eff[v].0` for every node `v`.
     pub fn compute_effective_priorities(&self) -> (eff: Vec<BeadPriority>)
         requires
             self.inv(),
@@ -2697,6 +2834,35 @@ impl BeadsGraphState {
                     eff@[((#[trigger] self.edges@[k]).blocker_idx as int)].0
                         <= eff@[self.edges@[k].child_idx as int].0
                 ),
+            forall|u: int, v: int|
+                0 <= u < self.beads@.len()
+                    && 0 <= v < self.beads@.len()
+                    && reaches_within_steps_spec(self.edges@, u, v, self.beads@.len() as nat) ==> (
+                    (#[trigger] eff@[v]).0 <= (#[trigger] self.beads@[u]).priority.0
+                ),
+            forall|v: int|
+                0 <= v < eff@.len() ==> has_bead_priority_ancestor_spec(
+                    self.edges@,
+                    self.beads@,
+                    #[trigger] eff@[v],
+                    self.beads@.len() as int,
+                    v,
+                ),
+            forall|v: int, p: u8|
+                0 <= v < eff@.len()
+                    && (#[trigger] is_lower_bound_of_dependents_spec(
+                        self.edges@,
+                        self.beads@,
+                        v,
+                        p,
+                    )) ==> p <= eff@[v].0,
+            forall|alt: Seq<BeadPriority>, v: int|
+                0 <= v < eff@.len()
+                    && (#[trigger] is_valid_priority_assignment_spec(
+                        self.beads@,
+                        self.edges@,
+                        alt,
+                    )) ==> (#[trigger] alt[v]).0 <= eff@[v].0,
     {
         let n = self.beads.len();
         let mut eff: Vec<BeadPriority> = Vec::new();
@@ -2761,6 +2927,60 @@ impl BeadsGraphState {
             let ghost prev_eff = eff@;
             let changed = effective_priority_step(&mut eff, self.edges.as_slice());
             if !changed {
+                proof {
+                    assert(is_valid_priority_assignment_spec(self.beads@, self.edges@, eff@));
+                    assert forall|u: int, v: int|
+                        0 <= u < (n as int)
+                            && 0 <= v < (n as int)
+                            && reaches_within_steps_spec(self.edges@, u, v, n as nat)
+                        implies (#[trigger] eff@[v]).0 <= (#[trigger] self.beads@[u]).priority.0 by {
+                        lemma_valid_priority_assignment_le_reaches(
+                            self.beads@,
+                            self.edges@,
+                            eff@,
+                            u,
+                            v,
+                            n as nat,
+                        );
+                    };
+                    assert forall|v: int, p: u8|
+                        0 <= v < (n as int)
+                            && (#[trigger] is_lower_bound_of_dependents_spec(
+                                self.edges@,
+                                self.beads@,
+                                v,
+                                p,
+                            ))
+                        implies p <= eff@[v].0 by {
+                        assert(has_bead_priority_ancestor_spec(
+                            self.edges@,
+                            self.beads@,
+                            eff@[v],
+                            n as int,
+                            v,
+                        ));
+                        let u = choose|u: int|
+                            0 <= u < (n as int)
+                                && reaches_within_steps_spec(self.edges@, u, v, n as nat)
+                                && eff@[v] == (#[trigger] self.beads@[u]).priority;
+                        assert(p <= self.beads@[u].priority.0);
+                    };
+                    assert forall|alt: Seq<BeadPriority>, v: int|
+                        0 <= v < (n as int)
+                            && (#[trigger] is_valid_priority_assignment_spec(
+                                self.beads@,
+                                self.edges@,
+                                alt,
+                            ))
+                        implies (#[trigger] alt[v]).0 <= eff@[v].0 by {
+                        lemma_effective_priority_least_change_fixed_point(
+                            self.beads@,
+                            self.edges@,
+                            eff@,
+                            alt,
+                        );
+                    };
+                }
                 return eff;
             }
             proof {
@@ -2856,6 +3076,43 @@ impl BeadsGraphState {
                 assert(reaches_within_steps_spec(self.edges@, u, b, (n + 1) as nat));
                 lemma_reaches_stabilizes_at_n(n as int, self.edges@, u, b, (n + 1) as nat);
                 assert(eff@[b].0 <= self.beads@[u].priority.0);
+            };
+            assert forall|v: int, p: u8|
+                0 <= v < (n as int)
+                    && (#[trigger] is_lower_bound_of_dependents_spec(
+                        self.edges@,
+                        self.beads@,
+                        v,
+                        p,
+                    ))
+                implies p <= eff@[v].0 by {
+                assert(has_bead_priority_ancestor_spec(
+                    self.edges@,
+                    self.beads@,
+                    eff@[v],
+                    n as int,
+                    v,
+                ));
+                let u = choose|u: int|
+                    0 <= u < (n as int)
+                        && reaches_within_steps_spec(self.edges@, u, v, n as nat)
+                        && eff@[v] == (#[trigger] self.beads@[u]).priority;
+                assert(p <= self.beads@[u].priority.0);
+            };
+            assert forall|alt: Seq<BeadPriority>, v: int|
+                0 <= v < (n as int)
+                    && (#[trigger] is_valid_priority_assignment_spec(
+                        self.beads@,
+                        self.edges@,
+                        alt,
+                    ))
+                implies (#[trigger] alt[v]).0 <= eff@[v].0 by {
+                lemma_effective_priority_least_change_fixed_point(
+                    self.beads@,
+                    self.edges@,
+                    eff@,
+                    alt,
+                );
             };
         }
         eff

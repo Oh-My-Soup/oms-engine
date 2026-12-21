@@ -6,10 +6,11 @@ use crate::dag::{
 };
 #[cfg(verus_only)]
 use crate::dag::{
-    acyclic_spec, bead_blocked_spec, bead_ready_spec, epic_complete_spec, has_edge_spec,
-    is_unique_unclosed_blocker_spec, is_valid_walk_spec, lemma_acyclic_no_cycles_any_length,
-    lemma_open_ready_blocked_partition, lemma_unreachable_if_no_outgoing_edge,
-    lemma_walk_implies_reaches, reaches_within_steps_spec,
+    acyclic_spec, bead_blocked_spec, bead_ready_spec, epic_complete_spec,
+    has_bead_priority_ancestor_spec, has_edge_spec, is_lower_bound_of_dependents_spec,
+    is_unique_unclosed_blocker_spec, is_valid_priority_assignment_spec, is_valid_walk_spec,
+    lemma_acyclic_no_cycles_any_length, lemma_open_ready_blocked_partition,
+    lemma_unreachable_if_no_outgoing_edge, lemma_walk_implies_reaches, reaches_within_steps_spec,
 };
 use crate::paging::{PageBounds, compute_page_bounds};
 use crate::types::{
@@ -264,10 +265,17 @@ pub fn theorem_4_blocker_close_auto_promotion(
     res
 }
 
-/// **Theorem 5 (Critical-Path Priority Inheritance Fixed-Point Optimality)**:
-/// Computes effective priorities across `state`, proving all values remain within `0..=4`,
-/// urgency never degrades (`eff[i] <= beads[i].priority`), and every blocking edge `(c -> b)`
-/// satisfies `eff[b] <= eff[c]`.
+/// **Theorem 5 (Critical-Path Priority Inheritance Exact-Minimum & Least-Change Fixed-Point Optimality)**:
+/// Computes effective priorities across `state`, proving:
+/// 1. All values remain valid in `0..=4` and urgency never degrades (`eff[i] <= beads[i].priority`).
+/// 2. Fixed-point edge inheritance: every blocking edge `(c -> b)` satisfies `eff[b] <= eff[c]`,
+///    and transitively every `u` reaching `v` satisfies `eff[v] <= beads[u].priority`.
+/// 3. Exact witness attainment (ruling out trivial all-zero solutions): for every `v`,
+///    `eff[v] == beads[u].priority` for some `u` reaching `v` (`has_bead_priority_ancestor_spec`).
+/// 4. Exact minimum / greatest lower bound: any `p` bounding `beads[u].priority` across
+///    `{v} ∪ dependents*(v)` obeys `p <= eff[v]`.
+/// 5. Least-change (maximal) fixed point: ANY valid priority-inheritance assignment `alt` obeys
+///    `alt[v] <= eff[v]` for every node `v`.
 pub fn theorem_5_critical_path_priority_inheritance(
     state: &BeadsGraphState,
 ) -> (eff: Vec<BeadPriority>)
@@ -285,6 +293,35 @@ pub fn theorem_5_critical_path_priority_inheritance(
                 eff@[((#[trigger] state.edges@[k]).blocker_idx as int)].0
                     <= eff@[state.edges@[k].child_idx as int].0
             ),
+        forall|u: int, v: int|
+            0 <= u < state.beads@.len()
+                && 0 <= v < state.beads@.len()
+                && reaches_within_steps_spec(state.edges@, u, v, state.beads@.len() as nat) ==> (
+                (#[trigger] eff@[v]).0 <= (#[trigger] state.beads@[u]).priority.0
+            ),
+        forall|v: int|
+            0 <= v < eff@.len() ==> has_bead_priority_ancestor_spec(
+                state.edges@,
+                state.beads@,
+                #[trigger] eff@[v],
+                state.beads@.len() as int,
+                v,
+            ),
+        forall|v: int, p: u8|
+            0 <= v < eff@.len()
+                && (#[trigger] is_lower_bound_of_dependents_spec(
+                    state.edges@,
+                    state.beads@,
+                    v,
+                    p,
+                )) ==> p <= eff@[v].0,
+        forall|alt: Seq<BeadPriority>, v: int|
+            0 <= v < eff@.len()
+                && (#[trigger] is_valid_priority_assignment_spec(
+                    state.beads@,
+                    state.edges@,
+                    alt,
+                )) ==> (#[trigger] alt[v]).0 <= eff@[v].0,
 {
     state.compute_effective_priorities()
 }
@@ -635,6 +672,80 @@ pub fn verified_trace_paging_bounds() {
         end: usize::MAX,
         has_more: false,
     });
+}
+
+/// **Non-Vacuity Witness 5**: Exact non-zero optimality of `compute_effective_priorities` /
+/// `theorem_5_critical_path_priority_inheritance`, proving that a P1 -> P3 edge promotes the
+/// blocker to EXACTLY P1 (not P0!) while an isolated P4 bead stays EXACTLY P4 (ruling out
+/// trivial all-zero solutions directly in Verus).
+pub fn verified_trace_effective_priority_exact_minimum() {
+    let mut g = BeadsGraphState::new();
+    let p1 = BeadPriority::new_checked(1).unwrap();
+    let p3 = BeadPriority::new_checked(3).unwrap();
+    let p4 = BeadPriority::new_checked(4).unwrap();
+
+    let _i0 = g.add_bead(BeadId::new(1), BeadIssueType::Bug, p1, None).unwrap();
+    let _i1 = g.add_bead(BeadId::new(2), BeadIssueType::Task, p3, None).unwrap();
+    let _i2 = g.add_bead(BeadId::new(3), BeadIssueType::Chore, p4, None).unwrap();
+    assert(_i0 == 0 && _i1 == 1 && _i2 == 2);
+
+    proof {
+        lemma_unreachable_if_no_outgoing_edge(g.edges@, 1, 0, 3);
+    }
+    let _e01 = g.add_blocking_edge(0, 1);
+    assert(_e01 == Ok::<(), BeadsKernelError>(()));
+
+    let _eff = theorem_5_critical_path_priority_inheritance(&g);
+    proof {
+        // Node 0 has no incoming edges, so only u == 0 reaches 0 -> eff[0] == P1 (NOT P0!).
+        assert(has_bead_priority_ancestor_spec(g.edges@, g.beads@, _eff@[0], 3, 0));
+        let u0 = choose|u: int|
+            0 <= u < 3
+                && reaches_within_steps_spec(g.edges@, u, 0, 3)
+                && _eff@[0] == (#[trigger] g.beads@[u]).priority;
+        if u0 != 0 {
+            lemma_unreachable_if_no_outgoing_edge(g.edges@, u0, 0, 3);
+            assert(false);
+        }
+        assert(_eff@[0] == BeadPriority(1));
+
+        // Node 1 is reached by {0 (P1), 1 (P3)} only -> eff[1] <= P1 AND eff[1] in {P1, P3} -> eff[1] == P1!
+        assert(has_bead_priority_ancestor_spec(g.edges@, g.beads@, _eff@[1], 3, 1));
+        let u1 = choose|u: int|
+            0 <= u < 3
+                && reaches_within_steps_spec(g.edges@, u, 1, 3)
+                && _eff@[1] == (#[trigger] g.beads@[u]).priority;
+        if u1 == 2 {
+            lemma_unreachable_if_no_outgoing_edge(g.edges@, 2, 1, 3);
+            assert(false);
+        }
+        assert(g.edges@[0] == (DepEdge { child_idx: 0, blocker_idx: 1 }));
+        assert(_eff@[g.edges@[0].blocker_idx as int].0 <= _eff@[g.edges@[0].child_idx as int].0);
+        assert(_eff@[1].0 <= _eff@[0].0);
+        assert(_eff@[1] == BeadPriority(1));
+
+        // Isolated node 2 is reached only by itself (u == 2) -> eff[2] == P4 (NOT P0!).
+        assert(has_bead_priority_ancestor_spec(g.edges@, g.beads@, _eff@[2], 3, 2));
+        let u2 = choose|u: int|
+            0 <= u < 3
+                && reaches_within_steps_spec(g.edges@, u, 2, 3)
+                && _eff@[2] == (#[trigger] g.beads@[u]).priority;
+        if u2 == 0 {
+            // Only outgoing edge from 0 goes to 1, and 1 has no outgoing edges -> 0 cannot reach 2.
+            assert(reaches_within_steps_spec(g.edges@, 0, 2, 3));
+            // Check no edge targets 2:
+            assert(forall|k: int| 0 <= k < g.edges@.len() ==> ((#[trigger] g.edges@[k]).blocker_idx as int) != 2);
+            assert(reaches_within_steps_spec(g.edges@, 0, 2, 2));
+            assert(reaches_within_steps_spec(g.edges@, 0, 2, 1));
+            assert(reaches_within_steps_spec(g.edges@, 0, 2, 0));
+            assert(false);
+        }
+        if u2 == 1 {
+            lemma_unreachable_if_no_outgoing_edge(g.edges@, 1, 2, 3);
+            assert(false);
+        }
+        assert(_eff@[2] == BeadPriority(4));
+    }
 }
 
 } // verus!

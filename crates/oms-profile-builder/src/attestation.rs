@@ -3,11 +3,16 @@
 //! (RFC-0001 v5 §4.3, §5.2, §7 Phase 3).
 
 use crate::error::ProfileBuildError;
+use crate::spec::PROFILE_KIND_LINKAGE_PROBE_ATTESTATION;
 use crate::tcb_audit::sha256_hex;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use oms_contracts::{ArtifactDigest, ModuleTransport, TrustClass};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+fn default_profile_kind() -> String {
+    PROFILE_KIND_LINKAGE_PROBE_ATTESTATION.to_owned()
+}
 
 /// Schema version for `TCB_BUILD_ATTESTATION.json`.
 pub const ATTESTATION_SCHEMA_VERSION: &str = "0.1.0";
@@ -58,6 +63,8 @@ pub struct AttestationSignature {
 pub struct TcbBuildAttestationPayload {
     pub attestation_schema_version: String,
     pub profile_schema_version: String,
+    #[serde(default = "default_profile_kind")]
+    pub profile_kind: String,
     pub profile_name: String,
     pub binary_name: String,
     pub rustc_version: String,
@@ -74,6 +81,8 @@ pub struct TcbBuildAttestationPayload {
 pub struct TcbBuildAttestation {
     pub attestation_schema_version: String,
     pub profile_schema_version: String,
+    #[serde(default = "default_profile_kind")]
+    pub profile_kind: String,
     pub profile_name: String,
     pub binary_name: String,
     pub rustc_version: String,
@@ -120,6 +129,7 @@ impl TcbBuildAttestation {
         Ok(Self {
             attestation_schema_version: payload.attestation_schema_version,
             profile_schema_version: payload.profile_schema_version,
+            profile_kind: payload.profile_kind,
             profile_name: payload.profile_name,
             binary_name: payload.binary_name,
             rustc_version: payload.rustc_version,
@@ -137,6 +147,7 @@ impl TcbBuildAttestation {
         TcbBuildAttestationPayload {
             attestation_schema_version: self.attestation_schema_version.clone(),
             profile_schema_version: self.profile_schema_version.clone(),
+            profile_kind: self.profile_kind.clone(),
             profile_name: self.profile_name.clone(),
             binary_name: self.binary_name.clone(),
             rustc_version: self.rustc_version.clone(),

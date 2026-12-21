@@ -16,9 +16,11 @@
 //!   enforcing user deletion overrides (detecting revoked/erased receipts, invalidating the cache
 //!   epoch, and rebuilding strictly from remaining authorized contributions).
 
+use crate::memory::scope_key;
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ContentDigest, ContractError, DeliveryState, ExecutionContextScope,
-    InjectionReceipt, ModuleId, PromptContribution, PromptRegion, ToolDescriptor, TrustClass,
+    BlobRef, BranchId, CanonicalMessage, ContentDigest, ContractError, DeliveryState,
+    ExecutionContextScope, InjectionReceipt, ModuleId, PromptContribution, PromptRegion, SessionId,
+    ToolDescriptor, TrustClass,
 };
 use oms_sdk::SdkError;
 use semver::Version;
@@ -282,6 +284,64 @@ impl PromptPlanner {
         contributions: Vec<PromptContribution>,
         historical_messages: &[CanonicalMessage],
         budget_bytes: usize,
+        content_loader: F,
+    ) -> Result<FrozenPromptPlan, SdkError>
+    where
+        F: FnMut(&BlobRef) -> Result<Vec<u8>, SdkError>,
+    {
+        self.plan_internal(
+            None,
+            system_instructions,
+            tool_defs,
+            contributions,
+            historical_messages,
+            budget_bytes,
+            content_loader,
+        )
+    }
+
+    /// Session- and branch-scoped variant of [`Self::plan`] that namespaces every generated
+    /// [`InjectionReceipt::injection_id`] to `(session_id, branch_id)` while keeping
+    /// `rendered_content_digest` purely content-addressed (Astra `H10`).
+    ///
+    /// Guarantees two independent sessions or branches consuming identical memory or middleware
+    /// contributions never collide on `injection_receipts.injection_id PRIMARY KEY`, while
+    /// preserving 100% deterministic `injection_id`s within the same `(session_id, branch_id)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_for_session<F>(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        system_instructions: &str,
+        tool_defs: &[ToolDescriptor],
+        contributions: Vec<PromptContribution>,
+        historical_messages: &[CanonicalMessage],
+        budget_bytes: usize,
+        content_loader: F,
+    ) -> Result<FrozenPromptPlan, SdkError>
+    where
+        F: FnMut(&BlobRef) -> Result<Vec<u8>, SdkError>,
+    {
+        self.plan_internal(
+            Some((session_id, branch_id)),
+            system_instructions,
+            tool_defs,
+            contributions,
+            historical_messages,
+            budget_bytes,
+            content_loader,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_internal<F>(
+        &self,
+        target_session: Option<(SessionId, BranchId)>,
+        system_instructions: &str,
+        tool_defs: &[ToolDescriptor],
+        contributions: Vec<PromptContribution>,
+        historical_messages: &[CanonicalMessage],
+        budget_bytes: usize,
         mut content_loader: F,
     ) -> Result<FrozenPromptPlan, SdkError>
     where
@@ -463,13 +523,39 @@ impl PromptPlanner {
                 &c.contribution_id,
             );
 
-            let injection_id = compute_injection_id(
-                &c.module_identity.artifact_digest.as_hex(),
-                config_digest.as_hex(),
-                &self.config.renderer_version,
-                &ordering_key,
-                rendered_digest.as_hex(),
-            );
+            let injection_id = match target_session {
+                Some((session_id, branch_id)) => compute_scoped_injection_id(
+                    session_id,
+                    branch_id,
+                    c.module_identity.artifact_digest.as_hex(),
+                    config_digest.as_hex(),
+                    &self.config.renderer_version,
+                    &ordering_key,
+                    rendered_digest.as_hex(),
+                ),
+                None => match &c.scope {
+                    ExecutionContextScope::Session {
+                        session_id,
+                        branch_id,
+                    } => compute_scoped_injection_id(
+                        *session_id,
+                        *branch_id,
+                        c.module_identity.artifact_digest.as_hex(),
+                        config_digest.as_hex(),
+                        &self.config.renderer_version,
+                        &ordering_key,
+                        rendered_digest.as_hex(),
+                    ),
+                    other_scope => compute_injection_id(
+                        &scope_key(other_scope),
+                        c.module_identity.artifact_digest.as_hex(),
+                        config_digest.as_hex(),
+                        &self.config.renderer_version,
+                        &ordering_key,
+                        rendered_digest.as_hex(),
+                    ),
+                },
+            };
 
             let receipt = InjectionReceipt {
                 injection_id: injection_id.clone(),
@@ -644,7 +730,44 @@ impl PromptPlanner {
     }
 }
 
+/// Compute a deterministic, session- and branch-scoped [`InjectionReceipt::injection_id`]
+/// while keeping `rendered_digest_hex` purely content-addressed (Astra `H10`).
+///
+/// Two independent sessions or branches rendering identical content produce disjoint
+/// `injection_id`s, while the same `(session_id, branch_id)` produces bit-for-bit identical IDs.
+pub fn compute_scoped_injection_id(
+    session_id: SessionId,
+    branch_id: BranchId,
+    module_digest_hex: &str,
+    config_digest_hex: &str,
+    renderer_version: &Version,
+    ordering_key: &str,
+    rendered_digest_hex: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oms-injection-receipt:v2\n");
+    hasher.update(session_id.as_u64().to_be_bytes());
+    hasher.update(branch_id.as_u64().to_be_bytes());
+    hasher.update(module_digest_hex.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(config_digest_hex.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(renderer_version.to_string().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(ordering_key.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(rendered_digest_hex.as_bytes());
+    let digest_hex = hex::encode(hasher.finalize());
+    format!(
+        "inj:s{}:b{}:{}",
+        session_id.as_u64(),
+        branch_id.as_u64(),
+        &digest_hex[..32]
+    )
+}
+
 fn compute_injection_id(
+    scope_tag: &str,
     module_digest_hex: &str,
     config_digest_hex: &str,
     renderer_version: &Version,
@@ -653,6 +776,8 @@ fn compute_injection_id(
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"oms-injection-receipt:v1\n");
+    hasher.update(scope_tag.as_bytes());
+    hasher.update(b"\n");
     hasher.update(module_digest_hex.as_bytes());
     hasher.update(b"\n");
     hasher.update(config_digest_hex.as_bytes());

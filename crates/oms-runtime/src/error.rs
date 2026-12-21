@@ -78,6 +78,10 @@ pub enum RuntimeError {
     #[error("maximum turn steps ({max_steps}) exceeded without terminal assistant response")]
     MaxTurnsExceeded { max_steps: usize },
 
+    /// Turn execution was cooperatively cancelled via [`oms_sdk::CancelSignal`] (`H17`).
+    #[error("turn cancelled")]
+    Cancelled,
+
     /// Deterministic crash fault hook triggered for crash-recovery testing (Scenario 4).
     #[error("crash fault injected at {0:?}")]
     CrashInjected(CrashFaultPoint),

@@ -543,6 +543,14 @@ impl LocalMemorySystem {
     }
 
     fn retain_exchange_sync(&self, record: RetentionRecord) -> Result<(), SdkError> {
+        if record.module_id != self.identity.module_id {
+            return Err(SdkError::InvalidArgument(format!(
+                "retention record `{}` addressed to module `{}`, but this LocalMemorySystem is `{}`",
+                record.idempotency_key,
+                record.module_id.as_str(),
+                self.identity.module_id.as_str()
+            )));
+        }
         let sid_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
         let bid_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
         let entry_i64 = u64_to_i64(record.exchange_entry_id, "exchange_entry_id")?;

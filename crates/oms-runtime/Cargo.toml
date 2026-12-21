@@ -7,6 +7,7 @@ description = "Durable async runtime orchestrator, verified oms-kernel bridge, a
 
 [dependencies]
 oms-kernel = { path = "../oms-kernel" }
+oms-compaction-kernel = { path = "../oms-compaction-kernel" }
 oms-confinement = { path = "../oms-confinement" }
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }

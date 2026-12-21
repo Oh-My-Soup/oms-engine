@@ -3,7 +3,8 @@ use oms_beads_kernel::proof::invariants::{
     theorem_3_open_ready_blocked_exact_partition, theorem_4_blocker_close_auto_promotion,
     theorem_5_critical_path_priority_inheritance, theorem_6_epic_completion_rollup,
     theorem_7_paging_bounds_and_progress, theorem_graph_step_preserves_inv,
-    verified_trace_dag_cycles_partition_and_auto_promotion, verified_trace_paging_bounds,
+    verified_trace_dag_cycles_partition_and_auto_promotion,
+    verified_trace_effective_priority_exact_minimum, verified_trace_paging_bounds,
     verified_trace_priority_step_and_epic_rollup, verified_trace_types_and_cas_lifecycle,
 };
 use oms_beads_kernel::{
@@ -715,6 +716,7 @@ fn test_14_verified_proof_theorems_runtime_execution() {
 fn test_15_verified_non_vacuity_traces_execute_cleanly() {
     verified_trace_types_and_cas_lifecycle();
     verified_trace_dag_cycles_partition_and_auto_promotion();
+    verified_trace_effective_priority_exact_minimum();
     verified_trace_priority_step_and_epic_rollup();
     verified_trace_paging_bounds();
 }

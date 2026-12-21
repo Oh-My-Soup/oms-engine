@@ -1194,3 +1194,338 @@ async fn test_7_multi_hop_2pc_chaining_node1_to_node2_to_node3_and_back() {
     assert!(hop3.dest_active_epoch > LeaseEpoch::new(2));
     assert_eq!(node1.load_transcript(sid, bid).await.unwrap().len(), 3);
 }
+
+/// Astra C3:
+/// Stale aborted move recovery for `tx_1` MUST be rejected (`TxMismatch`) when `source` has
+/// moved on to a newer prepared move `tx_2`, NEVER clobbering `tx_2`'s `PreparingMove` state or
+/// rewinding `lease_epoch`!
+#[tokio::test]
+async fn c3_stale_aborted_recovery_rejected_against_newer_prepared_move() {
+    let cluster = Temp2pcCluster::new("c3_stale_abort_vs_newer");
+    let sid = SessionId::new(801);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+
+    let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+
+    // Move 1 (`tx_1`): prepare source & dest, then conservatively abort back to source (epoch 3).
+    let tx_1 = MoveTxId::new(8001);
+    let prep1 =
+        prepare_source_move_out(&source, tx_1, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep1).unwrap();
+    prepare_dest_move_in(&dest, tx_1, &prep1.bundle).unwrap();
+
+    let restored_after_tx1 =
+        abort_two_phase_move(&coordinator, &source, &dest, tx_1, writer_src).unwrap();
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(restored_after_tx1.lease_epoch, LeaseEpoch::new(3));
+
+    // Move 2 (`tx_2`): prepare source (epoch 4, move_tx_id = 8002) and dest (`PreparedInbound`).
+    let tx_2 = MoveTxId::new(8002);
+    let prep2 =
+        prepare_source_move_out(&source, tx_2, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep2).unwrap();
+    prepare_dest_move_in(&dest, tx_2, &prep2.bundle).unwrap();
+
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::PreparingMove);
+    assert_eq!(prep2.source_lease_epoch, LeaseEpoch::new(4));
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::PreparedInbound);
+
+    // Delayed/stale recovery attempt for `tx_1` MUST fail with `TxMismatch`!
+    let stale_err = recover_two_phase_session_move(&coordinator, &source, &dest, tx_1, writer_src)
+        .expect_err("stale recovery for tx_1 must NOT clobber newer prepared move tx_2");
+    assert!(
+        matches!(stale_err, SessionMoveError::Kernel(MoveKernelError::TxMismatch)),
+        "expected TxMismatch, got {stale_err:?}"
+    );
+
+    // Source is STILL `PreparingMove` at epoch 4 and dest is STILL `PreparedInbound` for `tx_2`!
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::PreparingMove);
+    assert_eq!(
+        source.load_header(sid).await.unwrap().unwrap().lease_epoch,
+        LeaseEpoch::new(4)
+    );
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::PreparedInbound);
+
+    // Newer move `tx_2` commits cleanly with zero corruption or split-brain!
+    coordinator
+        .record_commit_decision(&source, &dest, tx_2, sid, writer_dst)
+        .expect("commit tx_2");
+    commit_dest_move_in(&coordinator, &dest, tx_2, sid, writer_dst).expect("activate dest tx_2");
+    finalize_source_moved_out(&coordinator, &source, &dest, tx_2, sid)
+        .expect("finalize source tx_2");
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+}
+
+/// Astra H15:
+/// `ack_retention_at` MUST fail closed with `SdkError::FenceConflict` while session `move_state`
+/// is `PreparingMove` or `MovedOut`, preventing mutation of frozen 2PC snapshots behind the
+/// snapshot digest's back.
+#[tokio::test]
+async fn h15_ack_retention_refused_during_preparing_move_and_moved_out() {
+    let cluster = Temp2pcCluster::new("h15_retention_ack_fenced");
+    let sid = SessionId::new(802);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+    let tx_id = MoveTxId::new(8101);
+
+    let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    let seeded = seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+
+    let prep_src =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep_src).unwrap();
+    prepare_dest_move_in(&dest, tx_id, &prep_src.bundle).unwrap();
+
+    // During `PreparingMove` on source AND `PreparedInbound` on dest, retention ack fails closed!
+    let err_src_prep = source
+        .ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_000)
+        .expect_err("retention ack must fail during PreparingMove");
+    assert!(matches!(err_src_prep, SdkError::FenceConflict(_)));
+
+    let err_dst_prep = dest
+        .ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_000)
+        .expect_err("retention ack must fail during PreparedInbound");
+    assert!(matches!(err_dst_prep, SdkError::FenceConflict(_)));
+
+    // Commit proceeds cleanly because frozen snapshot digest remained intact!
+    coordinator
+        .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+        .expect("snapshot digest intact; commit succeeds");
+    commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_dst).unwrap();
+    finalize_source_moved_out(&coordinator, &source, &dest, tx_id, sid).unwrap();
+
+    // On `MovedOut` source, retention ack remains permanently refused!
+    let err_src_moved = source
+        .ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_500)
+        .expect_err("retention ack must fail on MovedOut source");
+    assert!(matches!(err_src_moved, SdkError::FenceConflict(_)));
+
+    // On `Active` destination, retention ack succeeds!
+    assert!(dest
+        .ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_999)
+        .expect("retention ack succeeds on Active dest"));
+}
+
+/// Astra H16:
+/// `TwoPhaseMoveCoordinator::reserve_next_move_tx` atomically allocates strictly increasing
+/// transaction IDs inside `BEGIN IMMEDIATE` and inserts `Reserved` rows that upgrade cleanly on
+/// `register_pending_move` AND abort cleanly during crash recovery (both before and after
+/// `prepare_source_move_out`).
+#[tokio::test]
+async fn h16_atomic_reserve_next_move_tx_and_reserved_crash_recovery() {
+    let cluster = Temp2pcCluster::new("h16_reserve_move_tx");
+    let sid = SessionId::new(803);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+
+    let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+
+    // 1. Atomic monotonic allocation of `Reserved` move transactions.
+    let tx1 = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .expect("reserve tx 1");
+    let tx2 = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .expect("reserve tx 2");
+    let tx3 = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .expect("reserve tx 3");
+    assert_eq!(tx1, MoveTxId::new(1));
+    assert_eq!(tx2, MoveTxId::new(2));
+    assert_eq!(tx3, MoveTxId::new(3));
+    assert!(coordinator.is_reserved(tx1).unwrap());
+    assert!(coordinator.is_reserved(tx2).unwrap());
+    assert!(coordinator.is_reserved(tx3).unwrap());
+
+    // 2. Crash recovery on `tx1` BEFORE `prepare_source_move_out` trivially aborts reservation
+    //    without mutating or clobbering `source`!
+    let rec1 = recover_two_phase_session_move(&coordinator, &source, &dest, tx1, writer_src)
+        .expect("recover unstarted Reserved tx1");
+    assert!(matches!(
+        rec1,
+        MoveRecoveryOutcome::AbortedBackToSource {
+            tx_id: 1,
+            dest_move_state: None,
+            ..
+        }
+    ));
+    assert!(!coordinator.is_reserved(tx1).unwrap());
+    assert_eq!(
+        coordinator.load_transaction(tx1).unwrap().unwrap().decision,
+        CoordinatorDecision::Abort
+    );
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(
+        source.load_header(sid).await.unwrap().unwrap().lease_epoch,
+        LeaseEpoch::new(1)
+    );
+
+    // 3. Crash recovery on `tx2` AFTER `prepare_source_move_out` (before `register_pending_move`)
+    //    restores source cleanly with a bumped epoch and real snapshot digest!
+    let _prep2 =
+        prepare_source_move_out(&source, tx2, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    assert!(coordinator.is_reserved(tx2).unwrap());
+    let rec2 = recover_two_phase_session_move(&coordinator, &source, &dest, tx2, writer_src)
+        .expect("recover post-prepare Reserved tx2");
+    let MoveRecoveryOutcome::AbortedBackToSource {
+        restored_source_header,
+        ..
+    } = rec2
+    else {
+        panic!("expected AbortedBackToSource for tx2");
+    };
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(restored_source_header.lease_epoch, LeaseEpoch::new(3));
+
+    // 4. Full 2PC move using reserved `tx3` upgrades `Reserved -> Pending -> Commit` cleanly!
+    let report = execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        tx3,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_dst,
+    )
+    .expect("execute full 2PC move using reserved tx3");
+    assert_eq!(report.tx_id, 3);
+    assert!(!coordinator.is_reserved(tx3).unwrap());
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+}
+
+/// Astra H13:
+/// Canonical message blobs persisted by `commit_grouped_exchange_atomic` survive end-to-end 2PC
+/// move AND JSONL v4 export/import cleanly, and missing mandatory retention blobs surface explicit
+/// errors rather than being silently dropped.
+#[tokio::test]
+async fn h13_grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed() {
+    use oms_storage_sqlite::GroupedExchangeCommit;
+
+    let cluster = Temp2pcCluster::new("h13_retention_blobs");
+    let sid = SessionId::new(804);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+
+    let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    source
+        .create_session(sample_header(sid, bid, writer_src, LeaseEpoch::new(1)), writer_src, LeaseEpoch::new(1))
+        .unwrap();
+
+    let msg = sample_text_message(1, None, MessageRole::Assistant, "Retained exchange", vec![], vec![]);
+    let msg_bytes = serde_json::to_vec(&msg).unwrap();
+    let msg_ref = blob_ref_for_digest(&ContentDigest::sha256_of(&msg_bytes)).unwrap();
+    let ret = RetentionRecord {
+        idempotency_key: IdempotencyKey::new("ret:804:1:1:oms-memory-local").unwrap(),
+        exchange_entry_id: 1,
+        module_id: ModuleId::new("oms-memory-local").unwrap(),
+        session_id: sid,
+        branch_id: bid,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: msg_ref.clone(),
+        created_at_unix_ms: 1_700_100_005_000,
+        acknowledged_at_unix_ms: None,
+    };
+
+    source
+        .commit_grouped_exchange_atomic(GroupedExchangeCommit {
+            fence: StorageFence {
+                session_id: sid,
+                branch_id: bid,
+                writer_id: writer_src,
+                expected_rev: 0,
+                expected_lease_epoch: LeaseEpoch::new(1),
+            },
+            terminal_journal_entries: vec![sample_journal_entry(
+                sid,
+                bid,
+                1,
+                None,
+                None,
+                EffectLifecycleState::Recorded,
+            )],
+            canonical_messages: vec![msg],
+            adopted_injection_ids: vec![],
+            retention_records: vec![ret],
+            continuation_update: None,
+            id_counters: None,
+        })
+        .expect("grouped commit persists retention payload blob automatically");
+
+    // 1. JSONL v4 roundtrip carries the retention payload blob!
+    let v4 = source.export_jsonl_v4(sid).expect("export v4 with retention blob");
+    let v4_import_store = SqliteSessionStore::open_in_memory().unwrap();
+    v4_import_store
+        .import_jsonl_v4(&v4, writer_dst, LeaseEpoch::new(1))
+        .expect("import v4 with retention blob");
+    assert_eq!(
+        v4_import_store
+            .load_blob_scoped(&msg_ref, &session_blob_scope(sid))
+            .unwrap(),
+        msg_bytes
+    );
+
+    // 2. 2PC move carries the retention payload blob losslessly!
+    let tx_id = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        tx_id,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_dst,
+    )
+    .expect("2PC move succeeds with real retention payload blob");
+    assert_eq!(
+        dest.load_blob_scoped(&msg_ref, &session_blob_scope(sid))
+            .unwrap(),
+        msg_bytes
+    );
+
+    // 3. Simulate missing retention payload blob on disk -> both `export_jsonl_v4` and
+    //    `prepare_source_move_out` fail closed with explicit error instead of silently dropping!
+    {
+        let raw = rusqlite::Connection::open(&cluster.dest_path).unwrap();
+        raw.execute(
+            "DELETE FROM blobs WHERE blob_ref = ?1",
+            rusqlite::params![msg_ref.as_str()],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        dest.export_jsonl_v4(sid),
+        Err(SdkError::NotFound(_))
+    ));
+    let tx_bad = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(3))
+        .unwrap();
+    assert!(matches!(
+        prepare_source_move_out(&dest, tx_bad, sid, NodeId::new(2), NodeId::new(3)),
+        Err(SessionMoveError::InvalidBundle(_))
+    ));
+}

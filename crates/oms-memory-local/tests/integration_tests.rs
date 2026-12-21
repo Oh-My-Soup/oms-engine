@@ -939,3 +939,212 @@ async fn local_memory_system_idempotent_retention_and_scope_isolation() {
     assert!(!memory.is_retained(&idem_key).unwrap());
     assert!(memory.retained_records(sid).unwrap().is_empty());
 }
+
+/// Astra H10:
+/// Two independent sessions (and branches) consuming identical `UserGlobal` / `Project` memory
+/// contributions produce purely content-addressed identical `rendered_content_digest`s while
+/// receiving disjoint `(session_id, branch_id)`-scoped `injection_id`s so they NEVER collide on
+/// `injection_receipts.injection_id PRIMARY KEY` in a shared `SqliteSessionStore`.
+#[tokio::test]
+async fn h10_scoped_injection_ids_prevent_cross_session_and_cross_branch_pk_collisions() {
+    let store = SqliteSessionStore::open_in_memory().expect("open shared store");
+    let memory = LocalMemorySystem::open_in_memory().expect("open memory");
+    let planner = PromptPlanner::default();
+
+    let shared_scope = ExecutionContextScope::UserGlobal;
+    memory
+        .add_note(
+            &shared_scope,
+            "shared_guideline",
+            "Always keep deterministic ordering across sessions.",
+        )
+        .expect("add shared global note");
+
+    let sid1 = SessionId::new(101);
+    let sid2 = SessionId::new(102);
+    let bid1 = BranchId::new(1);
+    let bid2 = BranchId::new(2);
+    let writer = EngineId::new(1);
+    let epoch = LeaseEpoch::new(1);
+
+    let contribs_1 = memory
+        .retrieve_contributions(sid1, bid1, "", &shared_scope)
+        .await
+        .unwrap();
+    let contribs_2 = memory
+        .retrieve_contributions(sid2, bid1, "", &shared_scope)
+        .await
+        .unwrap();
+    let contribs_1_b2 = memory
+        .retrieve_contributions(sid1, bid2, "", &shared_scope)
+        .await
+        .unwrap();
+
+    let plan_s1_b1 = planner
+        .plan_for_session(sid1, bid1, "System", &[], contribs_1.clone(), &[], 64 * 1024, |r| {
+            memory.load_contribution_bytes(r)
+        })
+        .expect("plan session 1 branch 1");
+    let plan_s1_b1_replay = planner
+        .plan_for_session(sid1, bid1, "System", &[], contribs_1, &[], 64 * 1024, |r| {
+            memory.load_contribution_bytes(r)
+        })
+        .expect("re-plan session 1 branch 1");
+    let plan_s2_b1 = planner
+        .plan_for_session(sid2, bid1, "System", &[], contribs_2, &[], 64 * 1024, |r| {
+            memory.load_contribution_bytes(r)
+        })
+        .expect("plan session 2 branch 1");
+    let plan_s1_b2 = planner
+        .plan_for_session(sid1, bid2, "System", &[], contribs_1_b2, &[], 64 * 1024, |r| {
+            memory.load_contribution_bytes(r)
+        })
+        .expect("plan session 1 branch 2");
+
+    let (r_s1_b1, bytes_1) = &plan_s1_b1.frozen_receipts[0];
+    let (r_s1_b1_again, _) = &plan_s1_b1_replay.frozen_receipts[0];
+    let (r_s2_b1, bytes_2) = &plan_s2_b1.frozen_receipts[0];
+    let (r_s1_b2, bytes_1_b2) = &plan_s1_b2.frozen_receipts[0];
+
+    // Intra-session/branch determinism is 100% preserved.
+    assert_eq!(r_s1_b1.injection_id, r_s1_b1_again.injection_id);
+
+    // Content digests remain purely content-addressed and identical across sessions/branches.
+    assert_eq!(r_s1_b1.rendered_content_digest, r_s2_b1.rendered_content_digest);
+    assert_eq!(r_s1_b1.rendered_content_digest, r_s1_b2.rendered_content_digest);
+    assert_eq!(bytes_1, bytes_2);
+    assert_eq!(bytes_1, bytes_1_b2);
+
+    // Injection IDs are strictly disjoint across sessions and across branches!
+    assert_ne!(r_s1_b1.injection_id, r_s2_b1.injection_id);
+    assert_ne!(r_s1_b1.injection_id, r_s1_b2.injection_id);
+    assert_ne!(r_s2_b1.injection_id, r_s1_b2.injection_id);
+
+    // Both independent sessions persist their receipts into the SAME SQLite store without collision!
+    for sid in [sid1, sid2] {
+        store
+            .create_session(
+                SessionHeader {
+                    session_id: sid,
+                    active_branch_id: bid1,
+                    revision: 0,
+                    lease_holder: writer,
+                    lease_epoch: epoch,
+                    context_scope: ExecutionContextScope::Session {
+                        session_id: sid,
+                        branch_id: bid1,
+                    },
+                    schema_version: Version::new(0, 1, 0),
+                    created_at_unix_ms: 1000,
+                    updated_at_unix_ms: 1000,
+                },
+                writer,
+                epoch,
+            )
+            .unwrap();
+    }
+
+    let rev1 = store
+        .store_frozen_receipt(
+            &StorageFence {
+                session_id: sid1,
+                branch_id: bid1,
+                writer_id: writer,
+                expected_rev: 0,
+                expected_lease_epoch: epoch,
+            },
+            r_s1_b1,
+            bytes_1,
+        )
+        .expect("store receipt for session 1");
+    store
+        .store_frozen_receipt(
+            &StorageFence {
+                session_id: sid2,
+                branch_id: bid1,
+                writer_id: writer,
+                expected_rev: 0,
+                expected_lease_epoch: epoch,
+            },
+            r_s2_b1,
+            bytes_2,
+        )
+        .expect("store identical-content receipt for session 2 without PK collision");
+    store
+        .store_frozen_receipt(
+            &StorageFence {
+                session_id: sid1,
+                branch_id: bid2,
+                writer_id: writer,
+                expected_rev: rev1,
+                expected_lease_epoch: epoch,
+            },
+            r_s1_b2,
+            bytes_1_b2,
+        )
+        .expect("store identical-content receipt for branch 2 without PK collision");
+
+    assert_eq!(
+        store.load_receipt_content(&r_s1_b1.injection_id, sid1).unwrap(),
+        *bytes_1
+    );
+    assert_eq!(
+        store.load_receipt_content(&r_s2_b1.injection_id, sid2).unwrap(),
+        *bytes_2
+    );
+}
+
+/// Astra H14:
+/// `LocalMemorySystem::retain_exchange` must reject records addressed to a different `module_id`
+/// with `SdkError::InvalidArgument` and zero side-effects.
+#[tokio::test]
+async fn h14_local_memory_rejects_retention_record_for_different_module_id() {
+    let memory = LocalMemorySystem::open_in_memory().expect("open memory");
+    let sid = SessionId::new(88);
+    let bid = BranchId::new(1);
+
+    let foreign_key = IdempotencyKey::new("exchange:1:foreign-memory-backend").unwrap();
+    let foreign_record = RetentionRecord {
+        idempotency_key: foreign_key.clone(),
+        exchange_entry_id: 1,
+        module_id: ModuleId::new("oms-memory-mnemopi").unwrap(),
+        session_id: sid,
+        branch_id: bid,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: BlobRef::new(format!(
+            "blob:sha256:{}",
+            ContentDigest::sha256_of(b"foreign-payload").as_hex()
+        ))
+        .unwrap(),
+        created_at_unix_ms: 1000,
+        acknowledged_at_unix_ms: None,
+    };
+
+    let err = memory
+        .retain_exchange(foreign_record)
+        .await
+        .expect_err("foreign module_id must be rejected");
+    assert!(matches!(err, SdkError::InvalidArgument(_)));
+    assert!(!memory.is_retained(&foreign_key).unwrap());
+    assert!(memory.retained_records(sid).unwrap().is_empty());
+
+    // Record matching `self.identity.module_id` succeeds normally.
+    let own_key = IdempotencyKey::new("exchange:1:oms-memory-local").unwrap();
+    let own_record = RetentionRecord {
+        idempotency_key: own_key.clone(),
+        exchange_entry_id: 1,
+        module_id: memory.module_identity().module_id.clone(),
+        session_id: sid,
+        branch_id: bid,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref: BlobRef::new(format!(
+            "blob:sha256:{}",
+            ContentDigest::sha256_of(b"own-payload").as_hex()
+        ))
+        .unwrap(),
+        created_at_unix_ms: 1001,
+        acknowledged_at_unix_ms: None,
+    };
+    memory.retain_exchange(own_record).await.expect("own module_id accepted");
+    assert!(memory.is_retained(&own_key).unwrap());
+}

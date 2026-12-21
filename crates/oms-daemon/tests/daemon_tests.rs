@@ -530,3 +530,148 @@ fn t1_l1_stored_credential_debug_redacts_all_secret_fields() {
     }
     assert!(stored_dbg.contains("<REDACTED>"));
 }
+
+#[tokio::test]
+async fn h25_disconnecting_client_cancels_queued_slot_wait_and_releases_held_slot() {
+    use oms_daemon::ProviderSlotBroker;
+    use tokio::sync::watch;
+
+    // 1. Direct ProviderSlotBroker::acquire_slot_cancellable unit verification:
+    //    when disconnect_tx fires while queued, waiter is immediately removed and
+    //    Err(DaemonError::Disconnected) is returned.
+    {
+        let broker = ProviderSlotBroker::new();
+        let lane = format_lane_key("anthropic", b"h25-direct-unit").unwrap();
+        let g1 = broker.acquire(&lane, 1, 1).await.unwrap();
+        assert_eq!(g1.active_count, 1);
+
+        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let broker_ref = &broker;
+        let lane_ref = lane.as_str();
+        let acquire_fut = broker_ref.acquire_slot_cancellable(lane_ref, 1, 1, disconnect_rx);
+        tokio::pin!(acquire_fut);
+
+        // Poll once so the waiter is queued, then signal disconnect.
+        tokio::select! {
+            _ = &mut acquire_fut => panic!("second slot on capacity-1 lane must queue"),
+            _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+        }
+        assert_eq!(broker.lane_status(&lane).unwrap().queued_waiters, 1);
+
+        disconnect_tx.send(true).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(2), acquire_fut)
+            .await
+            .expect("acquire_slot_cancellable must cancel promptly on disconnect")
+            .expect_err("must return Disconnected");
+        assert!(matches!(err, DaemonError::Disconnected), "{err:?}");
+        assert_eq!(
+            broker.lane_status(&lane).unwrap().queued_waiters,
+            0,
+            "cancelled waiter must be removed from wait queue immediately"
+        );
+        broker.release(g1.lease_id, 1).unwrap();
+    }
+
+    // 2. Live UDS daemon test (same-lane capacity 1):
+    //    Client 1 holds slot 1 of capacity 1 on `lane`, requests a second slot on `lane`
+    //    (blocking in the server's wait queue), and abruptly closes its socket.
+    //    Daemon MUST detect EOF immediately, cancel the queued waiter, release slot 1 via
+    //    its RAII connection guard, and immediately unblock Client 2!
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("h25-slots.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let lane = format_lane_key("openai", b"h25-same-lane-cap1").unwrap();
+    let mut observer = DaemonClient::connect(&sock_path).await.unwrap();
+
+    let mut client1 = DaemonClient::connect(&sock_path).await.unwrap();
+    let grant1 = client1.acquire_slot(&lane, 1).await.unwrap();
+    assert_eq!(grant1.active_count, 1);
+
+    // Spawn Client 1 requesting a second slot on the same capacity-1 lane (blocks queued).
+    let lane_c1 = lane.clone();
+    let blocked_c1 = tokio::spawn(async move {
+        let _ = client1.acquire_slot(&lane_c1, 1).await;
+    });
+
+    // Wait until Client 1's second request is actively queued on the server.
+    for _ in 0..100 {
+        let status = observer.slot_status(&lane).await.unwrap();
+        if status.active_count == 1 && status.queued_waiters == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let before_drop = observer.slot_status(&lane).await.unwrap();
+    assert_eq!(before_drop.active_count, 1);
+    assert_eq!(before_drop.queued_waiters, 1);
+
+    // Abruptly close Client 1's UDS socket while it is blocked waiting for slot 2!
+    blocked_c1.abort();
+    let _ = blocked_c1.await;
+
+    // Client 2 MUST immediately acquire slot 1 on `lane` (and zero queued waiters remain)!
+    let mut client2 = DaemonClient::connect(&sock_path).await.unwrap();
+    let grant2 = tokio::time::timeout(Duration::from_secs(2), client2.acquire_slot(&lane, 1))
+        .await
+        .expect("disconnecting Client 1 must cancel queued slot wait and release held slot 1")
+        .unwrap();
+    assert_eq!(grant2.lane_key, lane);
+    assert_eq!(grant2.active_count, 1);
+    assert_eq!(observer.slot_status(&lane).await.unwrap().queued_waiters, 0);
+    client2.release_slot(grant2.lease_id).await.unwrap();
+
+    // 3. Cross-lane live UDS test:
+    //    Client A holds lane_a (cap 1), Blocker holds lane_b (cap 1), Client A queues on
+    //    lane_b (cap 1) and disconnects -> lane_b queued_waiters drops to 0 AND lane_a slot 1
+    //    is immediately freed for Client C!
+    let lane_a = format_lane_key("openai", b"h25-lane-a").unwrap();
+    let lane_b = format_lane_key("anthropic", b"h25-lane-b").unwrap();
+
+    let mut blocker_b = DaemonClient::connect(&sock_path).await.unwrap();
+    let _grant_b = blocker_b.acquire_slot(&lane_b, 1).await.unwrap();
+
+    let mut client_a = DaemonClient::connect(&sock_path).await.unwrap();
+    let _grant_a = client_a.acquire_slot(&lane_a, 1).await.unwrap();
+
+    let lane_b_wait = lane_b.clone();
+    let blocked_a = tokio::spawn(async move {
+        let _ = client_a.acquire_slot(&lane_b_wait, 1).await;
+    });
+
+    for _ in 0..100 {
+        if observer.slot_status(&lane_b).await.unwrap().queued_waiters == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(observer.slot_status(&lane_b).await.unwrap().queued_waiters, 1);
+
+    // Drop Client A while blocked on lane_b.
+    blocked_a.abort();
+    let _ = blocked_a.await;
+
+    // Client C must immediately acquire lane_a, and lane_b must have 0 queued waiters!
+    let mut client_c = DaemonClient::connect(&sock_path).await.unwrap();
+    let grant_c = tokio::time::timeout(Duration::from_secs(2), client_c.acquire_slot(&lane_a, 1))
+        .await
+        .expect("disconnecting Client A while blocked on lane_b must release lane_a")
+        .unwrap();
+    assert_eq!(grant_c.active_count, 1);
+
+    for _ in 0..100 {
+        if observer.slot_status(&lane_b).await.unwrap().queued_waiters == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        observer.slot_status(&lane_b).await.unwrap().queued_waiters,
+        0,
+        "Client A's queued waiter on lane_b must be removed on disconnect"
+    );
+
+    handle.shutdown().await;
+}

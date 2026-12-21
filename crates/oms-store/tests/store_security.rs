@@ -877,3 +877,342 @@ async fn test_5_deferred_activation_revocation_gc_and_trust_class_enforcement() 
     assert_eq!(cleaned, 1);
     assert!(!abandoned.exists());
 }
+
+// ============================================================================
+// Test 6 (H33): Staging a new ungranted version MUST NOT clobber the active
+//               context lockfile, and `activate_installed` updates BOTH pointer
+//               and lockfile consistently.
+// ============================================================================
+
+#[tokio::test]
+async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_both() {
+    let env = ManagedTestEnv::new();
+    let keypair = StoreKeypair::generate();
+    let trust_root_id = StoreTrustRootId::new("oms-store-h33-test").unwrap();
+    let bin_bytes = test_tool_binary_bytes();
+    let caps = vec![sample_fs_read_capability()];
+    let policy_epoch = PolicyEpoch::initial();
+    let ctx = project_context_scope("/tmp/oms-h33-active-workspace");
+    let fresh_ctx = project_context_scope("/tmp/oms-h33-fresh-workspace");
+
+    // ------------------------------------------------------------------------
+    // Part A: ConfinedNative module with two distinct signed generations
+    //         (exercising full confined handshake smoke-test on both!)
+    // ------------------------------------------------------------------------
+    let manifest_native =
+        build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", caps.clone());
+    let pkg_g1 =
+        package_module_tar_gz(&manifest_native, &bin_bytes, &[("rev.txt", b"gen-1", false)])
+            .expect("package native g1");
+    let target_g1 = write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &pkg_g1)
+        .expect("write native g1 artifact");
+
+    let pkg_g2 =
+        package_module_tar_gz(&manifest_native, &bin_bytes, &[("rev.txt", b"gen-2", false)])
+            .expect("package native g2");
+    assert_ne!(pkg_g1.artifact_digest, pkg_g2.artifact_digest);
+
+    // Sign store with generation G1, grant G1, install & activate G1 -> verify_installed passes.
+    let (trusted_root_g1, _, _) = sign_local_store(
+        &env.store_dir,
+        trust_root_id.clone(),
+        &keypair,
+        vec![target_g1.clone()],
+        1_760_000_900,
+    )
+    .expect("sign store with g1");
+
+    env.manager
+        .grant_store()
+        .grant(
+            &target_g1.module_identity(),
+            &ctx,
+            caps.clone(),
+            policy_epoch,
+            None,
+        )
+        .expect("grant g1");
+
+    let installed_g1 = env
+        .manager
+        .install_from_local_store(
+            &trusted_root_g1,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &ctx,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect("install & activate g1");
+    assert!(installed_g1.activated);
+
+    let report_g1 = env
+        .manager
+        .verify_installed("oms-store-test-tool", &ctx)
+        .expect("verify_installed on active g1 must pass");
+    assert_eq!(report_g1.identity, target_g1.module_identity());
+    assert!(report_g1.lockfile_verified);
+    assert!(report_g1.grant_check.is_authorized());
+
+    // Publish generation G2 to the signed store (NO grant for G2 yet) and stage with
+    // `allow_ungranted: true`:
+    //   - generation G2 & its host receipt are persisted content-addressed
+    //   - active pointer AND active context lockfile MUST STILL point to G1
+    //   - `verify_installed` on active G1 MUST STILL PASS!
+    let target_g2 = write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &pkg_g2)
+        .expect("write native g2 artifact");
+    let (trusted_root_g2, _, _) = sign_local_store(
+        &env.store_dir,
+        trust_root_id.clone(),
+        &keypair,
+        vec![target_g2.clone()],
+        1_760_000_910,
+    )
+    .expect("sign store with g2");
+
+    let staged_g2 = env
+        .manager
+        .install_from_local_store(
+            &trusted_root_g2,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &ctx,
+            policy_epoch,
+            true,
+        )
+        .await
+        .expect("staging ungranted g2 with allow_ungranted=true must succeed");
+    assert!(!staged_g2.activated);
+    assert!(matches!(staged_g2.grant_check, GrantCheck::Denied { .. }));
+    assert!(env.manager.generation_dir(&pkg_g2.artifact_digest).exists());
+    assert!(env.manager.receipt_path(&pkg_g2.artifact_digest).exists());
+
+    let active_after_stage = env
+        .manager
+        .active_module("oms-store-test-tool", &ctx)
+        .expect("g1 must remain active after staging g2");
+    assert_eq!(active_after_stage.identity, target_g1.module_identity());
+
+    let lock_path = env.manager.lockfile_path_for_context(&ctx);
+    let lock_after_stage =
+        ProjectLockfile::load_from_path(&lock_path).expect("load context oms.lock after stage");
+    let locked_entry_after_stage = lock_after_stage
+        .find("oms-store-test-tool", &current_target_triple())
+        .expect("g1 lock entry must remain intact");
+    assert_eq!(
+        locked_entry_after_stage.artifact_digest,
+        pkg_g1.artifact_digest,
+        "staging ungranted g2 MUST NOT overwrite active g1 lockfile entry"
+    );
+
+    let report_g1_after_stage = env
+        .manager
+        .verify_installed("oms-store-test-tool", &ctx)
+        .expect("verify_installed on active g1 MUST STILL PASS after staging g2");
+    assert_eq!(report_g1_after_stage.identity, target_g1.module_identity());
+    assert!(report_g1_after_stage.lockfile_verified);
+    assert!(report_g1_after_stage.grant_check.is_authorized());
+
+    // Also verify staging into a fresh context with no active module does NOT create oms.lock!
+    let staged_fresh = env
+        .manager
+        .install_from_local_store(
+            &trusted_root_g2,
+            "oms-store-test-tool",
+            Some("0.1.0"),
+            &fresh_ctx,
+            policy_epoch,
+            true,
+        )
+        .await
+        .expect("stage g2 in fresh ungranted context");
+    assert!(!staged_fresh.activated);
+    assert!(
+        !env.manager.lockfile_path_for_context(&fresh_ctx).exists(),
+        "staging without activation must not create an active context oms.lock"
+    );
+
+    // Grant G2 and call `activate_installed` -> BOTH active pointer AND active context lockfile
+    // now point to G2, and `verify_installed` passes with `lockfile_verified == true`!
+    env.manager
+        .grant_store()
+        .grant(
+            &target_g2.module_identity(),
+            &ctx,
+            caps.clone(),
+            policy_epoch,
+            None,
+        )
+        .expect("grant g2 in ctx");
+
+    let activated_g2 = env
+        .manager
+        .activate_installed(&pkg_g2.artifact_digest, &ctx, policy_epoch)
+        .expect("activate_installed for granted staged g2 must succeed");
+    assert!(activated_g2.activated);
+    assert_eq!(activated_g2.identity, target_g2.module_identity());
+    assert!(activated_g2.grant_check.is_authorized());
+
+    let active_after_activate = env
+        .manager
+        .active_module("oms-store-test-tool", &ctx)
+        .expect("active pointer must exist after activate_installed");
+    assert_eq!(active_after_activate.identity, target_g2.module_identity());
+
+    let lock_after_activate =
+        ProjectLockfile::load_from_path(&lock_path).expect("load context oms.lock after activate");
+    let locked_entry_g2 = lock_after_activate
+        .find("oms-store-test-tool", &current_target_triple())
+        .expect("g2 lock entry must exist after activate_installed");
+    assert_eq!(locked_entry_g2.artifact_digest, pkg_g2.artifact_digest);
+    assert_eq!(locked_entry_g2.manifest_sha256, target_g2.manifest_sha256);
+    assert_eq!(locked_entry_g2.module_identity(), target_g2.module_identity());
+
+    let report_g2 = env
+        .manager
+        .verify_installed("oms-store-test-tool", &ctx)
+        .expect("verify_installed on newly activated g2 must pass");
+    assert_eq!(report_g2.identity, target_g2.module_identity());
+    assert!(report_g2.lockfile_verified);
+    assert!(report_g2.grant_check.is_authorized());
+
+    // And activating in `fresh_ctx` after granting also creates its lockfile & verifies cleanly.
+    env.manager
+        .grant_store()
+        .grant(
+            &target_g2.module_identity(),
+            &fresh_ctx,
+            caps.clone(),
+            policy_epoch,
+            None,
+        )
+        .expect("grant g2 in fresh_ctx");
+    env.manager
+        .activate_installed(&pkg_g2.artifact_digest, &fresh_ctx, policy_epoch)
+        .expect("activate g2 in fresh_ctx");
+    let fresh_report = env
+        .manager
+        .verify_installed("oms-store-test-tool", &fresh_ctx)
+        .expect("verify_installed in fresh_ctx after activate");
+    assert!(fresh_report.lockfile_verified);
+    assert_eq!(fresh_report.identity, target_g2.module_identity());
+
+    // ------------------------------------------------------------------------
+    // Part B: Semver v1 (0.1.0) -> staged v2 (0.2.0) -> activated v2 (0.2.0)
+    //         in a single store index (`ConfinedComponent` module)
+    // ------------------------------------------------------------------------
+    let build_wasm_manifest = |version: &str| {
+        let mut m = build_test_manifest("oms-wasm-h33-tool", "oms-dev", version, caps.clone());
+        m.transport = ModuleTransport::WasmComponent;
+        m.trust_class = TrustClass::ConfinedComponent;
+        m.entrypoint = Some(RelativeResourcePath::parse("component/tool.wasm").unwrap());
+        m
+    };
+
+    let wasm_pkg_v1 = package_module_tar_gz(
+        &build_wasm_manifest("0.1.0"),
+        b"\0asm\x0d\x00\x01\x00wasm-v1",
+        &[],
+    )
+    .expect("package wasm v1");
+    let wasm_target_v1 =
+        write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &wasm_pkg_v1)
+            .expect("write wasm v1");
+
+    let wasm_pkg_v2 = package_module_tar_gz(
+        &build_wasm_manifest("0.2.0"),
+        b"\0asm\x0d\x00\x01\x00wasm-v2",
+        &[],
+    )
+    .expect("package wasm v2");
+    let wasm_target_v2 =
+        write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &wasm_pkg_v2)
+            .expect("write wasm v2");
+
+    let (wasm_store_root, _, _) = sign_local_store(
+        &env.store_dir,
+        trust_root_id,
+        &keypair,
+        vec![wasm_target_v1.clone(), wasm_target_v2.clone()],
+        1_760_000_920,
+    )
+    .expect("sign wasm multi-version store");
+
+    env.manager
+        .grant_store()
+        .grant(
+            &wasm_target_v1.module_identity(),
+            &ctx,
+            caps.clone(),
+            policy_epoch,
+            None,
+        )
+        .expect("grant wasm v1");
+    env.manager
+        .install_from_local_store(
+            &wasm_store_root,
+            "oms-wasm-h33-tool",
+            Some("0.1.0"),
+            &ctx,
+            policy_epoch,
+            false,
+        )
+        .await
+        .expect("install & activate wasm v1");
+    assert_eq!(
+        env.manager
+            .verify_installed("oms-wasm-h33-tool", &ctx)
+            .expect("verify wasm v1")
+            .identity
+            .version
+            .to_string(),
+        "0.1.0"
+    );
+
+    // Stage ungranted wasm v2 (0.2.0) -> active v1 (0.1.0) & its lockfile entry MUST remain intact!
+    let wasm_staged_v2 = env
+        .manager
+        .install_from_local_store(
+            &wasm_store_root,
+            "oms-wasm-h33-tool",
+            Some("0.2.0"),
+            &ctx,
+            policy_epoch,
+            true,
+        )
+        .await
+        .expect("stage ungranted wasm v2");
+    assert!(!wasm_staged_v2.activated);
+    let wasm_v1_still_ok = env
+        .manager
+        .verify_installed("oms-wasm-h33-tool", &ctx)
+        .expect("verify wasm v1 STILL passes after staging v2");
+    assert_eq!(wasm_v1_still_ok.identity.version.to_string(), "0.1.0");
+    assert!(wasm_v1_still_ok.lockfile_verified);
+
+    // Grant wasm v2 & activate -> both pointer and lockfile now pin 0.2.0 and verify passes!
+    env.manager
+        .grant_store()
+        .grant(
+            &wasm_target_v2.module_identity(),
+            &ctx,
+            caps,
+            policy_epoch,
+            None,
+        )
+        .expect("grant wasm v2");
+    env.manager
+        .activate_installed(&wasm_pkg_v2.artifact_digest, &ctx, policy_epoch)
+        .expect("activate wasm v2");
+    let wasm_v2_verified = env
+        .manager
+        .verify_installed("oms-wasm-h33-tool", &ctx)
+        .expect("verify wasm v2 after activate");
+    assert_eq!(wasm_v2_verified.identity.version.to_string(), "0.2.0");
+    assert_eq!(
+        wasm_v2_verified.identity.artifact_digest,
+        wasm_pkg_v2.artifact_digest
+    );
+    assert!(wasm_v2_verified.lockfile_verified);
+}

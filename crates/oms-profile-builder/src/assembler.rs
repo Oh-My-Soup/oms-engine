@@ -18,6 +18,7 @@ use oms_contracts::{ContractSlot, ModuleTransport, TrustClass};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
@@ -81,9 +82,11 @@ struct CodegenModuleEntry {
 #[derive(Debug, Serialize)]
 struct BakedProfileManifest<'a> {
     profile_schema_version: &'a str,
+    profile_kind: &'a str,
     profile_name: &'a str,
     binary_name: &'a str,
     link_oms_runtime: bool,
+    interactive_agent_loop: bool,
     modules: Vec<BakedModuleSummary<'a>>,
 }
 
@@ -98,6 +101,8 @@ struct BakedModuleSummary<'a> {
     registration_adapter: RegistrationAdapterKind,
     sha256: &'a str,
     bundled_artifact_rel_path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    constructor_probe_expr: Option<&'a str>,
 }
 
 /// Verify TCB opt-ins, audit all static source trees and confined artifacts, emit a deterministic
@@ -276,6 +281,7 @@ pub fn assemble_profile_bundle(
         TcbBuildAttestationPayload {
             attestation_schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
             profile_schema_version: PROFILE_SCHEMA_VERSION.to_owned(),
+            profile_kind: profile.profile_kind_str().to_owned(),
             profile_name: profile.profile_name.clone(),
             binary_name: profile.binary_name.clone(),
             rustc_version,
@@ -485,11 +491,15 @@ fn render_main_rs(
     entries: &[CodegenModuleEntry],
     attestation_sha256: &str,
 ) -> Result<String, ProfileBuildError> {
+    let profile_kind_str = profile.profile_kind_str();
+    let interactive_agent_loop = profile.profile_kind().is_operational_runtime();
     let baked_manifest = BakedProfileManifest {
         profile_schema_version: &profile.profile_schema_version,
+        profile_kind: profile_kind_str,
         profile_name: &profile.profile_name,
         binary_name: &profile.binary_name,
         link_oms_runtime: profile.link_oms_runtime,
+        interactive_agent_loop,
         modules: entries
             .iter()
             .map(|e| BakedModuleSummary {
@@ -502,6 +512,7 @@ fn render_main_rs(
                 registration_adapter: e.registration_adapter,
                 sha256: &e.verified_sha256,
                 bundled_artifact_rel_path: e.bundled_rel_path.as_deref(),
+                constructor_probe_expr: e.rust_constructor_expr.as_deref(),
             })
             .collect(),
     };
@@ -515,8 +526,20 @@ fn render_main_rs(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "//! Auto-generated OMS v2 static profile single-binary entrypoint (`{}`).",
+        "//! Auto-generated OMS v2 static profile linkage-probe & attestation binary (`{}`).",
         profile.profile_name
+    );
+    let _ = writeln!(
+        out,
+        "//! Profile kind: `{profile_kind_str}` — verifies static crate linkage, instantiates the"
+    );
+    let _ = writeln!(
+        out,
+        "//! declared `RuntimeModuleInventory`, and serves embedded `TCB_BUILD_ATTESTATION.json`."
+    );
+    let _ = writeln!(
+        out,
+        "//! NOTE: This linkage-probe binary is NOT a full interactive operational agent loop."
     );
     let _ = writeln!(out, "#![forbid(unsafe_code)]");
     let _ = writeln!(out, "#![deny(warnings)]");
@@ -537,6 +560,11 @@ fn render_main_rs(
     let _ = writeln!(out);
     let _ = writeln!(
         out,
+        "pub const PROFILE_KIND: &str = {};",
+        rust_str_lit(profile_kind_str)?
+    );
+    let _ = writeln!(
+        out,
         "pub const PROFILE_NAME: &str = {};",
         rust_str_lit(&profile.profile_name)?
     );
@@ -544,6 +572,15 @@ fn render_main_rs(
         out,
         "pub const BINARY_NAME: &str = {};",
         rust_str_lit(&profile.binary_name)?
+    );
+    let _ = writeln!(
+        out,
+        "pub const LINK_OMS_RUNTIME: bool = {};",
+        profile.link_oms_runtime
+    );
+    let _ = writeln!(
+        out,
+        "pub const INTERACTIVE_AGENT_LOOP: bool = {interactive_agent_loop};"
     );
     let _ = writeln!(
         out,
@@ -570,6 +607,7 @@ fn render_main_rs(
     let _ = writeln!(out, "    pub registration_adapter: &'static str,");
     let _ = writeln!(out, "    pub sha256: &'static str,");
     let _ = writeln!(out, "    pub bundled_artifact_rel_path: Option<&'static str>,");
+    let _ = writeln!(out, "    pub constructor_probe_expr: Option<&'static str>,");
     let _ = writeln!(out, "    pub link_probe: fn(),");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -611,6 +649,10 @@ fn render_main_rs(
             Some(p) => format!("Some({})", rust_str_lit(p)?),
             None => "None".to_owned(),
         };
+        let ctor_opt = match &entry.rust_constructor_expr {
+            Some(expr) => format!("Some({})", rust_str_lit(expr)?),
+            None => "None".to_owned(),
+        };
         let adapter_json = serde_json::to_value(entry.registration_adapter)
             .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
         let adapter_str = adapter_json.as_str().unwrap_or("crate_link");
@@ -641,6 +683,7 @@ fn render_main_rs(
             rust_str_lit(&entry.verified_sha256)?
         );
         let _ = writeln!(out, "        bundled_artifact_rel_path: {bundled_opt},");
+        let _ = writeln!(out, "        constructor_probe_expr: {ctor_opt},");
         let _ = writeln!(out, "        link_probe: link_probe_{idx},");
         let _ = writeln!(out, "    }},");
     }
@@ -648,7 +691,130 @@ fn render_main_rs(
     let _ = writeln!(out);
 
     out.push_str(
-        r#"fn json_escape(input: &str) -> String {
+        r#"#[derive(Debug, Clone)]
+pub struct RuntimeModuleEntry {
+    pub module_id: oms_contracts::ModuleId,
+    pub slot: oms_contracts::ContractSlot,
+    pub slot_kind: &'static str,
+    pub trust_class: oms_contracts::TrustClass,
+    pub transport: oms_contracts::ModuleTransport,
+    pub crate_name: Option<&'static str>,
+    pub registration_adapter: &'static str,
+    pub sha256: &'static str,
+    pub bundled_artifact_rel_path: Option<&'static str>,
+    pub constructor_probe_expr: Option<&'static str>,
+    pub linkage_verified: bool,
+}
+
+/// Instantiated runtime module inventory for this linkage-probe & attestation binary.
+#[derive(Debug, Clone)]
+pub struct RuntimeModuleInventory {
+    pub profile_kind: &'static str,
+    pub profile_name: &'static str,
+    pub binary_name: &'static str,
+    pub attestation_sha256: &'static str,
+    pub link_oms_runtime: bool,
+    pub interactive_agent_loop: bool,
+    pub entries: Vec<RuntimeModuleEntry>,
+}
+
+impl RuntimeModuleInventory {
+    /// Instantiate validated `oms_contracts::ModuleId` descriptors and execute every
+    /// static linkage probe declared in `STATIC_MODULE_REGISTRY`.
+    pub fn build() -> Self {
+        let mut entries = Vec::with_capacity(STATIC_MODULE_REGISTRY.len());
+        for desc in STATIC_MODULE_REGISTRY {
+            (desc.link_probe)();
+            let module_id = oms_contracts::ModuleId::new(desc.module_id)
+                .expect("profile builder validated module_id");
+            entries.push(RuntimeModuleEntry {
+                module_id,
+                slot: desc.slot,
+                slot_kind: desc.slot_kind,
+                trust_class: desc.trust_class,
+                transport: desc.transport,
+                crate_name: desc.crate_name,
+                registration_adapter: desc.registration_adapter,
+                sha256: desc.sha256,
+                bundled_artifact_rel_path: desc.bundled_artifact_rel_path,
+                constructor_probe_expr: desc.constructor_probe_expr,
+                linkage_verified: true,
+            });
+        }
+        Self {
+            profile_kind: PROFILE_KIND,
+            profile_name: PROFILE_NAME,
+            binary_name: BINARY_NAME,
+            attestation_sha256: ATTESTATION_SHA256,
+            link_oms_runtime: LINK_OMS_RUNTIME,
+            interactive_agent_loop: INTERACTIVE_AGENT_LOOP,
+            entries,
+        }
+    }
+
+    /// Render the instantiated module descriptors as a JSON array (`--list-modules`).
+    pub fn render_modules_json(&self) -> String {
+        let mut out = String::from("[\n");
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("  ");
+            out.push_str(&render_module_entry_json(entry));
+        }
+        if !self.entries.is_empty() {
+            out.push('\n');
+        }
+        out.push(']');
+        out
+    }
+
+    /// Render a complete honest profile description + module inventory (`--describe`).
+    pub fn render_describe_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str(&format!(
+            "  \"profile_kind\": {},\n",
+            json_escape(self.profile_kind)
+        ));
+        out.push_str(&format!(
+            "  \"profile_name\": {},\n",
+            json_escape(self.profile_name)
+        ));
+        out.push_str(&format!(
+            "  \"binary_name\": {},\n",
+            json_escape(self.binary_name)
+        ));
+        out.push_str(&format!(
+            "  \"attestation_sha256\": {},\n",
+            json_escape(self.attestation_sha256)
+        ));
+        out.push_str(&format!(
+            "  \"link_oms_runtime\": {},\n",
+            self.link_oms_runtime
+        ));
+        out.push_str(&format!(
+            "  \"interactive_agent_loop\": {},\n",
+            self.interactive_agent_loop
+        ));
+        out.push_str(&format!("  \"module_count\": {},\n", self.entries.len()));
+        out.push_str("  \"modules\": [\n");
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(",\n");
+            }
+            out.push_str("    ");
+            out.push_str(&render_module_entry_json(entry));
+        }
+        if !self.entries.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("  ]\n}");
+        out
+    }
+}
+
+fn json_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
     out.push('"');
     for ch in input.chars() {
@@ -688,65 +854,66 @@ fn transport_str(mt: oms_contracts::ModuleTransport) -> &'static str {
     }
 }
 
-fn render_modules_json() -> String {
-    let mut out = String::from("[\n");
-    for (idx, desc) in STATIC_MODULE_REGISTRY.iter().enumerate() {
-        (desc.link_probe)();
-        if idx > 0 {
-            out.push_str(",\n");
-        }
-        let crate_json = match desc.crate_name {
-            Some(c) => json_escape(c),
-            None => "null".to_owned(),
-        };
-        let bundled_json = match desc.bundled_artifact_rel_path {
-            Some(p) => json_escape(p),
-            None => "null".to_owned(),
-        };
-        out.push_str(&format!(
-            "  {{\"module_id\":{},\"slot\":{},\"slot_kind\":{},\"trust_class\":{},\"transport\":{},\"crate_name\":{},\"registration_adapter\":{},\"sha256\":{},\"bundled_artifact_rel_path\":{}}}",
-            json_escape(desc.module_id),
-            json_escape(desc.slot.slot_name()),
-            json_escape(desc.slot_kind),
-            json_escape(trust_class_str(desc.trust_class)),
-            json_escape(transport_str(desc.transport)),
-            crate_json,
-            json_escape(desc.registration_adapter),
-            json_escape(desc.sha256),
-            bundled_json,
-        ));
-    }
-    if !STATIC_MODULE_REGISTRY.is_empty() {
-        out.push('\n');
-    }
-    out.push(']');
-    out
+fn render_module_entry_json(entry: &RuntimeModuleEntry) -> String {
+    let crate_json = match entry.crate_name {
+        Some(c) => json_escape(c),
+        None => "null".to_owned(),
+    };
+    let bundled_json = match entry.bundled_artifact_rel_path {
+        Some(p) => json_escape(p),
+        None => "null".to_owned(),
+    };
+    let ctor_json = match entry.constructor_probe_expr {
+        Some(expr) => json_escape(expr),
+        None => "null".to_owned(),
+    };
+    format!(
+        "{{\"module_id\":{},\"slot\":{},\"slot_kind\":{},\"trust_class\":{},\"transport\":{},\"crate_name\":{},\"registration_adapter\":{},\"sha256\":{},\"bundled_artifact_rel_path\":{},\"constructor_probe_expr\":{},\"linkage_verified\":{}}}",
+        json_escape(entry.module_id.as_str()),
+        json_escape(entry.slot.slot_name()),
+        json_escape(entry.slot_kind),
+        json_escape(trust_class_str(entry.trust_class)),
+        json_escape(transport_str(entry.transport)),
+        crate_json,
+        json_escape(entry.registration_adapter),
+        json_escape(entry.sha256),
+        bundled_json,
+        ctor_json,
+        entry.linkage_verified,
+    )
 }
 
 fn main() {
-    for desc in STATIC_MODULE_REGISTRY {
-        (desc.link_probe)();
-    }
+    let inventory = RuntimeModuleInventory::build();
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("--print-attestation") => {
             print!("{TCB_ATTESTATION_JSON}");
         }
         Some("--list-modules") => {
-            println!("{}", render_modules_json());
+            println!("{}", inventory.render_modules_json());
+        }
+        Some("--describe") => {
+            println!("{}", inventory.render_describe_json());
         }
         Some("--print-profile") => {
             println!("{PROFILE_MANIFEST_JSON}");
         }
         None | Some("--help") | Some("-h") => {
             println!(
-                "OMS Static Profile Binary `{BINARY_NAME}` (profile=`{PROFILE_NAME}`, modules={}, attestation_sha256={ATTESTATION_SHA256})",
-                STATIC_MODULE_REGISTRY.len()
+                "OMS Linkage-Probe & Attestation Binary `{}` (profile=`{}`, profile_kind=`{}`, interactive_agent_loop={}, modules={}, attestation_sha256={})",
+                inventory.binary_name,
+                inventory.profile_name,
+                inventory.profile_kind,
+                inventory.interactive_agent_loop,
+                inventory.entries.len(),
+                inventory.attestation_sha256,
             );
-            println!("Flags: --print-attestation | --list-modules | --print-profile");
+            println!("Note: Verifies static linkage, reports declared runtime module inventory, and serves TCB attestation (not an interactive agent loop).");
+            println!("Flags: --describe | --list-modules | --print-profile | --print-attestation");
         }
         Some(other) => {
-            eprintln!("unknown flag `{other}` (supported: --print-attestation, --list-modules, --print-profile)");
+            eprintln!("unknown flag `{other}` (supported: --describe, --list-modules, --print-profile, --print-attestation)");
             std::process::exit(2);
         }
     }
@@ -806,7 +973,7 @@ fn compile_and_verify_profile_binary(
         .unwrap_or_else(|| output_dir.join("target"));
 
     // Prefer `--offline` when local cargo registry cache exists; fall back cleanly if needed.
-    let has_local_cache = Path::new("/home/oms/.cargo/registry/cache").is_dir();
+    let has_local_cache = cargo_registry_cache_dir().is_some_and(|dir| dir.is_dir());
     if has_local_cache {
         let offline_res = run_cargo_build(
             &cargo_bin,
@@ -938,8 +1105,12 @@ fn compile_and_verify_profile_binary(
     for (item, expected) in list_json.iter().zip(expected_entries.iter()) {
         let reported_id = item.get("module_id").and_then(serde_json::Value::as_str);
         let reported_sha = item.get("sha256").and_then(serde_json::Value::as_str);
+        let linkage_verified = item
+            .get("linkage_verified")
+            .and_then(serde_json::Value::as_bool);
         if reported_id != Some(expected.module_id.as_str())
             || reported_sha != Some(expected.verified_sha256.as_str())
+            || linkage_verified != Some(true)
         {
             return Err(ProfileBuildError::BinaryVerificationFailed {
                 flag: "--list-modules".to_owned(),
@@ -949,6 +1120,50 @@ fn compile_and_verify_profile_binary(
                 ),
             });
         }
+    }
+
+    // 3. Verify `<binary> --describe` reports honest `profile_kind` & inventory metadata.
+    let desc_out = Command::new(&binary_path)
+        .arg("--describe")
+        .output()
+        .map_err(|e| ProfileBuildError::BinaryVerificationFailed {
+            flag: "--describe".to_owned(),
+            reason: e.to_string(),
+        })?;
+    if !desc_out.status.success() {
+        return Err(ProfileBuildError::BinaryVerificationFailed {
+            flag: "--describe".to_owned(),
+            reason: format!(
+                "exit={:?}, stderr={}",
+                desc_out.status.code(),
+                String::from_utf8_lossy(&desc_out.stderr)
+            ),
+        });
+    }
+    let desc_json: serde_json::Value =
+        serde_json::from_slice(&desc_out.stdout).map_err(|e| {
+            ProfileBuildError::BinaryVerificationFailed {
+                flag: "--describe".to_owned(),
+                reason: format!("invalid JSON describe payload: {e}"),
+            }
+        })?;
+    if desc_json.get("profile_kind").and_then(serde_json::Value::as_str)
+        != Some(profile.profile_kind_str())
+        || desc_json
+            .get("interactive_agent_loop")
+            .and_then(serde_json::Value::as_bool)
+            != Some(profile.profile_kind().is_operational_runtime())
+        || desc_json.get("profile_name").and_then(serde_json::Value::as_str)
+            != Some(profile.profile_name.as_str())
+        || desc_json
+            .get("module_count")
+            .and_then(serde_json::Value::as_u64)
+            != Some(expected_entries.len() as u64)
+    {
+        return Err(ProfileBuildError::BinaryVerificationFailed {
+            flag: "--describe".to_owned(),
+            reason: format!("unexpected --describe payload: {desc_json}"),
+        });
     }
 
     Ok(binary_path)
@@ -1022,24 +1237,140 @@ fn query_rustc_version(rustc_override: Option<&Path>) -> Result<String, ProfileB
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn resolve_tool_binary(override_path: Option<&Path>, tool_name: &str) -> PathBuf {
-    if let Some(p) = override_path {
-        return p.to_path_buf();
+fn resolve_cargo_home_from_values(
+    cargo_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(ch) = cargo_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(ch));
     }
-    let pinned = PathBuf::from(format!("/home/oms/.cargo/bin/{tool_name}"));
-    if pinned.is_file() {
-        pinned
-    } else {
-        PathBuf::from(tool_name)
+    home.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cargo"))
+}
+
+fn current_user_home_os() -> Option<OsString> {
+    #[cfg(windows)]
+    {
+        env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
+    }
+    #[cfg(not(windows))]
+    {
+        env::var_os("HOME").filter(|v| !v.is_empty())
     }
 }
 
-fn augmented_toolchain_path() -> String {
-    let cargo_bin_dir = "/home/oms/.cargo/bin";
-    match env::var("PATH") {
-        Ok(cur) if !cur.is_empty() => format!("{cargo_bin_dir}:{cur}"),
-        _ => cargo_bin_dir.to_owned(),
+fn cargo_registry_cache_dir_from_values(
+    cargo_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    resolve_cargo_home_from_values(cargo_home, home)
+        .map(|dir| dir.join("registry").join("cache"))
+}
+
+fn cargo_registry_cache_dir() -> Option<PathBuf> {
+    let cargo_home = env::var_os("CARGO_HOME");
+    let home = current_user_home_os();
+    cargo_registry_cache_dir_from_values(cargo_home.as_deref(), home.as_deref())
+}
+
+fn candidate_cargo_bin_dirs_from_values(
+    cargo_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(ch) = cargo_home.filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(ch).join("bin"));
     }
+    if let Some(h) = home.filter(|v| !v.is_empty()) {
+        let home_cargo_bin = PathBuf::from(h).join(".cargo").join("bin");
+        if !dirs.contains(&home_cargo_bin) {
+            dirs.push(home_cargo_bin);
+        }
+    }
+    dirs
+}
+
+fn resolve_tool_binary_from_values(
+    override_path: Option<&Path>,
+    tool_name: &str,
+    cargo_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(p) = override_path {
+        return p.to_path_buf();
+    }
+    let exe_name = format!("{tool_name}{}", env::consts::EXE_SUFFIX);
+
+    // 1. Check CARGO_HOME/bin -> HOME/.cargo/bin dynamically (never hardcoded user paths).
+    for bin_dir in candidate_cargo_bin_dirs_from_values(cargo_home, home) {
+        let candidate = bin_dir.join(&exe_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    // 2. Search PATH entries dynamically.
+    if let Some(path_val) = path_env {
+        for dir in env::split_paths(path_val) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(&exe_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from(tool_name)
+}
+
+fn resolve_tool_binary(override_path: Option<&Path>, tool_name: &str) -> PathBuf {
+    let cargo_home = env::var_os("CARGO_HOME");
+    let home = current_user_home_os();
+    let path_env = env::var_os("PATH");
+    resolve_tool_binary_from_values(
+        override_path,
+        tool_name,
+        cargo_home.as_deref(),
+        home.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
+fn augmented_toolchain_path_from_values(
+    cargo_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+) -> OsString {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for bin_dir in candidate_cargo_bin_dirs_from_values(cargo_home, home) {
+        if bin_dir.is_dir() && !dirs.contains(&bin_dir) {
+            dirs.push(bin_dir);
+        }
+    }
+    if let Some(cur) = path_env {
+        for dir in env::split_paths(cur) {
+            if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    env::join_paths(dirs).unwrap_or_else(|_| path_env.map(OsStr::to_os_string).unwrap_or_default())
+}
+
+fn augmented_toolchain_path() -> OsString {
+    let cargo_home = env::var_os("CARGO_HOME");
+    let home = current_user_home_os();
+    let path_env = env::var_os("PATH");
+    augmented_toolchain_path_from_values(
+        cargo_home.as_deref(),
+        home.as_deref(),
+        path_env.as_deref(),
+    )
 }
 
 fn canonicalize_rejecting_symlink(path: &Path) -> Result<PathBuf, ProfileBuildError> {
@@ -1133,4 +1464,103 @@ fn write_readonly_artifact_rejecting_symlink(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l6_dynamic_toolchain_and_registry_cache_resolution_follows_cargo_home_home_path_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let custom_cargo_home = tmp.path().join("custom-cargo");
+        let fake_home = tmp.path().join("fake-home");
+        let path_dir = tmp.path().join("system-bin");
+
+        fs::create_dir_all(custom_cargo_home.join("bin")).unwrap();
+        fs::create_dir_all(custom_cargo_home.join("registry/cache")).unwrap();
+        fs::create_dir_all(fake_home.join(".cargo/bin")).unwrap();
+        fs::create_dir_all(fake_home.join(".cargo/registry/cache")).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+
+        let exe_name = format!("cargo{}", env::consts::EXE_SUFFIX);
+        let cargo_in_cargo_home = custom_cargo_home.join("bin").join(&exe_name);
+        let cargo_in_home = fake_home.join(".cargo/bin").join(&exe_name);
+        let cargo_in_path = path_dir.join(&exe_name);
+
+        fs::write(&cargo_in_cargo_home, b"#!/bin/sh\n").unwrap();
+        fs::write(&cargo_in_home, b"#!/bin/sh\n").unwrap();
+        fs::write(&cargo_in_path, b"#!/bin/sh\n").unwrap();
+
+        // 1. Registry cache prefers CARGO_HOME, then HOME/.cargo, else None.
+        assert_eq!(
+            cargo_registry_cache_dir_from_values(
+                Some(custom_cargo_home.as_os_str()),
+                Some(fake_home.as_os_str()),
+            ),
+            Some(custom_cargo_home.join("registry/cache"))
+        );
+        assert_eq!(
+            cargo_registry_cache_dir_from_values(None, Some(fake_home.as_os_str())),
+            Some(fake_home.join(".cargo/registry/cache"))
+        );
+        assert_eq!(cargo_registry_cache_dir_from_values(None, None), None);
+
+        // 2. Binary lookup prefers explicit override -> CARGO_HOME/bin -> HOME/.cargo/bin -> PATH.
+        let override_bin = tmp.path().join("override-cargo");
+        assert_eq!(
+            resolve_tool_binary_from_values(
+                Some(&override_bin),
+                "cargo",
+                Some(custom_cargo_home.as_os_str()),
+                Some(fake_home.as_os_str()),
+                Some(path_dir.as_os_str()),
+            ),
+            override_bin
+        );
+        assert_eq!(
+            resolve_tool_binary_from_values(
+                None,
+                "cargo",
+                Some(custom_cargo_home.as_os_str()),
+                Some(fake_home.as_os_str()),
+                Some(path_dir.as_os_str()),
+            ),
+            cargo_in_cargo_home
+        );
+        assert_eq!(
+            resolve_tool_binary_from_values(
+                None,
+                "cargo",
+                None,
+                Some(fake_home.as_os_str()),
+                Some(path_dir.as_os_str()),
+            ),
+            cargo_in_home
+        );
+        assert_eq!(
+            resolve_tool_binary_from_values(None, "cargo", None, None, Some(path_dir.as_os_str())),
+            cargo_in_path
+        );
+        assert_eq!(
+            resolve_tool_binary_from_values(None, "cargo", None, None, None),
+            PathBuf::from("cargo")
+        );
+
+        // 3. Augmented PATH includes existing CARGO_HOME/bin, HOME/.cargo/bin, and PATH without duplicates.
+        let aug = augmented_toolchain_path_from_values(
+            Some(custom_cargo_home.as_os_str()),
+            Some(fake_home.as_os_str()),
+            Some(path_dir.as_os_str()),
+        );
+        let parsed_dirs: Vec<PathBuf> = env::split_paths(&aug).collect();
+        assert_eq!(
+            parsed_dirs,
+            vec![
+                custom_cargo_home.join("bin"),
+                fake_home.join(".cargo/bin"),
+                path_dir,
+            ]
+        );
+    }
 }

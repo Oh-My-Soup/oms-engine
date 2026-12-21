@@ -11,8 +11,45 @@ use std::path::{Path, PathBuf};
 /// Supported schema version for `oms-profile.toml`.
 pub const PROFILE_SCHEMA_VERSION: &str = "0.1.0";
 
+/// Honest profile kind identifier emitted for linkage-probe & TCB attestation profile binaries.
+pub const PROFILE_KIND_LINKAGE_PROBE_ATTESTATION: &str = "linkage_probe_attestation";
+
 /// Maximum byte length for `profile_name` and `binary_name`.
 pub const MAX_PROFILE_NAME_LEN: usize = 128;
+
+/// Classification of the executable artifact emitted for a [`ProfileSpec`].
+///
+/// `oms-profile-builder` currently produces [`ProfileKind::LinkageProbeAttestation`] binaries:
+/// they verify static Rust crate linkage under `#![forbid(unsafe_code)]`, embed signed
+/// `TCB_BUILD_ATTESTATION.json`, and expose a structured `RuntimeModuleInventory`
+/// (`--describe`, `--list-modules`, `--print-profile`, `--print-attestation`), without
+/// claiming to host a full interactive operational agent loop.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileKind {
+    /// Linkage-probe and signed TCB attestation binary with declared runtime module inventory.
+    #[default]
+    LinkageProbeAttestation,
+    /// Reserved classification for future interactive operational runtime profile builds.
+    OperationalRuntime,
+}
+
+impl ProfileKind {
+    /// Canonical snake_case profile kind label embedded in manifests, attestations, and CLI output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LinkageProbeAttestation => PROFILE_KIND_LINKAGE_PROBE_ATTESTATION,
+            Self::OperationalRuntime => "operational_runtime",
+        }
+    }
+
+    /// Returns `true` only for operational interactive agent runtime builds (`false` for linkage-probe binaries).
+    pub const fn is_operational_runtime(self) -> bool {
+        matches!(self, Self::OperationalRuntime)
+    }
+}
 
 fn default_profile_schema_version() -> String {
     PROFILE_SCHEMA_VERSION.to_owned()
@@ -232,6 +269,20 @@ impl ProfileSpec {
     pub fn to_toml_string(&self) -> Result<String, ProfileBuildError> {
         self.validate()?;
         toml::to_string_pretty(self).map_err(|e| ProfileBuildError::TomlError(e.to_string()))
+    }
+
+    /// Classification of the binary emitted by `oms-profile-builder` for this profile spec.
+    ///
+    /// Currently always [`ProfileKind::LinkageProbeAttestation`] (`"linkage_probe_attestation"`),
+    /// honestly reflecting static linkage verification + TCB attestation + declared module
+    /// inventory inspection rather than an interactive agent session loop.
+    pub const fn profile_kind(&self) -> ProfileKind {
+        ProfileKind::LinkageProbeAttestation
+    }
+
+    /// Canonical snake_case `profile_kind` string (`"linkage_probe_attestation"`).
+    pub const fn profile_kind_str(&self) -> &'static str {
+        self.profile_kind().as_str()
     }
 
     /// Return all `(ProfileSlotKind, &ProfileModuleSpec)` entries in canonical slot declaration order.

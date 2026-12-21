@@ -32,8 +32,8 @@ use crate::jsonl_migration::{
 };
 use crate::schema::{
     configure_pragmas, context_blob_scope, i64_to_u64, lifecycle_state_to_db, now_unix_ms,
-    retention_status_to_db, session_blob_scope, sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
-    MoveState, UNSCOPED_BLOB_SCOPE,
+    retention_status_to_db, session_blob_scope, sha256_hex_from_blob_ref, sqlite_err, u64_to_i64,
+    verify_digest_and_blob_ref, MoveState, UNSCOPED_BLOB_SCOPE,
 };
 use crate::store::{
     harden_sqlite_db_files, insert_injection_receipt_tx, persist_verified_blob_tx,
@@ -382,6 +382,96 @@ impl TwoPhaseMoveCoordinator {
         })
     }
 
+    /// Atomically allocate `MAX(tx_id) + 1` and persist a `Reserved` coordinator transaction row
+    /// inside a single `BEGIN IMMEDIATE` transaction BEFORE participant preparation (Astra `H16`).
+    ///
+    /// Eliminates race conditions between concurrent move callers probing for free transaction IDs.
+    /// Crashes after reservation and before participant preparation are cleanly abortable via
+    /// [`recover_two_phase_session_move`] or [`abort_two_phase_move`].
+    pub fn reserve_next_move_tx(
+        &self,
+        session_id: SessionId,
+        source_node_id: NodeId,
+        dest_node_id: NodeId,
+    ) -> Result<MoveTxId, SdkError> {
+        if session_id.as_u64() == 0 {
+            return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+                "session_id",
+            )));
+        }
+        if source_node_id.as_u64() == 0 {
+            return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+                "source_node_id",
+            )));
+        }
+        if dest_node_id.as_u64() == 0 {
+            return Err(SdkError::Contract(ContractError::ZeroIdentifier(
+                "dest_node_id",
+            )));
+        }
+        if source_node_id == dest_node_id {
+            return Err(SdkError::InvalidArgument(
+                "source_node_id and dest_node_id must be distinct".to_owned(),
+            ));
+        }
+
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let src_node_i64 = u64_to_i64(source_node_id.as_u64(), "source_node_id")?;
+        let dst_node_i64 = u64_to_i64(dest_node_id.as_u64(), "dest_node_id")?;
+        let now_i64 = u64_to_i64(now_unix_ms(), "created_at")?;
+        let zero_digest_hex = "0".repeat(64);
+
+        let mut conn = self.conn.lock().map_err(|_| {
+            SdkError::Internal("coordinator sqlite connection mutex poisoned".to_owned())
+        })?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        let max_tx_i64: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(tx_id), 0) FROM move_2pc_transactions",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_err)?;
+        let next_tx_u64 = i64_to_u64(max_tx_i64, "tx_id")?
+            .checked_add(1)
+            .ok_or(SdkError::Contract(ContractError::IdOverflow("tx_id")))?;
+        let next_tx_i64 = u64_to_i64(next_tx_u64, "tx_id")?;
+
+        tx.execute(
+            "INSERT INTO move_2pc_transactions (
+                tx_id, session_id, source_node_id, dest_node_id, expected_revision,
+                snapshot_digest_hex, decision, new_dest_writer, restored_writer,
+                source_lease_epoch, dest_lease_epoch, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 0, ?5, 'Reserved', NULL, NULL, 1, 0, ?6, ?6)",
+            params![
+                next_tx_i64,
+                session_id_i64,
+                src_node_i64,
+                dst_node_i64,
+                zero_digest_hex,
+                now_i64
+            ],
+        )
+        .map_err(sqlite_err)?;
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(MoveTxId::new(next_tx_u64))
+    }
+
+    /// Return `true` iff `tx_id` exists in the coordinator log and is still in the pre-prepare
+    /// `Reserved` state.
+    pub fn is_reserved(&self, tx_id: MoveTxId) -> Result<bool, SessionMoveError> {
+        if tx_id.as_u64() == 0 {
+            return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+        }
+        let conn = self.lock_conn()?;
+        Ok(load_coordinator_tx_with_reserved_conn(&conn, tx_id.as_u64())?
+            .is_some_and(|(_, reserved)| reserved))
+    }
+
     /// Load the durable coordinator transaction record for `tx_id`, if registered.
     pub fn load_transaction(
         &self,
@@ -424,7 +514,41 @@ impl TwoPhaseMoveCoordinator {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        if let Some(existing) = load_coordinator_tx_conn(&tx, prepared_source.tx_id)? {
+        if let Some((existing, is_reserved)) =
+            load_coordinator_tx_with_reserved_conn(&tx, prepared_source.tx_id)?
+        {
+            if is_reserved {
+                if existing.session_id != prepared_source.session_id
+                    || existing.source_node_id != prepared_source.source_node_id
+                    || existing.dest_node_id != prepared_source.dest_node_id
+                {
+                    return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+                }
+                let now_i64 = u64_to_i64(now_unix_ms(), "updated_at")?;
+                tx.execute(
+                    "UPDATE move_2pc_transactions
+                     SET expected_revision = ?1,
+                         snapshot_digest_hex = ?2,
+                         decision = 'Pending',
+                         source_lease_epoch = ?3,
+                         updated_at = ?4
+                     WHERE tx_id = ?5 AND decision = 'Reserved'",
+                    params![
+                        rev_i64,
+                        prepared_source.snapshot_digest_hex,
+                        src_ep_i64,
+                        now_i64,
+                        tx_id_i64
+                    ],
+                )
+                .map_err(sqlite_err)?;
+                let rec = load_coordinator_tx_conn(&tx, prepared_source.tx_id)?.ok_or_else(
+                    || SdkError::Internal("updated coordinator tx missing".to_owned()),
+                )?;
+                tx.commit().map_err(sqlite_err)?;
+                return Ok(rec);
+            }
+
             if existing.session_id != prepared_source.session_id
                 || existing.source_node_id != prepared_source.source_node_id
                 || existing.dest_node_id != prepared_source.dest_node_id
@@ -671,6 +795,8 @@ impl TwoPhaseMoveCoordinator {
                 source_lease_epoch, dest_lease_epoch, created_at, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Commit', ?7, NULL, ?8, ?9, ?10, ?10)
              ON CONFLICT(tx_id) DO UPDATE SET
+                expected_revision = excluded.expected_revision,
+                snapshot_digest_hex = excluded.snapshot_digest_hex,
                 decision = 'Commit',
                 new_dest_writer = excluded.new_dest_writer,
                 source_lease_epoch = excluded.source_lease_epoch,
@@ -847,9 +973,9 @@ pub fn prepare_source_move_out(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
 
-    let row: Option<(String, Option<String>, i64, i64, i64, i64, String)> = tx
+    let row: Option<(String, Option<String>, i64, i64, i64, i64, String, Option<i64>)> = tx
         .query_row(
-            "SELECT header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state
+            "SELECT header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, move_tx_id
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
             |r| {
@@ -861,14 +987,23 @@ pub fn prepare_source_move_out(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some((header_json, _title, rev_i64, holder_i64, epoch_i64, lease_valid, move_state_str)) =
-        row
+    let Some((
+        header_json,
+        _title,
+        rev_i64,
+        holder_i64,
+        epoch_i64,
+        lease_valid,
+        move_state_str,
+        move_tx_id_opt,
+    )) = row
     else {
         return Err(SessionMoveError::SessionNotFound(session_id));
     };
@@ -877,6 +1012,10 @@ pub fn prepare_source_move_out(
     let observed_holder = i64_to_u64(holder_i64, "lease_holder")?;
     let observed_epoch = i64_to_u64(epoch_i64, "lease_epoch")?;
     let move_state = MoveState::from_db_str(&move_state_str)?;
+    let obs_move_tx_id = match move_tx_id_opt {
+        Some(t) => Some(i64_to_u64(t, "move_tx_id")?),
+        None => None,
+    };
     let existing_meta = load_node_move_meta_conn(&tx, session_id_i64)?;
 
     // Idempotent retry branch: already `PreparingMove` on `source` for the exact same `tx_id`.
@@ -886,6 +1025,7 @@ pub fn prepare_source_move_out(
             || meta.local_node_id != source_node_id.as_u64()
             || meta.active_tx_id != Some(tx_id.as_u64())
             || meta.peer_node_id != Some(dest_node_id.as_u64())
+            || (obs_move_tx_id.is_some() && obs_move_tx_id != Some(tx_id.as_u64()))
         {
             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
         }
@@ -1046,6 +1186,7 @@ pub fn prepare_source_move_out(
         .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
     bundle.header = updated_header;
     let bumped_epoch_i64 = u64_to_i64(bumped_epoch.as_u64(), "lease_epoch")?;
+    let tx_id_i64 = u64_to_i64(tx_id.as_u64(), "move_tx_id")?;
 
     let changed = tx
         .execute(
@@ -1053,9 +1194,10 @@ pub fn prepare_source_move_out(
              SET header_json = ?1,
                  lease_epoch = ?2,
                  lease_valid = 0,
-                 move_state = 'PreparingMove'
-             WHERE session_id = ?3 AND move_state = 'Active'",
-            params![updated_header_json, bumped_epoch_i64, session_id_i64],
+                 move_state = 'PreparingMove',
+                 move_tx_id = ?3
+             WHERE session_id = ?4 AND move_state = 'Active'",
+            params![updated_header_json, bumped_epoch_i64, tx_id_i64, session_id_i64],
         )
         .map_err(sqlite_err)?;
     if changed != 1 {
@@ -1336,15 +1478,16 @@ pub fn prepare_dest_move_in(
 
     tx.execute(
         "INSERT INTO sessions
-            (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 'PreparedInbound')",
+            (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, move_tx_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 'PreparedInbound', ?7)",
         params![
             session_id_i64,
             staged_header_json,
             bundle.title.as_deref(),
             u64_to_i64(bundle.header.revision, "revision")?,
             u64_to_i64(bundle.header.lease_holder.as_u64(), "lease_holder")?,
-            u64_to_i64(tentative_dest_epoch, "lease_epoch")?
+            u64_to_i64(tentative_dest_epoch, "lease_epoch")?,
+            u64_to_i64(tx_id.as_u64(), "move_tx_id")?
         ],
     )
     .map_err(sqlite_err)?;
@@ -1642,13 +1785,17 @@ pub fn commit_dest_move_in(
                  lease_holder = ?2,
                  lease_epoch = ?3,
                  lease_valid = 1,
-                 move_state = 'Active'
-             WHERE session_id = ?4 AND move_state = 'PreparedInbound'",
+                 move_state = 'Active',
+                 move_tx_id = NULL
+             WHERE session_id = ?4
+               AND move_state = 'PreparedInbound'
+               AND (move_tx_id = ?5 OR move_tx_id IS NULL)",
             params![
                 updated_header_json,
                 u64_to_i64(new_dest_writer.as_u64(), "lease_holder")?,
                 u64_to_i64(committed_epoch.as_u64(), "lease_epoch")?,
-                session_id_i64
+                session_id_i64,
+                u64_to_i64(tx_id.as_u64(), "move_tx_id")?
             ],
         )
         .map_err(sqlite_err)?;
@@ -1818,13 +1965,20 @@ pub fn finalize_source_moved_out(
     ensure_machine_inv(&machine)?;
 
     if src_move_state == MoveState::PreparingMove {
-        tx.execute(
-            "UPDATE sessions
-             SET move_state = 'MovedOut', lease_valid = 0
-             WHERE session_id = ?1 AND move_state = 'PreparingMove'",
-            params![session_id_i64],
-        )
-        .map_err(sqlite_err)?;
+        let tx_id_i64 = u64_to_i64(tx_id.as_u64(), "move_tx_id")?;
+        let changed = tx
+            .execute(
+                "UPDATE sessions
+                 SET move_state = 'MovedOut', lease_valid = 0, move_tx_id = ?2
+                 WHERE session_id = ?1
+                   AND move_state = 'PreparingMove'
+                   AND (move_tx_id = ?2 OR move_tx_id IS NULL)",
+                params![session_id_i64, tx_id_i64],
+            )
+            .map_err(sqlite_err)?;
+        if changed != 1 {
+            return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+        }
     }
 
     tx.commit().map_err(sqlite_err)?;
@@ -1858,10 +2012,17 @@ pub fn abort_two_phase_move(
         )));
     }
 
-    let coord_existing = coordinator.load_transaction(tx_id)?;
+    let coord_pair = {
+        let conn = coordinator.lock_conn()?;
+        load_coordinator_tx_with_reserved_conn(&conn, tx_id.as_u64())?
+    };
+    let (coord_existing, coord_is_reserved) = match coord_pair {
+        Some((rec, reserved)) => (Some(rec), reserved),
+        None => (None, false),
+    };
 
     // Resolve transaction identity from coordinator WAL or participant node metadata.
-    let (session_id, source_node_id, dest_node_id, expected_rev, expected_digest) =
+    let (session_id, source_node_id, dest_node_id, mut expected_rev, mut expected_digest) =
         if let Some(rec) = &coord_existing {
             (
                 rec.session_id,
@@ -1899,6 +2060,53 @@ pub fn abort_two_phase_move(
     let src_obs = inspect_node_session_state(source, session_id, false)?
         .ok_or(SessionMoveError::SessionNotFound(session_id))?;
     let dst_obs = inspect_node_session_state(dest, session_id, false)?;
+
+    // Astra `H16`: Handle pre-prepare `Reserved` coordinator rows cleanly!
+    // - If participant preparation never started for `tx_id`, trivially mark the reservation
+    //   `Abort` in coordinator WAL without touching `source` (even if a newer move is active!)
+    //   and return the current source header.
+    // - If `source` WAS already prepared for THIS `tx_id` before `register_pending_move`, adopt
+    //   the real `(snapshot_revision, snapshot_digest)` from `source`'s move metadata and run
+    //   normal conservative abort!
+    if coord_is_reserved {
+        let src_prepared_for_this_tx = src_obs.move_state == MoveState::PreparingMove
+            && src_obs.move_tx_id == Some(tx_id.as_u64())
+            && src_obs
+                .move_meta
+                .as_ref()
+                .is_some_and(|m| m.role == NodeRole::Source && m.active_tx_id == Some(tx_id.as_u64()));
+        let dst_prepared_for_this_tx = dst_obs.as_ref().is_some_and(|d| {
+            d.move_state == MoveState::PreparedInbound
+                && d.move_tx_id == Some(tx_id.as_u64())
+                && d.move_meta
+                    .as_ref()
+                    .is_some_and(|m| m.role == NodeRole::Destination && m.active_tx_id == Some(tx_id.as_u64()))
+        });
+
+        if !src_prepared_for_this_tx && !dst_prepared_for_this_tx {
+            record_abort_in_coordinator(
+                coordinator,
+                tx_id.as_u64(),
+                session_id,
+                source_node_id.as_u64(),
+                dest_node_id.as_u64(),
+                src_obs.revision,
+                &hex::encode(expected_digest.as_bytes()),
+                restored_source_writer,
+                src_obs.lease_epoch.max(1),
+                dst_obs.as_ref().map_or(0, |d| d.lease_epoch),
+            )?;
+            let header = load_session_header_sync(source, session_id)?;
+            return Ok(header);
+        }
+
+        if let Some(meta) = &src_obs.move_meta {
+            if meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64()) {
+                expected_rev = meta.snapshot_revision;
+                expected_digest = meta.snapshot_digest;
+            }
+        }
+    }
 
     // Refuse unconditionally if coordinator already recorded `Commit`, driving `Move2pcMachine`!
     if let Some(rec) = &coord_existing {
@@ -1948,12 +2156,22 @@ pub fn abort_two_phase_move(
             // Fresh conservative abort from `CoordinatorDecision::Pending`!
             let dst_staged_for_tx = dst_obs.as_ref().filter(|d| {
                 d.move_state == MoveState::PreparedInbound
+                    && (d.move_tx_id.is_none() || d.move_tx_id == Some(tx_id.as_u64()))
                     && d.move_meta
                         .as_ref()
                         .is_some_and(|m| m.active_tx_id == Some(tx_id.as_u64()))
             });
 
             let mut machine = if src_obs.move_state == MoveState::PreparingMove {
+                // Astra `C3`: NEVER abort/restore a `PreparingMove` owned by a DIFFERENT `tx_id`!
+                let src_matches_tx = src_obs.move_tx_id == Some(tx_id.as_u64())
+                    && src_obs.move_meta.as_ref().is_some_and(|m| {
+                        m.role == NodeRole::Source && m.active_tx_id == Some(tx_id.as_u64())
+                    });
+                if !src_matches_tx {
+                    return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+                }
+
                 if let Some(dst) = dst_staged_for_tx {
                     Move2pcMachine {
                         tx_id,
@@ -2284,6 +2502,7 @@ struct ObservedNodeSession {
     lease_epoch: u64,
     lease_valid: bool,
     move_state: MoveState,
+    move_tx_id: Option<u64>,
     move_meta: Option<NodeMoveMeta>,
     live_digest: Option<PayloadDigest256>,
 }
@@ -2298,7 +2517,7 @@ fn initialize_coordinator_schema(conn: &Connection) -> Result<(), SdkError> {
              dest_node_id        INTEGER NOT NULL CHECK (dest_node_id >= 1),
              expected_revision   INTEGER NOT NULL CHECK (expected_revision >= 0),
              snapshot_digest_hex TEXT NOT NULL CHECK (length(snapshot_digest_hex) = 64),
-             decision            TEXT NOT NULL CHECK (decision IN ('Pending', 'Commit', 'Abort')),
+             decision            TEXT NOT NULL CHECK (decision IN ('Reserved', 'Pending', 'Commit', 'Abort')),
              new_dest_writer     INTEGER CHECK (new_dest_writer IS NULL OR new_dest_writer >= 1),
              restored_writer     INTEGER CHECK (restored_writer IS NULL OR restored_writer >= 1),
              source_lease_epoch  INTEGER NOT NULL CHECK (source_lease_epoch >= 1),
@@ -2309,13 +2528,63 @@ fn initialize_coordinator_schema(conn: &Connection) -> Result<(), SdkError> {
          );
          COMMIT;",
     )
-    .map_err(sqlite_err)
+    .map_err(sqlite_err)?;
+
+    // Idempotently upgrade legacy coordinator DBs created before `'Reserved'` was added to the CHECK.
+    let ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'move_2pc_transactions'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    if ddl.as_deref().is_some_and(|s| !s.contains("'Reserved'")) {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE move_2pc_transactions_v2 (
+                 tx_id               INTEGER PRIMARY KEY CHECK (tx_id >= 1),
+                 session_id          INTEGER NOT NULL CHECK (session_id >= 1),
+                 source_node_id      INTEGER NOT NULL CHECK (source_node_id >= 1),
+                 dest_node_id        INTEGER NOT NULL CHECK (dest_node_id >= 1),
+                 expected_revision   INTEGER NOT NULL CHECK (expected_revision >= 0),
+                 snapshot_digest_hex TEXT NOT NULL CHECK (length(snapshot_digest_hex) = 64),
+                 decision            TEXT NOT NULL CHECK (decision IN ('Reserved', 'Pending', 'Commit', 'Abort')),
+                 new_dest_writer     INTEGER CHECK (new_dest_writer IS NULL OR new_dest_writer >= 1),
+                 restored_writer     INTEGER CHECK (restored_writer IS NULL OR restored_writer >= 1),
+                 source_lease_epoch  INTEGER NOT NULL CHECK (source_lease_epoch >= 1),
+                 dest_lease_epoch    INTEGER NOT NULL CHECK (dest_lease_epoch >= 0),
+                 created_at          INTEGER NOT NULL,
+                 updated_at          INTEGER NOT NULL,
+                 CHECK (source_node_id != dest_node_id)
+             );
+             INSERT INTO move_2pc_transactions_v2
+                 SELECT tx_id, session_id, source_node_id, dest_node_id, expected_revision,
+                        snapshot_digest_hex, decision, new_dest_writer, restored_writer,
+                        source_lease_epoch, dest_lease_epoch, created_at, updated_at
+                 FROM move_2pc_transactions;
+             DROP TABLE move_2pc_transactions;
+             ALTER TABLE move_2pc_transactions_v2 RENAME TO move_2pc_transactions;
+             COMMIT;",
+        )
+        .map_err(sqlite_err)?;
+    }
+
+    Ok(())
 }
 
 fn load_coordinator_tx_conn(
     conn: &Connection,
     tx_id: u64,
 ) -> Result<Option<CoordinatorTxRecord>, SessionMoveError> {
+    Ok(load_coordinator_tx_with_reserved_conn(conn, tx_id)?.map(|(rec, _)| rec))
+}
+
+fn load_coordinator_tx_with_reserved_conn(
+    conn: &Connection,
+    tx_id: u64,
+) -> Result<Option<(CoordinatorTxRecord, bool)>, SessionMoveError> {
     let tx_id_i64 = u64_to_i64(tx_id, "tx_id")?;
     let row: Option<(
         i64,
@@ -2369,10 +2638,11 @@ fn load_coordinator_tx_conn(
         return Ok(None);
     };
 
-    let decision = match decision_str.as_str() {
-        "Pending" => CoordinatorDecision::Pending,
-        "Commit" => CoordinatorDecision::Commit,
-        "Abort" => CoordinatorDecision::Abort,
+    let (decision, is_reserved) = match decision_str.as_str() {
+        "Reserved" => (CoordinatorDecision::Pending, true),
+        "Pending" => (CoordinatorDecision::Pending, false),
+        "Commit" => (CoordinatorDecision::Commit, false),
+        "Abort" => (CoordinatorDecision::Abort, false),
         other => {
             return Err(SessionMoveError::Storage(SdkError::Internal(format!(
                 "corrupt coordinator decision `{other}`"
@@ -2389,20 +2659,46 @@ fn load_coordinator_tx_conn(
         None => None,
     };
 
-    Ok(Some(CoordinatorTxRecord {
-        tx_id,
-        session_id: SessionId::new(i64_to_u64(sid_i64, "session_id")?),
-        source_node_id: i64_to_u64(src_i64, "source_node_id")?,
-        dest_node_id: i64_to_u64(dst_i64, "dest_node_id")?,
-        expected_revision: i64_to_u64(rev_i64, "expected_revision")?,
-        snapshot_digest: PayloadDigest256::new(digest_bytes),
-        snapshot_digest_hex: digest_hex,
-        decision,
-        new_dest_writer,
-        restored_writer,
-        source_lease_epoch: i64_to_u64(src_ep_i64, "source_lease_epoch")?,
-        dest_lease_epoch: i64_to_u64(dst_ep_i64, "dest_lease_epoch")?,
-    }))
+    Ok(Some((
+        CoordinatorTxRecord {
+            tx_id,
+            session_id: SessionId::new(i64_to_u64(sid_i64, "session_id")?),
+            source_node_id: i64_to_u64(src_i64, "source_node_id")?,
+            dest_node_id: i64_to_u64(dst_i64, "dest_node_id")?,
+            expected_revision: i64_to_u64(rev_i64, "expected_revision")?,
+            snapshot_digest: PayloadDigest256::new(digest_bytes),
+            snapshot_digest_hex: digest_hex,
+            decision,
+            new_dest_writer,
+            restored_writer,
+            source_lease_epoch: i64_to_u64(src_ep_i64, "source_lease_epoch")?,
+            dest_lease_epoch: i64_to_u64(dst_ep_i64, "dest_lease_epoch")?,
+        },
+        is_reserved,
+    )))
+}
+
+fn load_session_header_sync(
+    store: &SqliteSessionStore,
+    session_id: SessionId,
+) -> Result<SessionHeader, SessionMoveError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let conn = store.lock_conn()?;
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT header_json, revision FROM sessions WHERE session_id = ?1",
+            params![session_id_i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    let Some((header_json, rev_i64)) = row else {
+        return Err(SessionMoveError::SessionNotFound(session_id));
+    };
+    let mut header: SessionHeader = serde_json::from_str(&header_json)
+        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+    header.revision = i64_to_u64(rev_i64, "revision")?;
+    Ok(header)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2437,6 +2733,8 @@ fn record_abort_in_coordinator(
             source_lease_epoch, dest_lease_epoch, created_at, updated_at
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'Abort', NULL, ?7, ?8, ?9, ?10, ?10)
          ON CONFLICT(tx_id) DO UPDATE SET
+            expected_revision = excluded.expected_revision,
+            snapshot_digest_hex = excluded.snapshot_digest_hex,
             decision = 'Abort',
             restored_writer = excluded.restored_writer,
             source_lease_epoch = excluded.source_lease_epoch,
@@ -2594,21 +2892,35 @@ fn inspect_node_session_state(
 ) -> Result<Option<ObservedNodeSession>, SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let conn = store.lock_conn()?;
-    let row: Option<(i64, i64, i64, i64, String)> = conn
+    let row: Option<(i64, i64, i64, i64, String, Option<i64>)> = conn
         .query_row(
-            "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state
+            "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state, move_tx_id
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some((rev_i64, holder_i64, epoch_i64, lease_valid, move_state_str)) = row else {
+    let Some((rev_i64, holder_i64, epoch_i64, lease_valid, move_state_str, move_tx_id_opt)) = row
+    else {
         return Ok(None);
     };
 
     let move_state = MoveState::from_db_str(&move_state_str)?;
+    let move_tx_id = match move_tx_id_opt {
+        Some(t) => Some(i64_to_u64(t, "move_tx_id")?),
+        None => None,
+    };
     let move_meta = load_node_move_meta_conn(&conn, session_id_i64)?;
     let live_digest = if compute_live_digest
         && matches!(
@@ -2626,6 +2938,7 @@ fn inspect_node_session_state(
         lease_epoch: i64_to_u64(epoch_i64, "lease_epoch")?,
         lease_valid: lease_valid == 1,
         move_state,
+        move_tx_id,
         move_meta,
         live_digest,
     }))
@@ -2743,31 +3056,38 @@ fn clean_and_mark_dest_aborted_inbound(
     tx_id: u64,
 ) -> Result<(), SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let tx_id_i64 = u64_to_i64(tx_id, "move_tx_id")?;
     let mut conn = dest.lock_conn()?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
 
-    let move_state_opt: Option<String> = tx
+    let row_opt: Option<(String, Option<i64>)> = tx
         .query_row(
-            "SELECT move_state FROM sessions WHERE session_id = ?1",
+            "SELECT move_state, move_tx_id FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some(move_state_str) = move_state_opt else {
+    let Some((move_state_str, move_tx_id_opt)) = row_opt else {
         tx.commit().map_err(sqlite_err)?;
         return Ok(());
     };
     let move_state = MoveState::from_db_str(&move_state_str)?;
+    let obs_move_tx_id = match move_tx_id_opt {
+        Some(t) => Some(i64_to_u64(t, "move_tx_id")?),
+        None => None,
+    };
     let meta = load_node_move_meta_conn(&tx, session_id_i64)?;
 
-    if meta
+    let owned_by_tx = meta
         .as_ref()
         .is_some_and(|m| m.role == NodeRole::Destination && m.active_tx_id == Some(tx_id))
-    {
+        && (obs_move_tx_id.is_none() || obs_move_tx_id == Some(tx_id));
+
+    if owned_by_tx {
         if move_state == MoveState::Active {
             return Err(SessionMoveError::CommitAlreadyDecided { tx_id });
         }
@@ -2776,13 +3096,19 @@ fn clean_and_mark_dest_aborted_inbound(
             MoveState::PreparedInbound | MoveState::AbortedInbound
         ) {
             purge_session_child_rows_and_blobs_tx(&tx, session_id)?;
-            tx.execute(
-                "UPDATE sessions
-                 SET move_state = 'AbortedInbound', lease_valid = 0
-                 WHERE session_id = ?1",
-                params![session_id_i64],
-            )
-            .map_err(sqlite_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE sessions
+                     SET move_state = 'AbortedInbound', lease_valid = 0, move_tx_id = ?2
+                     WHERE session_id = ?1
+                       AND move_state IN ('PreparedInbound', 'AbortedInbound')
+                       AND (move_tx_id = ?2 OR move_tx_id IS NULL)",
+                    params![session_id_i64, tx_id_i64],
+                )
+                .map_err(sqlite_err)?;
+            if changed != 1 {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
         }
     }
 
@@ -2798,38 +3124,100 @@ fn restore_source_after_abort(
     restored_epoch: u64,
 ) -> Result<SessionHeader, SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let tx_id_i64 = u64_to_i64(tx_id, "move_tx_id")?;
     let mut conn = source.lock_conn()?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
 
-    let row: Option<(String, i64, i64, i64, String)> = tx
+    let row: Option<(String, i64, i64, i64, String, Option<i64>)> = tx
         .query_row(
-            "SELECT header_json, revision, lease_epoch, lease_valid, move_state
+            "SELECT header_json, revision, lease_epoch, lease_valid, move_state, move_tx_id
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some((header_json, rev_i64, obs_epoch_i64, lease_valid, move_state_str)) = row else {
+    let Some((header_json, rev_i64, obs_epoch_i64, lease_valid, move_state_str, move_tx_id_opt)) =
+        row
+    else {
         return Err(SessionMoveError::SessionNotFound(session_id));
     };
 
     let obs_rev = i64_to_u64(rev_i64, "revision")?;
     let obs_epoch = i64_to_u64(obs_epoch_i64, "lease_epoch")?;
     let move_state = MoveState::from_db_str(&move_state_str)?;
+    let obs_move_tx_id = match move_tx_id_opt {
+        Some(t) => Some(i64_to_u64(t, "move_tx_id")?),
+        None => None,
+    };
+    let meta_opt = load_node_move_meta_conn(&tx, session_id_i64)?;
 
     let mut header: SessionHeader = serde_json::from_str(&header_json)
         .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
     header.revision = obs_rev;
 
-    // Idempotent retry: `source` was already restored to `Active` with `lease_valid == 1` and
-    // `active_tx_id == None`.
-    if move_state == MoveState::Active && lease_valid == 1 && obs_epoch >= restored_epoch {
-        if let Some(meta) = load_node_move_meta_conn(&tx, session_id_i64)? {
-            if meta.active_tx_id == Some(tx_id) {
+    match move_state {
+        MoveState::PreparingMove => {
+            // Astra `C3`: Verify BOTH `sessions.move_tx_id` AND `session_move_node_state.active_tx_id`
+            // match the exact `tx_id` being restored — NEVER clobber a newer prepared move!
+            let meta_matches = meta_opt
+                .as_ref()
+                .is_some_and(|m| m.role == NodeRole::Source && m.active_tx_id == Some(tx_id));
+            if obs_move_tx_id != Some(tx_id) || !meta_matches {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
+            if restored_epoch <= obs_epoch {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
+
+            header.lease_holder = restored_writer;
+            header.lease_epoch = LeaseEpoch::new(restored_epoch);
+            header.updated_at_unix_ms = now_unix_ms();
+            let updated_header_json = serde_json::to_string(&header).map_err(|e| {
+                SdkError::Internal(format!("failed to serialize SessionHeader: {e}"))
+            })?;
+
+            let changed = tx
+                .execute(
+                    "UPDATE sessions
+                     SET header_json = ?1,
+                         lease_holder = ?2,
+                         lease_epoch = ?3,
+                         lease_valid = 1,
+                         move_state = 'Active',
+                         move_tx_id = NULL
+                     WHERE session_id = ?4
+                       AND move_state = 'PreparingMove'
+                       AND move_tx_id = ?5
+                       AND lease_epoch = ?6",
+                    params![
+                        updated_header_json,
+                        u64_to_i64(restored_writer.as_u64(), "lease_holder")?,
+                        u64_to_i64(restored_epoch, "lease_epoch")?,
+                        session_id_i64,
+                        tx_id_i64,
+                        obs_epoch_i64
+                    ],
+                )
+                .map_err(sqlite_err)?;
+
+            if changed != 1 {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
+
+            if let Some(meta) = meta_opt {
                 upsert_node_move_meta_tx(
                     &tx,
                     session_id_i64,
@@ -2841,55 +3229,94 @@ fn restore_source_after_abort(
                     &meta.snapshot_digest_hex,
                 )?;
             }
+
+            tx.commit().map_err(sqlite_err)?;
+            Ok(header)
         }
-        tx.commit().map_err(sqlite_err)?;
-        return Ok(header);
-    }
+        MoveState::Active => {
+            if obs_move_tx_id.is_some() && obs_move_tx_id != Some(tx_id) {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
+            // Idempotent retry: `source` was already restored to `Active` with `lease_valid == 1`
+            // and `obs_epoch >= restored_epoch`.
+            if lease_valid == 1 && obs_epoch >= restored_epoch {
+                if let Some(meta) = meta_opt {
+                    if meta.active_tx_id == Some(tx_id) {
+                        upsert_node_move_meta_tx(
+                            &tx,
+                            session_id_i64,
+                            meta.local_node_id,
+                            NodeRole::Source,
+                            None,
+                            None,
+                            meta.snapshot_revision,
+                            &meta.snapshot_digest_hex,
+                        )?;
+                    }
+                }
+                tx.commit().map_err(sqlite_err)?;
+                return Ok(header);
+            }
 
-    if !matches!(move_state, MoveState::PreparingMove | MoveState::Active) {
-        return Err(SessionMoveError::Kernel(
+            if let Some(ref meta) = meta_opt {
+                if meta.active_tx_id.is_some() && meta.active_tx_id != Some(tx_id) {
+                    return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+                }
+            }
+
+            header.lease_holder = restored_writer;
+            header.lease_epoch = LeaseEpoch::new(restored_epoch);
+            header.updated_at_unix_ms = now_unix_ms();
+            let updated_header_json = serde_json::to_string(&header).map_err(|e| {
+                SdkError::Internal(format!("failed to serialize SessionHeader: {e}"))
+            })?;
+
+            let changed = tx
+                .execute(
+                    "UPDATE sessions
+                     SET header_json = ?1,
+                         lease_holder = ?2,
+                         lease_epoch = ?3,
+                         lease_valid = 1,
+                         move_state = 'Active',
+                         move_tx_id = NULL
+                     WHERE session_id = ?4
+                       AND move_state = 'Active'
+                       AND move_tx_id IS NULL
+                       AND lease_epoch = ?5",
+                    params![
+                        updated_header_json,
+                        u64_to_i64(restored_writer.as_u64(), "lease_holder")?,
+                        u64_to_i64(restored_epoch, "lease_epoch")?,
+                        session_id_i64,
+                        obs_epoch_i64
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            if changed != 1 {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
+
+            if let Some(meta) = meta_opt {
+                upsert_node_move_meta_tx(
+                    &tx,
+                    session_id_i64,
+                    meta.local_node_id,
+                    NodeRole::Source,
+                    None,
+                    None,
+                    meta.snapshot_revision,
+                    &meta.snapshot_digest_hex,
+                )?;
+            }
+
+            tx.commit().map_err(sqlite_err)?;
+            Ok(header)
+        }
+        _ => Err(SessionMoveError::Kernel(
             MoveKernelError::InvalidPhaseTransition,
-        ));
+        )),
     }
-
-    header.lease_holder = restored_writer;
-    header.lease_epoch = LeaseEpoch::new(restored_epoch);
-    header.updated_at_unix_ms = now_unix_ms();
-    let updated_header_json = serde_json::to_string(&header)
-        .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
-
-    tx.execute(
-        "UPDATE sessions
-         SET header_json = ?1,
-             lease_holder = ?2,
-             lease_epoch = ?3,
-             lease_valid = 1,
-             move_state = 'Active'
-         WHERE session_id = ?4",
-        params![
-            updated_header_json,
-            u64_to_i64(restored_writer.as_u64(), "lease_holder")?,
-            u64_to_i64(restored_epoch, "lease_epoch")?,
-            session_id_i64
-        ],
-    )
-    .map_err(sqlite_err)?;
-
-    if let Some(meta) = load_node_move_meta_conn(&tx, session_id_i64)? {
-        upsert_node_move_meta_tx(
-            &tx,
-            session_id_i64,
-            meta.local_node_id,
-            NodeRole::Source,
-            None,
-            None,
-            meta.snapshot_revision,
-            &meta.snapshot_digest_hex,
-        )?;
-    }
-
-    tx.commit().map_err(sqlite_err)?;
-    Ok(header)
 }
 
 fn purge_session_child_rows_and_blobs_tx(
@@ -3295,6 +3722,17 @@ fn read_authoritative_session_state_conn(
             )));
         }
     }
+    // Confirm every non-deleted retention outbox record's payload blob is present & verified (Astra `H13`).
+    for ret in &retention_outbox {
+        if ret.status != RetentionStatus::Deleted
+            && !exported_set.contains(ret.payload_ref.as_str())
+        {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "missing or unauthorized retention payload blob `{}` for retention record `{}`",
+                ret.payload_ref, ret.idempotency_key
+            )));
+        }
+    }
 
     Ok((
         header,
@@ -3529,6 +3967,10 @@ fn stage_retention_outbox_tx(
                 "retention record `{}` is BackendAcknowledged without acknowledged_at_unix_ms",
                 record.idempotency_key
             )));
+        }
+        if record.status != RetentionStatus::Deleted {
+            let expected_hex = sha256_hex_from_blob_ref(&record.payload_ref)?;
+            verify_blob_persisted_tx(tx, &record.payload_ref, &expected_hex)?;
         }
         let branch_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
         let created_i64 = u64_to_i64(record.created_at_unix_ms, "created_at_unix_ms")?;

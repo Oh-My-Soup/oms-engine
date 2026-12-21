@@ -16,7 +16,7 @@
 
 use crate::schema::{
     context_blob_scope, delivery_state_to_db, i64_to_u64, lifecycle_state_to_db, now_unix_ms,
-    retention_status_to_db, session_blob_scope, sqlite_err, u64_to_i64,
+    retention_status_to_db, session_blob_scope, sha256_hex_from_blob_ref, sqlite_err, u64_to_i64,
     verify_digest_and_blob_ref, MoveState, UNSCOPED_BLOB_SCOPE,
 };
 use crate::store::{persist_verified_blob_tx, verify_blob_persisted_tx, SqliteSessionStore};
@@ -593,6 +593,17 @@ impl SqliteSessionStore {
                 )));
             }
         }
+        // Confirm every non-deleted retention outbox record's payload blob is included (Astra `H13`).
+        for ret_line in &retention_lines {
+            if ret_line.record.status != RetentionStatus::Deleted
+                && !exported_blob_set.contains(ret_line.record.payload_ref.as_str())
+            {
+                return Err(SdkError::NotFound(format!(
+                    "retention payload blob `{}` missing or unauthorized for retention record `{}`",
+                    ret_line.record.payload_ref, ret_line.record.idempotency_key
+                )));
+            }
+        }
 
         tx.commit().map_err(sqlite_err)?;
 
@@ -861,9 +872,13 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
         }
 
-        // Restore RetentionRecord outbox rows.
+        // Restore RetentionRecord outbox rows (verifying mandatory payload blobs exist, Astra `H13`).
         for ret_line in &parsed.retention_records {
             let record = &ret_line.record;
+            if record.status != RetentionStatus::Deleted {
+                let expected_hex = sha256_hex_from_blob_ref(&record.payload_ref)?;
+                verify_blob_persisted_tx(&tx, &record.payload_ref, &expected_hex)?;
+            }
             let branch_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
             let created_i64 = u64_to_i64(record.created_at_unix_ms, "created_at_unix_ms")?;
             let acked_i64 = match record.acknowledged_at_unix_ms {
@@ -2966,6 +2981,33 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
                         rec.receipt.injection_id,
                         rec.receipt.rendered_content_digest.as_hex(),
                         blob_hex
+                    ),
+                }
+                .into());
+            }
+        }
+    }
+
+    // Verify every non-deleted retention outbox record has a matching verified blob in the v4 bundle (Astra `H13`).
+    for ret in &retention_records {
+        if ret.record.status != RetentionStatus::Deleted {
+            let expected_hex = sha256_hex_from_blob_ref(&ret.record.payload_ref)?;
+            let Some(blob_hex) = blob_hex_by_ref.get(ret.record.payload_ref.as_str()) else {
+                return Err(JsonlMigrationError::InvalidFormat {
+                    line: 1,
+                    reason: format!(
+                        "missing retention payload blob `{}` for retention record `{}`",
+                        ret.record.payload_ref, ret.record.idempotency_key
+                    ),
+                }
+                .into());
+            };
+            if blob_hex != &expected_hex {
+                return Err(JsonlMigrationError::InvalidFormat {
+                    line: 1,
+                    reason: format!(
+                        "digest mismatch for retention record `{}`: expected {expected_hex}, blob {blob_hex}",
+                        ret.record.idempotency_key
                     ),
                 }
                 .into());
