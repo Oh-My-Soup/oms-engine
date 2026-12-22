@@ -161,10 +161,12 @@ pub fn abort_two_phase_move(
                     "decide_and_abort after Commit must be rejected by kernel".to_owned(),
                 )));
             };
-            assert_eq!(err, MoveKernelError::CommitAlreadyDecided);
-            return Err(SessionMoveError::CommitAlreadyDecided {
-                tx_id: tx_id.as_u64(),
-            });
+            return Err(SessionMoveError::from_kernel_err(
+                err,
+                Some(tx_id.as_u64()),
+                Some(session_id),
+                Some(src_obs.move_state),
+            ));
         }
     }
 
