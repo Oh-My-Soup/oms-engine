@@ -1,8 +1,6 @@
 //! Local signed module stores: create one, publish to it, install from it and verify an
 //! installed module.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::path::Path;
 
 use oms_contracts::{ModuleManifest, StoreTrustRootId, TargetTriple};
@@ -18,7 +16,7 @@ use crate::{
     context_scope::parse_context_scope,
     input_file::{read_bytes, read_text},
     installed_module::InstallOutput,
-    json_output::print_json,
+    json_output::{print_json, print_line},
     signing_keys::{load_store_keypair, write_store_keypair},
     store_access::{current_policy_epoch, now_unix_secs, open_grant_store, parse_trust_root_id},
 };
@@ -126,10 +124,10 @@ pub fn init_dev(request: &InitDevRequest<'_>, json_output: bool) -> AdminResult<
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Initialized signed dev store:");
-        println!("  trust_root : {}", out.trust_root_id);
-        println!("  store_dir  : {}", out.store_dir.display());
-        println!(
+        print_line(format_args!("Initialized signed dev store:"))?;
+        print_line(format_args!("  trust_root : {}", out.trust_root_id))?;
+        print_line(format_args!("  store_dir  : {}", out.store_dir.display()))?;
+        print_line(format_args!(
             "  secret_key : {} ({})",
             out.secret_key_path.display(),
             if cfg!(unix) {
@@ -137,11 +135,17 @@ pub fn init_dev(request: &InitDevRequest<'_>, json_output: bool) -> AdminResult<
             } else {
                 "only you can read it"
             }
-        );
-        println!("  public_key : {}", out.public_key_path.display());
-        println!("  pubkey_hex : {}", out.public_key_hex);
-        println!("  index_path : {}", out.index_path.display());
-        println!("  sig_path   : {}", out.signature_path.display());
+        ))?;
+        print_line(format_args!(
+            "  public_key : {}",
+            out.public_key_path.display()
+        ))?;
+        print_line(format_args!("  pubkey_hex : {}", out.public_key_hex))?;
+        print_line(format_args!("  index_path : {}", out.index_path.display()))?;
+        print_line(format_args!(
+            "  sig_path   : {}",
+            out.signature_path.display()
+        ))?;
     }
     Ok(())
 }
@@ -186,15 +190,21 @@ pub fn publish_dev(request: &PublishDevRequest<'_>, json_output: bool) -> AdminR
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Published signed module artifact:");
-        println!("  module_id       : {}@{}", out.module_id, out.version);
-        println!("  publisher_id    : {}", out.publisher_id);
-        println!("  trust_root      : {}", out.trust_root_id);
-        println!("  target_triple   : {}", out.target_triple);
-        println!("  artifact_sha256 : {}", out.artifact_digest);
-        println!("  manifest_sha256 : {}", out.manifest_sha256);
-        println!("  archive_path    : {}", out.archive_rel_path);
-        println!("  targets_signed  : {}", out.total_targets_in_index);
+        print_line(format_args!("Published signed module artifact:"))?;
+        print_line(format_args!(
+            "  module_id       : {}@{}",
+            out.module_id, out.version
+        ))?;
+        print_line(format_args!("  publisher_id    : {}", out.publisher_id))?;
+        print_line(format_args!("  trust_root      : {}", out.trust_root_id))?;
+        print_line(format_args!("  target_triple   : {}", out.target_triple))?;
+        print_line(format_args!("  artifact_sha256 : {}", out.artifact_digest))?;
+        print_line(format_args!("  manifest_sha256 : {}", out.manifest_sha256))?;
+        print_line(format_args!("  archive_path    : {}", out.archive_rel_path))?;
+        print_line(format_args!(
+            "  targets_signed  : {}",
+            out.total_targets_in_index
+        ))?;
     }
     Ok(())
 }
@@ -288,8 +298,8 @@ pub async fn install(request: &InstallRequest<'_>, json_output: bool) -> AdminRe
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Installed confined module:");
-        out.print_details();
+        print_line(format_args!("Installed confined module:"))?;
+        out.print_details()?;
     }
     Ok(())
 }
@@ -313,7 +323,7 @@ pub fn verify(
     if json_output {
         print_json(&report)?;
     } else if authorized {
-        print_verify_report(&report);
+        print_verify_report(&report)?;
     }
     if !authorized {
         return Err(format!(
@@ -326,27 +336,34 @@ pub fn verify(
 }
 
 /// Print the report of a module that is authorized in the context.
-fn print_verify_report(report: &VerifyReport) {
+fn print_verify_report(report: &VerifyReport) -> AdminResult<()> {
     let tools: Vec<&str> = report
         .discovered_tools
         .iter()
         .map(|tool| tool.tool_id.as_str())
         .collect();
-    println!("Verified installed module:");
-    println!(
+    print_line(format_args!("Verified installed module:"))?;
+    print_line(format_args!(
         "  module           : {}@{}",
         report.identity.module_id, report.identity.version
-    );
-    println!(
+    ))?;
+    print_line(format_args!(
         "  trust_root       : {}",
         report.identity.store_trust_root_id
-    );
-    println!(
+    ))?;
+    print_line(format_args!(
         "  artifact_sha256  : {}",
         report.identity.artifact_digest.as_hex()
-    );
-    println!("  verified_files   : {}", report.verified_file_count);
-    println!("  lockfile_ok      : {}", report.lockfile_verified);
-    println!("  grant_authorized : true");
-    println!("  discovered_tools : [{}]", tools.join(", "));
+    ))?;
+    print_line(format_args!(
+        "  verified_files   : {}",
+        report.verified_file_count
+    ))?;
+    print_line(format_args!(
+        "  lockfile_ok      : {}",
+        report.lockfile_verified
+    ))?;
+    print_line(format_args!("  grant_authorized : true"))?;
+    print_line(format_args!("  discovered_tools : [{}]", tools.join(", ")))?;
+    Ok(())
 }

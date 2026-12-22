@@ -1,7 +1,5 @@
 //! `build`: assembles static profile crates and audits crate sources.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::path::{Path, PathBuf};
 
 use oms_profile_builder::{
@@ -10,7 +8,11 @@ use oms_profile_builder::{
 };
 use serde::Serialize;
 
-use crate::{AdminResult, json_output::print_json, signing_keys::load_ed25519_signing_key_file};
+use crate::{
+    AdminResult,
+    json_output::{print_json, print_line},
+    signing_keys::load_ed25519_signing_key_file,
+};
 
 /// Options of `build`.
 #[derive(Debug)]
@@ -93,21 +95,30 @@ pub fn compute_tcb_digest(crate_dir: &Path, json_output: bool) -> AdminResult<()
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Crate TCB Merkle SHA-256 Audit:");
-        println!(
+        print_line(format_args!("Crate TCB Merkle SHA-256 Audit:"))?;
+        print_line(format_args!(
             "  crate            : {}@{}",
             out.crate_name, out.crate_version
-        );
-        println!("  source_dir       : {}", out.source_dir.display());
-        println!("  tree_sha256      : {}", out.tree_sha256);
-        println!("  audited_files    : {}", out.audited_files.len());
-        println!("  forbids_unsafe   : {}", out.forbids_unsafe);
-        println!("  strictly_safe    : {}", out.is_strictly_safe_rust);
-        println!("  has_build_rs     : {}", out.has_build_rs);
+        ))?;
+        print_line(format_args!(
+            "  source_dir       : {}",
+            out.source_dir.display()
+        ))?;
+        print_line(format_args!("  tree_sha256      : {}", out.tree_sha256))?;
+        print_line(format_args!(
+            "  audited_files    : {}",
+            out.audited_files.len()
+        ))?;
+        print_line(format_args!("  forbids_unsafe   : {}", out.forbids_unsafe))?;
+        print_line(format_args!(
+            "  strictly_safe    : {}",
+            out.is_strictly_safe_rust
+        ))?;
+        print_line(format_args!("  has_build_rs     : {}", out.has_build_rs))?;
         if let Some(ref bs_sha) = out.build_script_sha256 {
-            println!("  build_rs_sha256  : {bs_sha}");
+            print_line(format_args!("  build_rs_sha256  : {bs_sha}"))?;
         }
-        println!("  is_proc_macro    : {}", out.is_proc_macro);
+        print_line(format_args!("  is_proc_macro    : {}", out.is_proc_macro))?;
     }
     Ok(())
 }
@@ -146,7 +157,7 @@ pub fn build_profile(request: BuildProfileRequest<'_>, json_output: bool) -> Adm
     if json_output {
         print_json(&out)?;
     } else {
-        print_build_summary(&out);
+        print_build_summary(&out)?;
     }
     Ok(())
 }
@@ -195,23 +206,45 @@ impl From<AssembledProfileReport> for BuildProfileOutput {
     }
 }
 
-fn print_build_summary(out: &BuildProfileOutput) {
-    println!("Assembled OMS static profile bundle:");
-    println!("  profile_name       : {}", out.profile_name);
-    println!("  binary_name        : {}", out.binary_name);
-    println!("  output_dir         : {}", out.output_dir.display());
-    println!("  cargo_toml         : {}", out.cargo_toml_path.display());
-    println!("  main_rs            : {}", out.main_rs_path.display());
-    println!("  attestation        : {}", out.attestation_path.display());
-    println!("  attestation_sha256 : {}", out.attestation_sha256);
-    println!("  verus_kernel_sha   : {}", out.verus_kernel_tree_sha256);
-    println!("  ed25519_signed     : {}", out.signed);
-    println!("  static_tcb_crates  : {}", out.static_tcb_crates_count);
-    println!(
+fn print_build_summary(out: &BuildProfileOutput) -> AdminResult<()> {
+    print_line(format_args!("Assembled OMS static profile bundle:"))?;
+    print_line(format_args!("  profile_name       : {}", out.profile_name))?;
+    print_line(format_args!("  binary_name        : {}", out.binary_name))?;
+    print_line(format_args!(
+        "  output_dir         : {}",
+        out.output_dir.display()
+    ))?;
+    print_line(format_args!(
+        "  cargo_toml         : {}",
+        out.cargo_toml_path.display()
+    ))?;
+    print_line(format_args!(
+        "  main_rs            : {}",
+        out.main_rs_path.display()
+    ))?;
+    print_line(format_args!(
+        "  attestation        : {}",
+        out.attestation_path.display()
+    ))?;
+    print_line(format_args!(
+        "  attestation_sha256 : {}",
+        out.attestation_sha256
+    ))?;
+    print_line(format_args!(
+        "  verus_kernel_sha   : {}",
+        out.verus_kernel_tree_sha256
+    ))?;
+    print_line(format_args!("  ed25519_signed     : {}", out.signed))?;
+    print_line(format_args!(
+        "  static_tcb_crates  : {}",
+        out.static_tcb_crates_count
+    ))?;
+    print_line(format_args!(
         "  bundled_confined   : {}",
         out.bundled_confined_artifacts_count
-    );
+    ))?;
     if let Some(ref bin) = out.compiled_binary_path {
-        println!("  compiled_binary    : {}", bin.display());
+        print_line(format_args!("  compiled_binary    : {}", bin.display()))?;
     }
+    Ok(())
 }

@@ -1,7 +1,5 @@
 //! `store grant` and `store revoke`: record and withdraw the capabilities of a module in a context.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::path::Path;
 
 use oms_contracts::StoreTrustRootId;
@@ -14,7 +12,7 @@ use serde::Serialize;
 use crate::{
     AdminResult,
     context_scope::parse_context_scope,
-    json_output::print_json,
+    json_output::{print_json, print_line},
     store_access::{current_policy_epoch, now_unix_secs, open_grant_store, parse_trust_root_id},
     tuf_commands::{TufRemoteOptions, open_tuf_state, tuf_remote_config},
 };
@@ -113,15 +111,18 @@ pub fn revoke(request: &RevokeRequest<'_>, json_output: bool) -> AdminResult<()>
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Revoked host grants:");
-        println!("  module           : {}", out.module_id);
-        println!("  context_key      : {}", out.context_key);
-        println!("  capability_epoch : {}", out.capability_epoch);
+        print_line(format_args!("Revoked host grants:"))?;
+        print_line(format_args!("  module           : {}", out.module_id))?;
+        print_line(format_args!("  context_key      : {}", out.context_key))?;
+        print_line(format_args!(
+            "  capability_epoch : {}",
+            out.capability_epoch
+        ))?;
         for grant in &out.revoked_grants {
-            println!(
+            print_line(format_args!(
                 "  grant_id         : {} ({})",
                 grant.grant_id, grant.version
-            );
+            ))?;
         }
     }
     Ok(())
@@ -193,14 +194,23 @@ pub async fn grant(request: &GrantRequest<'_>, json_output: bool) -> AdminResult
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Recorded context-bound host grant:");
-        println!("  grant_id         : {}", out.grant_id);
-        println!("  module           : {}@{}", out.module_id, out.version);
-        println!("  artifact_sha256  : {}", out.artifact_digest);
-        println!("  context_key      : {}", out.context_key);
-        println!("  policy_epoch     : {}", out.policy_epoch);
-        println!("  capability_epoch : {}", out.capability_epoch);
-        println!("  capabilities     : {}", out.granted_capabilities_count);
+        print_line(format_args!("Recorded context-bound host grant:"))?;
+        print_line(format_args!("  grant_id         : {}", out.grant_id))?;
+        print_line(format_args!(
+            "  module           : {}@{}",
+            out.module_id, out.version
+        ))?;
+        print_line(format_args!("  artifact_sha256  : {}", out.artifact_digest))?;
+        print_line(format_args!("  context_key      : {}", out.context_key))?;
+        print_line(format_args!("  policy_epoch     : {}", out.policy_epoch))?;
+        print_line(format_args!(
+            "  capability_epoch : {}",
+            out.capability_epoch
+        ))?;
+        print_line(format_args!(
+            "  capabilities     : {}",
+            out.granted_capabilities_count
+        ))?;
     }
     Ok(())
 }

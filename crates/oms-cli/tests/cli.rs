@@ -483,6 +483,10 @@ fn store_revoke_ends_a_grant_of_the_other_program() {
 }
 
 fn publish_tuf(dir: &TempDir, module_id: &str, key_in: Option<&Path>) -> Output {
+    oms(&dir.0, publish_tuf_args(dir, module_id, key_in))
+}
+
+fn publish_tuf_args(dir: &TempDir, module_id: &str, key_in: Option<&Path>) -> Vec<OsString> {
     let (manifest, binary) = write_module(dir, module_id);
     let mut args: Vec<OsString> = vec![
         "--json".into(),
@@ -507,7 +511,23 @@ fn publish_tuf(dir: &TempDir, module_id: &str, key_in: Option<&Path>) -> Output 
         args.push("--key-in".into());
         args.push(key_path.into());
     }
-    oms(&dir.0, args)
+    args
+}
+
+/// Without `--key-in` a new key replaces the file at `--key-out`. A publication that fails must
+/// leave the only key of the repository there.
+#[test]
+fn a_failed_publish_tuf_keeps_the_key() {
+    let dir = TempDir::new();
+    assert_success(&publish_tuf(&dir, "oms/first", None));
+    let key = fs::read(dir.path("tuf.key")).unwrap();
+
+    let mut args = publish_tuf_args(&dir, "oms/second", None);
+    args.extend(["--metadata-version".into(), "0".into()]);
+    let refused = oms(&dir.0, args);
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(dir.path("tuf.key")).unwrap(), key);
+    assert_success(&publish_tuf(&dir, "oms/second", Some(&dir.path("tuf.key"))));
 }
 
 #[test]

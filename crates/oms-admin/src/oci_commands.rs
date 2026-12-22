@@ -1,7 +1,5 @@
 //! `store install-oci`: installs a module from an OCI registry.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::path::Path;
 
 use oms_contracts::ExecutionContextScope;
@@ -16,7 +14,7 @@ use crate::{
     context_scope::parse_context_scope,
     input_file::read_bytes,
     installed_module::InstallOutput,
-    json_output::print_json,
+    json_output::{print_json, print_line},
     store_access::{current_policy_epoch, open_grant_store, parse_trust_root_id},
 };
 
@@ -100,9 +98,9 @@ pub async fn install_oci(request: &InstallOciRequest<'_>, json_output: bool) -> 
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Installed pinned & attested OCI v2 module:");
-        println!("  oci_ref          : {}", out.oci_ref);
-        out.installed.print_details();
+        print_line(format_args!("Installed pinned & attested OCI v2 module:"))?;
+        print_line(format_args!("  oci_ref          : {}", out.oci_ref))?;
+        out.installed.print_details()?;
     }
     Ok(())
 }

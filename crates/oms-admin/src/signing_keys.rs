@@ -65,10 +65,11 @@ pub(crate) fn load_ed25519_signing_key_file(path: &Path) -> AdminResult<SigningK
             path.display()
         )
     })?;
-    let secret_bytes: [u8; 32] = decoded.try_into().map_err(|_| {
+    let secret_bytes: [u8; 32] = decoded.try_into().map_err(|bytes: Vec<u8>| {
         format!(
-            "invalid Ed25519 secret key length in `{}` (expected 32 bytes / 64 hex chars)",
-            path.display()
+            "invalid Ed25519 secret key length in `{}` (expected 32 bytes / 64 hex chars, found {} bytes)",
+            path.display(),
+            bytes.len()
         )
     })?;
     Ok(SigningKey::from_bytes(&secret_bytes))
