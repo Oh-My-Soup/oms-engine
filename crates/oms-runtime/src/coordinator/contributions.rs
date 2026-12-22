@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use oms_contracts::{ContentDigest, DeliveryState, EffectId, InjectionReceipt, PromptRegion};
 use oms_kernel::ContributionRecord;
 use oms_storage_sqlite::{
-    MODE_GATE_KEY_MARKER, UNSCOPED_BLOB_SCOPE, context_blob_scope, session_blob_scope,
+    UNSCOPED_BLOB_SCOPE, context_blob_scope, is_mode_gate_key, session_blob_scope,
 };
 
 use super::session::SessionCoordinator;
@@ -19,9 +19,9 @@ impl SessionCoordinator {
         {
             return true;
         }
-        // Backwards compatibility for legacy DBs created before `middleware_injection_ids`
-        // journal tracking: identify `ModeGateMiddleware` receipts by ordering key suffix.
-        receipt.ordering_key.contains(MODE_GATE_KEY_MARKER)
+        // A session database may hold receipts without a journaled middleware injection ID. Their
+        // ordering key still names the mode gate.
+        is_mode_gate_key(&receipt.ordering_key)
     }
 
     pub(super) fn plan_contributions_for_session(

@@ -46,8 +46,8 @@ pub use schema::{
     MoveState, UNSCOPED_BLOB_SCOPE, blob_ref_for_digest, context_blob_scope, session_blob_scope,
 };
 pub use store::{
-    BlobCollection, EffectStepCommit, GroupedExchangeCommit, MODE_GATE_KEY_MARKER, MemoryErasure,
-    ReceiptDeliveryUpdate, ScopedRetentionRecord, SessionForkLineage, SessionIdCounters,
-    SessionListItem, SqliteSessionStore, StoredInjectionReceipt, StoredReplayAttachment,
+    BlobCollection, EffectStepCommit, GroupedExchangeCommit, MemoryErasure, ReceiptDeliveryUpdate,
+    ScopedRetentionRecord, SessionForkLineage, SessionIdCounters, SessionListItem,
+    SqliteSessionStore, StoredInjectionReceipt, StoredReplayAttachment, is_mode_gate_key,
 };
 pub use transcript_arena::TranscriptArenaRow;

@@ -46,7 +46,7 @@ pub(crate) use id_counters::{
     advance_id_counters_tx, load_stored_id_counters_conn, validate_id_counters,
 };
 use lease::check_and_bump_fence_tx;
-pub use memory_erasure::{MODE_GATE_KEY_MARKER, MemoryErasure};
+pub use memory_erasure::{MemoryErasure, is_mode_gate_key};
 pub use receipts::StoredInjectionReceipt;
 pub(crate) use receipts::insert_injection_receipt_for_effect_tx;
 pub use replay_attachments::StoredReplayAttachment;
