@@ -24,9 +24,13 @@ pub fn format_lane_key(provider: &str, credential_material: &[u8]) -> Result<Str
     }
     let digest = Sha256::digest(credential_material);
     let mut hex = String::with_capacity(64);
-    for b in digest {
+    for byte in digest {
         use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "formatting a byte into a String cannot fail"
+        )]
+        let _ = write!(&mut hex, "{byte:02x}");
     }
     Ok(format!("shared:{provider}:{hex}"))
 }
@@ -52,7 +56,7 @@ pub fn validate_lane_key(lane_key: &str) -> Result<(), DaemonError> {
         || cred_sha256.len() != 64
         || !cred_sha256
             .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     {
         return Err(DaemonError::InvalidLaneKey(lane_key.to_owned()));
     }
@@ -157,7 +161,7 @@ impl ProviderSlotBroker {
         let mut guard = self
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let removed = if let Some(lane) = guard.lanes.get_mut(lane_key) {
             let before = lane.waiters.len();
             lane.waiters.retain(|w| w.waiter_id != waiter_id);
@@ -227,11 +231,15 @@ impl ProviderSlotBroker {
 
         let result = tokio::select! {
             biased;
-            _ = wait_for_disconnect(&mut disconnect_rx) => {
+            () = wait_for_disconnect(&mut disconnect_rx) => {
                 self.cancel_waiter(lane_key, waiter_id);
                 cleanup.armed = false;
                 // Reclaim a lease if a grant raced concurrently right as disconnect fired.
                 if let Ok(Ok(grant)) = rx.try_recv() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the caller gets Disconnected either way, and release_connection reclaims any lease left on this connection"
+                    )]
                     let _ = self.release(grant.lease_id, conn_id);
                 }
                 Err(DaemonError::Disconnected)
@@ -239,14 +247,18 @@ impl ProviderSlotBroker {
             grant = &mut rx => {
                 cleanup.armed = false;
                 match grant {
-                    Ok(Ok(g)) => {
+                    Ok(Ok(granted)) => {
                         if *disconnect_rx.borrow() {
-                            let _ = self.release(g.lease_id, conn_id);
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "the caller gets Disconnected either way, and release_connection reclaims any lease left on this connection"
+                            )]
+                            let _ = self.release(granted.lease_id, conn_id);
                             return Err(DaemonError::Disconnected);
                         }
-                        Ok(g)
+                        Ok(granted)
                     }
-                    Ok(Err(e)) => Err(e),
+                    Ok(Err(error)) => Err(error),
                     Err(_) => Err(DaemonError::Io("slot waiter channel closed".to_owned())),
                 }
             }
@@ -268,7 +280,7 @@ impl ProviderSlotBroker {
         let owner_matches = guard
             .lanes
             .get(&lane_key)
-            .and_then(|l| l.active.get(&lease_id))
+            .and_then(|lane| lane.active.get(&lease_id))
             .is_some_and(|&owner| owner == conn_id);
         if !owner_matches {
             return Err(DaemonError::SlotNotFound(lease_id));
@@ -290,7 +302,7 @@ impl ProviderSlotBroker {
         let mut guard = self
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut affected_lanes = Vec::new();
         let mut reclaimed_leases = Vec::new();
 
@@ -331,8 +343,7 @@ impl ProviderSlotBroker {
         let (active_count, queued_waiters) = guard
             .lanes
             .get(lane_key)
-            .map(|l| (l.active.len(), l.waiters.len()))
-            .unwrap_or((0, 0));
+            .map_or((0, 0), |lane| (lane.active.len(), lane.waiters.len()));
         Ok(SlotLaneSnapshot {
             lane_key: lane_key.to_owned(),
             active_count,

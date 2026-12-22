@@ -27,9 +27,9 @@ impl DaemonClient {
     pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, DaemonError> {
         let stream = UnixStream::connect(socket_path.as_ref())
             .await
-            .map_err(|e| {
+            .map_err(|error| {
                 DaemonError::Io(format!(
-                    "failed to connect to daemon socket `{}`: {e}",
+                    "failed to connect to daemon socket `{}`: {error}",
                     socket_path.as_ref().display()
                 ))
             })?;

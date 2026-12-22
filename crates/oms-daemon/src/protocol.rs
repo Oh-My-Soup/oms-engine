@@ -128,7 +128,7 @@ pub enum DaemonResponse {
 /// Serialize a value to JSON bytes enforcing [`MAX_IPC_FRAME`].
 pub fn encode_json_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, DaemonError> {
     let payload = serde_json::to_vec(value)
-        .map_err(|e| DaemonError::MalformedFrame(format!("JSON serialize error: {e}")))?;
+        .map_err(|error| DaemonError::MalformedFrame(format!("JSON serialize error: {error}")))?;
     if payload.len() > MAX_IPC_FRAME {
         return Err(DaemonError::FrameTooLarge {
             len: payload.len(),
@@ -147,7 +147,7 @@ pub fn decode_json_frame<T: DeserializeOwned>(payload: &[u8]) -> Result<T, Daemo
         });
     }
     serde_json::from_slice(payload)
-        .map_err(|e| DaemonError::MalformedFrame(format!("JSON deserialize error: {e}")))
+        .map_err(|error| DaemonError::MalformedFrame(format!("JSON deserialize error: {error}")))
 }
 
 /// Write a `uint32_be` length-prefixed payload frame, enforcing [`MAX_IPC_FRAME`].
@@ -166,19 +166,24 @@ pub async fn write_ipc_frame<W: AsyncWrite + Unpin>(
             max: MAX_IPC_FRAME,
         });
     }
-    let len_be = (payload.len() as u32).to_be_bytes();
+    let len_be = u32::try_from(payload.len())
+        .map_err(|_| DaemonError::FrameTooLarge {
+            len: payload.len(),
+            max: MAX_IPC_FRAME,
+        })?
+        .to_be_bytes();
     writer
         .write_all(&len_be)
         .await
-        .map_err(|e| DaemonError::Io(e.to_string()))?;
+        .map_err(|error| DaemonError::Io(error.to_string()))?;
     writer
         .write_all(payload)
         .await
-        .map_err(|e| DaemonError::Io(e.to_string()))?;
+        .map_err(|error| DaemonError::Io(error.to_string()))?;
     writer
         .flush()
         .await
-        .map_err(|e| DaemonError::Io(e.to_string()))?;
+        .map_err(|error| DaemonError::Io(error.to_string()))?;
     Ok(())
 }
 
@@ -193,10 +198,14 @@ pub async fn read_ipc_frame<R: AsyncRead + Unpin>(
     let mut header = [0u8; 4];
     let mut read_so_far = 0usize;
     while read_so_far < 4 {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the loop condition keeps read_so_far below the 4-byte header length"
+        )]
         let n = reader
             .read(&mut header[read_so_far..])
             .await
-            .map_err(|e| DaemonError::Io(e.to_string()))?;
+            .map_err(|error| DaemonError::Io(error.to_string()))?;
         if n == 0 {
             if read_so_far == 0 {
                 return Ok(None);
@@ -226,6 +235,6 @@ pub async fn read_ipc_frame<R: AsyncRead + Unpin>(
     reader
         .read_exact(&mut payload)
         .await
-        .map_err(|e| DaemonError::Io(format!("truncated IPC frame payload: {e}")))?;
+        .map_err(|error| DaemonError::Io(format!("truncated IPC frame payload: {error}")))?;
     Ok(Some(payload))
 }

@@ -94,9 +94,10 @@ impl StdioMode {
 }
 
 /// Standard I/O configuration for [`crate::spawn_confined_with_stdio`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StdioConfig {
     /// Pipe stdin, stdout, and stderr (default for Protobuf RPC tools and brokers).
+    #[default]
     Piped,
     /// Attach stdin to `/dev/null`, pipe stdout and stderr.
     NullStdinPipedOutputs,
@@ -106,12 +107,6 @@ pub enum StdioConfig {
         stdout: StdioMode,
         stderr: StdioMode,
     },
-}
-
-impl Default for StdioConfig {
-    fn default() -> Self {
-        Self::Piped
-    }
 }
 
 impl StdioConfig {
@@ -139,6 +134,10 @@ impl StdioConfig {
 /// - `rlimits`: `RLIMIT_NOFILE=64`, `RLIMIT_FSIZE=0`, `RLIMIT_AS=512 MiB`, `RLIMIT_CORE=0`
 /// - `working_dir`: `None` (child starts in `/` so parent CWD is never leaked)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public serialized fields, each an independent permission switch"
+)]
 pub struct ConfinementPolicy {
     /// Executable binary to launch. Automatically added to the Landlock
     /// read+execute allowlist after canonicalization.
@@ -217,8 +216,8 @@ impl ConfinementPolicy {
     /// Authorize multiple read-write files or directory hierarchies.
     pub fn with_read_write_paths(mut self, paths: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut added = false;
-        for p in paths {
-            self.read_write_paths.push(p);
+        for path in paths {
+            self.read_write_paths.push(path);
             added = true;
         }
         if added && self.rlimits.max_file_size_bytes == Some(0) {
@@ -314,8 +313,8 @@ impl ConfinementPolicy {
         }
 
         if let Some(ref wd) = self.working_dir {
-            let meta = std::fs::metadata(wd).map_err(|e| ConfinementError::InvalidPolicy {
-                reason: format!("working_dir '{}' is not accessible: {e}", wd.display()),
+            let meta = std::fs::metadata(wd).map_err(|error| ConfinementError::InvalidPolicy {
+                reason: format!("working_dir '{}' is not accessible: {error}", wd.display()),
             })?;
             if !meta.is_dir() {
                 return Err(ConfinementError::InvalidPolicy {
@@ -338,6 +337,10 @@ impl ConfinementPolicy {
 /// Summary of the kernel confinement mechanisms actually verified and applied
 /// to a spawned [`crate::ConfinedChild`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public serialized fields, each reporting an independent confinement setting"
+)]
 pub struct AppliedConfinement {
     pub authorization_domain_id: String,
     pub exec_path: PathBuf,

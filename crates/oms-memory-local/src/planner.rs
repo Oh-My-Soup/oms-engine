@@ -83,6 +83,10 @@ impl Default for PromptPlannerConfig {
 
 impl PromptPlannerConfig {
     /// Compute the deterministic SHA-256 [`ContentDigest`] of this planner configuration.
+    #[expect(
+        clippy::expect_used,
+        reason = "hex of a SHA-256 output is always a valid digest"
+    )]
     pub fn config_digest(&self) -> ContentDigest {
         let mut hasher = Sha256::new();
         hasher.update(b"oms-prompt-planner-config:v1\n");
@@ -135,8 +139,7 @@ pub fn canonical_ordering_key(
     contribution_id: &str,
 ) -> String {
     let rank = placement_region_rank(placement);
-    let inverted_priority = u64::try_from(i64::from(i32::MAX) - i64::from(priority))
-        .expect("i32::MAX - priority is non-negative");
+    let inverted_priority = i32::MAX.abs_diff(priority);
     format!(
         "{rank:02}:{inverted_priority:010}:{}:{}",
         module_id.as_str(),
@@ -215,7 +218,7 @@ impl FrozenPromptPlan {
     pub fn contribution_segments(&self) -> Vec<&RenderedPromptSegment> {
         self.segments
             .iter()
-            .filter(|s| s.injection_id.is_some())
+            .filter(|segment| segment.injection_id.is_some())
             .collect()
     }
 }
@@ -240,13 +243,23 @@ pub struct ReplayResult {
 impl ReplayResult {
     /// Concatenate all replayed authorized segments in canonical order.
     pub fn render_combined_bytes(&self) -> Vec<u8> {
-        let total: usize = self.segments.iter().map(|s| s.content.len()).sum();
+        let total: usize = self
+            .segments
+            .iter()
+            .map(|segment| segment.content.len())
+            .sum();
         let mut out = Vec::with_capacity(total);
         for seg in &self.segments {
             out.extend_from_slice(&seg.content);
         }
         out
     }
+}
+
+/// A contribution together with the placement it was authorized for.
+struct Candidate {
+    effective_placement: PromptRegion,
+    contribution: PromptContribution,
 }
 
 /// Runtime-owned deterministic prompt assembler and frozen-receipt replayer (RFC-0001 §4.4 Slot 2).
@@ -311,7 +324,10 @@ impl PromptPlanner {
     /// Guarantees two independent sessions or branches consuming identical memory or middleware
     /// contributions never collide on `injection_receipts.injection_id PRIMARY KEY`, while
     /// preserving 100% deterministic `injection_id`s within the same `(session_id, branch_id)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API mirrors `plan` plus the session and branch identifiers"
+    )]
     pub fn plan_for_session<F>(
         &self,
         session_id: SessionId,
@@ -337,7 +353,10 @@ impl PromptPlanner {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared body of `plan` and `plan_for_session`"
+    )]
     fn plan_internal<F>(
         &self,
         target_session: Option<(SessionId, BranchId)>,
@@ -372,9 +391,10 @@ impl PromptPlanner {
         // 2. Tool Definitions (deterministically sorted by tool_id).
         if !tool_defs.is_empty() {
             let mut sorted_tools: Vec<&ToolDescriptor> = tool_defs.iter().collect();
-            sorted_tools.sort_by(|a, b| a.tool_id.cmp(&b.tool_id));
-            let rendered_tools = serde_json::to_vec(&sorted_tools)
-                .map_err(|e| SdkError::Internal(format!("failed to serialize tool_defs: {e}")))?;
+            sorted_tools.sort_by(|left, right| left.tool_id.cmp(&right.tool_id));
+            let rendered_tools = serde_json::to_vec(&sorted_tools).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize tool_defs: {error}"))
+            })?;
             base_bytes = base_bytes.saturating_add(rendered_tools.len());
             let digest = ContentDigest::sha256_of(&rendered_tools);
             base_segments.push(RenderedPromptSegment {
@@ -389,8 +409,8 @@ impl PromptPlanner {
 
         // 3. Historical Canonical Messages (in canonical entry order).
         for (idx, msg) in historical_messages.iter().enumerate() {
-            let rendered_msg = serde_json::to_vec(msg).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize historical message: {e}"))
+            let rendered_msg = serde_json::to_vec(msg).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize historical message: {error}"))
             })?;
             base_bytes = base_bytes.saturating_add(rendered_msg.len());
             let digest = ContentDigest::sha256_of(&rendered_msg);
@@ -405,11 +425,6 @@ impl PromptPlanner {
         }
 
         // 4. Authorize & classify contribution placements (RFC-0001 §4.4 Slot 2).
-        struct Candidate {
-            effective_placement: PromptRegion,
-            contribution: PromptContribution,
-        }
-
         let mut downgraded_contributions: Vec<String> = Vec::new();
         let mut rejected_contributions: Vec<String> = Vec::new();
         let mut candidates: Vec<Candidate> = Vec::with_capacity(contributions.len());
@@ -453,22 +468,22 @@ impl PromptPlanner {
 
         // 5. Deterministic stable sort BEFORE deduplication so result is 100% invariant
         //    to input shuffling, reversal, or async completion timing!
-        candidates.sort_by(|a, b| {
+        candidates.sort_by(|left, right| {
             (
-                placement_region_rank(a.effective_placement),
-                Reverse(a.contribution.priority),
-                a.contribution.module_identity.module_id.as_str(),
-                a.contribution.contribution_id.as_str(),
-                a.contribution.content_ref.as_str(),
-                a.contribution.provenance.as_str(),
+                placement_region_rank(left.effective_placement),
+                Reverse(left.contribution.priority),
+                left.contribution.module_identity.module_id.as_str(),
+                left.contribution.contribution_id.as_str(),
+                left.contribution.content_ref.as_str(),
+                left.contribution.provenance.as_str(),
             )
                 .cmp(&(
-                    placement_region_rank(b.effective_placement),
-                    Reverse(b.contribution.priority),
-                    b.contribution.module_identity.module_id.as_str(),
-                    b.contribution.contribution_id.as_str(),
-                    b.contribution.content_ref.as_str(),
-                    b.contribution.provenance.as_str(),
+                    placement_region_rank(right.effective_placement),
+                    Reverse(right.contribution.priority),
+                    right.contribution.module_identity.module_id.as_str(),
+                    right.contribution.contribution_id.as_str(),
+                    right.contribution.content_ref.as_str(),
+                    right.contribution.provenance.as_str(),
                 ))
         });
 
@@ -502,13 +517,13 @@ impl PromptPlanner {
         let config_digest = self.config.config_digest();
 
         for cand in unique_candidates {
-            let c = cand.contribution;
-            let raw_bytes = content_loader(&c.content_ref)?;
+            let contribution = cand.contribution;
+            let raw_bytes = content_loader(&contribution.content_ref)?;
             let rendered_bytes = render_contribution_canonical(
                 cand.effective_placement,
-                &c.module_identity.module_id,
-                &c.contribution_id,
-                &c.provenance,
+                &contribution.module_identity.module_id,
+                &contribution.contribution_id,
+                &contribution.provenance,
                 &raw_bytes,
             );
 
@@ -517,7 +532,7 @@ impl PromptPlanner {
                 .is_some_and(|next| next <= remaining_budget);
 
             if !fits {
-                budget_omitted_contributions.push(c.contribution_id);
+                budget_omitted_contributions.push(contribution.contribution_id);
                 continue;
             }
 
@@ -526,29 +541,29 @@ impl PromptPlanner {
             let rendered_ref = BlobRef::new(format!("blob:sha256:{}", rendered_digest.as_hex()))?;
             let ordering_key = canonical_ordering_key(
                 cand.effective_placement,
-                c.priority,
-                &c.module_identity.module_id,
-                &c.contribution_id,
+                contribution.priority,
+                &contribution.module_identity.module_id,
+                &contribution.contribution_id,
             );
 
             let injection_id = match target_session {
                 Some((session_id, branch_id)) => compute_scoped_injection_id(
                     session_id,
                     branch_id,
-                    c.module_identity.artifact_digest.as_hex(),
+                    contribution.module_identity.artifact_digest.as_hex(),
                     config_digest.as_hex(),
                     &self.config.renderer_version,
                     &ordering_key,
                     rendered_digest.as_hex(),
                 ),
-                None => match &c.scope {
+                None => match &contribution.scope {
                     ExecutionContextScope::Session {
                         session_id,
                         branch_id,
                     } => compute_scoped_injection_id(
                         *session_id,
                         *branch_id,
-                        c.module_identity.artifact_digest.as_hex(),
+                        contribution.module_identity.artifact_digest.as_hex(),
                         config_digest.as_hex(),
                         &self.config.renderer_version,
                         &ordering_key,
@@ -556,7 +571,7 @@ impl PromptPlanner {
                     ),
                     other_scope => compute_injection_id(
                         &scope_key(other_scope),
-                        c.module_identity.artifact_digest.as_hex(),
+                        contribution.module_identity.artifact_digest.as_hex(),
                         config_digest.as_hex(),
                         &self.config.renderer_version,
                         &ordering_key,
@@ -567,14 +582,14 @@ impl PromptPlanner {
 
             let receipt = InjectionReceipt {
                 injection_id: injection_id.clone(),
-                module_digest: c.module_identity.artifact_digest,
+                module_digest: contribution.module_identity.artifact_digest,
                 config_digest: config_digest.clone(),
                 renderer_version: self.config.renderer_version.clone(),
                 placement: cand.effective_placement,
                 ordering_key: ordering_key.clone(),
                 rendered_content_ref: rendered_ref,
                 rendered_content_digest: rendered_digest.clone(),
-                visibility_scope: c.scope,
+                visibility_scope: contribution.scope,
                 delivery_state: DeliveryState::Frozen,
                 delivered_at_unix_ms: None,
             };
@@ -585,8 +600,8 @@ impl PromptPlanner {
                 ordering_key,
                 source_id: format!(
                     "contribution:{}:{}",
-                    c.module_identity.module_id.as_str(),
-                    c.contribution_id
+                    contribution.module_identity.module_id.as_str(),
+                    contribution.contribution_id
                 ),
                 content: rendered_bytes.clone(),
                 content_digest: rendered_digest,
@@ -596,16 +611,16 @@ impl PromptPlanner {
         }
 
         // 8. Final canonical ordering across all prompt regions.
-        all_segments.sort_by(|a, b| {
+        all_segments.sort_by(|left, right| {
             (
-                placement_region_rank(a.region),
-                a.ordering_key.as_str(),
-                a.source_id.as_str(),
+                placement_region_rank(left.region),
+                left.ordering_key.as_str(),
+                left.source_id.as_str(),
             )
                 .cmp(&(
-                    placement_region_rank(b.region),
-                    b.ordering_key.as_str(),
-                    b.source_id.as_str(),
+                    placement_region_rank(right.region),
+                    right.ordering_key.as_str(),
+                    right.source_id.as_str(),
                 ))
         });
 
@@ -614,7 +629,10 @@ impl PromptPlanner {
         deduplicated_contributions.sort();
         budget_omitted_contributions.sort();
 
-        let total_bytes: usize = all_segments.iter().map(|s| s.content.len()).sum();
+        let total_bytes: usize = all_segments
+            .iter()
+            .map(|segment| segment.content.len())
+            .sum();
         let plan_digest = compute_segments_digest(&all_segments);
 
         Ok(FrozenPromptPlan {
@@ -649,16 +667,16 @@ impl PromptPlanner {
         F: FnMut(&InjectionReceipt) -> Result<Vec<u8>, SdkError>,
     {
         let mut sorted_receipts: Vec<&InjectionReceipt> = adopted_receipts.iter().collect();
-        sorted_receipts.sort_by(|a, b| {
+        sorted_receipts.sort_by(|left, right| {
             (
-                placement_region_rank(a.placement),
-                a.ordering_key.as_str(),
-                a.injection_id.as_str(),
+                placement_region_rank(left.placement),
+                left.ordering_key.as_str(),
+                left.injection_id.as_str(),
             )
                 .cmp(&(
-                    placement_region_rank(b.placement),
-                    b.ordering_key.as_str(),
-                    b.injection_id.as_str(),
+                    placement_region_rank(right.placement),
+                    right.ordering_key.as_str(),
+                    right.injection_id.as_str(),
                 ))
         });
 
@@ -708,7 +726,7 @@ impl PromptPlanner {
                     });
                     replayed_injection_ids.push(receipt.injection_id.clone());
                 }
-                Err(SdkError::NotFound(_)) | Err(SdkError::CapabilityDenied(_)) => {
+                Err(SdkError::NotFound(_) | SdkError::CapabilityDenied(_)) => {
                     cache_invalidated = true;
                     revoked_injection_ids.push(receipt.injection_id.clone());
                 }
@@ -767,10 +785,9 @@ pub fn compute_scoped_injection_id(
     hasher.update(rendered_digest_hex.as_bytes());
     let digest_hex = hex::encode(hasher.finalize());
     format!(
-        "inj:s{}:b{}:{}",
+        "inj:s{}:b{}:{digest_hex:.32}",
         session_id.as_u64(),
-        branch_id.as_u64(),
-        &digest_hex[..32]
+        branch_id.as_u64()
     )
 }
 
@@ -796,9 +813,13 @@ fn compute_injection_id(
     hasher.update(b"\n");
     hasher.update(rendered_digest_hex.as_bytes());
     let digest_hex = hex::encode(hasher.finalize());
-    format!("inj:{}", &digest_hex[..32])
+    format!("inj:{digest_hex:.32}")
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "hex of a SHA-256 output is always a valid digest"
+)]
 fn compute_segments_digest(segments: &[RenderedPromptSegment]) -> ContentDigest {
     let mut hasher = Sha256::new();
     hasher.update(b"oms-prompt-segments:v1\n");

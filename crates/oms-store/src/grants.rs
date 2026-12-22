@@ -106,6 +106,10 @@ impl HostGrantRecord {
 /// Result of [`HostGrantStore::is_authorized`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "public API: callers in other crates match and move the unboxed grant record"
+)]
 pub enum GrantCheck {
     /// Explicitly authorized for this exact cryptographic identity, execution context,
     /// policy epoch, and requested capability subset.
@@ -238,8 +242,9 @@ impl HostGrantStore {
             ",
         )?;
 
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), e))?;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), error)
+        })?;
 
         Ok(Self {
             db_path,
@@ -326,8 +331,8 @@ impl HostGrantStore {
             next_cap_epoch.as_u64()
         );
         let grant_id = format!(
-            "grant-{}",
-            &ContentDigest::sha256_of(grant_id_seed.as_bytes()).as_hex()[..24]
+            "grant-{:.24}",
+            ContentDigest::sha256_of(grant_id_seed.as_bytes()).as_hex()
         );
 
         let policy_epoch_i64 = u64_to_sql_i64(policy_epoch.as_u64())?;
@@ -591,7 +596,7 @@ impl HostGrantStore {
         for row in rows {
             let (ctx_json, exp) = row?;
             if let Some(exp_i64) = exp {
-                if exp_i64 >= 0 && now_ms >= (exp_i64 as u64) {
+                if u64::try_from(exp_i64).is_ok_and(|exp_ms| now_ms >= exp_ms) {
                     continue;
                 }
             }
@@ -714,7 +719,7 @@ impl HostGrantStore {
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -722,7 +727,7 @@ impl HostGrantStore {
 pub fn capability_is_satisfied_by(requested: &CapabilitySpec, granted: &[CapabilitySpec]) -> bool {
     granted
         .iter()
-        .any(|g| single_capability_covers(g, requested))
+        .any(|candidate| single_capability_covers(candidate, requested))
 }
 
 fn single_capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec) -> bool {
@@ -808,7 +813,7 @@ fn single_capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec
                 allowed_program_handles: r_progs,
                 allow_network: r_net,
             },
-        ) => (!r_net || *g_net) && r_progs.iter().all(|h| g_progs.contains(h)),
+        ) => (!r_net || *g_net) && r_progs.iter().all(|handle| g_progs.contains(handle)),
         (
             CapabilitySpec::NetworkConnect {
                 origin: g_origin,
@@ -875,20 +880,21 @@ fn subpath_covers(
 ) -> bool {
     match (granted, requested) {
         (None, None) => true,
-        (None, Some(r)) => allow_subdirectories || r.is_root(),
-        (Some(g), None) => g.is_root(),
-        (Some(g), Some(r)) => {
-            if g.is_root() {
-                return allow_subdirectories || r.is_root();
+        (None, Some(requested_path)) => allow_subdirectories || requested_path.is_root(),
+        (Some(granted_path), None) => granted_path.is_root(),
+        (Some(granted_path), Some(requested_path)) => {
+            if granted_path.is_root() {
+                return allow_subdirectories || requested_path.is_root();
             }
-            if g == r {
+            if granted_path == requested_path {
                 return true;
             }
             if !allow_subdirectories {
                 return false;
             }
-            r.as_str()
-                .strip_prefix(g.as_str())
+            requested_path
+                .as_str()
+                .strip_prefix(granted_path.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
         }
     }
@@ -904,7 +910,7 @@ pub(crate) fn canonicalize_network_origin(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let host = parsed.host_str().filter(|name| !name.is_empty())?;
     let port = parsed.port_or_known_default()?;
     Some(format!(
         "{}://{}:{}",
@@ -914,13 +920,13 @@ pub(crate) fn canonicalize_network_origin(raw: &str) -> Option<String> {
     ))
 }
 
-fn origins_equal(a: &str, b: &str) -> bool {
+fn origins_equal(left: &str, right: &str) -> bool {
     match (
-        canonicalize_network_origin(a),
-        canonicalize_network_origin(b),
+        canonicalize_network_origin(left),
+        canonicalize_network_origin(right),
     ) {
-        (Some(ca), Some(cb)) => ca == cb,
-        _ => a == b,
+        (Some(canonical_left), Some(canonical_right)) => canonical_left == canonical_right,
+        _ => left == right,
     }
 }
 
@@ -961,8 +967,8 @@ fn decode_grant_row(
 
     Ok((|| -> Result<HostGrantRecord, StoreError> {
         let transport: ModuleTransport = serde_json::from_str(&transport_json)?;
-        let version = semver::Version::parse(&version).map_err(|e| {
-            StoreError::InvalidStoreIndex(format!("corrupt grant version '{version}': {e}"))
+        let version = semver::Version::parse(&version).map_err(|error| {
+            StoreError::InvalidStoreIndex(format!("corrupt grant version '{version}': {error}"))
         })?;
         let identity = ModuleIdentity {
             store_trust_root_id: StoreTrustRootId::new(store_trust_root_id)?,
@@ -995,8 +1001,9 @@ fn read_meta_u64(conn: &Connection, key: &str) -> Result<u64, StoreError> {
         params![key],
         |row| row.get(0),
     )?;
-    val.parse::<u64>()
-        .map_err(|e| StoreError::InvalidStoreIndex(format!("corrupt store_meta '{key}': {e}")))
+    val.parse::<u64>().map_err(|error| {
+        StoreError::InvalidStoreIndex(format!("corrupt store_meta '{key}': {error}"))
+    })
 }
 
 fn write_meta_u64(conn: &Connection, key: &str, value: u64) -> Result<(), StoreError> {

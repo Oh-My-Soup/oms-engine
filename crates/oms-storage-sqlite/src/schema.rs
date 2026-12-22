@@ -271,7 +271,7 @@ fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, SdkE
     let pragma = format!("PRAGMA table_info({table});");
     let mut stmt = conn.prepare(&pragma).map_err(sqlite_err)?;
     let rows = stmt
-        .query_map([], |r| r.get::<_, String>(1))
+        .query_map([], |row| row.get::<_, String>(1))
         .map_err(sqlite_err)?;
     let mut cols = HashSet::new();
     for row in rows {
@@ -371,9 +371,13 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
             conn.execute_batch("COMMIT;").map_err(sqlite_err)?;
             Ok(())
         }
-        Err(e) => {
+        Err(error) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the migration error is returned; the store then drops the connection, which rolls back any transaction still open"
+            )]
             let _ = conn.execute_batch("ROLLBACK;");
-            Err(e)
+            Err(error)
         }
     }
 }
@@ -485,15 +489,18 @@ pub(crate) fn validate_delivery_transition(
 ) -> Result<(), SdkError> {
     let legal = matches!(
         (from, to),
-        (DeliveryState::Frozen, DeliveryState::Submitted)
-            | (DeliveryState::Frozen, DeliveryState::NotDelivered)
-            | (DeliveryState::Submitted, DeliveryState::Acknowledged)
-            | (DeliveryState::Submitted, DeliveryState::NotDelivered)
-            | (DeliveryState::Submitted, DeliveryState::DeliveryUnknown)
-            | (
-                DeliveryState::Acknowledged,
-                DeliveryState::CanonicallyAdopted
-            )
+        (
+            DeliveryState::Frozen,
+            DeliveryState::Submitted | DeliveryState::NotDelivered
+        ) | (
+            DeliveryState::Submitted,
+            DeliveryState::Acknowledged
+                | DeliveryState::NotDelivered
+                | DeliveryState::DeliveryUnknown
+        ) | (
+            DeliveryState::Acknowledged,
+            DeliveryState::CanonicallyAdopted
+        )
     );
     if !legal {
         return Err(SdkError::Contract(ContractError::InvalidDeliveryState(
@@ -523,10 +530,15 @@ pub(crate) fn now_unix_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "passed by name to `map_err`, which hands over the error by value"
+)]
 pub(crate) fn sqlite_err(err: rusqlite::Error) -> SdkError {
     SdkError::Internal(format!("sqlite error: {err}"))
 }

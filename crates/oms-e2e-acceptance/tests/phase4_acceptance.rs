@@ -5,6 +5,13 @@
 //! 3. `phase4_scenario_03_all_seven_verus_kernels_compose_in_one_workspace`
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
 
 use std::{
     collections::VecDeque,
@@ -82,9 +89,10 @@ fn workspace_root_dir() -> PathBuf {
 }
 
 fn ensure_oms_cli_binary() -> PathBuf {
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root_dir().join("oms-engine").join("target"));
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+        || workspace_root_dir().join("oms-engine").join("target"),
+        PathBuf::from,
+    );
     let oms_bin = target_dir.join("debug").join("oms");
     if oms_bin.exists() {
         return oms_bin;
@@ -133,8 +141,8 @@ fn ensure_oms_tool_files_binary() -> (PathBuf, PathBuf) {
 fn run_oms_cmd(oms_bin: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(oms_bin);
     cmd.args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
+    for (key, value) in envs {
+        cmd.env(key, value);
     }
     cmd.output().expect("failed to execute oms CLI")
 }
@@ -169,16 +177,16 @@ async fn read_full_http_request(stream: &mut tokio::net::TcpStream) -> CapturedH
         if idx == 0 {
             let mut parts = line.split_whitespace();
             let _method = parts.next();
-            if let Some(p) = parts.next() {
-                path = p.to_owned();
+            if let Some(target) = parts.next() {
+                path = target.to_owned();
             }
             continue;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("authorization") {
-                auth_header = Some(v.trim().to_owned());
-            } else if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(value.trim().to_owned());
+            } else if key.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
             }
         }
     }
@@ -242,27 +250,27 @@ async fn spawn_mock_chat_completions_sse_server(
 }
 
 fn strip_ansi_escapes(raw: &[u8]) -> String {
-    let s = String::from_utf8_lossy(raw);
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
             match chars.peek().copied() {
                 Some('[') => {
                     let _ = chars.next();
-                    while let Some(c) = chars.next() {
-                        if ('@'..='~').contains(&c) {
+                    for next_char in chars.by_ref() {
+                        if ('@'..='~').contains(&next_char) {
                             break;
                         }
                     }
                 }
-                Some(']') | Some('_') => {
+                Some(']' | '_') => {
                     let _ = chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' {
+                    while let Some(next_char) = chars.next() {
+                        if next_char == '\x07' {
                             break;
                         }
-                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        if next_char == '\x1b' && chars.peek() == Some(&'\\') {
                             let _ = chars.next();
                             break;
                         }
@@ -985,8 +993,8 @@ fn phase4_scenario_03_all_seven_verus_kernels_compose_in_one_workspace() {
     let stream_in = b"hdr sk-compose-7-kernels tail";
     let mut single_r = VerifiedLiteralRedactor::new(pat.clone(), rep.clone(), 64).unwrap();
     let mut single_out = Vec::new();
-    for b in stream_in {
-        single_out.extend_from_slice(&single_r.push_chunk(&[*b]));
+    for byte in stream_in {
+        single_out.extend_from_slice(&single_r.push_chunk(&[*byte]));
     }
     single_out.extend_from_slice(&single_r.finish());
     assert_eq!(single_out, b"hdr [REDACTED] tail");

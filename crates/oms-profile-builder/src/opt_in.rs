@@ -74,28 +74,30 @@ pub struct TcbOptInManifest {
 impl TcbOptInManifest {
     /// Parse and validate a `tcb-opt-in.toml` string.
     pub fn from_toml_str(input: &str) -> Result<Self, ProfileBuildError> {
-        let manifest: Self =
-            toml::from_str(input).map_err(|e| ProfileBuildError::TomlError(e.to_string()))?;
+        let manifest: Self = toml::from_str(input)
+            .map_err(|error| ProfileBuildError::TomlError(error.to_string()))?;
         manifest.validate()?;
         Ok(manifest)
     }
 
     /// Read, parse, and validate a `tcb-opt-in.toml` file from disk (rejecting symlinks).
     pub fn from_toml_file(path: &Path) -> Result<Self, ProfileBuildError> {
-        let meta = fs::symlink_metadata(path).map_err(|e| ProfileBuildError::io(path, e))?;
+        let meta =
+            fs::symlink_metadata(path).map_err(|error| ProfileBuildError::io(path, error))?;
         if meta.file_type().is_symlink() {
             return Err(ProfileBuildError::SymlinkRejected {
                 path: path.to_path_buf(),
             });
         }
-        let raw = fs::read_to_string(path).map_err(|e| ProfileBuildError::io(path, e))?;
+        let raw = fs::read_to_string(path).map_err(|error| ProfileBuildError::io(path, error))?;
         Self::from_toml_str(&raw)
     }
 
     /// Serialize this manifest to deterministic pretty TOML.
     pub fn to_toml_string(&self) -> Result<String, ProfileBuildError> {
         self.validate()?;
-        toml::to_string_pretty(self).map_err(|e| ProfileBuildError::TomlError(e.to_string()))
+        toml::to_string_pretty(self)
+            .map_err(|error| ProfileBuildError::TomlError(error.to_string()))
     }
 
     /// Validate schema version, identifiers, SHA-256 digests, and duplicate entry constraints.
@@ -106,8 +108,8 @@ impl TcbOptInManifest {
                 self.opt_in_schema_version
             )));
         }
-        validate_slug_identifier("profile_name", &self.profile_name, false).map_err(|e| {
-            ProfileBuildError::InvalidOptInManifest(format!("invalid `profile_name`: {e}"))
+        validate_slug_identifier("profile_name", &self.profile_name, false).map_err(|error| {
+            ProfileBuildError::InvalidOptInManifest(format!("invalid `profile_name`: {error}"))
         })?;
 
         let mut seen = BTreeSet::new();
@@ -120,36 +122,36 @@ impl TcbOptInManifest {
                     )));
                 }
             }
-            ModuleId::new(&entry.module_id).map_err(|e| {
+            ModuleId::new(&entry.module_id).map_err(|error| {
                 ProfileBuildError::InvalidOptInManifest(format!(
-                    "invalid module_id `{}`: {e}",
+                    "invalid module_id `{}`: {error}",
                     entry.module_id
                 ))
             })?;
-            validate_crate_name(&entry.crate_name).map_err(|e| {
+            validate_crate_name(&entry.crate_name).map_err(|error| {
                 ProfileBuildError::InvalidOptInManifest(format!(
-                    "invalid crate_name `{}`: {e}",
+                    "invalid crate_name `{}`: {error}",
                     entry.crate_name
                 ))
             })?;
-            ArtifactDigest::from_hex(&entry.approved_tree_sha256).map_err(|e| {
+            ArtifactDigest::from_hex(&entry.approved_tree_sha256).map_err(|error| {
                 ProfileBuildError::InvalidOptInManifest(format!(
-                    "invalid approved_tree_sha256 for module `{}`: {e}",
+                    "invalid approved_tree_sha256 for module `{}`: {error}",
                     entry.module_id
                 ))
             })?;
             if let Some(bs_sha) = &entry.build_script_sha256 {
-                ArtifactDigest::from_hex(bs_sha).map_err(|e| {
+                ArtifactDigest::from_hex(bs_sha).map_err(|error| {
                     ProfileBuildError::InvalidOptInManifest(format!(
-                        "invalid build_script_sha256 for module `{}`: {e}",
+                        "invalid build_script_sha256 for module `{}`: {error}",
                         entry.module_id
                     ))
                 })?;
             }
             if let Some(ctor_expr) = &entry.approved_constructor_expr {
-                validate_rust_constructor_expr(ctor_expr).map_err(|e| {
+                validate_rust_constructor_expr(ctor_expr).map_err(|error| {
                     ProfileBuildError::InvalidOptInManifest(format!(
-                        "invalid approved_constructor_expr for module `{}`: {e}",
+                        "invalid approved_constructor_expr for module `{}`: {error}",
                         entry.module_id
                     ))
                 })?;
@@ -174,10 +176,10 @@ impl TcbOptInManifest {
         if self.profile_name != profile_name {
             return None;
         }
-        self.approved_modules.iter().find(|e| {
-            e.profile_name.as_deref().unwrap_or(&self.profile_name) == profile_name
-                && e.module_id == module_id
-                && e.crate_name == crate_name
+        self.approved_modules.iter().find(|entry| {
+            entry.profile_name.as_deref().unwrap_or(&self.profile_name) == profile_name
+                && entry.module_id == module_id
+                && entry.crate_name == crate_name
         })
     }
 }

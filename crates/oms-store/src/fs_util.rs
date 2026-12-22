@@ -57,9 +57,9 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), StoreError> {
     }
 
     fs::create_dir_all(dir)
-        .map_err(|e| StoreError::io(format!("create directory '{}'", dir.display()), e))?;
+        .map_err(|error| StoreError::io(format!("create directory '{}'", dir.display()), error))?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-        .map_err(|e| StoreError::io(format!("chmod 0o700 '{}'", dir.display()), e))?;
+        .map_err(|error| StoreError::io(format!("chmod 0o700 '{}'", dir.display()), error))?;
     Ok(())
 }
 
@@ -83,7 +83,7 @@ pub(crate) fn atomic_write_file(
 
     let file_name = target_path
         .file_name()
-        .and_then(|s| s.to_str())
+        .and_then(|name| name.to_str())
         .unwrap_or("file");
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -95,23 +95,28 @@ pub(crate) fn atomic_write_file(
             .create_new(true)
             .mode(mode)
             .open(&tmp_path)
-            .map_err(|e| StoreError::io(format!("create temp '{}'", tmp_path.display()), e))?;
-        file.write_all(bytes)
-            .map_err(|e| StoreError::io(format!("write temp '{}'", tmp_path.display()), e))?;
-        file.sync_all()
-            .map_err(|e| StoreError::io(format!("fsync temp '{}'", tmp_path.display()), e))?;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
-            .map_err(|e| StoreError::io(format!("chmod temp '{}'", tmp_path.display()), e))?;
+            .map_err(|error| {
+                StoreError::io(format!("create temp '{}'", tmp_path.display()), error)
+            })?;
+        file.write_all(bytes).map_err(|error| {
+            StoreError::io(format!("write temp '{}'", tmp_path.display()), error)
+        })?;
+        file.sync_all().map_err(|error| {
+            StoreError::io(format!("fsync temp '{}'", tmp_path.display()), error)
+        })?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)).map_err(|error| {
+            StoreError::io(format!("chmod temp '{}'", tmp_path.display()), error)
+        })?;
         drop(file);
 
-        fs::rename(&tmp_path, target_path).map_err(|e| {
+        fs::rename(&tmp_path, target_path).map_err(|error| {
             StoreError::io(
                 format!(
                     "atomic rename '{}' -> '{}'",
                     tmp_path.display(),
                     target_path.display()
                 ),
-                e,
+                error,
             )
         })?;
 
@@ -120,6 +125,10 @@ pub(crate) fn atomic_write_file(
     })();
 
     if write_result.is_err() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort temp file cleanup; the original write error is returned"
+        )]
         let _ = fs::remove_file(&tmp_path);
     }
     write_result
@@ -127,10 +136,12 @@ pub(crate) fn atomic_write_file(
 
 /// Fsync a directory entry table so renames/unlinks inside it are crash-durable.
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
-    let f = File::open(dir)
-        .map_err(|e| StoreError::io(format!("open dir for fsync '{}'", dir.display()), e))?;
-    f.sync_all()
-        .map_err(|e| StoreError::io(format!("fsync dir '{}'", dir.display()), e))?;
+    let dir_file = File::open(dir).map_err(|error| {
+        StoreError::io(format!("open dir for fsync '{}'", dir.display()), error)
+    })?;
+    dir_file
+        .sync_all()
+        .map_err(|error| StoreError::io(format!("fsync dir '{}'", dir.display()), error))?;
     Ok(())
 }
 
@@ -141,13 +152,14 @@ pub(crate) fn sync_tree(root: &Path) -> Result<(), StoreError> {
     while let Some(dir) = dirs.pop() {
         visited_dirs.push(dir.clone());
         let entries = fs::read_dir(&dir)
-            .map_err(|e| StoreError::io(format!("read_dir '{}'", dir.display()), e))?;
+            .map_err(|error| StoreError::io(format!("read_dir '{}'", dir.display()), error))?;
         for entry in entries {
-            let entry = entry
-                .map_err(|e| StoreError::io(format!("read_dir entry '{}'", dir.display()), e))?;
+            let entry = entry.map_err(|error| {
+                StoreError::io(format!("read_dir entry '{}'", dir.display()), error)
+            })?;
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)
-                .map_err(|e| StoreError::io(format!("lstat '{}'", path.display()), e))?;
+                .map_err(|error| StoreError::io(format!("lstat '{}'", path.display()), error))?;
             if meta.file_type().is_symlink() {
                 return Err(StoreError::Io {
                     context: format!("unexpected symlink inside staged tree '{}'", path.display()),
@@ -160,10 +172,11 @@ pub(crate) fn sync_tree(root: &Path) -> Result<(), StoreError> {
             if meta.is_dir() {
                 dirs.push(path);
             } else if meta.is_file() {
-                let f = File::open(&path)
-                    .map_err(|e| StoreError::io(format!("open '{}'", path.display()), e))?;
-                f.sync_all()
-                    .map_err(|e| StoreError::io(format!("fsync '{}'", path.display()), e))?;
+                let file = File::open(&path)
+                    .map_err(|error| StoreError::io(format!("open '{}'", path.display()), error))?;
+                file.sync_all().map_err(|error| {
+                    StoreError::io(format!("fsync '{}'", path.display()), error)
+                })?;
             }
         }
     }
@@ -184,13 +197,14 @@ pub(crate) fn make_tree_readonly(root: &Path, include_root: bool) -> Result<(), 
     while let Some(dir) = stack.pop() {
         dirs_postorder.push(dir.clone());
         let entries = fs::read_dir(&dir)
-            .map_err(|e| StoreError::io(format!("read_dir '{}'", dir.display()), e))?;
+            .map_err(|error| StoreError::io(format!("read_dir '{}'", dir.display()), error))?;
         for entry in entries {
-            let entry = entry
-                .map_err(|e| StoreError::io(format!("read_dir entry '{}'", dir.display()), e))?;
+            let entry = entry.map_err(|error| {
+                StoreError::io(format!("read_dir entry '{}'", dir.display()), error)
+            })?;
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)
-                .map_err(|e| StoreError::io(format!("lstat '{}'", path.display()), e))?;
+                .map_err(|error| StoreError::io(format!("lstat '{}'", path.display()), error))?;
             if meta.file_type().is_symlink() {
                 return Err(StoreError::Io {
                     context: format!("unexpected symlink '{}'", path.display()),
@@ -205,8 +219,8 @@ pub(crate) fn make_tree_readonly(root: &Path, include_root: bool) -> Result<(), 
             } else if meta.is_file() {
                 let exec = (meta.permissions().mode() & 0o111) != 0;
                 let mode = if exec { 0o500 } else { 0o400 };
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|e| {
-                    StoreError::io(format!("chmod readonly '{}'", path.display()), e)
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|error| {
+                    StoreError::io(format!("chmod readonly '{}'", path.display()), error)
                 })?;
             }
         }
@@ -216,8 +230,9 @@ pub(crate) fn make_tree_readonly(root: &Path, include_root: bool) -> Result<(), 
         if !include_root && dir == root {
             continue;
         }
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
-            .map_err(|e| StoreError::io(format!("chmod dir 0o500 '{}'", dir.display()), e))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).map_err(|error| {
+            StoreError::io(format!("chmod dir 0o500 '{}'", dir.display()), error)
+        })?;
     }
     Ok(())
 }
@@ -231,15 +246,24 @@ pub(crate) fn remove_tree_best_effort(root: &Path) -> Result<(), StoreError> {
     while let Some(dir) = stack.pop() {
         if let Ok(meta) = fs::symlink_metadata(&dir) {
             if meta.is_dir() && !meta.file_type().is_symlink() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort chmod; remove_dir_all below reports a tree it cannot remove"
+                )]
                 let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
                 if let Ok(entries) = fs::read_dir(&dir) {
                     for entry in entries.flatten() {
-                        let p = entry.path();
-                        if let Ok(m) = fs::symlink_metadata(&p) {
-                            if m.is_dir() && !m.file_type().is_symlink() {
-                                stack.push(p);
-                            } else if m.is_file() {
-                                let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
+                        let path = entry.path();
+                        if let Ok(entry_meta) = fs::symlink_metadata(&path) {
+                            if entry_meta.is_dir() && !entry_meta.file_type().is_symlink() {
+                                stack.push(path);
+                            } else if entry_meta.is_file() {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort chmod; remove_dir_all below reports a tree it cannot remove"
+                                )]
+                                let _ =
+                                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
                             }
                         }
                     }
@@ -247,6 +271,7 @@ pub(crate) fn remove_tree_best_effort(root: &Path) -> Result<(), StoreError> {
             }
         }
     }
-    fs::remove_dir_all(root)
-        .map_err(|e| StoreError::io(format!("remove directory tree '{}'", root.display()), e))
+    fs::remove_dir_all(root).map_err(|error| {
+        StoreError::io(format!("remove directory tree '{}'", root.display()), error)
+    })
 }

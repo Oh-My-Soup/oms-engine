@@ -2,6 +2,7 @@
 //! (`oms build --profile`, RFC-0001 v5 §4.3, §5.2, §7 Phase 3).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::expect_used, reason = "test code")]
 
 use std::{
     fs,
@@ -811,7 +812,7 @@ fn test_5_hybrid_profile_verifies_static_tcb_and_confined_artifacts_readonly() {
         .attestation
         .bundled_confined_artifacts
         .iter()
-        .find(|r| r.module_id == "oms/tool-ranker-wasm")
+        .find(|record| record.module_id == "oms/tool-ranker-wasm")
         .expect("wasm record");
     assert_eq!(wasm_rec.sha256, wasm_sha);
     assert_eq!(wasm_rec.trust_class, TrustClass::ConfinedComponent);
@@ -825,7 +826,7 @@ fn test_5_hybrid_profile_verifies_static_tcb_and_confined_artifacts_readonly() {
         .attestation
         .bundled_confined_artifacts
         .iter()
-        .find(|r| r.module_id == "oms/tool-files-rpc")
+        .find(|record| record.module_id == "oms/tool-files-rpc")
         .expect("native record");
     assert_eq!(native_rec.sha256, native_sha);
     assert_eq!(native_rec.trust_class, TrustClass::ConfinedNative);
@@ -1021,7 +1022,7 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     let mem_rec = printed_att
         .static_tcb_crates
         .iter()
-        .find(|c| c.crate_name == "oms-memory-local")
+        .find(|record| record.crate_name == "oms-memory-local")
         .expect("oms-memory-local in attestation");
     assert_eq!(mem_rec.tree_sha256, mem_sha);
     assert!(mem_rec.forbids_unsafe);
@@ -1034,7 +1035,7 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     let openai_rec = printed_att
         .static_tcb_crates
         .iter()
-        .find(|c| c.crate_name == "oms-provider-openai")
+        .find(|record| record.crate_name == "oms-provider-openai")
         .expect("oms-provider-openai in attestation");
     assert_eq!(openai_rec.tree_sha256, openai_sha);
     assert!(openai_rec.forbids_unsafe);
@@ -1279,7 +1280,7 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
         after_extra
             .audited_files
             .iter()
-            .any(|p| p == "extra/evil.rs"),
+            .any(|path| path == "extra/evil.rs"),
         "extra/evil.rs must appear in audited_files"
     );
     assert!(
@@ -1307,7 +1308,7 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
         inc_audit
             .audited_files
             .iter()
-            .any(|p| p == "src/payload.inc"),
+            .any(|path| path == "src/payload.inc"),
         "src/payload.inc must be included in Merkle tree"
     );
     assert!(

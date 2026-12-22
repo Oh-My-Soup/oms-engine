@@ -127,7 +127,7 @@ impl OciArtifactRef {
                 reason: "OCI reference must not be empty".to_owned(),
             });
         }
-        if trimmed.bytes().any(|b| b == 0) || trimmed.contains('\\') {
+        if trimmed.bytes().any(|byte| byte == 0) || trimmed.contains('\\') {
             return Err(StoreError::OciInvalidReference {
                 reference: trimmed.to_owned(),
                 reason: "OCI reference must not contain NUL bytes or backslashes".to_owned(),
@@ -206,11 +206,12 @@ impl OciArtifactRef {
             });
         };
 
-        let manifest_digest =
-            ContentDigest::from_hex(hex_digest).map_err(|e| StoreError::OciInvalidReference {
+        let manifest_digest = ContentDigest::from_hex(hex_digest).map_err(|error| {
+            StoreError::OciInvalidReference {
                 reference: trimmed.to_owned(),
-                reason: format!("invalid manifest SHA-256 hex digest: {e}"),
-            })?;
+                reason: format!("invalid manifest SHA-256 hex digest: {error}"),
+            }
+        })?;
 
         Ok(Self {
             registry: authority.to_owned(),
@@ -223,8 +224,8 @@ impl OciArtifactRef {
     /// into an immutable [`OciArtifactRef`] + [`OciAuthAnchor::VerifiedTufTarget`] strictly via
     /// an authenticated [`VerifiedTufCatalog`] (`R20`, `R21`).
     ///
-    /// - If `<tag>` is `"latest"`, resolves the highest verified SemVer version in `catalog.targets`.
-    /// - Otherwise `<tag>` (optionally prefixed with `'v'`) must parse as an exact SemVer version
+    /// - If `<tag>` is `"latest"`, resolves the highest verified `SemVer` version in `catalog.targets`.
+    /// - Otherwise `<tag>` (optionally prefixed with `'v'`) must parse as an exact `SemVer` version
     ///   present in `catalog.targets`.
     /// - `manifest_digests_by_artifact` maps the TUF-authenticated `target.artifact_digest` to its
     ///   immutable OCI manifest SHA-256 digest.
@@ -307,11 +308,14 @@ impl OciArtifactRef {
             None | Some("latest") => None,
             Some(ver_tag) => {
                 let clean = ver_tag.strip_prefix('v').unwrap_or(ver_tag);
-                let parsed_ver =
-                    semver::Version::parse(clean).map_err(|e| StoreError::OciInvalidReference {
+                let parsed_ver = semver::Version::parse(clean).map_err(|error| {
+                    StoreError::OciInvalidReference {
                         reference: trimmed.to_owned(),
-                        reason: format!("OCI tag '{ver_tag}' is not a valid semantic version: {e}"),
-                    })?;
+                        reason: format!(
+                            "OCI tag '{ver_tag}' is not a valid semantic version: {error}"
+                        ),
+                    }
+                })?;
                 Some(parsed_ver.to_string())
             }
         };
@@ -377,9 +381,9 @@ impl OciArtifactRef {
             self.registry,
             self.manifest_v2_path()
         );
-        Url::parse(&raw).map_err(|e| StoreError::OciTransport {
+        Url::parse(&raw).map_err(|error| StoreError::OciTransport {
             url: raw,
-            reason: format!("invalid OCI manifest URL: {e}"),
+            reason: format!("invalid OCI manifest URL: {error}"),
         })
     }
 
@@ -390,9 +394,9 @@ impl OciArtifactRef {
             self.registry,
             self.blob_v2_path(blob_digest_hex)
         );
-        Url::parse(&raw).map_err(|e| StoreError::OciTransport {
+        Url::parse(&raw).map_err(|error| StoreError::OciTransport {
             url: raw,
-            reason: format!("invalid OCI blob URL: {e}"),
+            reason: format!("invalid OCI blob URL: {error}"),
         })
     }
 }
@@ -423,9 +427,9 @@ impl OciDescriptor {
                 self.digest
             ))
         })?;
-        ContentDigest::from_hex(hex_part).map_err(|e| {
+        ContentDigest::from_hex(hex_part).map_err(|error| {
             StoreError::OciManifestInvalid(format!(
-                "invalid OCI descriptor SHA-256 digest '{}': {e}",
+                "invalid OCI descriptor SHA-256 digest '{}': {error}",
                 self.digest
             ))
         })
@@ -439,9 +443,9 @@ impl OciDescriptor {
                 self.digest
             ))
         })?;
-        ArtifactDigest::from_hex(hex_part).map_err(|e| {
+        ArtifactDigest::from_hex(hex_part).map_err(|error| {
             StoreError::OciManifestInvalid(format!(
-                "invalid OCI layer descriptor SHA-256 digest '{}': {e}",
+                "invalid OCI layer descriptor SHA-256 digest '{}': {error}",
                 self.digest
             ))
         })
@@ -687,7 +691,7 @@ impl OciAttestationEnvelope {
         }
         if self.oci_manifest_digest != oci_ref.manifest_digest {
             return Err(StoreError::DigestMismatch {
-                subject: format!("OCI manifest digest against attestation for '{}'", oci_ref),
+                subject: format!("OCI manifest digest against attestation for '{oci_ref}'"),
                 expected: self.oci_manifest_digest.as_hex().to_owned(),
                 actual: oci_ref.manifest_digest.as_hex().to_owned(),
             });
@@ -704,6 +708,10 @@ impl OciAttestationEnvelope {
 /// pull MUST be anchored either by a Verus-verified TUF `Targets` catalog or by an Ed25519-signed
 /// target attestation under an independently bootstrapped [`OciTrustRoot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "public variant fields; boxing them would break callers that build or match them"
+)]
 pub enum OciAuthAnchor {
     /// Target metadata & layer SHA-256 authenticated by a verified TUF `Targets` catalog.
     VerifiedTufTarget {
@@ -1057,9 +1065,9 @@ impl OciStoreClient {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(self.request_timeout_ms))
             .build()
-            .map_err(|e| StoreError::OciTransport {
+            .map_err(|error| StoreError::OciTransport {
                 url: oci_ref.to_uri(),
-                reason: format!("failed to build OCI HTTP client: {e}"),
+                reason: format!("failed to build OCI HTTP client: {error}"),
             })?;
 
         // Step 3: Fetch `/v2/<repo>/manifests/sha256:<manifest_digest>` with bounded size.
@@ -1071,9 +1079,9 @@ impl OciStoreClient {
             .header(reqwest::header::ACCEPT, accept_header)
             .send()
             .await
-            .map_err(|e| StoreError::OciTransport {
+            .map_err(|error| StoreError::OciTransport {
                 url: manifest_url.to_string(),
-                reason: format!("HTTP GET manifest failed: {e}"),
+                reason: format!("HTTP GET manifest failed: {error}"),
             })?;
 
         if !manifest_resp.status().is_success() {
@@ -1086,7 +1094,7 @@ impl OciStoreClient {
         let resp_content_type = manifest_resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
+            .and_then(|value| value.to_str().ok())
             .map(|ct| {
                 ct.split(';')
                     .next()
@@ -1122,8 +1130,10 @@ impl OciStoreClient {
 
         // Step 5: Parse OCI manifest JSON and locate unique OMS module `.tar.gz` layer.
         let oci_manifest: OciImageManifest =
-            serde_json::from_slice(&raw_manifest_bytes).map_err(|e| {
-                StoreError::OciManifestInvalid(format!("failed to parse OCI manifest JSON: {e}"))
+            serde_json::from_slice(&raw_manifest_bytes).map_err(|error| {
+                StoreError::OciManifestInvalid(format!(
+                    "failed to parse OCI manifest JSON: {error}"
+                ))
             })?;
         let module_layer = oci_manifest.validate_and_locate_module_layer()?;
 
@@ -1156,9 +1166,9 @@ impl OciStoreClient {
             .get(blob_url.clone())
             .send()
             .await
-            .map_err(|e| StoreError::OciTransport {
+            .map_err(|error| StoreError::OciTransport {
                 url: blob_url.to_string(),
-                reason: format!("HTTP GET layer blob failed: {e}"),
+                reason: format!("HTTP GET layer blob failed: {error}"),
             })?;
 
         if !blob_resp.status().is_success() {
@@ -1221,10 +1231,14 @@ async fn read_oci_response_bounded(
     }
 
     let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| StoreError::OciTransport {
-        url: url.to_string(),
-        reason: format!("error reading OCI HTTP stream: {e}"),
-    })? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|error| StoreError::OciTransport {
+            url: url.to_string(),
+            reason: format!("error reading OCI HTTP stream: {error}"),
+        })?
+    {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(StoreError::OciTransport {
                 url: url.to_string(),
@@ -1344,11 +1358,8 @@ fn verify_tuf_catalog_quorum_at(
 }
 
 fn strip_oci_scheme(raw: &str) -> Option<&str> {
-    if raw.len() >= 6 && raw.as_bytes()[..6].eq_ignore_ascii_case(b"oci://") {
-        Some(&raw[6..])
-    } else {
-        None
-    }
+    let (scheme, rest) = raw.split_at_checked("oci://".len())?;
+    scheme.eq_ignore_ascii_case("oci://").then_some(rest)
 }
 
 fn validate_registry_authority(authority: &str, full_ref: &str) -> Result<(), StoreError> {
@@ -1366,9 +1377,9 @@ fn validate_registry_authority(authority: &str, full_ref: &str) -> Result<(), St
     }
 
     let probe_url = format!("https://{authority}/");
-    let parsed = Url::parse(&probe_url).map_err(|e| StoreError::OciInvalidReference {
+    let parsed = Url::parse(&probe_url).map_err(|error| StoreError::OciInvalidReference {
         reference: full_ref.to_owned(),
-        reason: format!("invalid OCI registry host[:port] '{authority}': {e}"),
+        reason: format!("invalid OCI registry host[:port] '{authority}': {error}"),
     })?;
     if parsed.host_str().is_none_or(str::is_empty)
         || !parsed.username().is_empty()
@@ -1425,18 +1436,18 @@ fn validate_oci_repository_path(repo: &str, full_ref: &str) -> Result<(), StoreE
 
 fn is_valid_oci_repo_segment(seg: &str) -> bool {
     let bytes = seg.as_bytes();
-    if bytes.is_empty() {
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
         return false;
     }
-    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+    if !last.is_ascii_lowercase() && !last.is_ascii_digit() {
         return false;
     }
-    if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+    })
 }
 
 fn is_loopback_authority(authority: &str) -> bool {

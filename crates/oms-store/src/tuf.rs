@@ -75,13 +75,13 @@ pub fn sha256_bytes_to_kernel_digest(bytes: &[u8]) -> Digest256 {
 }
 
 fn hex_sha256_to_kernel_digest(hex_str: &str) -> Result<Digest256, StoreError> {
-    let decoded = hex::decode(hex_str).map_err(|e| {
-        StoreError::TufMetadataInvalid(format!("invalid SHA-256 hex '{hex_str}': {e}"))
+    let decoded = hex::decode(hex_str).map_err(|error| {
+        StoreError::TufMetadataInvalid(format!("invalid SHA-256 hex '{hex_str}': {error}"))
     })?;
-    let arr: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
+    let arr: [u8; 32] = decoded.try_into().map_err(|bytes: Vec<u8>| {
         StoreError::TufMetadataInvalid(format!(
             "SHA-256 digest must decode to 32 bytes, got {}",
-            v.len()
+            bytes.len()
         ))
     })?;
     Ok(Digest256::from_bytes(&arr))
@@ -94,15 +94,15 @@ pub fn validate_relative_path_with_kernel(
 ) -> Result<Vec<Vec<u8>>, StoreError> {
     let reserved_ids: Vec<u64> = extra_reserved_names
         .iter()
-        .map(|s| component_norm_id(s.as_bytes()))
+        .map(|name| component_norm_id(name.as_bytes()))
         .collect();
     let comps: Vec<Vec<u8>> = if rel_path.is_empty() {
         Vec::new()
     } else {
         rel_path
             .as_bytes()
-            .split(|&b| b == b'/')
-            .map(|seg| seg.to_vec())
+            .split(|&byte| byte == b'/')
+            .map(<[u8]>::to_vec)
             .collect()
     };
     validate_relative_components(&comps, &reserved_ids)?;
@@ -110,7 +110,7 @@ pub fn validate_relative_path_with_kernel(
 }
 
 /// Pre-validate every entry inside a `.tar.gz` archive against `oms-platform-fs-safe`'s
-/// bounded streaming gzip + strict USTAR/PAX/GNU LongName parser (64 KiB PAX cap, hard
+/// bounded streaming gzip + strict USTAR/PAX/GNU `LongName` parser (64 KiB PAX cap, hard
 /// decompressed stream ceiling) and the Verus-verified
 /// `oms_store_kernel::validate_relative_components`, `normalized_path_hash`, and
 /// [`oms_store_kernel::ArchiveBudget`] BEFORE filesystem extraction.
@@ -121,7 +121,7 @@ pub fn validate_archive_with_kernel(
     let reserved_ids: Vec<u64> = limits
         .extra_reserved_names
         .iter()
-        .map(|s| component_norm_id(s.as_bytes()))
+        .map(|name| component_norm_id(name.as_bytes()))
         .collect();
 
     let entries = inspect_tar_gz_entries_bounded(archive_bytes, limits)?;
@@ -137,8 +137,8 @@ pub fn validate_archive_with_kernel(
             Vec::new()
         } else {
             path_bytes
-                .split(|&b| b == b'/')
-                .map(|seg| seg.to_vec())
+                .split(|&byte| byte == b'/')
+                .map(<[u8]>::to_vec)
                 .collect()
         };
 
@@ -264,7 +264,7 @@ impl<T: Serialize> SignedTufRole<T> {
     /// `N -> N+1` root key rotation), deduplicating by `key_id` and sorting deterministically.
     pub fn add_signatures(&mut self, signers: &[&TufSigningKey]) -> Result<(), StoreError> {
         let canonical = self.canonical_signed_bytes()?;
-        let mut existing_ids: HashSet<u64> = self.signatures.iter().map(|s| s.key_id).collect();
+        let mut existing_ids: HashSet<u64> = self.signatures.iter().map(|sig| sig.key_id).collect();
         for signer in signers {
             if existing_ids.insert(signer.key_id) {
                 self.signatures.push(TufSignature {
@@ -273,7 +273,7 @@ impl<T: Serialize> SignedTufRole<T> {
                 });
             }
         }
-        self.signatures.sort_by_key(|s| s.key_id);
+        self.signatures.sort_by_key(|sig| sig.key_id);
         Ok(())
     }
 
@@ -427,8 +427,8 @@ impl TufRootRole {
 
         let mut distinct_pubkeys: HashSet<[u8; 32]> = HashSet::with_capacity(self.keys.len());
         for (&kid, pk_hex) in &self.keys {
-            let vk = decode_verifying_key(pk_hex).map_err(|e| {
-                StoreError::TufMetadataInvalid(format!("invalid Ed25519 key_id {kid}: {e}"))
+            let vk = decode_verifying_key(pk_hex).map_err(|error| {
+                StoreError::TufMetadataInvalid(format!("invalid Ed25519 key_id {kid}: {error}"))
             })?;
             if !distinct_pubkeys.insert(vk.to_bytes()) {
                 return Err(StoreError::TufMetadataInvalid(format!(
@@ -615,18 +615,18 @@ impl TufTargetsRole {
         expires_at_unix_secs: u64,
         mut targets: Vec<SignedTargetEntry>,
     ) -> Self {
-        targets.sort_by(|a, b| {
+        targets.sort_by(|left, right| {
             (
-                a.module_id.as_str(),
-                &a.version,
-                a.target_triple.as_str(),
-                a.artifact_digest.as_hex(),
+                left.module_id.as_str(),
+                &left.version,
+                left.target_triple.as_str(),
+                left.artifact_digest.as_hex(),
             )
                 .cmp(&(
-                    b.module_id.as_str(),
-                    &b.version,
-                    b.target_triple.as_str(),
-                    b.artifact_digest.as_hex(),
+                    right.module_id.as_str(),
+                    &right.version,
+                    right.target_triple.as_str(),
+                    right.artifact_digest.as_hex(),
                 ))
         });
         Self {
@@ -731,20 +731,22 @@ impl TufTargetsRole {
         self.validate(&self.store_trust_root_id)?;
 
         let requested_version = match version {
-            Some(v) => Some(semver::Version::parse(v).map_err(|e| {
-                StoreError::TufMetadataInvalid(format!("invalid requested version '{v}': {e}"))
+            Some(raw_version) => Some(semver::Version::parse(raw_version).map_err(|error| {
+                StoreError::TufMetadataInvalid(format!(
+                    "invalid requested version '{raw_version}': {error}"
+                ))
             })?),
             None => None,
         };
 
         let requested_lower = module_id.to_lowercase();
-        for t in &self.targets {
-            if t.module_id.as_str().to_lowercase() == requested_lower
-                && t.module_id.as_str() != module_id
+        for target in &self.targets {
+            if target.module_id.as_str().to_lowercase() == requested_lower
+                && target.module_id.as_str() != module_id
             {
                 return Err(StoreError::TufMetadataInvalid(format!(
                     "module_id lookup '{}' collides case-insensitively with target '{}'",
-                    module_id, t.module_id
+                    module_id, target.module_id
                 )));
             }
         }
@@ -752,16 +754,16 @@ impl TufTargetsRole {
         let mut matches: Vec<&SignedTargetEntry> = self
             .targets
             .iter()
-            .filter(|t| {
-                t.module_id.as_str() == module_id
-                    && &t.target_triple == target_triple
+            .filter(|target| {
+                target.module_id.as_str() == module_id
+                    && &target.target_triple == target_triple
                     && requested_version
                         .as_ref()
-                        .is_none_or(|wanted| &t.version == wanted)
+                        .is_none_or(|wanted| &target.version == wanted)
             })
             .collect();
 
-        matches.sort_by(|a, b| a.version.cmp(&b.version));
+        matches.sort_by(|left, right| left.version.cmp(&right.version));
         matches.pop().ok_or_else(|| StoreError::TargetNotFound {
             module_id: module_id.to_owned(),
             version: version.map(ToOwned::to_owned),
@@ -817,16 +819,18 @@ impl TufBootstrapRoot {
         path: &Path,
         now_unix_secs: u64,
     ) -> Result<Self, StoreError> {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| StoreError::io(format!("lstat bootstrap root '{}'", path.display()), e))?;
+        let meta = fs::symlink_metadata(path).map_err(|error| {
+            StoreError::io(format!("lstat bootstrap root '{}'", path.display()), error)
+        })?;
         if meta.file_type().is_symlink() {
             return Err(StoreError::InvalidTrustRoot(format!(
                 "refusing symlink TUF bootstrap root '{}'",
                 path.display()
             )));
         }
-        let bytes = fs::read(path)
-            .map_err(|e| StoreError::io(format!("read bootstrap root '{}'", path.display()), e))?;
+        let bytes = fs::read(path).map_err(|error| {
+            StoreError::io(format!("read bootstrap root '{}'", path.display()), error)
+        })?;
         Self::from_json_bytes(trust_root_id, &bytes, now_unix_secs)
     }
 
@@ -935,21 +939,19 @@ impl TufRemoteStoreConfig {
     /// Join a relative TUF metadata or artifact path onto `self.repository_url`.
     pub fn endpoint_url(&self, rel_path: &str) -> Result<Url, StoreError> {
         validate_relative_path_with_kernel(rel_path, &[])?;
-        let base = Url::parse(&self.repository_url).map_err(|e| StoreError::TufTransport {
+        let base = Url::parse(&self.repository_url).map_err(|error| StoreError::TufTransport {
             url: self.repository_url.clone(),
-            reason: format!("invalid repository URL: {e}"),
+            reason: format!("invalid repository URL: {error}"),
         })?;
-        base.join(rel_path).map_err(|e| StoreError::TufTransport {
-            url: format!("{}{rel_path}", self.repository_url),
-            reason: format!("failed to join relative TUF path '{rel_path}': {e}"),
-        })
+        base.join(rel_path)
+            .map_err(|error| StoreError::TufTransport {
+                url: format!("{}{rel_path}", self.repository_url),
+                reason: format!("failed to join relative TUF path '{rel_path}': {error}"),
+            })
     }
 }
 
 fn validate_tuf_http_repository_url(raw: &str) -> Result<String, StoreError> {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-
     // Non-TUF mutable VCS / container / transport schemes ALWAYS fail closed under R20.
     const NON_TUF_MUTABLE_PREFIXES: &[&str] = &[
         "git://",
@@ -964,6 +966,9 @@ fn validate_tuf_http_repository_url(raw: &str) -> Result<String, StoreError> {
         "ws://",
         "wss://",
     ];
+
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if NON_TUF_MUTABLE_PREFIXES
         .iter()
         .any(|prefix| lower.starts_with(prefix))
@@ -983,9 +988,9 @@ fn validate_tuf_http_repository_url(raw: &str) -> Result<String, StoreError> {
         }
     }
 
-    let mut parsed = Url::parse(trimmed).map_err(|e| StoreError::TufTransport {
+    let mut parsed = Url::parse(trimmed).map_err(|error| StoreError::TufTransport {
         url: trimmed.to_owned(),
-        reason: format!("invalid HTTP(S) TUF repository URL: {e}"),
+        reason: format!("invalid HTTP(S) TUF repository URL: {error}"),
     })?;
 
     match parsed.scheme() {
@@ -1131,8 +1136,9 @@ impl TufStateStore {
             ",
         )?;
 
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), e))?;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), error)
+        })?;
 
         Ok(Self {
             db_path,
@@ -1187,7 +1193,7 @@ impl TufStateStore {
 
         let initial_verifier = bootstrap.validate_at(now_unix_secs)?;
         let root_json = String::from_utf8(bootstrap.signed_root.to_pretty_json_bytes()?)
-            .map_err(|e| StoreError::TufMetadataInvalid(format!("UTF-8 error: {e}")))?;
+            .map_err(|error| StoreError::TufMetadataInvalid(format!("UTF-8 error: {error}")))?;
         let hw_root = u64_to_sql_i64(initial_verifier.high_water_root())?;
         let updated_i64 = u64_to_sql_i64(now_unix_secs)?;
 
@@ -1392,7 +1398,7 @@ impl TufStateStore {
         now_unix_secs: u64,
     ) -> Result<(), StoreError> {
         let new_root_json = String::from_utf8(new_root.to_pretty_json_bytes()?)
-            .map_err(|e| StoreError::TufMetadataInvalid(format!("UTF-8 error: {e}")))?;
+            .map_err(|error| StoreError::TufMetadataInvalid(format!("UTF-8 error: {error}")))?;
         let new_version = new_root.signed.version;
 
         let mut conn = self.lock_conn();
@@ -1400,7 +1406,7 @@ impl TufStateStore {
         let cur_hw_root_i64: i64 = tx.query_row(
             "SELECT high_water_root FROM tuf_repository_state WHERE store_trust_root_id = ?1",
             params![trust_root_id.as_str()],
-            |r| r.get(0),
+            |row| row.get(0),
         )?;
         let cur_hw_root = sql_i64_to_u64(cur_hw_root_i64)?;
         if new_version <= cur_hw_root {
@@ -1452,7 +1458,7 @@ impl TufStateStore {
              WHERE store_trust_root_id = ?1
             ",
             params![trust_root_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
 
         let new_root = verifier.high_water_root();
@@ -1555,7 +1561,7 @@ impl TufStateStore {
                    AND artifact_digest = ?2
                 ",
                 params![trust_root_id.as_str(), artifact_digest.as_hex()],
-                |r| r.get::<_, Vec<u8>>(0),
+                |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?;
         Ok(bytes_opt)
@@ -1564,7 +1570,7 @@ impl TufStateStore {
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1864,9 +1870,9 @@ impl TufRemoteClient {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()
-            .map_err(|e| StoreError::TufTransport {
+            .map_err(|error| StoreError::TufTransport {
                 url: config.repository_url.clone(),
-                reason: format!("failed to build HTTP client: {e}"),
+                reason: format!("failed to build HTTP client: {error}"),
             })?;
 
         let extract_limits = ExtractLimits {
@@ -2278,9 +2284,9 @@ impl TufRemoteClient {
             .get(url.clone())
             .send()
             .await
-            .map_err(|e| StoreError::TufTransport {
+            .map_err(|error| StoreError::TufTransport {
                 url: url.to_string(),
-                reason: format!("HTTP GET failed: {e}"),
+                reason: format!("HTTP GET failed: {error}"),
             })?;
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
@@ -2303,9 +2309,9 @@ impl TufRemoteClient {
             .get(url.clone())
             .send()
             .await
-            .map_err(|e| StoreError::TufTransport {
+            .map_err(|error| StoreError::TufTransport {
                 url: url.to_string(),
-                reason: format!("HTTP GET failed: {e}"),
+                reason: format!("HTTP GET failed: {error}"),
             })?;
 
         if !resp.status().is_success() {
@@ -2348,10 +2354,14 @@ async fn read_response_bounded(
     }
 
     let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| StoreError::TufTransport {
-        url: url.to_string(),
-        reason: format!("error reading HTTP response stream: {e}"),
-    })? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|error| StoreError::TufTransport {
+            url: url.to_string(),
+            reason: format!("error reading HTTP response stream: {error}"),
+        })?
+    {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(StoreError::TufTransport {
                 url: url.to_string(),
@@ -2364,14 +2374,16 @@ async fn read_response_bounded(
 }
 
 fn parse_tuf_json<T: DeserializeOwned>(bytes: &[u8], label: &str) -> Result<T, StoreError> {
-    serde_json::from_slice(bytes).map_err(|e| {
-        StoreError::TufMetadataInvalid(format!("failed to parse TUF metadata '{label}': {e}"))
+    serde_json::from_slice(bytes).map_err(|error| {
+        StoreError::TufMetadataInvalid(format!("failed to parse TUF metadata '{label}': {error}"))
     })
 }
 
 fn bytes_to_utf8(bytes: Vec<u8>, label: &str) -> Result<String, StoreError> {
-    String::from_utf8(bytes).map_err(|e| {
-        StoreError::TufMetadataInvalid(format!("TUF metadata '{label}' is not valid UTF-8: {e}"))
+    String::from_utf8(bytes).map_err(|error| {
+        StoreError::TufMetadataInvalid(format!(
+            "TUF metadata '{label}' is not valid UTF-8: {error}"
+        ))
     })
 }
 

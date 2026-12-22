@@ -70,8 +70,8 @@ impl BrokerSecretEntry {
         allowed_path_prefixes: Vec<String>,
     ) -> Result<Self, SdkError> {
         let normalized_origins = allowed_origins
-            .iter()
-            .map(|origin| parse_canonical_origin(origin))
+            .into_iter()
+            .map(|origin| parse_canonical_origin(&origin))
             .collect::<Result<Vec<_>, _>>()?;
         validate_path_prefixes(&allowed_path_prefixes)?;
         Ok(Self {
@@ -184,9 +184,7 @@ fn authorize_url_for_secret(
     entry: &BrokerSecretEntry,
 ) -> Result<(), SdkError> {
     let origin_allowed = entry.allowed_origins.iter().any(|allowed| {
-        parse_canonical_origin(allowed)
-            .map(|canonical| canonical == target_origin)
-            .unwrap_or(false)
+        parse_canonical_origin(allowed).is_ok_and(|canonical| canonical == target_origin)
     });
 
     if !origin_allowed {
@@ -247,14 +245,14 @@ pub struct ScopedHttpCredentialBroker {
     max_response_bytes: usize,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "secrets and the redactor are shown only as a count and a flag so no credential reaches debug output, and the HTTP client holds no broker state"
+)]
 impl fmt::Debug for ScopedHttpCredentialBroker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secret_count = self.secrets.read().map(|g| g.len()).unwrap_or_default();
-        let has_redactor = self
-            .redactor
-            .read()
-            .map(|g| g.is_some())
-            .unwrap_or_default();
+        let secret_count = self.secrets.read().map_or_default(|guard| guard.len());
+        let has_redactor = self.redactor.read().is_ok_and(|guard| guard.is_some());
         f.debug_struct("ScopedHttpCredentialBroker")
             .field("epochs", &self.epochs)
             .field("secret_count", &secret_count)
@@ -310,7 +308,7 @@ impl ScopedHttpCredentialBroker {
         let mut guard = self
             .redactor
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = redactor;
     }
 
@@ -331,13 +329,13 @@ impl ScopedHttpCredentialBroker {
             let mut guard = self
                 .secrets
                 .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let prev = guard.insert(entry.handle.clone(), entry.clone());
             prev.as_ref()
                 .is_some_and(|old| is_scope_narrowed(old, &entry))
         };
         if narrowed {
-            let _ = self.epochs.bump_capability();
+            self.epochs.bump_capability()?;
         }
         Ok(())
     }
@@ -349,10 +347,14 @@ impl ScopedHttpCredentialBroker {
             let mut guard = self
                 .secrets
                 .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.remove(handle).is_some()
         };
         if removed {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the bump fails only when the u64 epoch is exhausted, and the removed handle is already denied because every hop looks it up again"
+            )]
             let _ = self.epochs.bump_capability();
         }
         removed
@@ -372,7 +374,7 @@ impl ScopedHttpCredentialBroker {
         if let Some(ref redactor) = *self
             .redactor
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             bytes = redactor.redact_bytes(&bytes);
         }
@@ -394,7 +396,7 @@ impl ScopedHttpCredentialBroker {
         let guard = self
             .secrets
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard
             .values()
             .filter(|entry| !entry.secret_value.is_empty())
@@ -416,7 +418,7 @@ impl ScopedHttpCredentialBroker {
         if let Some(ref redactor) = *self
             .redactor
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             bytes = redactor.redact_bytes(&bytes);
         }
@@ -435,7 +437,7 @@ impl ScopedHttpCredentialBroker {
         let guard = self
             .secrets
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(handle).cloned()
     }
 }
@@ -694,9 +696,9 @@ impl ScopedHttpCredentialBroker {
                         let location_raw = response
                             .headers()
                             .get(LOCATION)
-                            .and_then(|v| v.to_str().ok())
+                            .and_then(|value| value.to_str().ok())
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|location| !location.is_empty())
                             .ok_or_else(|| {
                                 SdkError::CapabilityDenied(
                                     "HTTP redirect missing valid Location header".to_owned(),
@@ -722,8 +724,7 @@ impl ScopedHttpCredentialBroker {
                             RedirectPolicy::AllowListedOrigins { origins } => {
                                 let allowed_by_policy = origins.iter().any(|allowed| {
                                     parse_canonical_origin(allowed)
-                                        .map(|canonical| canonical == next_origin)
-                                        .unwrap_or(false)
+                                        .is_ok_and(|canonical| canonical == next_origin)
                                 });
                                 if !allowed_by_policy {
                                     return Err(SdkError::CapabilityDenied(format!(
@@ -731,7 +732,11 @@ impl ScopedHttpCredentialBroker {
                                     )));
                                 }
                             }
-                            RedirectPolicy::DenyAll => unreachable!(),
+                            RedirectPolicy::DenyAll => {
+                                return Err(SdkError::CapabilityDenied(
+                                    "HTTP redirect denied by RedirectPolicy::DenyAll".to_owned(),
+                                ));
+                            }
                         }
 
                         // Re-fetch live secret entry & reauthorize redirect target on EVERY hop.
@@ -830,22 +835,26 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
         tokio::spawn(async move {
             let scrub = |raw: &str| -> String {
                 let mut text = {
-                    let guard = redactor.read().unwrap_or_else(|p| p.into_inner());
-                    if let Some(ref r) = *guard {
-                        String::from_utf8_lossy(&r.redact_bytes(raw.as_bytes())).into_owned()
+                    let guard = redactor
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(active) = &*guard {
+                        String::from_utf8_lossy(&active.redact_bytes(raw.as_bytes())).into_owned()
                     } else {
                         raw.to_owned()
                     }
                 };
                 let literals: Vec<ProtectedSecret> = {
-                    let guard = secrets.read().unwrap_or_else(|p| p.into_inner());
+                    let guard = secrets
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard
                         .values()
-                        .filter(|e| !e.secret_value.is_empty())
-                        .map(|e| {
+                        .filter(|entry| !entry.secret_value.is_empty())
+                        .map(|entry| {
                             ProtectedSecret::new(
-                                e.handle.to_string(),
-                                e.secret_value.as_bytes().to_vec(),
+                                entry.handle.to_string(),
+                                entry.secret_value.as_bytes().to_vec(),
                                 b"[REDACTED]".to_vec(),
                             )
                         })
@@ -866,6 +875,10 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                     Ok(Ok(Some(chunk))) => {
                         total_bytes = total_bytes.saturating_add(chunk.len());
                         if total_bytes > max_bytes {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "send fails only when the stream consumer is gone, and the task ends right after"
+                            )]
                             let _ = tx
                                 .send(Err(SdkError::CapabilityDenied(format!(
                                     "HTTP streaming response exceeded broker limit of {max_bytes} bytes"
@@ -879,6 +892,10 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                     }
                     Ok(Ok(None)) => break,
                     Ok(Err(err)) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "send fails only when the stream consumer is gone, and the task ends right after"
+                        )]
                         let _ = tx
                             .send(Err(SdkError::Internal(scrub(&format!(
                                 "HTTP broker failed reading streaming chunk: {err}"
@@ -887,6 +904,10 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                         break;
                     }
                     Err(_) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "send fails only when the stream consumer is gone, and the task ends right after"
+                        )]
                         let _ = tx
                             .send(Err(SdkError::Internal(format!(
                                 "HTTP broker stream idle timeout after {}ms",

@@ -11,6 +11,14 @@
 //! 7. Output byte cap rejects oversized guest responses (`WasmHostError::OutputLimitExceeded`).
 //! 8. Epoch interruption deterministically aborts stalled guests (`WasmHostError::ExecutionTimedOut`).
 
+#![allow(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
+
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -199,7 +207,10 @@ async fn test_valid_brokered_fs_read_succeeds() {
 
     // 1. Discover exported tools via list_tools() (runs with zero host caps!).
     let descriptors = host.list_tools().await.expect("list_tools must succeed");
-    let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
+    let names: Vec<&str> = descriptors
+        .iter()
+        .map(|descriptor| descriptor.name.as_str())
+        .collect();
     assert!(names.contains(&"wasm_read_file"));
     assert!(names.contains(&"wasm_infinite_loop"));
     assert!(names.contains(&"wasm_memory_bomb"));
@@ -243,7 +254,7 @@ async fn test_valid_brokered_fs_read_succeeds() {
     let tools = host.load_tools().await.expect("load_tools must succeed");
     let read_tool = tools
         .into_iter()
-        .find(|t| t.descriptor().tool_id == "wasm_read_file")
+        .find(|tool| tool.descriptor().tool_id == "wasm_read_file")
         .expect("wasm_read_file tool adapter must exist");
 
     let inv = make_tool_invocation(
@@ -408,7 +419,7 @@ async fn test_unauthorized_fs_and_stale_lease_denied() {
         .await
         .expect("load tools")
         .into_iter()
-        .find(|t| t.descriptor().tool_id == "wasm_read_file")
+        .find(|tool| tool.descriptor().tool_id == "wasm_read_file")
         .expect("wasm_read_file tool");
     let sdk_err = read_tool
         .execute(
@@ -730,7 +741,7 @@ async fn test_epoch_deadline_interrupts_stall() {
     let tools = host.load_tools().await.expect("load_tools");
     let loop_tool = tools
         .into_iter()
-        .find(|t| t.descriptor().tool_id == "wasm_infinite_loop")
+        .find(|tool| tool.descriptor().tool_id == "wasm_infinite_loop")
         .expect("wasm_infinite_loop tool");
     let inv = make_tool_invocation(
         "wasm_infinite_loop",
@@ -828,7 +839,7 @@ async fn test_t1_c1_missing_authorization_binding_fails_closed() {
         .await
         .expect("load_tools")
         .into_iter()
-        .find(|t| t.descriptor().tool_id == "wasm_read_file")
+        .find(|tool| tool.descriptor().tool_id == "wasm_read_file")
         .expect("wasm_read_file");
     let sdk_err = read_tool
         .execute(
@@ -1040,7 +1051,7 @@ async fn test_t1_c1_stale_epoch_error_scrubs_live_epoch_digits() {
         "live epoch digits '{live_digits}' MUST NOT leak to Wasm guest: {display}"
     );
     assert!(
-        !display.chars().any(|c| c.is_ascii_digit()),
+        !display.chars().any(|character| character.is_ascii_digit()),
         "stale epoch error returned to Wasm guest MUST contain zero epoch digits: {display}"
     );
 }

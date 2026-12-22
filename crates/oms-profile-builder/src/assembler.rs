@@ -127,7 +127,7 @@ pub fn assemble_profile_bundle(
     let has_static_modules = profile
         .all_modules()
         .iter()
-        .any(|(_, m)| m.transport == ProfileTransport::TrustedStatic);
+        .any(|(_, module)| module.transport == ProfileTransport::TrustedStatic);
     if !has_static_modules && opt_in.profile_name != profile.profile_name {
         return Err(ProfileBuildError::InvalidOptInManifest(format!(
             "tcb-opt-in.toml profile_name `{}` does not match oms-profile.toml profile_name `{}`",
@@ -367,8 +367,8 @@ fn validate_confined_artifact(
     module: &ProfileModuleSpec,
 ) -> Result<(String, Vec<u8>, String), ProfileBuildError> {
     let meta = match fs::symlink_metadata(&module.source_path) {
-        Ok(m) => m,
-        Err(e) => return Err(ProfileBuildError::io(&module.source_path, e)),
+        Ok(meta) => meta,
+        Err(error) => return Err(ProfileBuildError::io(&module.source_path, error)),
     };
     if meta.file_type().is_symlink() {
         return Err(ProfileBuildError::SymlinkRejected {
@@ -400,7 +400,7 @@ fn validate_confined_artifact(
         || file_name == ".."
         || file_name.contains('/')
         || file_name.contains('\\')
-        || file_name.bytes().any(|b| b == 0)
+        || file_name.bytes().any(|byte| byte == 0)
     {
         return Err(ProfileBuildError::InvalidConfinedArtifact {
             module_id: module.module_id.clone(),
@@ -408,8 +408,8 @@ fn validate_confined_artifact(
         });
     }
 
-    let bytes =
-        fs::read(&module.source_path).map_err(|e| ProfileBuildError::io(&module.source_path, e))?;
+    let bytes = fs::read(&module.source_path)
+        .map_err(|error| ProfileBuildError::io(&module.source_path, error))?;
     if bytes.is_empty() {
         return Err(ProfileBuildError::InvalidConfinedArtifact {
             module_id: module.module_id.clone(),
@@ -427,6 +427,10 @@ fn validate_confined_artifact(
     }
 
     if module.transport == ProfileTransport::ConfinedComponent {
+        #[expect(
+            clippy::case_sensitive_file_extension_comparisons,
+            reason = "component artifacts must use the exact lowercase `.wasm` suffix"
+        )]
         if !file_name.ends_with(".wasm") {
             return Err(ProfileBuildError::InvalidConfinedArtifact {
                 module_id: module.module_id.clone(),
@@ -435,7 +439,7 @@ fn validate_confined_artifact(
                 ),
             });
         }
-        if bytes.len() < 8 || &bytes[0..4] != WASM_MAGIC {
+        if bytes.len() < 8 || !bytes.starts_with(WASM_MAGIC) {
             return Err(ProfileBuildError::InvalidConfinedArtifact {
                 module_id: module.module_id.clone(),
                 reason: format!(
@@ -448,6 +452,10 @@ fn validate_confined_artifact(
     Ok((actual_sha256, bytes, file_name))
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "formatting strings into a `String` cannot fail"
+)]
 fn render_cargo_toml(
     profile: &ProfileSpec,
     cargo_path_deps: &BTreeMap<String, PathBuf>,
@@ -483,11 +491,15 @@ fn render_cargo_toml(
     Ok(out)
 }
 
-fn toml_quote(s: &str) -> Result<String, ProfileBuildError> {
+fn toml_quote(text: &str) -> Result<String, ProfileBuildError> {
     // JSON string escaping is valid TOML basic string syntax for all UTF-8 text.
-    serde_json::to_string(s).map_err(|e| ProfileBuildError::JsonError(e.to_string()))
+    serde_json::to_string(text).map_err(|error| ProfileBuildError::JsonError(error.to_string()))
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "formatting strings, integers and bools into a `String` cannot fail"
+)]
 fn render_main_rs(
     profile: &ProfileSpec,
     linked_static_crate_idents: &BTreeMap<String, String>,
@@ -505,24 +517,24 @@ fn render_main_rs(
         interactive_agent_loop,
         modules: entries
             .iter()
-            .map(|e| BakedModuleSummary {
-                module_id: &e.module_id,
-                slot: e.slot_kind.contract_slot().slot_name(),
-                slot_kind: e.slot_kind.as_str(),
-                trust_class: e.transport.trust_class(),
-                transport: e.transport.module_transport(),
-                crate_name: e.crate_name.as_deref(),
-                registration_adapter: e.registration_adapter,
-                sha256: &e.verified_sha256,
-                bundled_artifact_rel_path: e.bundled_rel_path.as_deref(),
-                constructor_probe_expr: e.rust_constructor_expr.as_deref(),
+            .map(|entry| BakedModuleSummary {
+                module_id: &entry.module_id,
+                slot: entry.slot_kind.contract_slot().slot_name(),
+                slot_kind: entry.slot_kind.as_str(),
+                trust_class: entry.transport.trust_class(),
+                transport: entry.transport.module_transport(),
+                crate_name: entry.crate_name.as_deref(),
+                registration_adapter: entry.registration_adapter,
+                sha256: &entry.verified_sha256,
+                bundled_artifact_rel_path: entry.bundled_rel_path.as_deref(),
+                constructor_probe_expr: entry.rust_constructor_expr.as_deref(),
             })
             .collect(),
     };
     let profile_manifest_json = serde_json::to_string_pretty(&baked_manifest)
-        .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
+        .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
     let profile_manifest_literal = serde_json::to_string(&profile_manifest_json)
-        .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
+        .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
 
     let mut out = String::new();
     let _ = writeln!(
@@ -646,11 +658,11 @@ fn render_main_rs(
         let trust_expr = trust_class_rust_path(entry.transport.trust_class());
         let transport_expr = module_transport_rust_path(entry.transport.module_transport());
         let crate_opt = match &entry.crate_name {
-            Some(c) => format!("Some({})", rust_str_lit(c)?),
+            Some(crate_name) => format!("Some({})", rust_str_lit(crate_name)?),
             None => "None".to_owned(),
         };
         let bundled_opt = match &entry.bundled_rel_path {
-            Some(p) => format!("Some({})", rust_str_lit(p)?),
+            Some(rel_path) => format!("Some({})", rust_str_lit(rel_path)?),
             None => "None".to_owned(),
         };
         let ctor_opt = match &entry.rust_constructor_expr {
@@ -658,7 +670,7 @@ fn render_main_rs(
             None => "None".to_owned(),
         };
         let adapter_json = serde_json::to_value(entry.registration_adapter)
-            .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
+            .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
         let adapter_str = adapter_json.as_str().unwrap_or("crate_link");
 
         let _ = writeln!(out, "    StaticModuleDescriptor {{");
@@ -928,8 +940,8 @@ fn main() {
     Ok(out)
 }
 
-fn rust_str_lit(s: &str) -> Result<String, ProfileBuildError> {
-    serde_json::to_string(s).map_err(|e| ProfileBuildError::JsonError(e.to_string()))
+fn rust_str_lit(text: &str) -> Result<String, ProfileBuildError> {
+    serde_json::to_string(text).map_err(|error| ProfileBuildError::JsonError(error.to_string()))
 }
 
 const fn contract_slot_rust_path(slot: ContractSlot) -> &'static str {
@@ -1040,9 +1052,9 @@ fn compile_and_verify_profile_binary(
     let att_out = Command::new(&binary_path)
         .arg("--print-attestation")
         .output()
-        .map_err(|e| ProfileBuildError::BinaryVerificationFailed {
+        .map_err(|error| ProfileBuildError::BinaryVerificationFailed {
             flag: "--print-attestation".to_owned(),
-            reason: e.to_string(),
+            reason: error.to_string(),
         })?;
     if !att_out.status.success() {
         return Err(ProfileBuildError::BinaryVerificationFailed {
@@ -1054,10 +1066,10 @@ fn compile_and_verify_profile_binary(
             ),
         });
     }
-    let att_stdout = String::from_utf8(att_out.stdout).map_err(|e| {
+    let att_stdout = String::from_utf8(att_out.stdout).map_err(|error| {
         ProfileBuildError::BinaryVerificationFailed {
             flag: "--print-attestation".to_owned(),
-            reason: format!("invalid UTF-8 output: {e}"),
+            reason: format!("invalid UTF-8 output: {error}"),
         }
     })?;
     let parsed_att = TcbBuildAttestation::from_json_str(&att_stdout)?;
@@ -1075,9 +1087,9 @@ fn compile_and_verify_profile_binary(
     let list_out = Command::new(&binary_path)
         .arg("--list-modules")
         .output()
-        .map_err(|e| ProfileBuildError::BinaryVerificationFailed {
+        .map_err(|error| ProfileBuildError::BinaryVerificationFailed {
             flag: "--list-modules".to_owned(),
-            reason: e.to_string(),
+            reason: error.to_string(),
         })?;
     if !list_out.status.success() {
         return Err(ProfileBuildError::BinaryVerificationFailed {
@@ -1090,10 +1102,10 @@ fn compile_and_verify_profile_binary(
         });
     }
     let list_json: Vec<serde_json::Value> =
-        serde_json::from_slice(&list_out.stdout).map_err(|e| {
+        serde_json::from_slice(&list_out.stdout).map_err(|error| {
             ProfileBuildError::BinaryVerificationFailed {
                 flag: "--list-modules".to_owned(),
-                reason: format!("invalid JSON module list: {e}"),
+                reason: format!("invalid JSON module list: {error}"),
             }
         })?;
     if list_json.len() != expected_entries.len() {
@@ -1130,9 +1142,9 @@ fn compile_and_verify_profile_binary(
     let desc_out = Command::new(&binary_path)
         .arg("--describe")
         .output()
-        .map_err(|e| ProfileBuildError::BinaryVerificationFailed {
+        .map_err(|error| ProfileBuildError::BinaryVerificationFailed {
             flag: "--describe".to_owned(),
-            reason: e.to_string(),
+            reason: error.to_string(),
         })?;
     if !desc_out.status.success() {
         return Err(ProfileBuildError::BinaryVerificationFailed {
@@ -1144,12 +1156,13 @@ fn compile_and_verify_profile_binary(
             ),
         });
     }
-    let desc_json: serde_json::Value = serde_json::from_slice(&desc_out.stdout).map_err(|e| {
-        ProfileBuildError::BinaryVerificationFailed {
-            flag: "--describe".to_owned(),
-            reason: format!("invalid JSON describe payload: {e}"),
-        }
-    })?;
+    let desc_json: serde_json::Value =
+        serde_json::from_slice(&desc_out.stdout).map_err(|error| {
+            ProfileBuildError::BinaryVerificationFailed {
+                flag: "--describe".to_owned(),
+                reason: format!("invalid JSON describe payload: {error}"),
+            }
+        })?;
     if desc_json
         .get("profile_kind")
         .and_then(serde_json::Value::as_str)
@@ -1208,10 +1221,10 @@ fn run_cargo_build(
 
     let output = cmd
         .output()
-        .map_err(|e| ProfileBuildError::CompilationFailed {
+        .map_err(|error| ProfileBuildError::CompilationFailed {
             command: cmd_desc.clone(),
             exit_code: None,
-            stderr: e.to_string(),
+            stderr: error.to_string(),
         })?;
     if !output.status.success() {
         return Err(ProfileBuildError::CompilationFailed {
@@ -1229,10 +1242,10 @@ fn query_rustc_version(rustc_override: Option<&Path>) -> Result<String, ProfileB
         .env("PATH", augmented_toolchain_path())
         .arg("--version")
         .output()
-        .map_err(|e| ProfileBuildError::CompilationFailed {
+        .map_err(|error| ProfileBuildError::CompilationFailed {
             command: format!("{} --version", rustc_bin.display()),
             exit_code: None,
-            stderr: e.to_string(),
+            stderr: error.to_string(),
         })?;
     if !output.status.success() {
         return Err(ProfileBuildError::CompilationFailed {
@@ -1248,23 +1261,23 @@ fn resolve_cargo_home_from_values(
     cargo_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    if let Some(ch) = cargo_home.filter(|v| !v.is_empty()) {
+    if let Some(ch) = cargo_home.filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(ch));
     }
-    home.filter(|v| !v.is_empty())
-        .map(|h| PathBuf::from(h).join(".cargo"))
+    home.filter(|value| !value.is_empty())
+        .map(|dir| PathBuf::from(dir).join(".cargo"))
 }
 
 fn current_user_home_os() -> Option<OsString> {
     #[cfg(windows)]
     {
         env::var_os("USERPROFILE")
-            .filter(|v| !v.is_empty())
-            .or_else(|| env::var_os("HOME").filter(|v| !v.is_empty()))
+            .filter(|value| !value.is_empty())
+            .or_else(|| env::var_os("HOME").filter(|value| !value.is_empty()))
     }
     #[cfg(not(windows))]
     {
-        env::var_os("HOME").filter(|v| !v.is_empty())
+        env::var_os("HOME").filter(|value| !value.is_empty())
     }
 }
 
@@ -1286,11 +1299,11 @@ fn candidate_cargo_bin_dirs_from_values(
     home: Option<&OsStr>,
 ) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(ch) = cargo_home.filter(|v| !v.is_empty()) {
+    if let Some(ch) = cargo_home.filter(|value| !value.is_empty()) {
         dirs.push(PathBuf::from(ch).join("bin"));
     }
-    if let Some(h) = home.filter(|v| !v.is_empty()) {
-        let home_cargo_bin = PathBuf::from(h).join(".cargo").join("bin");
+    if let Some(home_dir) = home.filter(|value| !value.is_empty()) {
+        let home_cargo_bin = PathBuf::from(home_dir).join(".cargo").join("bin");
         if !dirs.contains(&home_cargo_bin) {
             dirs.push(home_cargo_bin);
         }
@@ -1305,8 +1318,8 @@ fn resolve_tool_binary_from_values(
     home: Option<&OsStr>,
     path_env: Option<&OsStr>,
 ) -> PathBuf {
-    if let Some(p) = override_path {
-        return p.to_path_buf();
+    if let Some(path) = override_path {
+        return path.to_path_buf();
     }
     let exe_name = format!("{tool_name}{}", env::consts::EXE_SUFFIX);
 
@@ -1365,7 +1378,7 @@ fn augmented_toolchain_path_from_values(
             }
         }
     }
-    env::join_paths(dirs).unwrap_or_else(|_| path_env.map(OsStr::to_os_string).unwrap_or_default())
+    env::join_paths(dirs).unwrap_or_else(|_| path_env.map_or_default(OsStr::to_os_string))
 }
 
 fn augmented_toolchain_path() -> OsString {
@@ -1380,13 +1393,13 @@ fn augmented_toolchain_path() -> OsString {
 }
 
 fn canonicalize_rejecting_symlink(path: &Path) -> Result<PathBuf, ProfileBuildError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| ProfileBuildError::io(path, e))?;
+    let meta = fs::symlink_metadata(path).map_err(|error| ProfileBuildError::io(path, error))?;
     if meta.file_type().is_symlink() {
         return Err(ProfileBuildError::SymlinkRejected {
             path: path.to_path_buf(),
         });
     }
-    fs::canonicalize(path).map_err(|e| ProfileBuildError::io(path, e))
+    fs::canonicalize(path).map_err(|error| ProfileBuildError::io(path, error))
 }
 
 fn ensure_dir_not_symlink(dir: &Path) -> Result<(), ProfileBuildError> {
@@ -1405,10 +1418,10 @@ fn ensure_dir_not_symlink(dir: &Path) -> Result<(), ProfileBuildError> {
             }
             Ok(())
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
             fs::create_dir_all(dir).map_err(|err| ProfileBuildError::io(dir, err))
         }
-        Err(e) => Err(ProfileBuildError::io(dir, e)),
+        Err(error) => Err(ProfileBuildError::io(dir, error)),
     }
 }
 
@@ -1421,10 +1434,10 @@ fn write_file_rejecting_symlink(path: &Path, bytes: &[u8]) -> Result<(), Profile
                 });
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(ProfileBuildError::io(path, e)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(ProfileBuildError::io(path, error)),
     }
-    fs::write(path, bytes).map_err(|e| ProfileBuildError::io(path, e))
+    fs::write(path, bytes).map_err(|error| ProfileBuildError::io(path, error))
 }
 
 fn write_readonly_artifact_rejecting_symlink(
@@ -1440,13 +1453,13 @@ fn write_readonly_artifact_rejecting_symlink(
                 });
             }
             // Unlink existing read-only file so re-assembling into the same `output_dir` is idempotent.
-            fs::remove_file(path).map_err(|e| ProfileBuildError::io(path, e))?;
+            fs::remove_file(path).map_err(|error| ProfileBuildError::io(path, error))?;
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(ProfileBuildError::io(path, e)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(ProfileBuildError::io(path, error)),
     }
 
-    fs::write(path, bytes).map_err(|e| ProfileBuildError::io(path, e))?;
+    fs::write(path, bytes).map_err(|error| ProfileBuildError::io(path, error))?;
 
     #[cfg(unix)]
     {
@@ -1456,17 +1469,17 @@ fn write_readonly_artifact_rejecting_symlink(
             ProfileTransport::ConfinedComponent | ProfileTransport::TrustedStatic => 0o444,
         };
         let perms = fs::Permissions::from_mode(mode);
-        fs::set_permissions(path, perms).map_err(|e| ProfileBuildError::io(path, e))?;
+        fs::set_permissions(path, perms).map_err(|error| ProfileBuildError::io(path, error))?;
     }
 
     #[cfg(not(unix))]
     {
         let _ = transport;
         let mut perms = fs::metadata(path)
-            .map_err(|e| ProfileBuildError::io(path, e))?
+            .map_err(|error| ProfileBuildError::io(path, error))?
             .permissions();
         perms.set_readonly(true);
-        fs::set_permissions(path, perms).map_err(|e| ProfileBuildError::io(path, e))?;
+        fs::set_permissions(path, perms).map_err(|error| ProfileBuildError::io(path, error))?;
     }
 
     Ok(())

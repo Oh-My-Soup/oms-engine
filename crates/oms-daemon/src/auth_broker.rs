@@ -28,10 +28,12 @@ const FORBIDDEN_WIRE_KEYS: &[&str] = &[
 
 fn is_forbidden_wire_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    FORBIDDEN_WIRE_KEYS.iter().any(|&k| lower == k)
+    FORBIDDEN_WIRE_KEYS
+        .iter()
+        .any(|&forbidden| lower == forbidden)
 }
 
-/// Recursively scrub `refresh_token`, `client_secret`, and `dpop_private_key` (in snake_case
+/// Recursively scrub `refresh_token`, `client_secret`, and `dpop_private_key` (in `snake_case`
 /// or camelCase) from ANY JSON value before wire serialization (`R1`, RFC §3.2).
 pub fn redact_for_wire(raw: &Value) -> Value {
     match raw {
@@ -39,11 +41,11 @@ pub fn redact_for_wire(raw: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(redact_for_wire).collect()),
         Value::Object(map) => {
             let mut clean = Map::with_capacity(map.len());
-            for (k, v) in map {
-                if is_forbidden_wire_key(k) {
+            for (key, value) in map {
+                if is_forbidden_wire_key(key) {
                     continue;
                 }
-                clean.insert(k.clone(), redact_for_wire(v));
+                clean.insert(key.clone(), redact_for_wire(value));
             }
             Value::Object(clean)
         }
@@ -221,7 +223,7 @@ pub struct RedactedAuthSnapshot {
     pub credentials: Vec<RedactedCredentialEntry>,
 }
 
-/// ETag-conditional snapshot response (`NotModified` when client ETag matches current broker ETag).
+/// ETag-conditional snapshot response (`NotModified` when client `ETag` matches current broker `ETag`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AuthSnapshotResponse {
@@ -304,7 +306,7 @@ impl AuthBrokerService {
         }
     }
 
-    /// Return current monotonic ETag version.
+    /// Return current monotonic `ETag` version.
     pub async fn current_etag(&self) -> u64 {
         self.inner.lock().await.etag
     }
@@ -324,8 +326,7 @@ impl AuthBrokerService {
         let existing_refresh_count = guard
             .credentials
             .get(&input.credential_id)
-            .map(|c| c.refresh_count)
-            .unwrap_or(0);
+            .map_or(0, |credential| credential.refresh_count);
 
         guard.credentials.insert(
             input.credential_id.clone(),
@@ -364,7 +365,7 @@ impl AuthBrokerService {
         let credentials = guard
             .credentials
             .values()
-            .map(|c| c.to_redacted_entry(now_unix_ms))
+            .map(|credential| credential.to_redacted_entry(now_unix_ms))
             .collect();
         AuthSnapshotResponse::Snapshot(RedactedAuthSnapshot {
             etag: guard.etag,

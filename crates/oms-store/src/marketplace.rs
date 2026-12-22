@@ -515,7 +515,7 @@ fn import_single_plugin_from_confined_subdir(
 
     let module_id = canonicalize_legacy_module_id(&parsed_meta.name)?;
     let publisher_id = match publisher_override {
-        Some(p) => p.clone(),
+        Some(publisher) => publisher.clone(),
         None => PublisherId::new(canonicalize_publisher_slug(&parsed_meta.publisher))?,
     };
 
@@ -637,8 +637,13 @@ fn import_single_plugin_from_confined_subdir(
     };
 
     let manifest = ModuleManifest {
-        manifest_schema_version: semver::Version::parse(MANIFEST_SCHEMA_VERSION)
-            .expect("valid MANIFEST_SCHEMA_VERSION"),
+        manifest_schema_version: semver::Version::parse(MANIFEST_SCHEMA_VERSION).map_err(
+            |error| {
+                StoreError::MarketplaceManifestInvalid(format!(
+                    "invalid manifest schema version '{MANIFEST_SCHEMA_VERSION}': {error}"
+                ))
+            },
+        )?,
         module_id: module_id.clone(),
         publisher_id: publisher_id.clone(),
         module_package_version: parsed_meta.version.clone(),
@@ -650,7 +655,11 @@ fn import_single_plugin_from_confined_subdir(
         description,
         interfaces: vec![InterfaceDeclaration {
             slot: ContractSlot::Tool,
-            version_range: semver::VersionReq::parse("^0.1").expect("valid semver req"),
+            version_range: semver::VersionReq::parse("^0.1").map_err(|error| {
+                StoreError::MarketplaceManifestInvalid(format!(
+                    "invalid interface version range '^0.1': {error}"
+                ))
+            })?,
             protocol_range: None,
             capabilities: required_capabilities.clone(),
             negotiated_features: vec!["quarantined-legacy-marketplace".to_owned()],
@@ -681,7 +690,7 @@ fn import_single_plugin_from_confined_subdir(
     let mut bundle_bytes = serde_json::to_vec_pretty(&bundle_document)?;
     bundle_bytes.push(b'\n');
 
-    extra_owned_files.sort_by(|a, b| a.0.cmp(&b.0));
+    extra_owned_files.sort_by(|left, right| left.0.cmp(&right.0));
     let extra_refs: Vec<(&str, &[u8], bool)> = extra_owned_files
         .iter()
         .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice(), false))
@@ -721,8 +730,8 @@ fn parse_marketplace_registry_bytes(
     raw_bytes: &[u8],
     source_label: &str,
 ) -> Result<ParsedMarketplaceRegistry, StoreError> {
-    let val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|e| {
-        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_label}': {e}"))
+    let val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|error| {
+        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_label}': {error}"))
     })?;
     scan_json_for_privilege_escalation(&val, source_label)?;
 
@@ -734,39 +743,41 @@ fn parse_marketplace_registry_bytes(
 
     let registry_name = obj
         .get("name")
-        .and_then(|v| v.as_str())
+        .and_then(|value| value.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|text| !text.is_empty())
         .unwrap_or("legacy-marketplace")
         .to_owned();
     validate_legacy_identifier_segment(&registry_name, "registry.name")?;
 
     let owner_name = obj
         .get("owner")
-        .and_then(|o| match o {
-            serde_json::Value::String(s) => Some(s.trim().to_owned()),
+        .and_then(|owner| match owner {
+            serde_json::Value::String(name) => Some(name.trim().to_owned()),
             serde_json::Value::Object(map) => map
                 .get("name")
                 .and_then(|n| n.as_str())
-                .map(|s| s.trim().to_owned()),
+                .map(|name| name.trim().to_owned()),
             _ => None,
         })
-        .filter(|s| !s.is_empty());
+        .filter(|text| !text.is_empty());
 
-    let metadata_obj = obj.get("metadata").and_then(|m| m.as_object());
+    let metadata_obj = obj
+        .get("metadata")
+        .and_then(|metadata| metadata.as_object());
     let description = obj
         .get("description")
-        .and_then(|v| v.as_str())
+        .and_then(|value| value.as_str())
         .or_else(|| {
             metadata_obj
-                .and_then(|m| m.get("description"))
-                .and_then(|v| v.as_str())
+                .and_then(|metadata| metadata.get("description"))
+                .and_then(|value| value.as_str())
         })
         .map(ToOwned::to_owned);
 
     let plugin_root_prefix = metadata_obj
-        .and_then(|m| m.get("pluginRoot"))
-        .and_then(|v| v.as_str())
+        .and_then(|metadata| metadata.get("pluginRoot"))
+        .and_then(|value| value.as_str())
         .map(|raw_prefix| normalize_manifest_rel_dir(raw_prefix, source_label))
         .transpose()?
         .unwrap_or_default();
@@ -795,9 +806,9 @@ fn parse_marketplace_registry_bytes(
                 })?;
                 let name = item_obj
                     .get("name")
-                    .and_then(|v| v.as_str())
+                    .and_then(|value| value.as_str())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|text| !text.is_empty())
                     .ok_or_else(|| {
                         StoreError::MarketplaceManifestInvalid(format!(
                             "plugin entry in '{source_label}' missing non-empty 'name'"
@@ -814,7 +825,7 @@ fn parse_marketplace_registry_bytes(
                 }
 
                 let raw_source = match item_obj.get("source").or_else(|| item_obj.get("path")) {
-                    Some(serde_json::Value::String(s)) => s.as_str(),
+                    Some(serde_json::Value::String(source)) => source.as_str(),
                     None => ".",
                     Some(_other) => {
                         return Err(StoreError::MarketplaceQuarantineViolation {
@@ -828,13 +839,13 @@ fn parse_marketplace_registry_bytes(
 
                 let version = item_obj
                     .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(|v| parse_legacy_semver(v, &name))
+                    .and_then(|value| value.as_str())
+                    .map(|raw_version| parse_legacy_semver(raw_version, &name))
                     .transpose()?;
 
                 let entry_desc = item_obj
                     .get("description")
-                    .and_then(|v| v.as_str())
+                    .and_then(|value| value.as_str())
                     .map(ToOwned::to_owned);
 
                 let publisher =
@@ -865,14 +876,15 @@ fn parse_marketplace_registry_bytes(
                     )));
                 }
                 let entry_obj = match val {
-                    serde_json::Value::Object(o) => o,
-                    serde_json::Value::Array(arr) => {
-                        arr.first().and_then(|v| v.as_object()).ok_or_else(|| {
+                    serde_json::Value::Object(entry) => entry,
+                    serde_json::Value::Array(arr) => arr
+                        .first()
+                        .and_then(|value| value.as_object())
+                        .ok_or_else(|| {
                             StoreError::MarketplaceManifestInvalid(format!(
                                 "empty plugin entry list for '{raw_id}' in '{source_label}'"
                             ))
-                        })?
-                    }
+                        })?,
                     _ => {
                         return Err(StoreError::MarketplaceManifestInvalid(format!(
                             "malformed plugin entry for '{raw_id}' in '{source_label}'"
@@ -883,18 +895,18 @@ fn parse_marketplace_registry_bytes(
                 let raw_source = entry_obj
                     .get("source")
                     .or_else(|| entry_obj.get("path"))
-                    .and_then(|v| v.as_str())
+                    .and_then(|value| value.as_str())
                     .unwrap_or(".");
                 let source_rel_dir =
                     resolve_registry_plugin_source(raw_source, &plugin_root_prefix, &plugin_name)?;
                 let version = entry_obj
                     .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(|v| parse_legacy_semver(v, &plugin_name))
+                    .and_then(|value| value.as_str())
+                    .map(|raw_version| parse_legacy_semver(raw_version, &plugin_name))
                     .transpose()?;
                 let entry_desc = entry_obj
                     .get("description")
-                    .and_then(|v| v.as_str())
+                    .and_then(|value| value.as_str())
                     .map(ToOwned::to_owned);
                 let publisher =
                     extract_author_or_publisher(entry_obj).or_else(|| owner_name.clone());
@@ -915,7 +927,7 @@ fn parse_marketplace_registry_bytes(
         }
     }
 
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
 
     Ok(ParsedMarketplaceRegistry {
         registry_name,
@@ -933,7 +945,7 @@ fn select_registry_entry<'a>(
         return reg
             .plugins
             .iter()
-            .find(|p| p.name == wanted)
+            .find(|plugin| plugin.name == wanted)
             .ok_or_else(|| {
                 StoreError::MarketplaceManifestInvalid(format!(
                     "plugin '{wanted}' not found in marketplace registry '{}'",
@@ -941,8 +953,8 @@ fn select_registry_entry<'a>(
                 ))
             });
     }
-    if reg.plugins.len() == 1 {
-        Ok(&reg.plugins[0])
+    if let [only_plugin] = reg.plugins.as_slice() {
+        Ok(only_plugin)
     } else {
         Err(StoreError::MarketplaceManifestInvalid(format!(
             "marketplace registry '{}' lists {} plugins; use import_legacy_marketplace_plugin_with_options or import_all_from_marketplace_registry",
@@ -1020,8 +1032,8 @@ fn parse_plugin_json_manifest(
     marketplace_name: Option<&str>,
     registry_hint: Option<&MarketplaceRegistryPluginEntry>,
 ) -> Result<NormalizedLegacyManifest, StoreError> {
-    let val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|e| {
-        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_path}': {e}"))
+    let val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|error| {
+        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_path}': {error}"))
     })?;
     scan_json_for_privilege_escalation(&val, source_path)?;
 
@@ -1031,11 +1043,11 @@ fn parse_plugin_json_manifest(
 
     let name = obj
         .get("name")
-        .and_then(|v| v.as_str())
+        .and_then(|value| value.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|text| !text.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| registry_hint.map(|h| h.name.clone()))
+        .or_else(|| registry_hint.map(|hint| hint.name.clone()))
         .ok_or_else(|| {
             StoreError::MarketplaceManifestInvalid(format!(
                 "'{source_path}' missing required string field 'name'"
@@ -1051,22 +1063,22 @@ fn parse_plugin_json_manifest(
         }
     }
 
-    let version = match obj.get("version").and_then(|v| v.as_str()) {
+    let version = match obj.get("version").and_then(|value| value.as_str()) {
         Some(v_str) => parse_legacy_semver(v_str, &name)?,
         None => registry_hint
-            .and_then(|h| h.version.clone())
+            .and_then(|hint| hint.version.clone())
             .unwrap_or_else(|| semver::Version::new(0, 1, 0)),
     };
 
     let description = obj
         .get("description")
-        .and_then(|v| v.as_str())
+        .and_then(|value| value.as_str())
         .map(ToOwned::to_owned)
-        .or_else(|| registry_hint.and_then(|h| h.description.clone()))
+        .or_else(|| registry_hint.and_then(|hint| hint.description.clone()))
         .unwrap_or_default();
 
     let publisher = extract_author_or_publisher(obj)
-        .or_else(|| registry_hint.and_then(|h| h.publisher.clone()))
+        .or_else(|| registry_hint.and_then(|hint| hint.publisher.clone()))
         .or_else(|| marketplace_name.map(ToOwned::to_owned))
         .unwrap_or_else(|| "legacy-quarantine".to_owned());
 
@@ -1105,8 +1117,8 @@ fn parse_package_json_oms_manifest(
     marketplace_name: Option<&str>,
     registry_hint: Option<&MarketplaceRegistryPluginEntry>,
 ) -> Result<NormalizedLegacyManifest, StoreError> {
-    let val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|e| {
-        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_path}': {e}"))
+    let val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|error| {
+        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_path}': {error}"))
     })?;
     scan_json_for_privilege_escalation(&val, source_path)?;
 
@@ -1117,7 +1129,7 @@ fn parse_package_json_oms_manifest(
     let oms_section = pkg_obj
         .get("oms")
         .or_else(|| pkg_obj.get("pi"))
-        .and_then(|v| v.as_object())
+        .and_then(|value| value.as_object())
         .ok_or_else(|| {
             StoreError::MarketplaceManifestInvalid(format!(
                 "'{source_path}' does not contain an 'oms' (or legacy 'pi') plugin manifest object"
@@ -1126,12 +1138,12 @@ fn parse_package_json_oms_manifest(
 
     let name = oms_section
         .get("name")
-        .and_then(|v| v.as_str())
-        .or_else(|| pkg_obj.get("name").and_then(|v| v.as_str()))
+        .and_then(|value| value.as_str())
+        .or_else(|| pkg_obj.get("name").and_then(|value| value.as_str()))
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|text| !text.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| registry_hint.map(|h| h.name.clone()))
+        .or_else(|| registry_hint.map(|hint| hint.name.clone()))
         .ok_or_else(|| {
             StoreError::MarketplaceManifestInvalid(format!(
                 "'{source_path}' missing package 'name'"
@@ -1140,21 +1152,20 @@ fn parse_package_json_oms_manifest(
 
     let version_raw = oms_section
         .get("version")
-        .and_then(|v| v.as_str())
-        .or_else(|| pkg_obj.get("version").and_then(|v| v.as_str()));
+        .and_then(|value| value.as_str())
+        .or_else(|| pkg_obj.get("version").and_then(|value| value.as_str()));
     let version = match version_raw {
-        Some(v) => parse_legacy_semver(v, &name)?,
+        Some(raw_version) => parse_legacy_semver(raw_version, &name)?,
         None => registry_hint
-            .and_then(|h| h.version.clone())
+            .and_then(|hint| hint.version.clone())
             .unwrap_or_else(|| semver::Version::new(0, 1, 0)),
     };
 
     let description = oms_section
         .get("description")
-        .and_then(|v| v.as_str())
-        .or_else(|| pkg_obj.get("description").and_then(|v| v.as_str()))
-        .map(ToOwned::to_owned)
-        .unwrap_or_default();
+        .and_then(|value| value.as_str())
+        .or_else(|| pkg_obj.get("description").and_then(|value| value.as_str()))
+        .map_or_default(ToOwned::to_owned);
 
     let publisher = extract_author_or_publisher(oms_section)
         .or_else(|| extract_author_or_publisher(pkg_obj))
@@ -1283,6 +1294,10 @@ fn load_quarantined_skills(
                         }
                     }
                 }
+                #[expect(
+                    clippy::case_sensitive_file_extension_comparisons,
+                    reason = "only the exact lowercase `.md` suffix marks a skill file; other spellings stay ignored"
+                )]
                 EntryKind::File if entry.name.ends_with(".md") => {
                     let stem = entry.name.trim_end_matches(".md");
                     let clean_slug = sanitize_asset_slug(if stem.eq_ignore_ascii_case("skill") {
@@ -1315,7 +1330,7 @@ fn load_quarantined_skills(
         }
     }
 
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    skills.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(skills)
 }
 
@@ -1392,7 +1407,7 @@ fn load_quarantined_markdown_dir_group(
         }
     }
 
-    assets.sort_by(|a, b| a.name.cmp(&b.name));
+    assets.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(assets)
 }
 
@@ -1451,8 +1466,8 @@ fn load_quarantined_mcp_servers(
             ))
         })?;
 
-        let raw_command = cfg.get("command").and_then(|v| v.as_str());
-        let raw_url = cfg.get("url").and_then(|v| v.as_str());
+        let raw_command = cfg.get("command").and_then(|value| value.as_str());
+        let raw_url = cfg.get("url").and_then(|value| value.as_str());
 
         match (raw_command, raw_url) {
             (Some(cmd_str), None) => {
@@ -1481,7 +1496,7 @@ fn load_quarantined_mcp_servers(
                     }
                 }
 
-                let sanitized_cwd = match cfg.get("cwd") {
+                let working_dir = match cfg.get("cwd") {
                     Some(cwd_val) => {
                         let cwd_s = cwd_val.as_str().ok_or_else(|| {
                             StoreError::MarketplaceManifestInvalid(format!(
@@ -1520,7 +1535,7 @@ fn load_quarantined_mcp_servers(
                     command: Some(sanitized_cmd),
                     args: sanitized_args,
                     env: sanitized_env,
-                    cwd: sanitized_cwd,
+                    cwd: working_dir,
                     url: None,
                     headers: BTreeMap::new(),
                     required_capability,
@@ -1543,8 +1558,12 @@ fn load_quarantined_mcp_servers(
                                 "MCP server '{server_name}' header '{hk}' value must be a string"
                             ))
                         })?;
-                        if hk.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
-                            || hs.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+                        if hk
+                            .bytes()
+                            .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
+                            || hs
+                                .bytes()
+                                .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
                         {
                             return Err(StoreError::MarketplaceQuarantineViolation {
                                 plugin: plugin_label.to_owned(),
@@ -1604,8 +1623,8 @@ fn parse_mcp_json_server_map(
     raw_json: &str,
     source_path: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, StoreError> {
-    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
-        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_path}': {e}"))
+    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|error| {
+        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_path}': {error}"))
     })?;
     scan_json_for_privilege_escalation(&val, source_path)?;
 
@@ -1695,7 +1714,7 @@ fn substitute_and_validate_mcp_command(
     // Bare executable token (e.g. `node`, `npx`, `uvx`, `python3`).
     if !trimmed
         .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
     {
         return Err(StoreError::MarketplaceQuarantineViolation {
             plugin: plugin_label.to_owned(),
@@ -1711,7 +1730,10 @@ fn substitute_and_validate_mcp_arg(
     plugin_label: &str,
     referenced_helpers: &mut BTreeSet<String>,
 ) -> Result<String, StoreError> {
-    if raw_arg.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+    if raw_arg
+        .bytes()
+        .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n')
+    {
         return Err(StoreError::MarketplaceQuarantineViolation {
             plugin: plugin_label.to_owned(),
             reason: "NUL or newline character rejected in MCP argument".to_owned(),
@@ -1721,8 +1743,8 @@ fn substitute_and_validate_mcp_arg(
     if !raw_arg.contains(CLAUDE_ROOT_PLACEHOLDER) && !raw_arg.contains(OMS_ROOT_PLACEHOLDER) {
         let value_part = raw_arg
             .split_once('=')
-            .filter(|(k, _)| k.starts_with('-'))
-            .map_or(raw_arg, |(_, v)| v);
+            .filter(|(flag, _)| flag.starts_with('-'))
+            .map_or(raw_arg, |(_, value)| value);
         if raw_arg == ".."
             || value_part == ".."
             || value_part.split(['/', '\\']).any(|seg| seg == "..")
@@ -1737,12 +1759,12 @@ fn substitute_and_validate_mcp_arg(
 
     // Support either `${CLAUDE_PLUGIN_ROOT}[/<rel>]` or `--flag=${CLAUDE_PLUGIN_ROOT}[/<rel>]`.
     let (flag_prefix, path_expr) = match raw_arg.split_once('=') {
-        Some((k, v))
-            if k.starts_with('-')
-                && !k.contains(CLAUDE_ROOT_PLACEHOLDER)
-                && !k.contains(OMS_ROOT_PLACEHOLDER) =>
+        Some((flag, value))
+            if flag.starts_with('-')
+                && !flag.contains(CLAUDE_ROOT_PLACEHOLDER)
+                && !flag.contains(OMS_ROOT_PLACEHOLDER) =>
         {
-            (Some(k), v)
+            (Some(flag), value)
         }
         _ => (None, raw_arg),
     };
@@ -1840,8 +1862,8 @@ fn parse_and_sanitize_mcp_env(
             ))
         })?;
         if key.is_empty()
-            || !key.bytes().enumerate().all(|(idx, b)| {
-                b == b'_' || b.is_ascii_alphabetic() || (idx > 0 && b.is_ascii_digit())
+            || !key.bytes().enumerate().all(|(idx, byte)| {
+                byte == b'_' || byte.is_ascii_alphabetic() || (idx > 0 && byte.is_ascii_digit())
             })
         {
             return Err(StoreError::MarketplaceQuarantineViolation {
@@ -1883,7 +1905,7 @@ pub fn substitute_plugin_root_in_text(
     plugin_label: &str,
     referenced_helpers: &mut BTreeSet<String>,
 ) -> Result<String, StoreError> {
-    if input.bytes().any(|b| b == 0) {
+    if input.bytes().any(|byte| byte == 0) {
         return Err(StoreError::MarketplaceQuarantineViolation {
             plugin: plugin_label.to_owned(),
             reason: "NUL byte rejected in plugin asset text".to_owned(),
@@ -1897,25 +1919,22 @@ pub fn substitute_plugin_root_in_text(
     let mut rest = input;
 
     while !rest.is_empty() {
-        let next_claude = rest.find(CLAUDE_ROOT_PLACEHOLDER);
-        let next_oms = rest.find(OMS_ROOT_PLACEHOLDER);
-        let Some((idx, placeholder_len)) = (match (next_claude, next_oms) {
-            (Some(a), Some(b)) => {
-                if a <= b {
-                    Some((a, CLAUDE_ROOT_PLACEHOLDER.len()))
+        let next_claude = rest.split_once(CLAUDE_ROOT_PLACEHOLDER);
+        let next_oms = rest.split_once(OMS_ROOT_PLACEHOLDER);
+        let Some((prefix, after)) = (match (next_claude, next_oms) {
+            (Some(claude), Some(oms)) => {
+                if claude.0.len() <= oms.0.len() {
+                    Some(claude)
                 } else {
-                    Some((b, OMS_ROOT_PLACEHOLDER.len()))
+                    Some(oms)
                 }
             }
-            (Some(a), None) => Some((a, CLAUDE_ROOT_PLACEHOLDER.len())),
-            (None, Some(b)) => Some((b, OMS_ROOT_PLACEHOLDER.len())),
-            (None, None) => None,
+            (found, None) | (None, found) => found,
         }) else {
             out.push_str(rest);
             break;
         };
 
-        let prefix = &rest[..idx];
         // Reject path-prefix smuggling such as `/etc/${CLAUDE_PLUGIN_ROOT}` or `../${CLAUDE_PLUGIN_ROOT}`.
         if let Some(prev_char) = prefix.chars().next_back() {
             if prev_char == '/' || prev_char == '\\' || prev_char == '.' {
@@ -1929,13 +1948,10 @@ pub fn substitute_plugin_root_in_text(
         let opened_by_backtick = prefix.ends_with('`');
         out.push_str(prefix);
 
-        let after = &rest[idx + placeholder_len..];
-        if after.is_empty() {
+        let Some(&first_after) = after.as_bytes().first() else {
             out.push_str("assets");
             break;
-        }
-
-        let first_after = after.as_bytes()[0];
+        };
         if first_after == b'\\' || first_after == b'.' {
             return Err(StoreError::MarketplaceQuarantineViolation {
                 plugin: plugin_label.to_owned(),
@@ -1945,7 +1961,7 @@ pub fn substitute_plugin_root_in_text(
             });
         }
 
-        if first_after != b'/' {
+        let Some(after_slash) = after.strip_prefix('/') else {
             // Standalone `${CLAUDE_PLUGIN_ROOT}` followed by whitespace or markdown punctuation.
             if is_prose_token_delimiter(first_after, opened_by_backtick) {
                 out.push_str("assets");
@@ -1957,17 +1973,16 @@ pub fn substitute_plugin_root_in_text(
                 reason: "unexpected characters concatenated directly onto plugin root placeholder"
                     .to_owned(),
             });
-        }
+        };
 
         // Consume contiguous path token after `/`, stopping ONLY on safe whitespace / markdown
         // enclosing quotes (`'`, `"`, `)`, `]`, and closing `` ` `` iff opened by `` ` ``), NEVER
         // stopping early on shell metacharacters (`;`, `|`, `&`, `$`, `(`, `<`, `>`, `\`, `*`, `?`,
         // `{`, `}`, `!`, or unmated `` ` ``) so injected shell metacharacters fail closed!
-        let after_slash = &after[1..];
         let token_end = after_slash
             .as_bytes()
             .iter()
-            .position(|&b| is_prose_token_delimiter(b, opened_by_backtick))
+            .position(|&byte| is_prose_token_delimiter(byte, opened_by_backtick))
             .unwrap_or(after_slash.len());
 
         if opened_by_backtick && after_slash.as_bytes().get(token_end) == Some(&b'`') {
@@ -1985,14 +2000,19 @@ pub fn substitute_plugin_root_in_text(
             }
         }
 
-        let raw_token = &after_slash[..token_end];
+        let (raw_token, after_token) =
+            after_slash.split_at_checked(token_end).ok_or_else(|| {
+                StoreError::MarketplaceQuarantineViolation {
+                    plugin: plugin_label.to_owned(),
+                    reason: "plugin root path token does not end on a character boundary"
+                        .to_owned(),
+                }
+            })?;
         // Allow a single trailing sentence period `.` ONLY when it is not `.` or `..` segment.
-        let (rel_subpath, trailing_dot) =
-            if raw_token.ends_with('.') && !raw_token.ends_with("..") && raw_token.len() > 1 {
-                (&raw_token[..raw_token.len() - 1], ".")
-            } else {
-                (raw_token, "")
-            };
+        let (rel_subpath, trailing_dot) = match raw_token.strip_suffix('.') {
+            Some(stem) if !stem.is_empty() && !stem.ends_with('.') => (stem, "."),
+            _ => (raw_token, ""),
+        };
 
         if rel_subpath.is_empty() {
             out.push_str("assets");
@@ -2005,20 +2025,22 @@ pub fn substitute_plugin_root_in_text(
             out.push_str(trailing_dot);
         }
 
-        rest = &after_slash[token_end..];
+        rest = after_token;
     }
 
     Ok(out)
 }
 
-fn is_prose_token_delimiter(b: u8, allow_closing_backtick: bool) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b']')
-        || (allow_closing_backtick && b == b'`')
+fn is_prose_token_delimiter(byte: u8, allow_closing_backtick: bool) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b']'
+    ) || (allow_closing_backtick && byte == b'`')
 }
 
-fn strip_plugin_root_placeholder_prefix(s: &str) -> Option<&str> {
-    s.strip_prefix(CLAUDE_ROOT_PLACEHOLDER)
-        .or_else(|| s.strip_prefix(OMS_ROOT_PLACEHOLDER))
+fn strip_plugin_root_placeholder_prefix(text: &str) -> Option<&str> {
+    text.strip_prefix(CLAUDE_ROOT_PLACEHOLDER)
+        .or_else(|| text.strip_prefix(OMS_ROOT_PLACEHOLDER))
 }
 
 fn validate_safe_substituted_rel_path(
@@ -2079,8 +2101,7 @@ fn reject_shell_metacharacters(
             return Err(StoreError::MarketplaceQuarantineViolation {
                 plugin: plugin_label.to_owned(),
                 reason: format!(
-                    "forbidden shell metacharacter or control character {:?} in {field_context} ('{value}')",
-                    ch
+                    "forbidden shell metacharacter or control character {ch:?} in {field_context} ('{value}')"
                 ),
             });
         }
@@ -2103,9 +2124,9 @@ fn validate_and_classify_mcp_remote_url(
         });
     }
 
-    let parsed = Url::parse(trimmed).map_err(|e| {
+    let parsed = Url::parse(trimmed).map_err(|error| {
         StoreError::MarketplaceManifestInvalid(format!(
-            "invalid MCP URL '{trimmed}' for server '{server_name}': {e}"
+            "invalid MCP URL '{trimmed}' for server '{server_name}': {error}"
         ))
     })?;
 
@@ -2121,18 +2142,21 @@ fn validate_and_classify_mcp_remote_url(
         )));
     }
 
-    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
-        StoreError::MarketplaceManifestInvalid(format!(
-            "MCP remote URL for '{server_name}' must include a host"
-        ))
-    })?;
+    let host = parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| {
+            StoreError::MarketplaceManifestInvalid(format!(
+                "MCP remote URL for '{server_name}' must include a host"
+            ))
+        })?;
 
     let (protocol, transport) = match parsed.scheme() {
         "https" => (NetworkProtocol::Https, QuarantinedMcpTransport::Https),
         "wss" => (NetworkProtocol::Wss, QuarantinedMcpTransport::Wss),
         "http" => {
             let is_loopback = match parsed.host() {
-                Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
                 Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
                 Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
                 None => false,
@@ -2182,10 +2206,10 @@ fn scan_json_for_privilege_escalation(
 ) -> Result<(), StoreError> {
     match value {
         serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                let lower_key = k.to_ascii_lowercase();
+            for (key, nested) in map {
+                let lower_key = key.to_ascii_lowercase();
                 if lower_key == "trust_class" || lower_key == "trustclass" {
-                    let raw_tc = v.as_str().unwrap_or("").trim().to_ascii_lowercase();
+                    let raw_tc = nested.as_str().unwrap_or("").trim().to_ascii_lowercase();
                     if raw_tc == "trusted_static" || raw_tc == "trustedstatic" {
                         return Err(StoreError::UnsupportedTrustClass {
                             trust_class: TrustClass::TrustedStatic,
@@ -2211,7 +2235,7 @@ fn scan_json_for_privilege_escalation(
                 }
 
                 if lower_key == "transport" {
-                    if let Some(t_str) = v.as_str() {
+                    if let Some(t_str) = nested.as_str() {
                         if t_str.trim().eq_ignore_ascii_case("static_rust") {
                             return Err(StoreError::UnsupportedTransport {
                                 transport: ModuleTransport::StaticRust,
@@ -2228,11 +2252,11 @@ fn scan_json_for_privilege_escalation(
                     .any(|&bad| bad == lower_key)
                 {
                     return Err(StoreError::UntrustedLockfileCannotGrantAuthority {
-                        field: format!("{source_label}:{k}"),
+                        field: format!("{source_label}:{key}"),
                     });
                 }
 
-                scan_json_for_privilege_escalation(v, source_label)?;
+                scan_json_for_privilege_escalation(nested, source_label)?;
             }
         }
         serde_json::Value::Array(arr) => {
@@ -2249,10 +2273,10 @@ fn inspect_embedded_oms_toml_for_escalation(raw_toml_bytes: &[u8]) -> Result<(),
     let text = std::str::from_utf8(raw_toml_bytes).map_err(|_| {
         StoreError::MarketplaceManifestInvalid("embedded oms-module.toml is not UTF-8".to_owned())
     })?;
-    let val: toml::Value = toml::from_str(text).map_err(|e| {
-        StoreError::MarketplaceManifestInvalid(format!("invalid embedded oms-module.toml: {e}"))
+    let val: toml::Value = toml::from_str(text).map_err(|error| {
+        StoreError::MarketplaceManifestInvalid(format!("invalid embedded oms-module.toml: {error}"))
     })?;
-    if let Some(tc) = val.get("trust_class").and_then(|v| v.as_str()) {
+    if let Some(tc) = val.get("trust_class").and_then(|value| value.as_str()) {
         if tc.trim().eq_ignore_ascii_case("trusted_static") {
             return Err(StoreError::UnsupportedTrustClass {
                 trust_class: TrustClass::TrustedStatic,
@@ -2323,20 +2347,20 @@ fn extract_manifest_dir_list(
             out.push(fallback.to_owned());
         }
         match val {
-            serde_json::Value::String(s) => {
-                let norm = normalize_manifest_rel_dir(s, plugin_label)?;
+            serde_json::Value::String(raw_dir) => {
+                let norm = normalize_manifest_rel_dir(raw_dir, plugin_label)?;
                 if !norm.is_empty() && !out.contains(&norm) {
                     out.push(norm);
                 }
             }
             serde_json::Value::Array(arr) => {
                 for item in arr {
-                    let s = item.as_str().ok_or_else(|| {
+                    let raw_dir = item.as_str().ok_or_else(|| {
                         StoreError::MarketplaceManifestInvalid(format!(
                             "manifest field '{key}' in '{plugin_label}' must contain strings"
                         ))
                     })?;
-                    let norm = normalize_manifest_rel_dir(s, plugin_label)?;
+                    let norm = normalize_manifest_rel_dir(raw_dir, plugin_label)?;
                     if !norm.is_empty() && !out.contains(&norm) {
                         out.push(norm);
                     }
@@ -2354,16 +2378,15 @@ fn extract_manifest_dir_list(
     Ok((vec![fallback.to_owned()], false))
 }
 
+type ManifestMcpPointer = (
+    Option<serde_json::Map<String, serde_json::Value>>,
+    Option<String>,
+);
+
 fn extract_manifest_mcp_pointer(
     obj: &serde_json::Map<String, serde_json::Value>,
     plugin_label: &str,
-) -> Result<
-    (
-        Option<serde_json::Map<String, serde_json::Value>>,
-        Option<String>,
-    ),
-    StoreError,
-> {
+) -> Result<ManifestMcpPointer, StoreError> {
     let Some(val) = obj.get("mcpServers") else {
         return Ok((None, None));
     };
@@ -2469,9 +2492,9 @@ fn canonicalize_publisher_slug(raw_pub: &str) -> String {
         .trim()
         .chars()
         .take(64)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c.to_ascii_lowercase()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch.to_ascii_lowercase()
             } else {
                 '-'
             }
@@ -2498,14 +2521,16 @@ fn validate_legacy_identifier_segment(seg: &str, field: &str) -> Result<(), Stor
         });
     }
     let bytes = seg.as_bytes();
-    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+    if !bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        || !bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+    {
         return Err(StoreError::MarketplaceManifestInvalid(format!(
             "'{field}' ('{seg}') must start and end with an ASCII letter or digit"
         )));
     }
     if !bytes
         .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     {
         return Err(StoreError::MarketplaceManifestInvalid(format!(
             "'{field}' ('{seg}') contains invalid characters"
@@ -2523,26 +2548,28 @@ fn sanitize_asset_slug(raw: &str) -> Result<String, StoreError> {
 
 fn parse_legacy_semver(raw: &str, plugin_label: &str) -> Result<semver::Version, StoreError> {
     let clean = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    semver::Version::parse(clean).map_err(|e| {
+    semver::Version::parse(clean).map_err(|error| {
         StoreError::MarketplaceManifestInvalid(format!(
-            "invalid semantic version '{raw}' in plugin '{plugin_label}': {e}"
+            "invalid semantic version '{raw}' in plugin '{plugin_label}': {error}"
         ))
     })
 }
 
 fn extract_author_or_publisher(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    if let Some(p) = obj.get("publisher").and_then(|v| v.as_str()) {
-        if !p.trim().is_empty() {
-            return Some(p.trim().to_owned());
+    if let Some(publisher) = obj.get("publisher").and_then(|value| value.as_str()) {
+        if !publisher.trim().is_empty() {
+            return Some(publisher.trim().to_owned());
         }
     }
     match obj.get("author") {
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(serde_json::Value::String(author)) if !author.trim().is_empty() => {
+            Some(author.trim().to_owned())
+        }
         Some(serde_json::Value::Object(map)) => map
             .get("name")
-            .and_then(|v| v.as_str())
+            .and_then(|value| value.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|text| !text.is_empty())
             .map(ToOwned::to_owned),
         _ => None,
     }
@@ -2704,6 +2731,6 @@ fn list_confined_sorted(
         });
     }
     let mut entries = listing.entries;
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(entries)
 }

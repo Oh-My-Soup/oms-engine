@@ -55,6 +55,10 @@ pub enum StoreTier {
 
 /// Concrete verification backend for a [`ConfiguredStore`].
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "public variant fields; boxing them would break callers that build or match them"
+)]
 pub enum ConfiguredStoreBackend {
     /// Local Ed25519-signed store directory (`store-index.json` + `store-index.sig`).
     LocalSigned(TrustedStoreRoot),
@@ -320,8 +324,8 @@ pub fn store_cap_flags_from_specs(specs: &[CapabilitySpec]) -> StoreCapFlags {
     acc
 }
 
-fn union_store_cap_flags(a: StoreCapFlags, b: StoreCapFlags) -> StoreCapFlags {
-    StoreCapFlags::from_bitmask(a.to_bitmask() | b.to_bitmask())
+fn union_store_cap_flags(left: StoreCapFlags, right: StoreCapFlags) -> StoreCapFlags {
+    StoreCapFlags::from_bitmask(left.to_bitmask() | right.to_bitmask())
 }
 
 /// Deterministically hash an [`ExecutionContextScope`] into a [`Digest256`].
@@ -448,7 +452,7 @@ impl MultiStoreResolver {
         }
         self.stores.retain(|existing| existing.alias != store.alias);
         self.stores.push(store);
-        self.stores.sort_by_key(|s| s.priority);
+        self.stores.sort_by_key(|entry| entry.priority);
         self
     }
 
@@ -534,9 +538,10 @@ impl MultiStoreResolver {
 
         let project_grants = match &project_lookup {
             Some(found) => match &found.target {
-                Some(t) => {
-                    project_host_grants_for_candidate(&self.grant_store, &t.requested_capabilities)?
-                }
+                Some(target) => project_host_grants_for_candidate(
+                    &self.grant_store,
+                    &target.requested_capabilities,
+                )?,
                 None => Vec::new(),
             },
             None => Vec::new(),
@@ -544,16 +549,21 @@ impl MultiStoreResolver {
 
         let user_grants = match &user_lookup {
             Some(found) => match &found.target {
-                Some(t) => {
-                    project_host_grants_for_candidate(&self.grant_store, &t.requested_capabilities)?
-                }
+                Some(target) => project_host_grants_for_candidate(
+                    &self.grant_store,
+                    &target.requested_capabilities,
+                )?,
                 None => Vec::new(),
             },
             None => Vec::new(),
         };
 
-        let project_kernel_candidate = project_lookup.as_ref().map(|c| c.kernel_candidate);
-        let user_kernel_candidate = user_lookup.as_ref().map(|c| c.kernel_candidate);
+        let project_kernel_candidate = project_lookup
+            .as_ref()
+            .map(|candidate| candidate.kernel_candidate);
+        let user_kernel_candidate = user_lookup
+            .as_ref()
+            .map(|candidate| candidate.kernel_candidate);
 
         // Authoritative Verus-verified project shadowing & non-escalation check!
         let decision = resolve_project_shadowing(
@@ -685,6 +695,10 @@ impl MultiStoreResolver {
 
     /// Resolve a module via `oms_store_kernel::resolve_project_shadowing` and immediately
     /// install & activate the admitted target through `store_manager`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature that other crates may call"
+    )]
     pub async fn install_resolved_module_at(
         &self,
         store_manager: &StoreManager,
@@ -709,7 +723,7 @@ impl MultiStoreResolver {
         let store = self
             .stores
             .iter()
-            .find(|s| s.alias == resolved.store_alias)
+            .find(|entry| entry.alias == resolved.store_alias)
             .ok_or_else(|| {
                 StoreError::TufMetadataInvalid(format!(
                     "resolved store alias '{}' missing from resolver",
@@ -759,7 +773,10 @@ impl MultiStoreResolver {
         Ok((resolved, installed))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private lookup whose separate inputs keep project and user scope policy explicit"
+    )]
     async fn lookup_candidate(
         &self,
         module_id: &str,
@@ -803,7 +820,7 @@ impl MultiStoreResolver {
                                     },
                                 }));
                             }
-                            Err(StoreError::TargetNotFound { .. }) => continue,
+                            Err(StoreError::TargetNotFound { .. }) => {}
                             Err(other) => return Err(other),
                         }
                     }
@@ -855,7 +872,7 @@ impl MultiStoreResolver {
                                         },
                                     }));
                                 }
-                                Err(StoreError::TargetNotFound { .. }) => continue,
+                                Err(StoreError::TargetNotFound { .. }) => {}
                                 Err(other) => return Err(other),
                             }
                         }
@@ -883,24 +900,26 @@ impl MultiStoreResolver {
                     targets,
                 } => {
                     let requested_ver = match pinned_version {
-                        Some(v) => Some(semver::Version::parse(v).map_err(|e| {
-                            StoreError::TufMetadataInvalid(format!(
-                                "invalid pinned version '{v}': {e}"
-                            ))
-                        })?),
+                        Some(version) => {
+                            Some(semver::Version::parse(version).map_err(|error| {
+                                StoreError::TufMetadataInvalid(format!(
+                                    "invalid pinned version '{version}': {error}"
+                                ))
+                            })?)
+                        }
                         None => None,
                     };
                     let mut matching: Vec<&SignedTargetEntry> = targets
                         .iter()
-                        .filter(|t| {
-                            t.module_id.as_str() == module_id
-                                && &t.target_triple == host_target
+                        .filter(|target| {
+                            target.module_id.as_str() == module_id
+                                && &target.target_triple == host_target
                                 && requested_ver
                                     .as_ref()
-                                    .is_none_or(|wanted| &t.version == wanted)
+                                    .is_none_or(|wanted| &target.version == wanted)
                         })
                         .collect();
-                    matching.sort_by(|a, b| a.version.cmp(&b.version));
+                    matching.sort_by(|left, right| left.version.cmp(&right.version));
 
                     if let Some(target) = matching.pop() {
                         let req = build_kernel_grant_request(

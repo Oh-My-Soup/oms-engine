@@ -1,4 +1,4 @@
-//! Self-contained ConfinedNative Protobuf RPC test tool binary used by `oms-runtime`
+//! Self-contained `ConfinedNative` Protobuf RPC test tool binary used by `oms-runtime`
 //! integration tests to verify:
 //! - `ToolHost::load_active_from_store` + `oms-confinement` zero-FS spawning (Scenarios 7, 9, 13),
 //! - Mid-invocation `HostCall` (`fs_read`) via `ConfinedFsCapBroker` with zero deadlock (Scenario 9),
@@ -6,6 +6,7 @@
 //! - Plugin crash mid-invocation -> `OutcomeUnknown` without double publication (Scenario 3).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::print_stderr, reason = "test code")]
 
 use std::sync::Arc;
 
@@ -66,7 +67,7 @@ impl Tool for BrokerReadTool {
         if let Some(direct_path) = invocation
             .arguments_json
             .get("attempt_direct_open")
-            .and_then(|v| v.as_str())
+            .and_then(|value| value.as_str())
         {
             match std::fs::read_to_string(direct_path) {
                 Ok(leaked) => {
@@ -83,19 +84,23 @@ impl Tool for BrokerReadTool {
         let root_str = invocation
             .arguments_json
             .get("root_handle")
-            .and_then(|v| v.as_str())
+            .and_then(|value| value.as_str())
             .ok_or_else(|| SdkError::InvalidArgument("missing root_handle".into()))?;
         let path_str = invocation
             .arguments_json
             .get("path")
-            .and_then(|v| v.as_str())
+            .and_then(|value| value.as_str())
             .ok_or_else(|| SdkError::InvalidArgument("missing path".into()))?;
 
         let root_handle = ResourceHandleId::new(root_str)?;
         let relative_path = RelativeResourcePath::parse(path_str)?;
 
         let (lease_epoch, policy_epoch, capability_epoch) = match &invocation.binding {
-            Some(b) => (b.lease_epoch, b.policy_epoch, b.capability_epoch),
+            Some(binding) => (
+                binding.lease_epoch,
+                binding.policy_epoch,
+                binding.capability_epoch,
+            ),
             None => (
                 LeaseEpoch::initial(),
                 PolicyEpoch::initial(),

@@ -24,6 +24,10 @@ pub const ATTESTATION_SIGNING_DOMAIN: &[u8] = b"oms-tcb-build-attestation:v1\0";
 
 /// Attested TCB record for a statically linked Rust crate (`TrustedStatic`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent field of the public, serialized attestation record"
+)]
 pub struct StaticTcbCrateRecord {
     pub module_id: String,
     pub slot: String,
@@ -105,15 +109,23 @@ impl TcbBuildAttestation {
         signing_key: Option<&SigningKey>,
     ) -> Result<Self, ProfileBuildError> {
         // Canonicalize vector ordering so digest & JSON output are 100% reproducible.
-        payload.static_tcb_crates.sort_by(|a, b| {
-            (&a.crate_name, &a.module_id, &a.slot).cmp(&(&b.crate_name, &b.module_id, &b.slot))
+        payload.static_tcb_crates.sort_by(|left, right| {
+            (&left.crate_name, &left.module_id, &left.slot).cmp(&(
+                &right.crate_name,
+                &right.module_id,
+                &right.slot,
+            ))
         });
-        payload.bundled_confined_artifacts.sort_by(|a, b| {
-            (&a.module_id, &a.sha256, &a.slot).cmp(&(&b.module_id, &b.sha256, &b.slot))
+        payload.bundled_confined_artifacts.sort_by(|left, right| {
+            (&left.module_id, &left.sha256, &left.slot).cmp(&(
+                &right.module_id,
+                &right.sha256,
+                &right.slot,
+            ))
         });
 
         let payload_val = serde_json::to_value(&payload)
-            .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
+            .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
         let canonical_bytes = canonical_json_bytes(&payload_val)?;
         let attestation_sha256 = sha256_hex(&canonical_bytes);
 
@@ -163,15 +175,15 @@ impl TcbBuildAttestation {
     /// Parse a `TCB_BUILD_ATTESTATION.json` string (does not verify signature automatically;
     /// call [`Self::verify`] to validate integrity and optional Ed25519 key).
     pub fn from_json_str(input: &str) -> Result<Self, ProfileBuildError> {
-        serde_json::from_str(input).map_err(|e| ProfileBuildError::JsonError(e.to_string()))
+        serde_json::from_str(input).map_err(|error| ProfileBuildError::JsonError(error.to_string()))
     }
 
     /// Render deterministic pretty JSON with a trailing newline.
     pub fn to_deterministic_json_string(&self) -> Result<String, ProfileBuildError> {
-        let mut s = serde_json::to_string_pretty(self)
-            .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
-        s.push('\n');
-        Ok(s)
+        let mut json = serde_json::to_string_pretty(self)
+            .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
+        json.push('\n');
+        Ok(json)
     }
 
     /// Verify `attestation_sha256` canonical self-digest and Ed25519 signature.
@@ -185,19 +197,19 @@ impl TcbBuildAttestation {
         &self,
         expected_verifying_key: Option<&VerifyingKey>,
     ) -> Result<(), ProfileBuildError> {
-        ArtifactDigest::from_hex(&self.attestation_sha256).map_err(|e| {
+        ArtifactDigest::from_hex(&self.attestation_sha256).map_err(|error| {
             ProfileBuildError::AttestationVerificationFailed(format!(
-                "malformed attestation_sha256: {e}"
+                "malformed attestation_sha256: {error}"
             ))
         })?;
-        ArtifactDigest::from_hex(&self.verus_kernel_tree_sha256).map_err(|e| {
+        ArtifactDigest::from_hex(&self.verus_kernel_tree_sha256).map_err(|error| {
             ProfileBuildError::AttestationVerificationFailed(format!(
-                "malformed verus_kernel_tree_sha256: {e}"
+                "malformed verus_kernel_tree_sha256: {error}"
             ))
         })?;
 
         let payload_val = serde_json::to_value(self.to_payload())
-            .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
+            .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
         let canonical_bytes = canonical_json_bytes(&payload_val)?;
         let recomputed_sha = sha256_hex(&canonical_bytes);
         if recomputed_sha != self.attestation_sha256 {
@@ -219,9 +231,9 @@ impl TcbBuildAttestation {
                         sig_block.algorithm
                     )));
                 }
-                let pk_bytes_vec = hex::decode(&sig_block.public_key_hex).map_err(|e| {
+                let pk_bytes_vec = hex::decode(&sig_block.public_key_hex).map_err(|error| {
                     ProfileBuildError::AttestationVerificationFailed(format!(
-                        "invalid public_key_hex: {e}"
+                        "invalid public_key_hex: {error}"
                     ))
                 })?;
                 let pk_bytes: [u8; 32] = pk_bytes_vec.try_into().map_err(|_| {
@@ -229,9 +241,9 @@ impl TcbBuildAttestation {
                         "Ed25519 public key must be 32 bytes".to_owned(),
                     )
                 })?;
-                let embedded_vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|e| {
+                let embedded_vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|error| {
                     ProfileBuildError::AttestationVerificationFailed(format!(
-                        "invalid Ed25519 public key: {e}"
+                        "invalid Ed25519 public key: {error}"
                     ))
                 })?;
 
@@ -244,21 +256,21 @@ impl TcbBuildAttestation {
                     }
                 }
 
-                let sig_bytes_vec = hex::decode(&sig_block.signature_hex).map_err(|e| {
+                let sig_bytes_vec = hex::decode(&sig_block.signature_hex).map_err(|error| {
                     ProfileBuildError::AttestationVerificationFailed(format!(
-                        "invalid signature_hex: {e}"
+                        "invalid signature_hex: {error}"
                     ))
                 })?;
-                let sig = Signature::from_slice(&sig_bytes_vec).map_err(|e| {
+                let sig = Signature::from_slice(&sig_bytes_vec).map_err(|error| {
                     ProfileBuildError::AttestationVerificationFailed(format!(
-                        "invalid Ed25519 signature length: {e}"
+                        "invalid Ed25519 signature length: {error}"
                     ))
                 })?;
 
                 let msg = build_signing_message(&canonical_bytes);
-                embedded_vk.verify_strict(&msg, &sig).map_err(|e| {
+                embedded_vk.verify_strict(&msg, &sig).map_err(|error| {
                     ProfileBuildError::AttestationVerificationFailed(format!(
-                        "Ed25519 signature verification failed: {e}"
+                        "Ed25519 signature verification failed: {error}"
                     ))
                 })?;
                 Ok(())
@@ -293,7 +305,7 @@ fn write_canonical_json_value(
         | serde_json::Value::Number(_)
         | serde_json::Value::String(_) => {
             let encoded = serde_json::to_vec(value)
-                .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
+                .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
             out.extend_from_slice(&encoded);
         }
         serde_json::Value::Array(items) => {
@@ -315,7 +327,7 @@ fn write_canonical_json_value(
                     out.push(b',');
                 }
                 let key_bytes = serde_json::to_vec(key)
-                    .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
+                    .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
                 out.extend_from_slice(&key_bytes);
                 out.push(b':');
                 write_canonical_json_value(&map[*key], out)?;

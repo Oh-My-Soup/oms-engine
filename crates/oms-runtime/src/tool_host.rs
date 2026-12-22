@@ -51,14 +51,14 @@ pub enum ToolBackend {
 impl std::fmt::Debug for ToolBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TrustedStatic(t) => f
+            Self::TrustedStatic(tool) => f
                 .debug_tuple("TrustedStatic")
-                .field(&t.descriptor().tool_id)
+                .field(&tool.descriptor().tool_id)
                 .finish(),
-            Self::ConfinedRpc(h) => f.debug_tuple("ConfinedRpc").field(h).finish(),
-            Self::ConfinedWasm(t) => f
+            Self::ConfinedRpc(handle) => f.debug_tuple("ConfinedRpc").field(handle).finish(),
+            Self::ConfinedWasm(tool) => f
                 .debug_tuple("ConfinedWasm")
-                .field(&t.descriptor().tool_id)
+                .field(&tool.descriptor().tool_id)
                 .finish(),
         }
     }
@@ -78,6 +78,10 @@ pub struct ConfinedRpcToolHandle {
     applied_confinement: AppliedConfinement,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the RPC client and child process are live handles, and the output shows identity only"
+)]
 impl std::fmt::Debug for ConfinedRpcToolHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfinedRpcToolHandle")
@@ -192,7 +196,7 @@ impl ConfinedRpcToolHandle {
         loop {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled(), if !cancel_sent => {
+                () = cancel.cancelled(), if !cancel_sent => {
                     cancel_sent = true;
                     match stream.cancel("turn cancelled").await {
                         Ok(CancelOutcome::Acknowledged { detail, .. }) => {
@@ -216,11 +220,15 @@ impl ConfinedRpcToolHandle {
                 maybe_ev = stream.next_event() => {
                     match maybe_ev {
                         Some(ToolStreamEvent::Progress { mut update, .. }) => {
-                            if let Some(r) = redactor {
-                                let safe = r.redact_bytes(update.message.as_bytes());
+                            if let Some(redactor) = redactor {
+                                let safe = redactor.redact_bytes(update.message.as_bytes());
                                 update.message = String::from_utf8_lossy(&safe).into_owned();
                             }
                             if let Some(tx) = event_tx {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "send fails only when no event subscriber is attached"
+                                )]
                                 let _ = tx.send(EngineEvent::ToolProgress(update));
                             }
                         }
@@ -246,9 +254,9 @@ impl ConfinedRpcToolHandle {
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
         self.client.shutdown();
         let mut child = self.child.lock().await;
-        child.kill_tree().await.map_err(|e| {
+        child.kill_tree().await.map_err(|error| {
             RuntimeError::Internal(format!(
-                "failed to kill_tree confined module `{}` (pgid {}): {e}",
+                "failed to kill_tree confined module `{}` (pgid {}): {error}",
                 self.identity.module_id, self.applied_confinement.pgid
             ))
         })?;
@@ -260,6 +268,10 @@ impl Drop for ConfinedRpcToolHandle {
     fn drop(&mut self) {
         self.client.shutdown();
         if let Ok(mut guard) = self.child.try_lock() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "drop cannot return an error, and ConfinedChild::drop retries a failed kill"
+            )]
             let _ = guard.start_kill_tree();
         }
     }
@@ -390,7 +402,10 @@ impl ToolRegistry {
 
     /// Deterministically sorted slice of all registered [`ToolDescriptor`]s.
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.tools.values().map(|r| r.descriptor.clone()).collect()
+        self.tools
+            .values()
+            .map(|registered| registered.descriptor.clone())
+            .collect()
     }
 
     /// Number of registered tools.
@@ -439,7 +454,8 @@ impl std::fmt::Debug for LoadedStoreModule {
         match self {
             Self::ConfinedNative(handle) => f.debug_tuple("ConfinedNative").field(handle).finish(),
             Self::ConfinedComponent { identity, tools } => {
-                let tool_ids: Vec<String> = tools.iter().map(|t| t.descriptor().tool_id).collect();
+                let tool_ids: Vec<String> =
+                    tools.iter().map(|tool| tool.descriptor().tool_id).collect();
                 f.debug_struct("ConfinedComponent")
                     .field("module_id", &identity.module_id)
                     .field("artifact_digest", &identity.artifact_digest)
@@ -468,6 +484,10 @@ pub struct ToolHost {
     processes: HashMap<DomainProcessKey, Arc<ConfinedRpcToolHandle>>,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the output shows supervisor state and leaves out the static wire configuration"
+)]
 impl std::fmt::Debug for ToolHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToolHost")
@@ -527,7 +547,10 @@ impl ToolHost {
     /// - Missing or cross-context grants (`StoreError::CrossContextGrantDenied` / `GrantDenied`).
     /// - Confinement enforcement failure (`ConfinementError`).
     /// - RPC handshake or `tool.list` failure (immediately kills the child process tree).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature that other crates can call"
+    )]
     pub async fn load_active_from_store(
         &mut self,
         store: &StoreManager,
@@ -545,8 +568,8 @@ impl ToolHost {
             policy_epoch,
             auth_domain,
             |policy| {
-                debug_assert!(policy.read_only_paths.is_empty());
-                debug_assert!(policy.read_write_paths.is_empty());
+                debug_assert_eq!(policy.read_only_paths, [] as [std::path::PathBuf; 0]);
+                debug_assert_eq!(policy.read_write_paths, [] as [std::path::PathBuf; 0]);
                 policy
             },
             std::iter::empty::<&str>(),
@@ -560,7 +583,10 @@ impl ToolHost {
     /// verification as [`Self::load_active_from_store`], while allowing the caller to configure
     /// scoped OS confinement rules (e.g. workspace-bound Landlock paths) and explicit CLI flags
     /// for Phase 3 confined tool packs (`oms/tool-re-disasm`, `oms/tool-board`, etc.).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature that other crates can call"
+    )]
     pub async fn load_active_from_store_with_policy_and_args<F, I, S>(
         &mut self,
         store: &StoreManager,
@@ -639,8 +665,8 @@ impl ToolHost {
             identity,
             auth_domain,
             |policy| {
-                debug_assert!(policy.read_only_paths.is_empty());
-                debug_assert!(policy.read_write_paths.is_empty());
+                debug_assert_eq!(policy.read_only_paths, [] as [std::path::PathBuf; 0]);
+                debug_assert_eq!(policy.read_write_paths, [] as [std::path::PathBuf; 0]);
                 policy
             },
             std::iter::empty::<&str>(),
@@ -654,7 +680,10 @@ impl ToolHost {
     /// a `ConfinedNative` RPC tool binary under mandatory Linux Landlock + seccomp-BPF OS
     /// confinement (`oms-confinement`) with `configure_policy` applied to the default-deny
     /// [`ConfinementPolicy`] (`allow_network = false`, `allow_subprocess = false`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature that other crates can call"
+    )]
     pub async fn spawn_confined_binary_with_policy<F, I, S>(
         &mut self,
         entrypoint_path: &Path,
@@ -685,6 +714,10 @@ impl ToolHost {
                 }
                 return Ok(existing);
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of a process that failed its liveness check and is replaced below"
+            )]
             let _ = existing.shutdown().await;
             self.processes.remove(&pool_key);
         }
@@ -721,6 +754,10 @@ impl ToolHost {
         {
             Ok(client) => Arc::new(client),
             Err(err) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the RPC connect error is returned, and dropping child retries a failed kill"
+                )]
                 let _ = child.kill_tree().await;
                 return Err(RuntimeError::from(err));
             }
@@ -730,6 +767,10 @@ impl ToolHost {
             Ok(tools) => tools,
             Err(err) => {
                 client.shutdown();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the tool.list error is returned, and dropping child retries a failed kill"
+                )]
                 let _ = child.kill_tree().await;
                 return Err(RuntimeError::from(err));
             }
@@ -800,7 +841,10 @@ impl ToolHost {
     /// - `TrustClass::ConfinedComponent` (`ModuleTransport::WasmComponent`) -> compiles and
     ///   registers its exported WIT tools under [`WasmComponentHost`] (`wasm_config`) bound to
     ///   the granted host capabilities.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature that other crates can call"
+    )]
     pub async fn load_active_from_store_any(
         &mut self,
         store: &StoreManager,
@@ -889,7 +933,7 @@ impl ToolHost {
     /// error, returning the first error encountered after all handles have been shut down (`L5`).
     pub async fn shutdown_all(&mut self) -> Result<(), RuntimeError> {
         let handles: Vec<Arc<ConfinedRpcToolHandle>> =
-            self.processes.drain().map(|(_, h)| h).collect();
+            self.processes.drain().map(|(_, handle)| handle).collect();
         let mut seen: Vec<Arc<ConfinedRpcToolHandle>> = Vec::with_capacity(handles.len());
         for handle in handles {
             if !seen.iter().any(|existing| Arc::ptr_eq(existing, &handle)) {

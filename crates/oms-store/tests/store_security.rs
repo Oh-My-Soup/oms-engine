@@ -2,6 +2,13 @@
 //! (RFC-0001 §5, §7 Phase 1E, R18, R20–R22, B5, Scenarios 13 & 14).
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
 
 use std::{
     fs,
@@ -1166,11 +1173,12 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
     //         in a single store index (`ConfinedComponent` module)
     // ------------------------------------------------------------------------
     let build_wasm_manifest = |version: &str| {
-        let mut m = build_test_manifest("oms-wasm-h33-tool", "oms-dev", version, caps.clone());
-        m.transport = ModuleTransport::WasmComponent;
-        m.trust_class = TrustClass::ConfinedComponent;
-        m.entrypoint = Some(RelativeResourcePath::parse("component/tool.wasm").unwrap());
-        m
+        let mut manifest =
+            build_test_manifest("oms-wasm-h33-tool", "oms-dev", version, caps.clone());
+        manifest.transport = ModuleTransport::WasmComponent;
+        manifest.trust_class = TrustClass::ConfinedComponent;
+        manifest.entrypoint = Some(RelativeResourcePath::parse("component/tool.wasm").unwrap());
+        manifest
     };
 
     let wasm_pkg_v1 = package_module_tar_gz(

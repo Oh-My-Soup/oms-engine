@@ -1,5 +1,11 @@
 //! Integration & acceptance tests for `oms-storage-sqlite` (RFC-0001 Scenarios 4 & 10, B1, R12, R14).
 
+#![allow(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
+
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -248,7 +254,10 @@ async fn scenario_10_stale_writer_rejected_after_lease_replacement() {
 
     // Zero side-effects leaked into journal or transcript from rejected calls!
     assert_eq!(store.load_journal(sid).await.unwrap().len(), 1);
-    assert!(store.load_transcript(sid, bid).await.unwrap().is_empty());
+    assert_eq!(
+        store.load_transcript(sid, bid).await.unwrap(),
+        [] as [CanonicalMessage; 0]
+    );
 
     // New writer with epoch 2 & rev 1 succeeds!
     let new_fence_r1 = StorageFence {
@@ -663,7 +672,10 @@ async fn atomic_exchange_retention_outbox_idempotency_and_receipt_adoption() {
 
     assert!(store.ack_retention_at(&key1, 1_700_000_002_000).unwrap());
     assert!(!store.ack_retention_at(&key1, 1_700_000_009_000).unwrap()); // idempotent no-op!
-    assert!(store.load_pending_retention(sid).unwrap().is_empty());
+    assert_eq!(
+        store.load_pending_retention(sid).unwrap(),
+        [] as [RetentionRecord; 0]
+    );
 
     let all_ret = store.load_all_retention(sid).unwrap();
     assert_eq!(all_ret.len(), 1);
@@ -688,7 +700,10 @@ async fn atomic_exchange_retention_outbox_idempotency_and_receipt_adoption() {
         .await
         .expect("duplicate idempotency key is no-op");
 
-    assert!(store.load_pending_retention(sid).unwrap().is_empty());
+    assert_eq!(
+        store.load_pending_retention(sid).unwrap(),
+        [] as [RetentionRecord; 0]
+    );
     let all_ret_after = store.load_all_retention(sid).unwrap();
     assert_eq!(all_ret_after.len(), 1);
     assert_eq!(
@@ -1011,9 +1026,18 @@ async fn commit_exchange_atomic_rolls_back_completely_on_unacknowledged_receipt(
 
     // Zero side-effects leaked across any table!
     assert_eq!(store.load_header(sid).await.unwrap().unwrap().revision, rev);
-    assert!(store.load_transcript(sid, bid).await.unwrap().is_empty());
-    assert!(store.load_journal(sid).await.unwrap().is_empty());
-    assert!(store.load_pending_retention(sid).unwrap().is_empty());
+    assert_eq!(
+        store.load_transcript(sid, bid).await.unwrap(),
+        [] as [CanonicalMessage; 0]
+    );
+    assert_eq!(
+        store.load_journal(sid).await.unwrap(),
+        [] as [JournalEntry; 0]
+    );
+    assert_eq!(
+        store.load_pending_retention(sid).unwrap(),
+        [] as [RetentionRecord; 0]
+    );
     assert_eq!(
         store
             .load_injection_receipt("inj-sub")
@@ -1276,7 +1300,10 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         })
         .expect_err("dangling retention payload_ref must fail closed");
     assert!(matches!(err_dangling, SdkError::NotFound(_)));
-    assert!(store.load_transcript(sid, bid).await.unwrap().is_empty());
+    assert_eq!(
+        store.load_transcript(sid, bid).await.unwrap(),
+        [] as [CanonicalMessage; 0]
+    );
     assert_eq!(
         store
             .load_injection_receipt("inj-target-10")
@@ -1299,7 +1326,10 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         })
         .expect_err("missing adopted_injection_id must fail closed");
     assert!(matches!(err_missing_inj, SdkError::NotFound(_)));
-    assert!(store.load_transcript(sid, bid).await.unwrap().is_empty());
+    assert_eq!(
+        store.load_transcript(sid, bid).await.unwrap(),
+        [] as [CanonicalMessage; 0]
+    );
 
     // Now perform the real atomic grouped commit (C1 + C2 + H12 + H13 + H9)!
     let cont = Continuation {
@@ -1385,11 +1415,9 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
     );
 
     // 4. C2: Pending provider outcome for effect 10 is now resolved!
-    assert!(
-        store
-            .load_pending_provider_outcomes(sid)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.load_pending_provider_outcomes(sid).unwrap(),
+        [] as [JournalEntry; 0]
     );
 
     // 5. Continuation and ID counters persisted atomically!
@@ -1421,7 +1449,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
 }
 
 /// Astra H9:
-/// Durable monotonic high-water ID counters survive restart, never regress, validate StorageFence
+/// Durable monotonic high-water ID counters survive restart, never regress, validate `StorageFence`
 /// without desyncing revision, and migrate cleanly on pre-existing legacy SQLite databases.
 #[tokio::test]
 async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
@@ -1474,7 +1502,10 @@ async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
         let hdr = sample_header(sid, bid, writer, epoch);
         conn.execute(
             "INSERT INTO sessions VALUES (?1, ?2, NULL, 0, 1, 1, 1, 'Active')",
-            rusqlite::params![sid.as_u64() as i64, serde_json::to_string(&hdr).unwrap()],
+            rusqlite::params![
+                i64::try_from(sid.as_u64()).unwrap(),
+                serde_json::to_string(&hdr).unwrap()
+            ],
         )
         .unwrap();
 
@@ -1500,7 +1531,7 @@ async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
         conn.execute(
             "INSERT INTO execution_journal (session_id, branch_id, journal_seq, entry_json, effect_id, logical_call_id, lifecycle_state, created_at)
              VALUES (?1, 1, 1, ?2, 1, NULL, 'recorded', 1000)",
-            rusqlite::params![sid.as_u64() as i64, serde_json::to_string(&legacy_entry).unwrap()],
+            rusqlite::params![i64::try_from(sid.as_u64()).unwrap(), serde_json::to_string(&legacy_entry).unwrap()],
         )
         .unwrap();
     }
@@ -1908,11 +1939,11 @@ async fn l2_list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
     assert_eq!(all.len(), 4);
     assert_eq!(
         all.iter()
-            .map(|s| (
-                s.session_id.as_u64(),
-                s.message_count,
-                s.revision,
-                s.move_state.as_str()
+            .map(|session| (
+                session.session_id.as_u64(),
+                session.message_count,
+                session.revision,
+                session.move_state.as_str()
             ))
             .collect::<Vec<_>>(),
         vec![
@@ -1928,7 +1959,7 @@ async fn l2_list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
     assert_eq!(
         page1
             .iter()
-            .map(|s| s.session_id.as_u64())
+            .map(|session| session.session_id.as_u64())
             .collect::<Vec<_>>(),
         vec![1, 42]
     );
@@ -1936,10 +1967,16 @@ async fn l2_list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
     assert_eq!(
         page2
             .iter()
-            .map(|s| s.session_id.as_u64())
+            .map(|session| session.session_id.as_u64())
             .collect::<Vec<_>>(),
         vec![10_500, 99_999]
     );
-    assert!(store.list_sessions(2, 4).unwrap().is_empty());
-    assert!(store.list_sessions(0, 0).unwrap().is_empty());
+    assert_eq!(
+        store.list_sessions(2, 4).unwrap(),
+        [] as [oms_storage_sqlite::SessionListItem; 0]
+    );
+    assert_eq!(
+        store.list_sessions(0, 0).unwrap(),
+        [] as [oms_storage_sqlite::SessionListItem; 0]
+    );
 }

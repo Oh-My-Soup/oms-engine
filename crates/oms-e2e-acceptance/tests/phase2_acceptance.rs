@@ -9,6 +9,14 @@
 //! 5. `phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip`
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -95,9 +103,10 @@ fn workspace_root_dir() -> PathBuf {
 }
 
 fn ensure_oms_cli_binary() -> PathBuf {
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root_dir().join("oms-engine").join("target"));
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+        || workspace_root_dir().join("oms-engine").join("target"),
+        PathBuf::from,
+    );
     let oms_bin = target_dir.join("debug").join("oms");
     if oms_bin.exists() {
         return oms_bin;
@@ -284,7 +293,10 @@ async fn spawn_static_tuf_http_server(
                 let candidate = root_snapshot.join(clean_rel);
                 if !clean_rel.contains("..") && candidate.is_file() {
                     if let Ok(bytes) = std::fs::read(&candidate) {
-                        let content_type = if clean_rel.ends_with(".json") {
+                        let content_type = if clean_rel
+                            .rsplit_once('.')
+                            .is_some_and(|(_, extension)| extension == "json")
+                        {
                             "application/json"
                         } else {
                             "application/octet-stream"
@@ -355,9 +367,9 @@ async fn spawn_mock_sse_provider_server(
                     content_len = header_str
                         .lines()
                         .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            if k.eq_ignore_ascii_case("content-length") {
-                                v.trim().parse::<usize>().ok()
+                            let (key, value) = line.split_once(':')?;
+                            if key.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
                             } else {
                                 None
                             }
@@ -384,8 +396,8 @@ async fn spawn_mock_sse_provider_server(
                 .to_owned();
             let mut headers = BTreeMap::new();
             for line in lines {
-                if let Some((k, v)) = line.split_once(':') {
-                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                if let Some((key, value)) = line.split_once(':') {
+                    headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_owned());
                 }
             }
 
@@ -426,7 +438,7 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
-    fn provider_id(&self) -> &str {
+    fn provider_id(&self) -> &'static str {
         "phase2-scripted-provider"
     }
 
@@ -669,8 +681,16 @@ async fn phase2_01_tuf_remote_http_install_and_rollback_defense_cli() {
     let discovered = install_json["discovered_tools"]
         .as_array()
         .expect("discovered_tools array");
-    assert!(discovered.iter().any(|t| t.as_str() == Some("read_file")));
-    assert!(discovered.iter().any(|t| t.as_str() == Some("list_dir")));
+    assert!(
+        discovered
+            .iter()
+            .any(|tool| tool.as_str() == Some("read_file"))
+    );
+    assert!(
+        discovered
+            .iter()
+            .any(|tool| tool.as_str() == Some("list_dir"))
+    );
 
     // 6. Swap the HTTP server to serve stale v1 metadata (`version 1 < high_water 2`):
     //    online `install-tuf` MUST reject the rollback attack via `oms-store-kernel::TufVerifierState`!
@@ -1070,7 +1090,9 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
                         ))
                         .await;
                 }
-                other => panic!("expected ClientFrame::Hello, got {other:?}"),
+                other @ ClientFrame::Item { .. } => {
+                    panic!("expected ClientFrame::Hello, got {other:?}")
+                }
             }
         }
 
@@ -1190,14 +1212,10 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
     // =========================================================================
     // Part B: `GoogleGeminiProvider` (`thoughtSignature` + `functionCall` -> replay)
     // =========================================================================
-    let goog_sse_1 = concat!(
-        "data: {\"responseId\":\"gem_p2_1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Inspecting Gemini recall for /home/alice_dev\",\"thoughtSignature\":\"gsig_thought_p2_alpha\"},{\"functionCall\":{\"id\":\"gcall_p2_1\",\"name\":\"lookup_port\",\"args\":{\"service\":\"aurora\"}},\"thoughtSignature\":\"gsig_fcall_p2_beta\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":14,\"thoughtsTokenCount\":6}}\n\n"
-    )
+    let goog_sse_1 = "data: {\"responseId\":\"gem_p2_1\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Inspecting Gemini recall for /home/alice_dev\",\"thoughtSignature\":\"gsig_thought_p2_alpha\"},{\"functionCall\":{\"id\":\"gcall_p2_1\",\"name\":\"lookup_port\",\"args\":{\"service\":\"aurora\"}},\"thoughtSignature\":\"gsig_fcall_p2_beta\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":30,\"candidatesTokenCount\":14,\"thoughtsTokenCount\":6}}\n\n"
     .to_owned();
 
-    let goog_sse_2 = concat!(
-        "data: {\"responseId\":\"gem_p2_2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini confirmed AURORA port 9443 for /home/alice_dev.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":48,\"candidatesTokenCount\":12}}\n\n"
-    )
+    let goog_sse_2 = "data: {\"responseId\":\"gem_p2_2\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini confirmed AURORA port 9443 for /home/alice_dev.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":48,\"candidatesTokenCount\":12}}\n\n"
     .to_owned();
 
     let (goog_origin, goog_captured, goog_server) =
@@ -1300,28 +1318,29 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
     );
 
     let _ = anth_server.await;
-    let anth_reqs = anth_captured.lock().unwrap();
-    assert_eq!(anth_reqs.len(), 2);
-    assert_eq!(
-        anth_reqs[0].headers.get("x-api-key").map(String::as_str),
-        Some("sk-ant-phase2-broker-only")
-    );
-    assert_eq!(anth_reqs[0].body_json["model"], "claude-sonnet-4-5");
-    assert!(
-        anth_reqs[0].body_text.contains("9443"),
-        "Mnemopi polyphonic recall contribution must be injected into Anthropic prompt"
-    );
-    assert!(
-        anth_reqs[1]
-            .body_text
-            .contains("sig_anth_phase2_verbatim_001"),
-        "Anthropic step 2 request must replay verbatim signed thinking block"
-    );
-    assert!(
-        anth_reqs[1].body_text.contains("tool_result"),
-        "Anthropic step 2 request must carry tool_result"
-    );
-    drop(anth_reqs);
+    {
+        let anth_reqs = anth_captured.lock().unwrap();
+        assert_eq!(anth_reqs.len(), 2);
+        assert_eq!(
+            anth_reqs[0].headers.get("x-api-key").map(String::as_str),
+            Some("sk-ant-phase2-broker-only")
+        );
+        assert_eq!(anth_reqs[0].body_json["model"], "claude-sonnet-4-5");
+        assert!(
+            anth_reqs[0].body_text.contains("9443"),
+            "Mnemopi polyphonic recall contribution must be injected into Anthropic prompt"
+        );
+        assert!(
+            anth_reqs[1]
+                .body_text
+                .contains("sig_anth_phase2_verbatim_001"),
+            "Anthropic step 2 request must replay verbatim signed thinking block"
+        );
+        assert!(
+            anth_reqs[1].body_text.contains("tool_result"),
+            "Anthropic step 2 request must carry tool_result"
+        );
+    }
 
     // Run Google Gemini session turn backed by Mnemopi + ObservationalObserver!
     let mut goog_tools = ToolRegistry::new();
@@ -1381,29 +1400,30 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
     assert_eq!(goog_summary.frozen_receipts.len(), 1);
 
     let _ = goog_server.await;
-    let goog_reqs = goog_captured.lock().unwrap();
-    assert_eq!(goog_reqs.len(), 2);
-    assert!(
-        !goog_reqs[0].path_and_query.contains("AIzaSy"),
-        "Google provider must never embed raw API key in URL query parameters"
-    );
-    assert_eq!(
-        goog_reqs[0]
-            .headers
-            .get("x-goog-api-key")
-            .map(String::as_str),
-        Some("AIzaSyPhase2BrokerOnlyKey")
-    );
-    assert!(
-        goog_reqs[1].body_text.contains("gsig_thought_p2_alpha")
-            && goog_reqs[1].body_text.contains("gsig_fcall_p2_beta"),
-        "Google step 2 request must replay verbatim thoughtSignature on thought and functionCall parts"
-    );
-    assert!(
-        goog_reqs[1].body_text.contains("functionResponse"),
-        "Google step 2 request must carry functionResponse"
-    );
-    drop(goog_reqs);
+    {
+        let goog_reqs = goog_captured.lock().unwrap();
+        assert_eq!(goog_reqs.len(), 2);
+        assert!(
+            !goog_reqs[0].path_and_query.contains("AIzaSy"),
+            "Google provider must never embed raw API key in URL query parameters"
+        );
+        assert_eq!(
+            goog_reqs[0]
+                .headers
+                .get("x-goog-api-key")
+                .map(String::as_str),
+            Some("AIzaSyPhase2BrokerOnlyKey")
+        );
+        assert!(
+            goog_reqs[1].body_text.contains("gsig_thought_p2_alpha")
+                && goog_reqs[1].body_text.contains("gsig_fcall_p2_beta"),
+            "Google step 2 request must replay verbatim thoughtSignature on thought and functionCall parts"
+        );
+        assert!(
+            goog_reqs[1].body_text.contains("functionResponse"),
+            "Google step 2 request must carry functionResponse"
+        );
+    }
 
     // Wait for `ObservationalObserver` to flush & receive cumulative WebSocket ACKs!
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1544,7 +1564,7 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
     let discovered_mcp = mcp_client.list_tools().await.expect("MCP tools/list");
     let echo_info = discovered_mcp
         .into_iter()
-        .find(|t| t.name == "echo")
+        .find(|tool| tool.name == "echo")
         .expect("echo tool in MCP server");
     let mcp_echo_tool = Arc::new(
         McpBridgedTool::new(Arc::clone(&mcp_client) as _, echo_info).expect("wrap McpBridgedTool"),
@@ -1574,7 +1594,7 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
         redirect_analysis
             .derived_capabilities
             .iter()
-            .any(|c| matches!(c, CapabilitySpec::FsWrite { .. }))
+            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }))
     );
 
     let shell_tool = Arc::new(ShellTool::new(ShellToolConfig::new(&workspace)));
@@ -1660,9 +1680,9 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
         .await
         .expect("mode_gate contribute_prompt");
     let mut mode_blob_loader = InMemoryBlobLoader::new();
-    for c in &mode_contribs {
+    for contribution in &mode_contribs {
         mode_blob_loader.insert(
-            c.content_ref.clone(),
+            contribution.content_ref.clone(),
             b"Active mode: PLAN. Only read-only exploration tools are permitted; write and exec tools are denied.".to_vec(),
         );
     }
@@ -1745,8 +1765,10 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
     assert_eq!(original_transcript.len(), 8);
 
     // Pair Assistant ToolCall + ToolResult entries as atomic exchange groups so Stage 3 never splits them.
-    let mut constraints = ProjectionConstraints::default();
-    constraints.atomic_exchange_groups = vec![vec![2, 3], vec![6, 7]];
+    let constraints = ProjectionConstraints {
+        atomic_exchange_groups: vec![vec![2, 3], vec![6, 7]],
+        ..ProjectionConstraints::default()
+    };
     let mut entry_costs = BTreeMap::new();
     for msg in &original_transcript {
         entry_costs.insert(msg.entry_id, 200);
@@ -1780,7 +1802,10 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
     let latin_plan = snap_planner.plan(ProviderFamily::Anthropic, &latin_archive);
     assert_eq!(latin_plan.primary_shape, SnapShape::Anthropic11x16Bw);
     assert!(!latin_plan.cjk_auto_switched);
-    assert!(!latin_plan.frames.is_empty());
+    assert_ne!(
+        latin_plan.frames,
+        [] as [oms_middleware_core::PlannedFrame; 0]
+    );
     assert!(latin_plan.frames.len() <= MAX_FRAMES_DEFAULT);
 
     let cjk_archive = "系統安全壓縮測試與記憶歸檔驗證 Session Transcript ".repeat(80);
@@ -2262,24 +2287,6 @@ async fn phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip() {
     let mut acp_in = client_to_server;
     let mut acp_out = BufReader::new(client_from_server);
 
-    async fn send_acp_req<W: tokio::io::AsyncWrite + Unpin>(
-        writer: &mut W,
-        id: i64,
-        method: &str,
-        params: Value,
-    ) {
-        let req = JsonRpcRequest {
-            jsonrpc: "2.0".to_owned(),
-            id: Some(JsonRpcId::Number(id)),
-            method: method.to_owned(),
-            params,
-        };
-        let mut line = serde_json::to_string(&req).unwrap();
-        line.push('\n');
-        writer.write_all(line.as_bytes()).await.unwrap();
-        writer.flush().await.unwrap();
-    }
-
     // 1. `initialize`
     send_acp_req(
         &mut acp_in,
@@ -2340,10 +2347,9 @@ async fn phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip() {
             serde_json::from_str(line.trim()).expect("every ACP stdout line must be pure JSON-RPC");
         if parsed.get("id").is_some() {
             break serde_json::from_value(parsed).unwrap();
-        } else {
-            assert_eq!(parsed["method"], "session/update");
-            update_notifications.push(parsed);
         }
+        assert_eq!(parsed["method"], "session/update");
+        update_notifications.push(parsed);
     };
 
     assert!(prompt_resp.error.is_none());
@@ -2364,4 +2370,22 @@ async fn phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip() {
 
     drop(acp_in);
     acp_task.await.unwrap();
+}
+
+async fn send_acp_req<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    id: i64,
+    method: &str,
+    params: Value,
+) {
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: Some(JsonRpcId::Number(id)),
+        method: method.to_owned(),
+        params,
+    };
+    let mut line = serde_json::to_string(&req).unwrap();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
 }

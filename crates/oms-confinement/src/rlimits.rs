@@ -1,5 +1,10 @@
 //! Resource limit computation (parent-side) and async-signal-safe `setrlimit` in `pre_exec`.
 
+#![expect(
+    unsafe_code,
+    reason = "wraps the getrlimit(2) and setrlimit(2) libc calls"
+)]
+
 use std::io;
 
 use crate::{error::ConfinementError, policy::ResourceLimits};
@@ -11,8 +16,7 @@ use crate::{error::ConfinementError, policy::ResourceLimits};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PreparedRlimits {
     /// `(resource, rlimit)` pairs applied before Landlock restriction.
-    pre_entries: [(libc::__rlimit_resource_t, libc::rlimit); 5],
-    pre_len: usize,
+    pre_entries: [Option<(libc::__rlimit_resource_t, libc::rlimit)>; 5],
     /// `RLIMIT_NOFILE` applied after closing the Landlock ruleset FD.
     nofile: Option<libc::rlimit>,
     /// Current parent `RLIMIT_NOFILE` soft cap (used only if `close_range` fallback is needed).
@@ -21,56 +25,37 @@ pub(crate) struct PreparedRlimits {
 
 impl PreparedRlimits {
     pub(crate) fn prepare(limits: &ResourceLimits) -> Result<Self, ConfinementError> {
-        let mut pre_entries = [(
-            0 as libc::__rlimit_resource_t,
-            libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            },
-        ); 5];
-        let mut pre_len = 0usize;
-
-        if limits.disable_core_dumps {
-            let rl = clamped_limit(libc::RLIMIT_CORE, "RLIMIT_CORE", 0)?;
-            pre_entries[pre_len] = (libc::RLIMIT_CORE, rl);
-            pre_len += 1;
-        }
-
-        if let Some(fsize) = limits.max_file_size_bytes {
-            let rl = clamped_limit(libc::RLIMIT_FSIZE, "RLIMIT_FSIZE", fsize)?;
-            pre_entries[pre_len] = (libc::RLIMIT_FSIZE, rl);
-            pre_len += 1;
-        }
-
-        if let Some(as_bytes) = limits.max_address_space_bytes {
-            let rl = clamped_limit(libc::RLIMIT_AS, "RLIMIT_AS", as_bytes)?;
-            pre_entries[pre_len] = (libc::RLIMIT_AS, rl);
-            pre_len += 1;
-        }
-
-        if let Some(cpu_secs) = limits.max_cpu_seconds {
-            let rl = clamped_limit(libc::RLIMIT_CPU, "RLIMIT_CPU", cpu_secs)?;
-            pre_entries[pre_len] = (libc::RLIMIT_CPU, rl);
-            pre_len += 1;
-        }
-
-        if let Some(nproc) = limits.max_processes {
-            let rl = clamped_limit(libc::RLIMIT_NPROC, "RLIMIT_NPROC", nproc)?;
-            pre_entries[pre_len] = (libc::RLIMIT_NPROC, rl);
-            pre_len += 1;
+        let requested_limits = [
+            (
+                libc::RLIMIT_CORE,
+                "RLIMIT_CORE",
+                limits.disable_core_dumps.then_some(0),
+            ),
+            (
+                libc::RLIMIT_FSIZE,
+                "RLIMIT_FSIZE",
+                limits.max_file_size_bytes,
+            ),
+            (libc::RLIMIT_AS, "RLIMIT_AS", limits.max_address_space_bytes),
+            (libc::RLIMIT_CPU, "RLIMIT_CPU", limits.max_cpu_seconds),
+            (libc::RLIMIT_NPROC, "RLIMIT_NPROC", limits.max_processes),
+        ];
+        let mut pre_entries = [None; 5];
+        for (entry, (resource, name, requested)) in pre_entries.iter_mut().zip(requested_limits) {
+            if let Some(requested) = requested {
+                *entry = Some((resource, clamped_limit(resource, name, requested)?));
+            }
         }
 
         let current_nofile = query_limit(libc::RLIMIT_NOFILE, "RLIMIT_NOFILE")?;
         let parent_nofile_cur = (current_nofile.rlim_cur.min(65_536)) as i32;
 
-        let nofile = match limits.max_open_files {
-            Some(requested) => Some(clamp_to_current(current_nofile, requested)),
-            None => None,
-        };
+        let nofile = limits
+            .max_open_files
+            .map(|requested| clamp_to_current(current_nofile, requested));
 
         Ok(Self {
             pre_entries,
-            pre_len,
             nofile,
             parent_nofile_cur,
         })
@@ -85,8 +70,10 @@ impl PreparedRlimits {
     /// # Safety
     /// Async-signal-safe: performs zero heap allocations.
     pub(crate) unsafe fn apply_pre_in_pre_exec(&self) -> Result<(), io::Error> {
-        for &(resource, ref rl) in &self.pre_entries[..self.pre_len] {
-            if libc::setrlimit(resource, rl) != 0 {
+        for (resource, rl) in self.pre_entries.iter().flatten() {
+            // SAFETY: `rl` borrows an initialized `rlimit` that stays alive for the call, and
+            // setrlimit only reads it.
+            if unsafe { libc::setrlimit(*resource, rl) } != 0 {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -98,8 +85,10 @@ impl PreparedRlimits {
     /// # Safety
     /// Async-signal-safe: performs zero heap allocations.
     pub(crate) unsafe fn apply_nofile_in_pre_exec(&self) -> Result<(), io::Error> {
-        if let Some(ref rl) = self.nofile {
-            if libc::setrlimit(libc::RLIMIT_NOFILE, rl) != 0 {
+        if let Some(rl) = &self.nofile {
+            // SAFETY: `rl` borrows an initialized `rlimit` that stays alive for the call, and
+            // setrlimit only reads it.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, rl) } != 0 {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -115,7 +104,9 @@ fn query_limit(
         rlim_cur: 0,
         rlim_max: 0,
     };
-    if unsafe { libc::getrlimit(resource, &mut cur) } != 0 {
+    // SAFETY: `cur` is a live, writable `rlimit` on this stack frame, which is all getrlimit
+    // writes to.
+    if unsafe { libc::getrlimit(resource, &raw mut cur) } != 0 {
         return Err(ConfinementError::RlimitQueryFailed {
             resource: name,
             source: io::Error::last_os_error(),

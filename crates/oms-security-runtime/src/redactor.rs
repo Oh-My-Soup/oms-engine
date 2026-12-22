@@ -98,14 +98,17 @@ pub fn redact_whole(secrets: &[ProtectedSecret], input: &[u8]) -> Result<Vec<u8>
         RedactionKernelError::EmptyPattern => RedactorError::EmptyLiteral {
             secret_id: secrets
                 .iter()
-                .find(|s| s.literal.is_empty())
-                .map(|s| s.id.clone())
-                .unwrap_or_default(),
+                .find(|secret| secret.literal.is_empty())
+                .map_or_default(|secret| secret.id.clone()),
         },
         RedactionKernelError::PatternTooLong | RedactionKernelError::InvalidMaxPatternLen => {
             RedactorError::PatternTooLong {
                 secret_id: String::new(),
-                len: rules.iter().map(|r| r.pattern.len()).max().unwrap_or(0),
+                len: rules
+                    .iter()
+                    .map(|rule| rule.pattern.len())
+                    .max()
+                    .unwrap_or(0),
                 max_pattern_bytes: usize::MAX,
             }
         }

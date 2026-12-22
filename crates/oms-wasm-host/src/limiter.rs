@@ -9,17 +9,17 @@ use crate::config::WasmComponentConfig;
 
 /// Recorded memory growth rejection observed by [`TrackedStoreLimits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MemoryLimitViolation {
-    pub current_bytes: usize,
-    pub requested_bytes: usize,
-    pub limit_bytes: usize,
+pub(crate) struct MemoryLimitViolation {
+    pub current: usize,
+    pub requested: usize,
+    pub limit: usize,
 }
 
 /// [`ResourceLimiter`] wrapping [`StoreLimits`] built via [`StoreLimitsBuilder`]
 /// so any denied memory or table growth is recorded deterministically even if
 /// the guest subsequently traps via allocator abort (`unreachable`).
 #[derive(Debug)]
-pub struct TrackedStoreLimits {
+pub(crate) struct TrackedStoreLimits {
     inner: StoreLimits,
     max_memory_bytes: usize,
     max_table_elements: usize,
@@ -29,7 +29,7 @@ pub struct TrackedStoreLimits {
 
 impl TrackedStoreLimits {
     /// Construct tracked store limits from [`WasmComponentConfig`].
-    pub fn from_config(config: &WasmComponentConfig) -> Self {
+    pub(crate) fn from_config(config: &WasmComponentConfig) -> Self {
         let inner = StoreLimitsBuilder::new()
             .memory_size(config.max_memory_bytes)
             .table_elements(config.max_table_elements)
@@ -48,17 +48,17 @@ impl TrackedStoreLimits {
     }
 
     /// Return the first recorded memory limit violation, if any.
-    pub fn memory_violation(&self) -> Option<MemoryLimitViolation> {
+    pub(crate) fn memory_violation(&self) -> Option<MemoryLimitViolation> {
         self.memory_violation
     }
 
     /// Return `true` if a table growth exceeded `max_table_elements`.
-    pub fn table_limit_exceeded(&self) -> bool {
+    pub(crate) fn table_limit_exceeded(&self) -> bool {
         self.table_limit_exceeded
     }
 
     /// Return the configured table element limit.
-    pub fn max_table_elements(&self) -> usize {
+    pub(crate) fn max_table_elements(&self) -> usize {
         self.max_table_elements
     }
 }
@@ -72,18 +72,18 @@ impl ResourceLimiter for TrackedStoreLimits {
     ) -> wasmtime::Result<bool> {
         if desired > self.max_memory_bytes && self.memory_violation.is_none() {
             self.memory_violation = Some(MemoryLimitViolation {
-                current_bytes: current,
-                requested_bytes: desired,
-                limit_bytes: self.max_memory_bytes,
+                current,
+                requested: desired,
+                limit: self.max_memory_bytes,
             });
         }
         let result = self.inner.memory_growing(current, desired, maximum);
         match &result {
             Ok(false) | Err(_) if self.memory_violation.is_none() => {
                 self.memory_violation = Some(MemoryLimitViolation {
-                    current_bytes: current,
-                    requested_bytes: desired,
-                    limit_bytes: self.max_memory_bytes,
+                    current,
+                    requested: desired,
+                    limit: self.max_memory_bytes,
                 });
             }
             _ => {}
@@ -94,9 +94,9 @@ impl ResourceLimiter for TrackedStoreLimits {
     fn memory_grow_failed(&mut self, error: wasmtime::Error) -> wasmtime::Result<()> {
         if self.memory_violation.is_none() {
             self.memory_violation = Some(MemoryLimitViolation {
-                current_bytes: 0,
-                requested_bytes: self.max_memory_bytes.saturating_add(1),
-                limit_bytes: self.max_memory_bytes,
+                current: 0,
+                requested: self.max_memory_bytes.saturating_add(1),
+                limit: self.max_memory_bytes,
             });
         }
         self.inner.memory_grow_failed(error)

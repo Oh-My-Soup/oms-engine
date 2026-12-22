@@ -101,19 +101,21 @@ impl DaemonError {
     /// Reconstruct a typed [`DaemonError`] from a wire `(code, message)` pair.
     pub fn from_remote(code: DaemonErrorCode, message: String) -> Self {
         match code {
-            DaemonErrorCode::FrameTooLarge => Self::MalformedFrame(message),
-            DaemonErrorCode::MalformedFrame => Self::MalformedFrame(message),
+            DaemonErrorCode::FrameTooLarge | DaemonErrorCode::MalformedFrame => {
+                Self::MalformedFrame(message)
+            }
             DaemonErrorCode::LeaseConflict => Self::LeaseConflict(message),
             DaemonErrorCode::LeaseNotFound => Self::LeaseNotFound(message),
             DaemonErrorCode::StaleLeaseEpoch => Self::StaleLeaseEpoch(message),
             DaemonErrorCode::SessionFrozen => Self::SessionFrozen(message),
             DaemonErrorCode::UpgradeBlocked => Self::UpgradeBlocked(message),
             DaemonErrorCode::InvalidLaneKey => Self::InvalidLaneKey(message),
-            DaemonErrorCode::SlotNotFound => Self::Remote { code, message },
+            DaemonErrorCode::SlotNotFound | DaemonErrorCode::Internal => {
+                Self::Remote { code, message }
+            }
             DaemonErrorCode::CredentialNotFound => Self::CredentialNotFound(message),
             DaemonErrorCode::RefreshFailed => Self::RefreshFailed(message),
             DaemonErrorCode::InvalidArgument => Self::InvalidArgument(message),
-            DaemonErrorCode::Internal => Self::Remote { code, message },
         }
     }
 }

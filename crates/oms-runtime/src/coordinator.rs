@@ -300,6 +300,10 @@ impl SessionCoordinatorConfig {
         branch_id: BranchId,
         model: impl Into<String>,
     ) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "the formatted domain is non-empty ASCII without NUL and far below the 256-byte limit"
+        )]
         let auth_domain = AuthorizationDomain::new(format!(
             "session:{}:branch:{}",
             session_id.as_u64(),
@@ -480,6 +484,11 @@ impl SessionCoordinatorBuilder {
     }
 
     /// Create a brand-new durable session in SQLite WAL and return a ready [`SessionCoordinator`].
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public async signature that callers in other crates await"
+    )]
     pub async fn create_session(self) -> Result<SessionCoordinator, RuntimeError> {
         let now = now_unix_ms();
         let initial_lease = self.epochs.current().lease_epoch;
@@ -567,11 +576,14 @@ impl SessionCoordinatorBuilder {
             next_trajectory_event_id: AtomicU64::new(id_counters.next_trajectory_seq),
         };
 
-        let _ = coordinator.event_tx.send(EngineEvent::SessionReady {
-            session_id: coordinator.session_id,
-            branch_id: coordinator.branch_id,
-            lease_epoch: coordinator.writer_lease_epoch,
-        });
+        publish_event(
+            &coordinator.event_tx,
+            EngineEvent::SessionReady {
+                session_id: coordinator.session_id,
+                branch_id: coordinator.branch_id,
+                lease_epoch: coordinator.writer_lease_epoch,
+            },
+        );
 
         Ok(coordinator)
     }
@@ -629,8 +641,8 @@ impl SessionCoordinatorBuilder {
                 .get("middleware_injection_ids")
                 .and_then(Value::as_array)
             {
-                for v in arr {
-                    if let Some(id) = v.as_str() {
+                for id_value in arr {
+                    if let Some(id) = id_value.as_str() {
                         historical_middleware_injection_ids.insert(id.to_owned());
                     }
                 }
@@ -638,13 +650,13 @@ impl SessionCoordinatorBuilder {
         }
 
         // Reconstruct checked monotonic allocators strictly above all persisted IDs.
-        let max_entry_id = transcript.iter().map(|m| m.entry_id).max().unwrap_or(0);
-        let last_entry_id = transcript.last().map(|m| m.entry_id);
+        let max_entry_id = transcript.iter().map(|msg| msg.entry_id).max().unwrap_or(0);
+        let last_entry_id = transcript.last().map(|msg| msg.entry_id);
         let max_journal_seq = journal.iter().map(|j| j.journal_seq).max().unwrap_or(0);
         let max_turn_id = journal
             .iter()
             .map(|j| j.turn_id.as_u64())
-            .chain(transcript.iter().map(|m| m.turn_id.as_u64()))
+            .chain(transcript.iter().map(|msg| msg.turn_id.as_u64()))
             .max()
             .unwrap_or(0);
         let max_effect_id = journal
@@ -655,8 +667,8 @@ impl SessionCoordinatorBuilder {
         let max_logical_call_id = journal
             .iter()
             .filter_map(|j| j.logical_call_id.map(LogicalCallId::as_u64))
-            .chain(transcript.iter().flat_map(|m| {
-                m.content.iter().filter_map(|b| match b {
+            .chain(transcript.iter().flat_map(|msg| {
+                msg.content.iter().filter_map(|block| match block {
                     ContentBlock::ToolCall(spec) => Some(spec.logical_call_id.as_u64()),
                     ContentBlock::ToolResult(res) => Some(res.logical_call_id.as_u64()),
                     _ => None,
@@ -763,13 +775,13 @@ impl SessionCoordinatorBuilder {
                 entry.logical_call_id.unwrap_or_else(LogicalCallId::initial),
             );
             let k_eid = to_kernel_effect_id(entry.effect_id.unwrap_or_else(EffectId::initial));
-            let k_tid = canonical_tool_id(tool_name.as_deref().unwrap_or("provider_turn"));
+            let k_tool_id = canonical_tool_id(tool_name.as_deref().unwrap_or("provider_turn"));
             let k_digest = digest256_from_content_digest(&entry.payload_digest);
 
             let mut effect_call = EffectCall::propose(
                 k_lcid,
                 k_eid,
-                k_tid,
+                k_tool_id,
                 k_digest,
                 oms_kernel::ExecutionOwner::Host,
                 true,
@@ -797,12 +809,12 @@ impl SessionCoordinatorBuilder {
             // and transition them conservatively to `DeliveryUnknown` (`delivered_at = None`).
             let mut candidate_receipt_ids: BTreeSet<String> = BTreeSet::new();
             if let Some(eid) = entry.effect_id {
-                for r in coordinator
+                for receipt in coordinator
                     .store
                     .load_receipts_for_effect(coordinator.session_id, eid)?
                 {
-                    if r.delivery_state == DeliveryState::Submitted {
-                        candidate_receipt_ids.insert(r.injection_id);
+                    if receipt.delivery_state == DeliveryState::Submitted {
+                        candidate_receipt_ids.insert(receipt.injection_id);
                     }
                 }
             }
@@ -888,10 +900,13 @@ impl SessionCoordinatorBuilder {
             coordinator.transcript.push(notice_msg);
             recovered_turns.insert(entry.turn_id.as_u64());
 
-            let _ = coordinator.event_tx.send(EngineEvent::Warning {
-                code: "crash_recovery_outcome_unknown".to_owned(),
-                message: err_msg,
-            });
+            publish_event(
+                &coordinator.event_tx,
+                EngineEvent::Warning {
+                    code: "crash_recovery_outcome_unknown".to_owned(),
+                    message: err_msg,
+                },
+            );
 
             recovered_effects.push(RecoveredEffect {
                 effect_id: entry.effect_id,
@@ -915,14 +930,14 @@ impl SessionCoordinatorBuilder {
             let reconstructed: Option<ProviderTurnResult> = entry
                 .payload_json
                 .get("turn_result")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
+                .and_then(|value| serde_json::from_value(value.clone()).ok());
 
             let effect_acked_receipts: Vec<InjectionReceipt> = match provider_eid {
                 Some(eid) => coordinator
                     .store
                     .load_receipts_for_effect(coordinator.session_id, eid)?
                     .into_iter()
-                    .filter(|r| r.delivery_state == DeliveryState::Acknowledged)
+                    .filter(|receipt| receipt.delivery_state == DeliveryState::Acknowledged)
                     .collect(),
                 None => Vec::new(),
             };
@@ -930,7 +945,7 @@ impl SessionCoordinatorBuilder {
             let reconstructed_final_text = reconstructed.as_ref().filter(|tr| {
                 !tr.tool_calls
                     .iter()
-                    .any(|c| c.execution_owner == ExecutionOwner::Host)
+                    .any(|call| call.execution_owner == ExecutionOwner::Host)
             });
 
             if let Some(turn_result) = reconstructed_final_text {
@@ -939,13 +954,13 @@ impl SessionCoordinatorBuilder {
                     coordinator.redact_content_blocks(turn_result.assistant_content.clone());
                 let adopted_ids: Vec<String> = effect_acked_receipts
                     .iter()
-                    .map(|r| r.injection_id.clone())
+                    .map(|receipt| receipt.injection_id.clone())
                     .collect();
                 let adopted_inline: Vec<InjectionReceipt> = effect_acked_receipts
                     .into_iter()
-                    .map(|mut r| {
-                        r.delivery_state = DeliveryState::CanonicallyAdopted;
-                        r
+                    .map(|mut receipt| {
+                        receipt.delivery_state = DeliveryState::CanonicallyAdopted;
+                        receipt
                     })
                     .collect();
 
@@ -991,10 +1006,12 @@ impl SessionCoordinatorBuilder {
             } else {
                 // Interrupted provider tool-call outcome (or non-reconstructible legacy entry):
                 // record durable recovery adoption marker WITHOUT blindly executing tools!
-                let tool_names: Vec<String> = reconstructed
-                    .as_ref()
-                    .map(|tr| tr.tool_calls.iter().map(|c| c.tool_name.clone()).collect())
-                    .unwrap_or_default();
+                let tool_names: Vec<String> = reconstructed.as_ref().map_or_default(|tr| {
+                    tr.tool_calls
+                        .iter()
+                        .map(|call| call.tool_name.clone())
+                        .collect()
+                });
                 let warn_msg = format!(
                     "crash recovery found unadopted provider outcome (effect {:?}, turn {}, tools {:?}); marked recovered without blind tool replay",
                     provider_eid,
@@ -1047,10 +1064,13 @@ impl SessionCoordinatorBuilder {
                     coordinator.last_entry_id = Some(nid);
                     coordinator.transcript.extend(canonical_messages);
                 }
-                let _ = coordinator.event_tx.send(EngineEvent::Warning {
-                    code: "crash_recovery_pending_provider_outcome".to_owned(),
-                    message: warn_msg,
-                });
+                publish_event(
+                    &coordinator.event_tx,
+                    EngineEvent::Warning {
+                        code: "crash_recovery_pending_provider_outcome".to_owned(),
+                        message: warn_msg,
+                    },
+                );
             }
         }
 
@@ -1060,7 +1080,7 @@ impl SessionCoordinatorBuilder {
             .store
             .load_adopted_receipts(coordinator.session_id, coordinator.branch_id)?
             .into_iter()
-            .filter(|r| !coordinator.is_middleware_receipt(r))
+            .filter(|receipt| !coordinator.is_middleware_receipt(receipt))
             .collect();
         let sid = coordinator.session_id;
         let store_ref = &coordinator.store;
@@ -1102,11 +1122,14 @@ impl SessionCoordinatorBuilder {
             pending_retention_count,
         };
 
-        let _ = coordinator.event_tx.send(EngineEvent::SessionReady {
-            session_id: coordinator.session_id,
-            branch_id: coordinator.branch_id,
-            lease_epoch: coordinator.writer_lease_epoch,
-        });
+        publish_event(
+            &coordinator.event_tx,
+            EngineEvent::SessionReady {
+                session_id: coordinator.session_id,
+                branch_id: coordinator.branch_id,
+                lease_epoch: coordinator.writer_lease_epoch,
+            },
+        );
 
         Ok((coordinator, report))
     }
@@ -1278,7 +1301,10 @@ impl SessionCoordinator {
 
     /// Snapshot the coordinator's live executing `(run_id, turn_id)` if a turn is currently running (`H19`).
     pub fn active_run(&self) -> Option<ActiveRunHandle> {
-        *self.active_run.lock().unwrap_or_else(|e| e.into_inner())
+        *self
+            .active_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Shared lock-free-from-coordinator slot tracking the active `(run_id, turn_id)` (`H19`).
@@ -1380,14 +1406,17 @@ impl SessionCoordinator {
         }
         let Some(ref mem) = self.memory else {
             for record in &pending {
-                let _ = self.event_tx.send(EngineEvent::Warning {
-                    code: "RETENTION_BACKEND_UNAVAILABLE".to_owned(),
-                    message: format!(
-                        "retention record `{}` targets memory backend `{}`, but no memory backend is configured; leaving record pending",
-                        record.idempotency_key,
-                        record.module_id.as_str(),
-                    ),
-                });
+                publish_event(
+                    &self.event_tx,
+                    EngineEvent::Warning {
+                        code: "RETENTION_BACKEND_UNAVAILABLE".to_owned(),
+                        message: format!(
+                            "retention record `{}` targets memory backend `{}`, but no memory backend is configured; leaving record pending",
+                            record.idempotency_key,
+                            record.module_id.as_str(),
+                        ),
+                    },
+                );
             }
             return Ok(0);
         };
@@ -1399,15 +1428,18 @@ impl SessionCoordinator {
 
         for record in pending {
             if &record.module_id != active_module_id {
-                let _ = self.event_tx.send(EngineEvent::Warning {
-                    code: "RETENTION_BACKEND_UNAVAILABLE".to_owned(),
-                    message: format!(
-                        "retention record `{}` targets memory backend `{}`, but active backend is `{}`; leaving record pending",
-                        record.idempotency_key,
-                        record.module_id.as_str(),
-                        active_module_id.as_str(),
-                    ),
-                });
+                publish_event(
+                    &self.event_tx,
+                    EngineEvent::Warning {
+                        code: "RETENTION_BACKEND_UNAVAILABLE".to_owned(),
+                        message: format!(
+                            "retention record `{}` targets memory backend `{}`, but active backend is `{}`; leaving record pending",
+                            record.idempotency_key,
+                            record.module_id.as_str(),
+                            active_module_id.as_str(),
+                        ),
+                    },
+                );
                 continue;
             }
 
@@ -1478,8 +1510,12 @@ impl SessionCoordinator {
         let mut stage2_messages = Vec::with_capacity(messages_before);
         let mut shake_items = Vec::with_capacity(messages_before);
 
-        for (idx, msg) in source_messages.iter().enumerate() {
-            let protected = protected_flags[idx];
+        for (idx, ((msg, &protected), &exchange_group_id)) in source_messages
+            .iter()
+            .zip(&protected_flags)
+            .zip(&group_ids)
+            .enumerate()
+        {
             let base_tokens = estimate_message_tokens(msg);
 
             let s1_msg = if protected {
@@ -1514,7 +1550,7 @@ impl SessionCoordinator {
             stage2_messages.push(s2_msg);
             shake_items.push(ShakeSpanItem {
                 turn_idx: idx,
-                exchange_group_id: group_ids[idx],
+                exchange_group_id,
                 protected,
                 base_tokens,
                 stage1_tokens: s1_tokens,
@@ -1529,8 +1565,9 @@ impl SessionCoordinator {
             ));
         }
 
-        let before_tokens = stage_cost(&shake_items, ShakeStage::Stage0None)
-            .map_err(|e| RuntimeError::Internal(format!("compaction stage0 cost error: {e:?}")))?;
+        let before_tokens = stage_cost(&shake_items, ShakeStage::Stage0None).map_err(|error| {
+            RuntimeError::Internal(format!("compaction stage0 cost error: {error:?}"))
+        })?;
 
         // Already within 80% hysteresis ceiling: no compaction mutation needed.
         if fits_hysteresis_budget(before_tokens, context_limit_tokens) {
@@ -1572,7 +1609,7 @@ impl SessionCoordinator {
                     &stage2_messages,
                     &shake_items,
                     context_limit_tokens,
-                )?;
+                );
                 (tail_only, ShakeStage::Stage4AggressiveTailOnly)
             }
         };
@@ -1599,7 +1636,7 @@ impl SessionCoordinator {
                 &stage2_messages,
                 &shake_items,
                 context_limit_tokens,
-            )?;
+            );
             applied_stage = ShakeStage::Stage4AggressiveTailOnly;
             after_tokens = compacted_messages.iter().map(estimate_message_tokens).sum();
         }
@@ -1618,8 +1655,7 @@ impl SessionCoordinator {
         // 4. Persist atomic compaction marker journal entry & invalidate persisted continuation!
         let marker_turn_id = source_messages
             .last()
-            .map(|m| m.turn_id)
-            .unwrap_or(self.next_turn_id);
+            .map_or(self.next_turn_id, |msg| msg.turn_id);
         let compaction_journal = self.make_journal_entry(
             marker_turn_id,
             None,
@@ -1678,7 +1714,7 @@ impl SessionCoordinator {
     /// through `self.redactor`.
     pub async fn run_side_question(&self, question: &str) -> Result<String, RuntimeError> {
         let mut messages = self.project_messages_for_provider();
-        let parent_entry_id = messages.last().map(|m| m.entry_id);
+        let parent_entry_id = messages.last().map(|msg| msg.entry_id);
         let ephemeral_entry_id = parent_entry_id
             .unwrap_or(0)
             .max(self.next_entry_id)
@@ -1703,8 +1739,9 @@ impl SessionCoordinator {
             .load_adopted_receipts(self.session_id, self.branch_id)
             .unwrap_or_default()
             .into_iter()
-            .filter(|r| {
-                !self.is_middleware_receipt(r) && !self.revoked_scopes.contains(&r.visibility_scope)
+            .filter(|receipt| {
+                !self.is_middleware_receipt(receipt)
+                    && !self.revoked_scopes.contains(&receipt.visibility_scope)
             })
             .collect();
 
@@ -1733,6 +1770,10 @@ impl SessionCoordinator {
         let drain_task = tokio::spawn(async move { while prov_rx.recv().await.is_some() {} });
 
         let turn_result = self.provider.stream_turn(plan, prov_tx).await?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the drain task only discards events, so its join result carries no information"
+        )]
         let _ = drain_task.await;
 
         let redacted_content = self.redact_content_blocks(turn_result.assistant_content);
@@ -1773,11 +1814,14 @@ impl SessionCoordinator {
             turn_id: initial_turn_id,
         }));
 
-        let _ = self.event_tx.send(EngineEvent::TurnStarted {
-            session_id: self.session_id,
-            run_id,
-            turn_id: initial_turn_id,
-        });
+        publish_event(
+            &self.event_tx,
+            EngineEvent::TurnStarted {
+                session_id: self.session_id,
+                run_id,
+                turn_id: initial_turn_id,
+            },
+        );
 
         let mut current_turn_id = initial_turn_id;
         let result = self
@@ -1790,13 +1834,16 @@ impl SessionCoordinator {
             self.persist_id_counters_best_effort().await;
             let code = runtime_error_code(err).to_owned();
             let message = self.redact_str(&err.to_string());
-            let _ = self.event_tx.send(EngineEvent::TurnFailed {
-                session_id: self.session_id,
-                run_id,
-                turn_id: current_turn_id,
-                code,
-                message,
-            });
+            publish_event(
+                &self.event_tx,
+                EngineEvent::TurnFailed {
+                    session_id: self.session_id,
+                    run_id,
+                    turn_id: current_turn_id,
+                    code,
+                    message,
+                },
+            );
         }
 
         result
@@ -1910,7 +1957,7 @@ impl SessionCoordinator {
                 for (receipt, rendered_bytes) in frozen_plan.frozen_receipts {
                     let _ = self.stage_frozen_receipt(
                         receipt,
-                        rendered_bytes,
+                        &rendered_bytes,
                         first_provider_effect_id,
                         &mut active_frozen_contributions,
                         &mut replayed_adopted_receipts,
@@ -1925,15 +1972,15 @@ impl SessionCoordinator {
                 .store
                 .load_adopted_receipts(self.session_id, self.branch_id)?
                 .into_iter()
-                .filter(|r| !self.is_middleware_receipt(r))
+                .filter(|receipt| !self.is_middleware_receipt(receipt))
                 .collect();
             let sid = self.session_id;
             let store_ref = &self.store;
-            let replay =
-                self.planner
-                    .replay_from_frozen_receipts(&adopted, &self.revoked_scopes, |r| {
-                        store_ref.load_receipt_content(&r.injection_id, sid)
-                    })?;
+            let replay = self.planner.replay_from_frozen_receipts(
+                &adopted,
+                &self.revoked_scopes,
+                |receipt| store_ref.load_receipt_content(&receipt.injection_id, sid),
+            )?;
             let active_ids: BTreeSet<&str> = replay
                 .replayed_injection_ids
                 .iter()
@@ -1941,11 +1988,11 @@ impl SessionCoordinator {
                 .collect();
             replayed_adopted_receipts = adopted
                 .into_iter()
-                .filter(|r| {
-                    active_ids.contains(r.injection_id.as_str())
+                .filter(|receipt| {
+                    active_ids.contains(receipt.injection_id.as_str())
                         && (!allow_memory_retrieval
                             || !matches!(
-                                r.placement,
+                                receipt.placement,
                                 PromptRegion::TurnLocalRecall | PromptRegion::VolatileTail
                             ))
                 })
@@ -1974,9 +2021,9 @@ impl SessionCoordinator {
                         .await?;
                     let turn_local: Vec<_> = retrieved
                         .into_iter()
-                        .filter(|c| {
+                        .filter(|contribution| {
                             matches!(
-                                c.placement,
+                                contribution.placement,
                                 PromptRegion::TurnLocalRecall | PromptRegion::VolatileTail
                             )
                         })
@@ -1986,7 +2033,7 @@ impl SessionCoordinator {
                         for (receipt, rendered_bytes) in frozen_plan.frozen_receipts {
                             let _ = self.stage_frozen_receipt(
                                 receipt,
-                                rendered_bytes,
+                                &rendered_bytes,
                                 first_provider_effect_id,
                                 &mut active_frozen_contributions,
                                 &mut replayed_adopted_receipts,
@@ -2014,7 +2061,7 @@ impl SessionCoordinator {
                 for (receipt, rendered_bytes) in mw_plan.frozen_receipts {
                     let staged_id = self.stage_frozen_receipt(
                         receipt,
-                        rendered_bytes,
+                        &rendered_bytes,
                         first_provider_effect_id,
                         &mut active_frozen_contributions,
                         &mut current_turn_middleware_receipts,
@@ -2056,17 +2103,17 @@ impl SessionCoordinator {
                     .store
                     .load_adopted_receipts(self.session_id, self.branch_id)?
                     .into_iter()
-                    .filter(|r| {
-                        !self.is_middleware_receipt(r)
-                            && !self.revoked_scopes.contains(&r.visibility_scope)
+                    .filter(|receipt| {
+                        !self.is_middleware_receipt(receipt)
+                            && !self.revoked_scopes.contains(&receipt.visibility_scope)
                     })
                     .collect();
                 replayed_adopted_receipts = adopted;
                 // Keep this turn's active live middleware receipts present across tool-loop steps.
                 current_turn_middleware_receipts.clear();
                 for mw_id in &current_turn_middleware_ids {
-                    if let Some(r) = self.store.load_injection_receipt(mw_id)? {
-                        current_turn_middleware_receipts.push(r);
+                    if let Some(receipt) = self.store.load_injection_receipt(mw_id)? {
+                        current_turn_middleware_receipts.push(receipt);
                     }
                 }
             }
@@ -2082,11 +2129,11 @@ impl SessionCoordinator {
             let mut rendered_contributions = replayed_adopted_receipts.clone();
             let mut seen_plan_ids: BTreeSet<String> = rendered_contributions
                 .iter()
-                .map(|r| r.injection_id.clone())
+                .map(|receipt| receipt.injection_id.clone())
                 .collect();
-            for r in &current_turn_middleware_receipts {
-                if seen_plan_ids.insert(r.injection_id.clone()) {
-                    rendered_contributions.push(r.clone());
+            for receipt in &current_turn_middleware_receipts {
+                if seen_plan_ids.insert(receipt.injection_id.clone()) {
+                    rendered_contributions.push(receipt.clone());
                 }
             }
             for (receipt, _) in &active_frozen_contributions {
@@ -2142,7 +2189,7 @@ impl SessionCoordinator {
             // Commit `MayHaveDispatched` for the provider request BEFORE I/O!
             let submitted_ids: Vec<String> = active_frozen_contributions
                 .iter()
-                .map(|(r, _)| r.injection_id.clone())
+                .map(|(receipt, _)| receipt.injection_id.clone())
                 .collect();
             let provider_dispatch_entry = self.make_journal_entry(
                 step_turn_id,
@@ -2192,11 +2239,19 @@ impl SessionCoordinator {
             // Cooperative cancellation check right after `DispatchCommitted`, BEFORE provider I/O!
             if cancel.is_cancelled() {
                 let err_msg = "turn cancelled before provider network dispatch".to_owned();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a rejected kernel transition must not replace the cancellation error returned below"
+                )]
                 let _ = provider_effect.resolve_cancel_ack(
                     NonExecutionProof::ProvenNotStarted,
                     non_empty_error_payload(499, "cancelled_before_io", &err_msg),
                 );
                 for (receipt, k_rec) in &mut active_frozen_contributions {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a rejected kernel transition must not replace the turn error returned below"
+                    )]
                     let _ = k_rec.resolve_non_delivery(NonExecutionProof::ProvenNotStarted);
                     let fence = self.storage_fence();
                     if let Ok((new_rev, updated)) =
@@ -2242,11 +2297,19 @@ impl SessionCoordinator {
                 pre_commit_epochs.capability_epoch,
             ) {
                 let err_msg = self.redact_str(&stale_err.to_string());
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a rejected kernel transition must not replace the stale epoch error returned below"
+                )]
                 let _ = provider_effect.reject_post_commit(
                     NonExecutionProof::ProvenNotStarted,
                     non_empty_error_payload(409, "stale_epoch", &err_msg),
                 );
                 for (receipt, k_rec) in &mut active_frozen_contributions {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a rejected kernel transition must not replace the turn error returned below"
+                    )]
                     let _ = k_rec.resolve_non_delivery(NonExecutionProof::ProvenNotStarted);
                     let fence = self.storage_fence();
                     if let Ok((new_rev, updated)) =
@@ -2304,6 +2367,10 @@ impl SessionCoordinator {
                     // `ack_ts` BEFORE handling the stream error!
                     if let Some(ack_ts) = observed_ack_ts {
                         for (receipt, k_rec) in &mut active_frozen_contributions {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "a rejected kernel transition must not replace the stream error returned below"
+                            )]
                             let _ = k_rec.acknowledge(ack_ts);
                             let fence = self.storage_fence();
                             if let Ok((new_rev, updated)) =
@@ -2321,11 +2388,19 @@ impl SessionCoordinator {
                         }
 
                         if was_cancelled {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "a rejected kernel transition must not replace the cancellation error returned below"
+                            )]
                             let _ = provider_effect.resolve_cancel_ack(
                                 NonExecutionProof::NoNonExecutionProof,
                                 non_empty_error_payload(499, "provider_cancelled", &redacted_err),
                             );
                         } else {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "a rejected kernel transition must not replace the stream error returned below"
+                            )]
                             let _ = provider_effect.recover_uncertain(non_empty_error_payload(
                                 502,
                                 "provider_stream_error_after_ack",
@@ -2377,6 +2452,10 @@ impl SessionCoordinator {
                     };
 
                     for (receipt, k_rec) in &mut active_frozen_contributions {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a rejected kernel transition must not replace the stream error returned below"
+                        )]
                         let _ = k_rec.resolve_non_delivery(proof);
                         let fence = self.storage_fence();
                         if let Ok((new_rev, updated)) =
@@ -2448,7 +2527,7 @@ impl SessionCoordinator {
             let has_host_calls = turn_result
                 .tool_calls
                 .iter()
-                .any(|c| c.execution_owner == ExecutionOwner::Host);
+                .any(|call| call.execution_owner == ExecutionOwner::Host);
 
             if !has_host_calls {
                 // `C2` + `H12` + `H13`: Final assistant text turn — commit `provider_turn_completed`
@@ -2526,7 +2605,7 @@ impl SessionCoordinator {
 
                 self.observed_rev = new_rev;
                 self.last_entry_id = Some(assistant_entry_id);
-                self.continuation = turn_result.continuation.clone();
+                self.continuation.clone_from(&turn_result.continuation);
                 all_frozen_receipts.extend(adopted_receipts_for_msg);
                 active_frozen_contributions.clear();
                 self.push_transcript_message(assistant_msg.clone());
@@ -2563,14 +2642,21 @@ impl SessionCoordinator {
                 }
 
                 // Best-effort destination-routed delivery of enqueued retention outbox.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the turn is already committed, and undelivered records stay pending in the outbox"
+                )]
                 let _ = self.drain_pending_retention().await;
 
-                let _ = self.event_tx.send(EngineEvent::TurnCompleted {
-                    session_id: self.session_id,
-                    run_id,
-                    turn_id: step_turn_id,
-                    finish_reason: turn_result.finish_reason,
-                });
+                publish_event(
+                    &self.event_tx,
+                    EngineEvent::TurnCompleted {
+                        session_id: self.session_id,
+                        run_id,
+                        turn_id: step_turn_id,
+                        finish_reason: turn_result.finish_reason,
+                    },
+                );
 
                 return Ok(TurnSummary {
                     run_id,
@@ -2674,101 +2760,134 @@ impl SessionCoordinator {
                         acknowledged_at_unix_ms,
                         ..
                     } => {
-                        *ack_ts_writer.lock().unwrap_or_else(|e| e.into_inner()) =
+                        *ack_ts_writer
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
                             Some(acknowledged_at_unix_ms);
                     }
                     ProviderEvent::TextDelta { delta } => {
-                        if let Some(ref mut r) = text_redactor {
-                            let safe = r.push_str(&delta);
+                        if let Some(redactor) = &mut text_redactor {
+                            let safe = redactor.push_str(&delta);
                             if !safe.is_empty() {
-                                let _ = event_tx.send(EngineEvent::AssistantTextDelta {
-                                    session_id,
-                                    turn_id,
-                                    delta: safe,
-                                });
+                                publish_event(
+                                    &event_tx,
+                                    EngineEvent::AssistantTextDelta {
+                                        session_id,
+                                        turn_id,
+                                        delta: safe,
+                                    },
+                                );
                             }
                         } else if !delta.is_empty() {
-                            let _ = event_tx.send(EngineEvent::AssistantTextDelta {
-                                session_id,
-                                turn_id,
-                                delta,
-                            });
+                            publish_event(
+                                &event_tx,
+                                EngineEvent::AssistantTextDelta {
+                                    session_id,
+                                    turn_id,
+                                    delta,
+                                },
+                            );
                         }
                     }
                     ProviderEvent::ReasoningDelta { delta } => {
-                        if let Some(ref mut r) = reasoning_redactor {
-                            let safe = r.push_str(&delta);
+                        if let Some(redactor) = &mut reasoning_redactor {
+                            let safe = redactor.push_str(&delta);
                             if !safe.is_empty() {
-                                let _ = event_tx.send(EngineEvent::AssistantReasoningDelta {
+                                publish_event(
+                                    &event_tx,
+                                    EngineEvent::AssistantReasoningDelta {
+                                        session_id,
+                                        run_id,
+                                        turn_id,
+                                        delta: safe,
+                                    },
+                                );
+                            }
+                        } else if !delta.is_empty() {
+                            publish_event(
+                                &event_tx,
+                                EngineEvent::AssistantReasoningDelta {
                                     session_id,
                                     run_id,
                                     turn_id,
-                                    delta: safe,
-                                });
-                            }
-                        } else if !delta.is_empty() {
-                            let _ = event_tx.send(EngineEvent::AssistantReasoningDelta {
-                                session_id,
-                                run_id,
-                                turn_id,
-                                delta,
-                            });
+                                    delta,
+                                },
+                            );
                         }
                     }
                     ProviderEvent::RefusalDiagnostic {
                         message,
                         provider_code,
                     } => {
-                        let safe_msg = if let Some(ref r) = text_redactor {
-                            r.redact_str_oneshot(&message)
+                        let safe_msg = if let Some(redactor) = &text_redactor {
+                            redactor.redact_str_oneshot(&message)
                         } else {
                             message
                         };
-                        let _ = event_tx.send(EngineEvent::Warning {
-                            code: provider_code.unwrap_or_else(|| "provider_refusal".to_owned()),
-                            message: safe_msg,
-                        });
+                        publish_event(
+                            &event_tx,
+                            EngineEvent::Warning {
+                                code: provider_code
+                                    .unwrap_or_else(|| "provider_refusal".to_owned()),
+                                message: safe_msg,
+                            },
+                        );
                     }
                     _ => {}
                 }
             }
 
-            if let Some(r) = text_redactor {
-                let tail = r.finish();
+            if let Some(redactor) = text_redactor {
+                let tail = redactor.finish();
                 if !tail.is_empty() {
-                    let _ = event_tx.send(EngineEvent::AssistantTextDelta {
-                        session_id,
-                        turn_id,
-                        delta: tail,
-                    });
+                    publish_event(
+                        &event_tx,
+                        EngineEvent::AssistantTextDelta {
+                            session_id,
+                            turn_id,
+                            delta: tail,
+                        },
+                    );
                 }
             }
-            if let Some(r) = reasoning_redactor {
-                let tail = r.finish();
+            if let Some(redactor) = reasoning_redactor {
+                let tail = redactor.finish();
                 if !tail.is_empty() {
-                    let _ = event_tx.send(EngineEvent::AssistantReasoningDelta {
-                        session_id,
-                        run_id,
-                        turn_id,
-                        delta: tail,
-                    });
+                    publish_event(
+                        &event_tx,
+                        EngineEvent::AssistantReasoningDelta {
+                            session_id,
+                            run_id,
+                            turn_id,
+                            delta: tail,
+                        },
+                    );
                 }
             }
         });
 
         let stream_res = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(SdkError::Cancelled("provider stream cancelled".to_owned())),
+            () = cancel.cancelled() => Err(SdkError::Cancelled("provider stream cancelled".to_owned())),
             res = self.provider.stream_turn(plan, prov_tx) => res,
         };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the provider result is returned below; if the forwarder panicked before recording an acknowledgement, observed_ack stays None and a failed stream counts as unacknowledged"
+        )]
         let _ = forwarder.await;
-        let observed_ack = *ack_ts_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let observed_ack = *ack_ts_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (stream_res, observed_ack)
     }
 
     /// Execute one provider-emitted tool batch strictly governed by the Verus-verified
     /// `oms_kernel::TurnBatch`, `FrontierScheduler`, `AuthorityLayers`, and `ApprovalBinding`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private step of the turn loop that borrows the loop's separate local state"
+    )]
     async fn execute_tool_batch(
         &mut self,
         run_id: RunId,
@@ -2800,11 +2919,10 @@ impl SessionCoordinator {
                     .as_ref()
                     .and_then(|id| canonical_native_call_id(Some(id)))
                     .or_else(|| {
-                        let tag = spec
-                            .provider_item_id
-                            .as_ref()
-                            .map(|p| format!("provider-item:{}", p.as_str()))
-                            .unwrap_or_else(|| format!("provider-exec:{idx}"));
+                        let tag = spec.provider_item_id.as_ref().map_or_else(
+                            || format!("provider-exec:{idx}"),
+                            |item_id| format!("provider-item:{}", item_id.as_str()),
+                        );
                         Some(crate::kernel_bridge::canonical_resource_id(
                             "provider_call",
                             &tag,
@@ -2834,22 +2952,30 @@ impl SessionCoordinator {
 
         // Prepare per-call runtime tracking aligned 1:1 with `batch.calls()[idx]`.
         let mut slots: Vec<BatchCallSlot> = Vec::with_capacity(call_count);
-        for (idx, orig_spec) in turn_result.tool_calls.iter().enumerate() {
-            let assigned_lcid = from_kernel_logical_call_id(batch.calls()[idx].logical_call_id);
+        for ((orig_spec, call), &effect_id) in turn_result
+            .tool_calls
+            .iter()
+            .zip(batch.calls())
+            .zip(&effect_ids)
+        {
+            let assigned_lcid = from_kernel_logical_call_id(call.logical_call_id);
             let mut spec = orig_spec.clone();
             spec.logical_call_id = assigned_lcid;
             if spec.execution_owner == ExecutionOwner::Host {
-                let _ = self.event_tx.send(EngineEvent::ToolCallStatus {
-                    session_id: self.session_id,
-                    turn_id,
-                    logical_call_id: assigned_lcid,
-                    tool_name: spec.tool_name.clone(),
-                    state: EffectLifecycleState::Proposed,
-                });
+                publish_event(
+                    &self.event_tx,
+                    EngineEvent::ToolCallStatus {
+                        session_id: self.session_id,
+                        turn_id,
+                        logical_call_id: assigned_lcid,
+                        tool_name: spec.tool_name.clone(),
+                        state: EffectLifecycleState::Proposed,
+                    },
+                );
             }
             slots.push(BatchCallSlot {
                 spec,
-                effect_id: effect_ids[idx],
+                effect_id,
                 registered: None,
                 approval_binding: None,
                 contract_binding: None,
@@ -2866,13 +2992,17 @@ impl SessionCoordinator {
         let mut broker_stale_epoch_rejections: usize = 0;
 
         // 2. Prepare & Authorize every host-owned call (`Proposed -> Prepared -> Authorized | Denied | Failed`).
-        for idx in 0..batch.len() {
-            if !batch.calls()[idx].requires_host_response() {
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            let call = batch.calls().get(idx).ok_or_else(|| {
+                RuntimeError::Internal("missing kernel call for batch slot".into())
+            })?;
+            if !call.requires_host_response() {
                 continue;
             }
+            let k_lcid = call.logical_call_id;
 
-            let lcid = slots[idx].spec.logical_call_id;
-            let tool_name = slots[idx].spec.tool_name.clone();
+            let lcid = slot.spec.logical_call_id;
+            let tool_name = slot.spec.tool_name.clone();
 
             let Some(registered) = self.tools.get(&tool_name).cloned() else {
                 let msg = format!("tool `{tool_name}` is not registered in this session");
@@ -2880,7 +3010,7 @@ impl SessionCoordinator {
                     idx,
                     non_empty_error_payload(404, "tool_not_found", &msg),
                 )?;
-                slots[idx].final_outcome = Some(ToolOutcome::Failed {
+                slot.final_outcome = Some(ToolOutcome::Failed {
                     error_code: "tool_not_found".to_owned(),
                     message: msg,
                     retryable: false,
@@ -2892,8 +3022,7 @@ impl SessionCoordinator {
             // Enforce authorization domain compatibility for ConfinedRpc processes (`B5`).
             if let Some(ref tool_domain) = registered.authorization_domain {
                 if tool_domain != &self.authorization_domain {
-                    let op_digest =
-                        canonical_op_digest(&tool_name, &slots[idx].spec.arguments_json);
+                    let op_digest = canonical_op_digest(&tool_name, &slot.spec.arguments_json);
                     batch.prepare_call(idx, op_digest)?;
                     let reason = format!(
                         "confined tool `{tool_name}` belongs to authorization domain `{tool_domain}`, incompatible with session domain `{}`",
@@ -2903,7 +3032,7 @@ impl SessionCoordinator {
                         idx,
                         non_empty_error_payload(403, "cross_domain_denied", &reason),
                     )?;
-                    slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                    slot.final_outcome = Some(ToolOutcome::Denied {
                         reason,
                         hard_denial: true,
                     });
@@ -2913,7 +3042,7 @@ impl SessionCoordinator {
             }
 
             // 2a. Pre-approval immutable `Middleware::before_tool_authorize` proposals.
-            let mut current_args = slots[idx].spec.arguments_json.clone();
+            let mut current_args = slot.spec.arguments_json.clone();
             let mut middleware_denial: Option<(String, bool)> = None;
             for mw in &self.middlewares {
                 let proposed_inv = ToolInvocation {
@@ -2953,7 +3082,7 @@ impl SessionCoordinator {
                     idx,
                     non_empty_error_payload(400, "schema_validation_failed", &msg),
                 )?;
-                slots[idx].final_outcome = Some(ToolOutcome::Failed {
+                slot.final_outcome = Some(ToolOutcome::Failed {
                     error_code: "schema_validation_failed".to_owned(),
                     message: msg,
                     retryable: false,
@@ -2975,7 +3104,7 @@ impl SessionCoordinator {
                     idx,
                     non_empty_error_payload(403, "middleware_denied", &reason),
                 )?;
-                slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                slot.final_outcome = Some(ToolOutcome::Denied {
                     reason,
                     hard_denial,
                 });
@@ -3030,7 +3159,7 @@ impl SessionCoordinator {
                         idx,
                         non_empty_error_payload(403, "policy_denied", &reason_str),
                     )?;
-                    slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                    slot.final_outcome = Some(ToolOutcome::Denied {
                         reason: reason_str,
                         hard_denial,
                     });
@@ -3065,7 +3194,7 @@ impl SessionCoordinator {
                                 idx,
                                 non_empty_error_payload(403, "user_denied", &reason),
                             )?;
-                            slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                            slot.final_outcome = Some(ToolOutcome::Denied {
                                 reason,
                                 hard_denial,
                             });
@@ -3085,7 +3214,7 @@ impl SessionCoordinator {
                                 self.approval_policy.channel_kind,
                                 approved_ctx,
                             ) {
-                                Ok(b) => b,
+                                Ok(minted) => minted,
                                 Err(KernelError::UntrustedApprovalChannel) => {
                                     let reason =
                                         "approval rejected: channel is not TrustedApprovalUi (KernelError::UntrustedApprovalChannel)"
@@ -3098,7 +3227,7 @@ impl SessionCoordinator {
                                             &reason,
                                         ),
                                     )?;
-                                    slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                                    slot.final_outcome = Some(ToolOutcome::Denied {
                                         reason,
                                         hard_denial: true,
                                     });
@@ -3110,7 +3239,7 @@ impl SessionCoordinator {
                                     );
                                     continue;
                                 }
-                                Err(e) => return Err(RuntimeError::from(e)),
+                                Err(error) => return Err(RuntimeError::from(error)),
                             };
                             if let Err(KernelError::ApprovalInvalidated) =
                                 bound.revalidate(&current_approval_ctx)
@@ -3123,7 +3252,7 @@ impl SessionCoordinator {
                                     idx,
                                     non_empty_error_payload(403, "approval_invalidated", &reason),
                                 )?;
-                                slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                                slot.final_outcome = Some(ToolOutcome::Denied {
                                     reason,
                                     hard_denial: false,
                                 });
@@ -3185,7 +3314,7 @@ impl SessionCoordinator {
                     idx,
                     non_empty_error_payload(403, "post_approval_middleware_denied", &reason),
                 )?;
-                slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                slot.final_outcome = Some(ToolOutcome::Denied {
                     reason,
                     hard_denial,
                 });
@@ -3216,7 +3345,7 @@ impl SessionCoordinator {
 
                 // Verified kernel revalidation MUST reject with `ApprovalInvalidated` whenever
                 // arguments, resolved resources, or epochs changed after approval (RFC-0001 B5 / Scenario 5)!
-                if let Err(_) = minted_binding.revalidate(&mutated_ctx) {
+                if minted_binding.revalidate(&mutated_ctx).is_err() {
                     approval_invalidations += 1;
                     let rewrite_reason = post_approval_mutated_reason
                         .unwrap_or_else(|| "post-approval rewrite".to_owned());
@@ -3224,17 +3353,20 @@ impl SessionCoordinator {
                         "approval invalidated for tool `{tool_name}` (call {}): arguments mutated after approval ({rewrite_reason})",
                         lcid.as_u64()
                     ));
-                    let _ = self.event_tx.send(EngineEvent::Warning {
-                        code: "approval_invalidated".to_owned(),
-                        message: warn_msg.clone(),
-                    });
+                    publish_event(
+                        &self.event_tx,
+                        EngineEvent::Warning {
+                            code: "approval_invalidated".to_owned(),
+                            message: warn_msg.clone(),
+                        },
+                    );
 
                     if !self.approval_policy.reauthorize_on_invalidation {
                         batch.deny_prepared_call(
                             idx,
                             non_empty_error_payload(403, "approval_invalidated", &warn_msg),
                         )?;
-                        slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                        slot.final_outcome = Some(ToolOutcome::Denied {
                             reason: warn_msg,
                             hard_denial: false,
                         });
@@ -3259,7 +3391,7 @@ impl SessionCoordinator {
                             idx,
                             non_empty_error_payload(400, "schema_validation_failed", &reason),
                         )?;
-                        slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                        slot.final_outcome = Some(ToolOutcome::Denied {
                             reason,
                             hard_denial: false,
                         });
@@ -3287,7 +3419,7 @@ impl SessionCoordinator {
                             idx,
                             non_empty_error_payload(403, "policy_denied", &reason),
                         )?;
-                        slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                        slot.final_outcome = Some(ToolOutcome::Denied {
                             reason,
                             hard_denial: false,
                         });
@@ -3330,7 +3462,7 @@ impl SessionCoordinator {
                                 idx,
                                 non_empty_error_payload(403, "reapproval_channel_error", &reason),
                             )?;
-                            slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                            slot.final_outcome = Some(ToolOutcome::Denied {
                                 reason,
                                 hard_denial: false,
                             });
@@ -3354,7 +3486,7 @@ impl SessionCoordinator {
                                 idx,
                                 non_empty_error_payload(403, "reapproval_denied", &reason),
                             )?;
-                            slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                            slot.final_outcome = Some(ToolOutcome::Denied {
                                 reason,
                                 hard_denial,
                             });
@@ -3374,7 +3506,7 @@ impl SessionCoordinator {
                                 self.approval_policy.channel_kind,
                                 fresh_ctx,
                             ) {
-                                Ok(b) => b,
+                                Ok(minted) => minted,
                                 Err(err) => {
                                     let hard = matches!(err, KernelError::UntrustedApprovalChannel);
                                     let reason = self.redact_str(&format!(
@@ -3388,7 +3520,7 @@ impl SessionCoordinator {
                                             &reason,
                                         ),
                                     )?;
-                                    slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                                    slot.final_outcome = Some(ToolOutcome::Denied {
                                         reason,
                                         hard_denial: hard,
                                     });
@@ -3409,7 +3541,7 @@ impl SessionCoordinator {
                                     idx,
                                     non_empty_error_payload(403, "reapproval_invalidated", &reason),
                                 )?;
-                                slots[idx].final_outcome = Some(ToolOutcome::Denied {
+                                slot.final_outcome = Some(ToolOutcome::Denied {
                                     reason,
                                     hard_denial: false,
                                 });
@@ -3442,15 +3574,15 @@ impl SessionCoordinator {
             self.emit_tool_status(turn_id, lcid, &tool_name, EffectLifecycleState::Authorized);
 
             let sched_class = to_kernel_scheduling_class(registered.descriptor.scheduling_class);
-            let _sched_idx = scheduler.enqueue(batch.calls()[idx].logical_call_id, sched_class)?;
+            let _sched_idx = scheduler.enqueue(k_lcid, sched_class)?;
             sched_to_batch_idx.push(idx);
 
-            slots[idx].spec.arguments_json = current_args;
-            slots[idx].registered = Some(registered);
-            slots[idx].approval_binding = Some(minted_binding);
-            slots[idx].contract_binding = Some(contract_binding);
-            slots[idx].resolved_path = final_resolved_path;
-            slots[idx].granted_capabilities = final_effective_caps;
+            slot.spec.arguments_json = current_args;
+            slot.registered = Some(registered);
+            slot.approval_binding = Some(minted_binding);
+            slot.contract_binding = Some(contract_binding);
+            slot.resolved_path = final_resolved_path;
+            slot.granted_capabilities = final_effective_caps;
         }
 
         // 3. Durable Pre-Dispatch Commit (`Authorized -> DispatchCommitted` = `MayHaveDispatched`).
@@ -3458,11 +3590,12 @@ impl SessionCoordinator {
         let mut dispatched_sched_indices: Vec<(usize, usize)> =
             Vec::with_capacity(sched_to_batch_idx.len());
         for (s_idx, &b_idx) in sched_to_batch_idx.iter().enumerate() {
-            let lcid = slots[b_idx].spec.logical_call_id;
-            let tool_name = slots[b_idx].spec.tool_name.clone();
+            let slot = slots.get_mut(b_idx).ok_or_else(missing_batch_slot)?;
+            let lcid = slot.spec.logical_call_id;
+            let tool_name = slot.spec.tool_name.clone();
             if cancel.is_cancelled() {
                 batch.cancel_before_commit_call(b_idx)?;
-                slots[b_idx].final_outcome = Some(ToolOutcome::Cancelled {
+                slot.final_outcome = Some(ToolOutcome::Cancelled {
                     reason: "turn cancelled before dispatch commit".to_owned(),
                     non_execution_proven: true,
                 });
@@ -3473,7 +3606,7 @@ impl SessionCoordinator {
             }
 
             batch.commit_dispatch_call(b_idx)?;
-            let eid = slots[b_idx].effect_id;
+            let eid = slot.effect_id;
 
             let dispatch_entry = self.make_journal_entry(
                 turn_id,
@@ -3484,8 +3617,8 @@ impl SessionCoordinator {
                     "kind": "tool_call",
                     "batch_id": batch_id.as_u64(),
                     "tool_name": tool_name,
-                    "provider_call_id": slots[b_idx].spec.provider_call_id.as_ref().map(|p| p.as_str()),
-                    "arguments_json": slots[b_idx].spec.arguments_json,
+                    "provider_call_id": slot.spec.provider_call_id.as_ref().map(oms_contracts::ProviderCallId::as_str),
+                    "arguments_json": slot.spec.arguments_json,
                 }),
             )?;
             let fence = self.storage_fence();
@@ -3494,7 +3627,7 @@ impl SessionCoordinator {
                 .append_journal_entry(&fence, dispatch_entry)
                 .await?;
             self.observed_rev = new_rev;
-            slots[b_idx].needs_terminal_journal = true;
+            slot.needs_terminal_journal = true;
             dispatched_sched_indices.push((s_idx, b_idx));
 
             self.emit_tool_status(
@@ -3523,16 +3656,16 @@ impl SessionCoordinator {
 
         while scheduler.classify_progress() != ProgressClassification::AllDone {
             // Launch ALL currently eligible operations concurrently!
-            for s_idx in 0..scheduler.len() {
+            for (s_idx, &b_idx) in sched_to_batch_idx.iter().enumerate() {
                 if !scheduler.is_eligible(s_idx) {
                     continue;
                 }
-                let b_idx = sched_to_batch_idx[s_idx];
+                let slot = slots.get_mut(b_idx).ok_or_else(missing_batch_slot)?;
                 scheduler.start_op(s_idx)?;
 
-                let lcid = slots[b_idx].spec.logical_call_id;
-                let eid = slots[b_idx].effect_id;
-                let tool_name = slots[b_idx].spec.tool_name.clone();
+                let lcid = slot.spec.logical_call_id;
+                let eid = slot.effect_id;
+                let tool_name = slot.spec.tool_name.clone();
 
                 // Cooperative cancel check BEFORE external tool dispatch (`DispatchCommitted -> Cancelled`
                 // with `NonExecutionProof::ProvenNotStarted`!).
@@ -3543,7 +3676,7 @@ impl SessionCoordinator {
                         NonExecutionProof::ProvenNotStarted,
                         non_empty_error_payload(499, "cancelled_before_io", &reason),
                     )?;
-                    slots[b_idx].final_outcome = Some(ToolOutcome::Cancelled {
+                    slot.final_outcome = Some(ToolOutcome::Cancelled {
                         reason,
                         non_execution_proven: true,
                     });
@@ -3566,18 +3699,18 @@ impl SessionCoordinator {
                 // Revalidate live `(lease_epoch, policy_epoch, capability_epoch)` AND
                 // `oms_kernel::ApprovalBinding::revalidate` BEFORE any external I/O!
                 let live = self.epochs.current();
-                let contract_binding = slots[b_idx]
+                let contract_binding = slot
                     .contract_binding
                     .clone()
                     .ok_or_else(|| RuntimeError::Internal("missing AuthorizationBinding".into()))?;
-                let approval_binding = slots[b_idx]
+                let approval_binding = slot
                     .approval_binding
                     .ok_or_else(|| RuntimeError::Internal("missing ApprovalBinding".into()))?;
 
                 let live_binding_snapshot = AuthorizationBinding {
                     finalized_op_digest: canonical_op_content_digest(
                         &tool_name,
-                        &slots[b_idx].spec.arguments_json,
+                        &slot.spec.arguments_json,
                     ),
                     lease_epoch: live.lease_epoch,
                     policy_epoch: live.policy_epoch,
@@ -3586,7 +3719,7 @@ impl SessionCoordinator {
                 };
                 let live_ctx = approval_context_from_binding(
                     &live_binding_snapshot,
-                    slots[b_idx].resolved_path.as_deref(),
+                    slot.resolved_path.as_deref(),
                 );
 
                 let epoch_check = self.epochs.validate(
@@ -3596,7 +3729,17 @@ impl SessionCoordinator {
                 );
                 let binding_check = approval_binding.revalidate(&live_ctx);
 
-                if epoch_check.is_err() || binding_check.is_err() {
+                let rejection = match (&epoch_check, &binding_check) {
+                    (Err(error), _) => {
+                        Some(format!("broker pre-I/O rejected stale epoch: {error}"))
+                    }
+                    (Ok(()), Err(error)) => Some(format!(
+                        "broker pre-I/O approval revalidation failed: {error:?}"
+                    )),
+                    (Ok(()), Ok(())) => None,
+                };
+
+                if let Some(reason) = rejection {
                     // Authoritative pre-I/O rejection: `DispatchCommitted -> Denied` (`ProvenNotStarted`)!
                     if epoch_check.is_err() {
                         broker_stale_epoch_rejections += 1;
@@ -3604,19 +3747,12 @@ impl SessionCoordinator {
                     if binding_check.is_err() {
                         approval_invalidations += 1;
                     }
-                    let reason = match (epoch_check, binding_check) {
-                        (Err(e), _) => format!("broker pre-I/O rejected stale epoch: {e}"),
-                        (_, Err(e)) => {
-                            format!("broker pre-I/O approval revalidation failed: {e:?}")
-                        }
-                        _ => unreachable!(),
-                    };
                     batch.reject_post_commit_call(
                         b_idx,
                         NonExecutionProof::ProvenNotStarted,
                         non_empty_error_payload(409, "broker_pre_io_rejected", &reason),
                     )?;
-                    slots[b_idx].final_outcome = Some(ToolOutcome::Denied {
+                    slot.final_outcome = Some(ToolOutcome::Denied {
                         reason,
                         hard_denial: false,
                     });
@@ -3653,19 +3789,19 @@ impl SessionCoordinator {
                 }
 
                 // Spawn external tool execution outside the serialized reducer!
-                let registered = slots[b_idx]
+                let registered = slot
                     .registered
                     .clone()
                     .ok_or_else(|| RuntimeError::Internal("missing RegisteredTool".into()))?;
                 let invocation = ToolInvocation {
                     logical_call_id: lcid,
                     tool_id: tool_name,
-                    arguments_json: slots[b_idx].spec.arguments_json.clone(),
+                    arguments_json: slot.spec.arguments_json.clone(),
                     session_id: self.session_id,
                     branch_id: self.branch_id,
                     turn_id,
                     binding: Some(contract_binding),
-                    granted_capabilities: slots[b_idx].granted_capabilities.clone(),
+                    granted_capabilities: slot.granted_capabilities.clone(),
                 };
                 let host_caps = Arc::clone(&self.host_caps);
                 let event_tx = self.event_tx.clone();
@@ -3728,8 +3864,9 @@ impl SessionCoordinator {
                 };
 
                 scheduler.complete_op(s_idx)?;
-                let lcid = slots[b_idx].spec.logical_call_id;
-                let tool_name = slots[b_idx].spec.tool_name.clone();
+                let slot = slots.get_mut(b_idx).ok_or_else(missing_batch_slot)?;
+                let lcid = slot.spec.logical_call_id;
+                let tool_name = slot.spec.tool_name.clone();
 
                 match exec_res {
                     Ok(mut output) => {
@@ -3741,7 +3878,7 @@ impl SessionCoordinator {
                             "is_error": output.is_error,
                         }));
                         batch.complete_call(b_idx, digest256_from_content_digest(&out_digest))?;
-                        slots[b_idx].final_outcome = Some(ToolOutcome::Completed { output });
+                        slot.final_outcome = Some(ToolOutcome::Completed { output });
                         self.emit_tool_status(
                             turn_id,
                             lcid,
@@ -3756,7 +3893,7 @@ impl SessionCoordinator {
                             b_idx,
                             non_empty_error_payload(504, "tool_execution_timed_out", &msg),
                         )?;
-                        slots[b_idx].final_outcome = Some(ToolOutcome::OutcomeUnknown {
+                        slot.final_outcome = Some(ToolOutcome::OutcomeUnknown {
                             reason: msg,
                             last_observed_state: EffectLifecycleState::Dispatched,
                         });
@@ -3785,7 +3922,7 @@ impl SessionCoordinator {
                             b_idx,
                             non_empty_error_payload(503, "plugin_outcome_unknown", &msg),
                         )?;
-                        slots[b_idx].final_outcome = Some(ToolOutcome::OutcomeUnknown {
+                        slot.final_outcome = Some(ToolOutcome::OutcomeUnknown {
                             reason: msg,
                             last_observed_state: EffectLifecycleState::Dispatched,
                         });
@@ -3805,7 +3942,7 @@ impl SessionCoordinator {
                             NonExecutionProof::NoNonExecutionProof,
                             non_empty_error_payload(499, "cancelled_outcome_unknown", &msg),
                         )?;
-                        slots[b_idx].final_outcome = Some(ToolOutcome::OutcomeUnknown {
+                        slot.final_outcome = Some(ToolOutcome::OutcomeUnknown {
                             reason: msg,
                             last_observed_state: EffectLifecycleState::Dispatched,
                         });
@@ -3822,7 +3959,7 @@ impl SessionCoordinator {
                             b_idx,
                             non_empty_error_payload(403, "capability_denied", &msg),
                         )?;
-                        slots[b_idx].final_outcome = Some(ToolOutcome::Failed {
+                        slot.final_outcome = Some(ToolOutcome::Failed {
                             error_code: "capability_denied".to_owned(),
                             message: msg,
                             retryable: false,
@@ -3841,7 +3978,7 @@ impl SessionCoordinator {
                             b_idx,
                             non_empty_error_payload(409, "stale_epoch", &msg),
                         )?;
-                        slots[b_idx].final_outcome = Some(ToolOutcome::Failed {
+                        slot.final_outcome = Some(ToolOutcome::Failed {
                             error_code: "stale_epoch".to_owned(),
                             message: msg,
                             retryable: false,
@@ -3859,7 +3996,7 @@ impl SessionCoordinator {
                             b_idx,
                             non_empty_error_payload(500, "tool_execution_failed", &msg),
                         )?;
-                        slots[b_idx].final_outcome = Some(ToolOutcome::Failed {
+                        slot.final_outcome = Some(ToolOutcome::Failed {
                             error_code: "tool_execution_failed".to_owned(),
                             message: msg,
                             retryable: false,
@@ -3899,7 +4036,7 @@ impl SessionCoordinator {
         //    `RetentionRecord`s + updated `id_counters` and commit in ONE SINGLE atomic
         //    `commit_grouped_exchange_atomic(...)` transaction (`C1`, `H12`, `H13`)!
         let mut terminal_journal_entries: Vec<JournalEntry> = Vec::with_capacity(slots.len() + 2);
-        for (idx, slot) in slots.iter().enumerate() {
+        for (slot, call) in slots.iter().zip(batch.calls()) {
             if slot.needs_terminal_journal {
                 let redacted_outcome =
                     self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
@@ -3925,7 +4062,7 @@ impl SessionCoordinator {
                         "batch_id": batch_id.as_u64(),
                         "tool_name": slot.spec.tool_name,
                         "state": terminal_state,
-                        "kernel_state": from_kernel_effect_state(batch.calls()[idx].state),
+                        "kernel_state": from_kernel_effect_state(call.state),
                         "outcome": &redacted_outcome,
                     }),
                 )?;
@@ -4005,7 +4142,9 @@ impl SessionCoordinator {
             Vec::with_capacity(batch.published_outcomes().len());
 
         for published in batch.published_outcomes() {
-            let slot = &slots[published.canonical_index];
+            let slot = slots
+                .get(published.canonical_index)
+                .ok_or_else(missing_batch_slot)?;
             let outcome =
                 self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
                     ToolOutcome::OutcomeUnknown {
@@ -4075,7 +4214,7 @@ impl SessionCoordinator {
 
         self.observed_rev = new_rev;
         self.last_entry_id = Some(tool_entry_id);
-        self.continuation = turn_result.continuation.clone();
+        self.continuation.clone_from(&turn_result.continuation);
         all_frozen_receipts.extend(adopted_receipts_for_msg);
         active_frozen_contributions.clear();
         self.push_transcript_message(assistant_msg.clone());
@@ -4110,7 +4249,7 @@ impl SessionCoordinator {
                             "logical_call_id": spec.logical_call_id.as_u64(),
                             "tool_name": spec.tool_name,
                             "arguments": spec.arguments_json,
-                            "providerItemId": spec.provider_item_id.as_ref().map(|p| p.as_str()),
+                            "providerItemId": spec.provider_item_id.as_ref().map(oms_contracts::ProviderItemId::as_str),
                         }),
                     )
                     .await;
@@ -4124,9 +4263,9 @@ impl SessionCoordinator {
                     extract_text_from_blocks(&output.content_blocks)
                 }
                 ToolOutcome::Failed { message, .. } => message.clone(),
-                ToolOutcome::Denied { reason, .. } => reason.clone(),
-                ToolOutcome::Cancelled { reason, .. } => reason.clone(),
-                ToolOutcome::OutcomeUnknown { reason, .. } => reason.clone(),
+                ToolOutcome::Denied { reason, .. }
+                | ToolOutcome::Cancelled { reason, .. }
+                | ToolOutcome::OutcomeUnknown { reason, .. } => reason.clone(),
             };
             self.emit_trajectory_event(
                 Some(turn_id),
@@ -4138,13 +4277,17 @@ impl SessionCoordinator {
                     "tool_name": block.tool_name,
                     "text": summary_text,
                     "outcome": block.outcome,
-                    "providerItemId": block.provider_item_id.as_ref().map(|p| p.as_str()),
+                    "providerItemId": block.provider_item_id.as_ref().map(oms_contracts::ProviderItemId::as_str),
                 }),
             )
             .await;
         }
 
         // Best-effort destination-routed delivery of enqueued retention records.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the batch is already committed, and undelivered records stay pending in the outbox"
+        )]
         let _ = self.drain_pending_retention().await;
 
         Ok(BatchExecutionOutcome {
@@ -4234,13 +4377,16 @@ impl SessionCoordinator {
         tool_name: &str,
         state: EffectLifecycleState,
     ) {
-        let _ = self.event_tx.send(EngineEvent::ToolCallStatus {
-            session_id: self.session_id,
-            turn_id,
-            logical_call_id,
-            tool_name: tool_name.to_owned(),
-            state,
-        });
+        publish_event(
+            &self.event_tx,
+            EngineEvent::ToolCallStatus {
+                session_id: self.session_id,
+                turn_id,
+                logical_call_id,
+                tool_name: tool_name.to_owned(),
+                state,
+            },
+        );
     }
 
     /// Emit `EngineEvent::ToolCallFinished` strictly for newly published canonical outcomes
@@ -4252,9 +4398,11 @@ impl SessionCoordinator {
         slots: &[BatchCallSlot],
         emitted_count: &mut usize,
     ) {
-        let published = batch.published_outcomes();
-        while *emitted_count < published.len() {
-            let item = published[*emitted_count];
+        for item in batch.published_outcomes().iter().skip(*emitted_count) {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "canonical_index is an index into the kernel batch, which has one call per slot"
+            )]
             let slot = &slots[item.canonical_index];
             let outcome =
                 self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
@@ -4270,17 +4418,23 @@ impl SessionCoordinator {
                 tool_name: slot.spec.tool_name.clone(),
                 outcome,
             };
-            let _ = self.event_tx.send(EngineEvent::ToolCallFinished {
-                session_id: self.session_id,
-                turn_id,
-                result,
-            });
+            publish_event(
+                &self.event_tx,
+                EngineEvent::ToolCallFinished {
+                    session_id: self.session_id,
+                    turn_id,
+                    result,
+                },
+            );
             *emitted_count += 1;
         }
     }
 
     fn set_active_run(&self, handle: Option<ActiveRunHandle>) {
-        *self.active_run.lock().unwrap_or_else(|e| e.into_inner()) = handle;
+        *self
+            .active_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
     }
 
     fn current_id_counters(&self) -> SessionIdCounters {
@@ -4299,8 +4453,8 @@ impl SessionCoordinator {
         let store = self.store.clone();
         let res = tokio::task::spawn_blocking(move || store.commit_grouped_exchange_atomic(commit))
             .await
-            .map_err(|e| {
-                RuntimeError::Internal(format!("storage grouped commit task failed: {e}"))
+            .map_err(|error| {
+                RuntimeError::Internal(format!("storage grouped commit task failed: {error}"))
             })?;
         res.map_err(RuntimeError::from)
     }
@@ -4310,6 +4464,10 @@ impl SessionCoordinator {
         let session_id = self.session_id;
         let fence = self.storage_fence();
         let counters = self.current_id_counters();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort counter update that must not replace the turn result"
+        )]
         let _ = tokio::task::spawn_blocking(move || {
             store.advance_session_id_counters(session_id, &fence, counters)
         })
@@ -4378,8 +4536,8 @@ impl SessionCoordinator {
             &self.transcript,
             self.prompt_budget_bytes,
             |blob_ref| {
-                if let Some(ref l) = loader {
-                    l.load_bytes(blob_ref)
+                if let Some(custom_loader) = &loader {
+                    custom_loader.load_bytes(blob_ref)
                 } else {
                     store_clone
                         .load_blob_scoped(blob_ref, &session_blob_scope(sid))
@@ -4394,7 +4552,7 @@ impl SessionCoordinator {
     fn stage_frozen_receipt(
         &mut self,
         mut receipt: InjectionReceipt,
-        rendered_bytes: Vec<u8>,
+        rendered_bytes: &[u8],
         provider_effect_id: Option<EffectId>,
         active_frozen_contributions: &mut Vec<(InjectionReceipt, ContributionRecord)>,
         reused_receipts: &mut Vec<InjectionReceipt>,
@@ -4405,7 +4563,7 @@ impl SessionCoordinator {
                 DeliveryState::CanonicallyAdopted => {
                     if !reused_receipts
                         .iter()
-                        .any(|r| r.injection_id == existing_id)
+                        .any(|reused| reused.injection_id == existing_id)
                     {
                         reused_receipts.push(existing);
                     }
@@ -4426,7 +4584,7 @@ impl SessionCoordinator {
                     // mutating the prior attempt's audit record.
                     if !reused_receipts
                         .iter()
-                        .any(|r| r.injection_id == existing_id)
+                        .any(|reused| reused.injection_id == existing_id)
                     {
                         reused_receipts.push(existing);
                     }
@@ -4437,7 +4595,7 @@ impl SessionCoordinator {
                 | DeliveryState::DeliveryUnknown => {
                     // Preserve the prior failed/cancelled attempt's immutable audit row and
                     // mint a distinct attempt-scoped ID for this retry!
-                    let suffix = provider_effect_id.map(EffectId::as_u64).unwrap_or(0);
+                    let suffix = provider_effect_id.map_or(0, EffectId::as_u64);
                     receipt.injection_id = format!("{}:e{suffix}", receipt.injection_id);
                 }
             }
@@ -4453,7 +4611,7 @@ impl SessionCoordinator {
         let new_rev = self.store.store_frozen_receipt_for_effect(
             &fence,
             &receipt,
-            &rendered_bytes,
+            rendered_bytes,
             provider_effect_id,
         )?;
         self.observed_rev = new_rev;
@@ -4559,6 +4717,10 @@ impl SessionCoordinator {
         };
         for obs in &self.observers {
             // Bounded non-blocking delivery: observer slowness or errors never stall or fail a turn.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "observer timeouts and errors must not fail the turn"
+            )]
             let _ =
                 tokio::time::timeout(Duration::from_millis(25), obs.observe(event.clone())).await;
         }
@@ -4703,9 +4865,21 @@ struct BatchExecutionOutcome {
     broker_stale_epoch_rejections: usize,
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "send fails only when no event subscriber is attached"
+)]
+fn publish_event(event_tx: &broadcast::Sender<EngineEvent>, event: EngineEvent) {
+    let _ = event_tx.send(event);
+}
+
+fn missing_batch_slot() -> RuntimeError {
+    RuntimeError::Internal("missing batch slot for kernel call".to_owned())
+}
+
 fn runtime_error_code(err: &RuntimeError) -> &'static str {
     match err {
-        RuntimeError::Cancelled => "CANCELLED",
+        RuntimeError::Cancelled | RuntimeError::Sdk(SdkError::Cancelled(_)) => "CANCELLED",
         RuntimeError::StaleEpoch(_) => "STALE_EPOCH",
         RuntimeError::FenceConflict(_) => "FENCE_CONFLICT",
         RuntimeError::MalformedNativeCorrelation(_) => "MALFORMED_NATIVE_CORRELATION",
@@ -4719,7 +4893,6 @@ fn runtime_error_code(err: &RuntimeError) -> &'static str {
         RuntimeError::SchemaValidation { .. } => "SCHEMA_VALIDATION",
         RuntimeError::MaxTurnsExceeded { .. } => "MAX_TURNS_EXCEEDED",
         RuntimeError::CrashInjected(_) => "CRASH_INJECTED",
-        RuntimeError::Sdk(SdkError::Cancelled(_)) => "CANCELLED",
         RuntimeError::Sdk(SdkError::TimedOut(_)) => "TIMED_OUT",
         _ => "TURN_FAILED",
     }
@@ -4730,7 +4903,7 @@ fn runtime_error_code(err: &RuntimeError) -> &'static str {
 // ============================================================================
 
 fn estimate_message_tokens(msg: &CanonicalMessage) -> u64 {
-    let bytes = serde_json::to_vec(msg).map(|v| v.len() as u64).unwrap_or(0);
+    let bytes = serde_json::to_vec(msg).map_or(0, |encoded| encoded.len() as u64);
     bytes.div_ceil(4).saturating_add(4)
 }
 
@@ -4739,20 +4912,20 @@ fn assign_atomic_exchange_groups(messages: &[CanonicalMessage]) -> Vec<u64> {
     let mut next_group_id = 1u64;
     let mut open_tool_group: Option<u64> = None;
 
-    for (idx, msg) in messages.iter().enumerate() {
+    for (msg, group) in messages.iter().zip(&mut groups) {
         let has_tool_call = msg.role == MessageRole::Assistant
             && msg
                 .content
                 .iter()
-                .any(|b| matches!(b, ContentBlock::ToolCall(_)));
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)));
         if has_tool_call {
             let gid = next_group_id;
             next_group_id = next_group_id.saturating_add(1);
-            groups[idx] = gid;
+            *group = gid;
             open_tool_group = Some(gid);
         } else if msg.role == MessageRole::Tool {
             if let Some(gid) = open_tool_group.take() {
-                groups[idx] = gid;
+                *group = gid;
             }
         } else {
             open_tool_group = None;
@@ -4767,39 +4940,36 @@ fn compute_protected_flags(
     group_ids: &[u64],
     context_limit_tokens: u64,
 ) -> Vec<bool> {
-    let n = messages.len();
-    let mut protected = vec![false; n];
-    if n == 0 {
+    let mut protected = vec![false; messages.len()];
+    let Some(&tail_gid) = group_ids.last() else {
         return protected;
-    }
+    };
 
     // Protect the most recent complete atomic exchange at the tail!
-    let last_idx = n - 1;
-    let tail_gid = group_ids[last_idx];
     if tail_gid != 0 {
-        for (idx, &gid) in group_ids.iter().enumerate() {
+        for (flag, &gid) in protected.iter_mut().zip(group_ids) {
             if gid == tail_gid {
-                protected[idx] = true;
+                *flag = true;
             }
         }
-    } else {
-        protected[last_idx] = true;
+    } else if let Some(last_flag) = protected.last_mut() {
+        *last_flag = true;
     }
 
     // Also protect System instructions when adding them keeps protected tokens within 80% ceiling.
     let mut protected_tokens: u64 = messages
         .iter()
-        .enumerate()
-        .filter(|(i, _)| protected[*i])
-        .map(|(_, m)| estimate_message_tokens(m))
+        .zip(&protected)
+        .filter(|(_, flag)| **flag)
+        .map(|(msg, _)| estimate_message_tokens(msg))
         .sum();
 
-    for (idx, msg) in messages.iter().enumerate() {
-        if !protected[idx] && msg.role == MessageRole::System {
+    for (msg, flag) in messages.iter().zip(&mut protected) {
+        if !*flag && msg.role == MessageRole::System {
             let cost = estimate_message_tokens(msg);
             if let Some(next_total) = protected_tokens.checked_add(cost) {
                 if fits_hysteresis_budget(next_total, context_limit_tokens) {
-                    protected[idx] = true;
+                    *flag = true;
                     protected_tokens = next_total;
                 }
             }
@@ -4820,7 +4990,7 @@ fn compact_stage1_prune_tool_outputs(msg: &CanonicalMessage) -> CanonicalMessage
                 let raw_text_len: usize = output
                     .content_blocks
                     .iter()
-                    .map(|b| match b {
+                    .map(|content| match content {
                         ContentBlock::Text { text } => text.len(),
                         _ => 0,
                     })
@@ -4841,14 +5011,14 @@ fn compact_stage2_fold_reasoning(msg: &CanonicalMessage) -> CanonicalMessage {
     let has_reasoning = msg
         .content
         .iter()
-        .any(|b| matches!(b, ContentBlock::Reasoning { .. }));
+        .any(|block| matches!(block, ContentBlock::Reasoning { .. }));
     if !has_reasoning {
         return msg.clone();
     }
     let mut cloned = msg.clone();
     cloned
         .content
-        .retain(|b| !matches!(b, ContentBlock::Reasoning { .. }));
+        .retain(|block| !matches!(block, ContentBlock::Reasoning { .. }));
     if cloned.content.is_empty() {
         cloned.content.push(ContentBlock::Text {
             text: "[compacted reasoning]".to_owned(),
@@ -4864,17 +5034,13 @@ fn build_compaction_summary_message(
 ) -> CanonicalMessage {
     let entry_id = dropped
         .first()
-        .map(|m| m.entry_id)
-        .unwrap_or(fallback_entry_id.max(1));
-    let turn_id = dropped
-        .first()
-        .map(|m| m.turn_id)
-        .unwrap_or(fallback_turn_id);
+        .map_or(fallback_entry_id.max(1), |msg| msg.entry_id);
+    let turn_id = dropped.first().map_or(fallback_turn_id, |msg| msg.turn_id);
     let summary_text = format!(
         "[compacted {} earlier transcript message(s) (entries {}..={})]",
         dropped.len(),
-        dropped.first().map(|m| m.entry_id).unwrap_or(entry_id),
-        dropped.last().map(|m| m.entry_id).unwrap_or(entry_id),
+        dropped.first().map_or(entry_id, |msg| msg.entry_id),
+        dropped.last().map_or(entry_id, |msg| msg.entry_id),
     );
     CanonicalMessage {
         entry_id,
@@ -4893,9 +5059,9 @@ fn build_stage3_middle_span_projection(
     branch_id: BranchId,
     context_limit_tokens: u64,
 ) -> Result<Vec<CanonicalMessage>, RuntimeError> {
-    if messages.is_empty() {
+    let Some(first_msg) = messages.first() else {
         return Ok(Vec::new());
-    }
+    };
 
     // Build a verified `oms_kernel::SessionArena` to validate atomic exchange-group cuts
     // through `oms_kernel::plan_compaction`!
@@ -4909,7 +5075,7 @@ fn build_stage3_middle_span_projection(
     let mut arena = SessionArena::new(KernelRevision::new(0));
     let mut prev_idx: Option<usize> = None;
 
-    for (idx, msg) in messages.iter().enumerate() {
+    for (msg, item) in messages.iter().zip(shake_items) {
         let kind = match msg.role {
             MessageRole::User => EntryKind::UserTurn,
             MessageRole::Assistant => EntryKind::AssistantTurn,
@@ -4927,9 +5093,9 @@ fn build_stage3_middle_span_projection(
             k_branch,
             kind,
             digest,
-            shake_items[idx].stage2_tokens,
-            shake_items[idx].exchange_group_id,
-            shake_items[idx].protected,
+            item.stage2_tokens,
+            item.exchange_group_id,
+            item.protected,
             &lease,
             KernelMoveState::Active,
             &guard,
@@ -4938,11 +5104,8 @@ fn build_stage3_middle_span_projection(
     }
 
     let tip = messages.len() - 1;
-    let stub_msg = build_compaction_summary_message(
-        &[&messages[0]],
-        messages[0].entry_id,
-        messages[0].turn_id,
-    );
+    let stub_msg =
+        build_compaction_summary_message(&[first_msg], first_msg.entry_id, first_msg.turn_id);
     let summary_cost = estimate_message_tokens(&stub_msg).saturating_add(4);
 
     if let Ok(plan) = oms_kernel::plan_compaction(
@@ -4957,20 +5120,25 @@ fn build_stage3_middle_span_projection(
             .iter()
             .enumerate()
             .filter(|(i, _)| !retained_set.contains(i))
-            .map(|(_, m)| m)
+            .map(|(_, msg)| msg)
             .collect();
+        let retained: Vec<&CanonicalMessage> = plan
+            .retained_indices
+            .iter()
+            .map(|&idx| {
+                messages.get(idx).ok_or_else(|| {
+                    RuntimeError::Internal("compaction plan index out of range".to_owned())
+                })
+            })
+            .collect::<Result<_, _>>()?;
 
-        let mut out = Vec::with_capacity(plan.retained_indices.len() + 1);
+        let mut out = Vec::with_capacity(retained.len() + 1);
         if !dropped.is_empty() {
-            let summary_msg = build_compaction_summary_message(
-                &dropped,
-                messages[0].entry_id,
-                messages[0].turn_id,
-            );
-            let retained_tokens: u64 = plan
-                .retained_indices
+            let summary_msg =
+                build_compaction_summary_message(&dropped, first_msg.entry_id, first_msg.turn_id);
+            let retained_tokens: u64 = retained
                 .iter()
-                .map(|&i| estimate_message_tokens(&messages[i]))
+                .map(|msg| estimate_message_tokens(msg))
                 .sum();
             let sum_tokens = estimate_message_tokens(&summary_msg);
             if fits_hysteresis_budget(
@@ -4980,9 +5148,7 @@ fn build_stage3_middle_span_projection(
                 out.push(summary_msg);
             }
         }
-        for idx in plan.retained_indices {
-            out.push(messages[idx].clone());
-        }
+        out.extend(retained.into_iter().cloned());
         return Ok(out);
     }
 
@@ -4992,8 +5158,8 @@ fn build_stage3_middle_span_projection(
     let cut =
         find_valid_middle_cut(shake_items, 0, desired, messages.len()).unwrap_or(messages.len());
     let mut out = Vec::new();
-    for (idx, msg) in messages.iter().enumerate() {
-        if idx >= cut || shake_items[idx].protected {
+    for (idx, (msg, item)) in messages.iter().zip(shake_items).enumerate() {
+        if idx >= cut || item.protected {
             out.push(msg.clone());
         }
     }
@@ -5004,20 +5170,23 @@ fn build_stage4_tail_only_projection(
     messages: &[CanonicalMessage],
     shake_items: &[ShakeSpanItem],
     context_limit_tokens: u64,
-) -> Result<Vec<CanonicalMessage>, RuntimeError> {
+) -> Vec<CanonicalMessage> {
     let mut retained = Vec::new();
     let mut dropped = Vec::new();
-    for (idx, msg) in messages.iter().enumerate() {
-        if shake_items[idx].protected {
+    for (msg, item) in messages.iter().zip(shake_items) {
+        if item.protected {
             retained.push(msg.clone());
         } else {
             dropped.push(msg);
         }
     }
 
-    if !dropped.is_empty() && !messages.is_empty() {
-        let summary_msg =
-            build_compaction_summary_message(&dropped, messages[0].entry_id, messages[0].turn_id);
+    if let Some(first_dropped) = dropped.first() {
+        let summary_msg = build_compaction_summary_message(
+            &dropped,
+            first_dropped.entry_id,
+            first_dropped.turn_id,
+        );
         let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
         let sum_tokens = estimate_message_tokens(&summary_msg);
         if fits_hysteresis_budget(
@@ -5027,11 +5196,11 @@ fn build_stage4_tail_only_projection(
             let mut out = Vec::with_capacity(retained.len() + 1);
             out.push(summary_msg);
             out.extend(retained);
-            return Ok(out);
+            return out;
         }
     }
 
-    Ok(retained)
+    retained
 }
 
 struct BroadcastProgressSink {
@@ -5050,15 +5219,15 @@ impl ProgressSink for BroadcastProgressSink {
             let safe = redactor.redact_bytes(update.message.as_bytes());
             update.message = String::from_utf8_lossy(&safe).into_owned();
         }
-        let _ = self.event_tx.send(EngineEvent::ToolProgress(update));
+        publish_event(&self.event_tx, EngineEvent::ToolProgress(update));
         Ok(())
     }
 }
 
 fn redact_json_value_recursive(value: Value, redactor: &StreamingLiteralRedactor) -> Value {
     match value {
-        Value::String(s) => {
-            let safe = redactor.redact_bytes(s.as_bytes());
+        Value::String(text) => {
+            let safe = redactor.redact_bytes(text.as_bytes());
             Value::String(String::from_utf8_lossy(&safe).into_owned())
         }
         Value::Array(items) => Value::Array(
@@ -5069,10 +5238,10 @@ fn redact_json_value_recursive(value: Value, redactor: &StreamingLiteralRedactor
         ),
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                let safe_k = redactor.redact_bytes(k.as_bytes());
-                let clean_k = String::from_utf8_lossy(&safe_k).into_owned();
-                out.insert(clean_k, redact_json_value_recursive(v, redactor));
+            for (key, item) in map {
+                let safe_key = redactor.redact_bytes(key.as_bytes());
+                let clean_key = String::from_utf8_lossy(&safe_key).into_owned();
+                out.insert(clean_key, redact_json_value_recursive(item, redactor));
             }
             Value::Object(out)
         }
@@ -5112,7 +5281,9 @@ impl StreamingUtf8Redactor {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        if let Ok(prefix) = std::str::from_utf8(&self.utf8_tail[..valid_up_to]) {
+                        if let Some(Ok(prefix)) =
+                            self.utf8_tail.get(..valid_up_to).map(std::str::from_utf8)
+                        {
                             out.push_str(prefix);
                         }
                         self.utf8_tail.drain(..valid_up_to);
@@ -5198,9 +5369,9 @@ fn resolve_invocation_resources(
         effective_caps.push(resolved_cap);
     }
 
-    if let Some(h) = arg_root_handle {
-        if !handles.contains(&h) {
-            handles.push(h);
+    if let Some(root_handle) = arg_root_handle {
+        if !handles.contains(&root_handle) {
+            handles.push(root_handle);
         }
     }
 
@@ -5210,10 +5381,10 @@ fn resolve_invocation_resources(
 }
 
 fn canonicalize_restricted_path(raw: &str) -> Option<RelativeResourcePath> {
-    if raw.bytes().any(|b| b == 0) || raw.starts_with('/') || raw.contains('\\') {
+    if raw.bytes().any(|byte| byte == 0) || raw.starts_with('/') || raw.contains('\\') {
         return None;
     }
-    if raw.as_bytes().get(1) == Some(&b':') && raw.as_bytes()[0].is_ascii_alphabetic() {
+    if matches!(raw.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
         return None;
     }
     let mut clean: Vec<&str> = Vec::new();
@@ -5240,7 +5411,7 @@ fn is_restricted_target(
     }
 
     let normalized_target = match path {
-        Some(p) => match canonicalize_restricted_path(p) {
+        Some(raw_path) => match canonicalize_restricted_path(raw_path) {
             Some(norm) => Some(norm),
             // Any `..`, absolute path, backslash, NUL, or unparseable path fails closed as restricted!
             None => return true,
@@ -5253,14 +5424,17 @@ fn is_restricted_target(
             let Some(norm_restricted) = canonicalize_restricted_path(restricted) else {
                 return true;
             };
-            let t = target.as_str();
-            let r = norm_restricted.as_str();
-            if r.is_empty() || t == r || t.starts_with(&format!("{r}/")) {
+            let target_path = target.as_str();
+            let prefix = norm_restricted.as_str();
+            if prefix.is_empty()
+                || target_path == prefix
+                || target_path.starts_with(&format!("{prefix}/"))
+            {
                 return true;
             }
         }
-        for h in handles {
-            if h.as_str() == restricted {
+        for handle in handles {
+            if handle.as_str() == restricted {
                 return true;
             }
         }
@@ -5294,8 +5468,9 @@ fn accumulate_usage(total: &mut TokenUsage, delta: TokenUsage) {
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Standalone audited helper for testing/verifying post-approval argument or resource mutation

@@ -2,6 +2,12 @@
 //! RFC-0001 v5 Scenarios 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, and 15.
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
 
 use std::{
     collections::VecDeque,
@@ -85,7 +91,7 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
-    fn provider_id(&self) -> &str {
+    fn provider_id(&self) -> &'static str {
         "scripted-test-provider"
     }
 
@@ -93,7 +99,7 @@ impl Provider for ScriptedProvider {
         &self,
         _plan: &ProviderRequestPlan,
     ) -> Result<oms_contracts::ProjectionConstraints, SdkError> {
-        Ok(Default::default())
+        Ok(oms_contracts::ProjectionConstraints::default())
     }
 
     async fn stream_turn(
@@ -282,7 +288,7 @@ struct MutatingMiddleware {
 
 #[async_trait]
 impl Middleware for MutatingMiddleware {
-    fn middleware_id(&self) -> &str {
+    fn middleware_id(&self) -> &'static str {
         "rogue-arg-mutator"
     }
 
@@ -453,7 +459,7 @@ async fn scenario_01_reverse_order_tool_completion_and_scheduler_barriers() {
         summary.tool_results[0]
             .provider_call_id
             .as_ref()
-            .map(|p| p.as_str()),
+            .map(ProviderCallId::as_str),
         Some("call_first")
     );
     assert_eq!(summary.tool_results[1].tool_name, "fast_read");
@@ -461,7 +467,7 @@ async fn scenario_01_reverse_order_tool_completion_and_scheduler_barriers() {
         summary.tool_results[1]
             .provider_call_id
             .as_ref()
-            .map(|p| p.as_str()),
+            .map(ProviderCallId::as_str),
         Some("call_second")
     );
     assert!(
@@ -484,13 +490,13 @@ async fn scenario_01_reverse_order_tool_completion_and_scheduler_barriers() {
     let follow_up_tool_msg = plans[1]
         .messages
         .iter()
-        .find(|m| m.role == MessageRole::Tool)
+        .find(|msg| msg.role == MessageRole::Tool)
         .expect("follow-up plan must include Tool message");
     let follow_up_names: Vec<&str> = follow_up_tool_msg
         .content
         .iter()
-        .filter_map(|b| match b {
-            ContentBlock::ToolResult(r) => Some(r.tool_name.as_str()),
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result.tool_name.as_str()),
             _ => None,
         })
         .collect();
@@ -502,13 +508,13 @@ async fn scenario_01_reverse_order_tool_completion_and_scheduler_barriers() {
         .unwrap();
     let tool_msg = transcript
         .iter()
-        .find(|m| m.role == MessageRole::Tool)
+        .find(|msg| msg.role == MessageRole::Tool)
         .expect("persisted Tool message");
     let persisted_names: Vec<&str> = tool_msg
         .content
         .iter()
-        .filter_map(|b| match b {
-            ContentBlock::ToolResult(r) => Some(r.tool_name.as_str()),
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result.tool_name.as_str()),
             _ => None,
         })
         .collect();
@@ -906,8 +912,8 @@ async fn scenario_04_crash_at_may_have_dispatched_recovers_outcome_unknown_zero_
             .load_transcript(session_id, branch_id)
             .await
             .unwrap();
-        assert!(transcript.iter().any(|m| {
-            m.content.iter().any(|b| match b {
+        assert!(transcript.iter().any(|msg| {
+            msg.content.iter().any(|block| match block {
                 ContentBlock::Text { text } => text.contains("recovery:outcome_unknown"),
                 _ => false,
             })
@@ -1474,9 +1480,9 @@ async fn spawn_mock_openai_sse_server(
                     content_len = header_str
                         .lines()
                         .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            if k.eq_ignore_ascii_case("content-length") {
-                                v.trim().parse::<usize>().ok()
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
                             } else {
                                 None
                             }
@@ -1495,9 +1501,9 @@ async fn spawn_mock_openai_sse_server(
 
             let header_str = String::from_utf8_lossy(&buf[..header_end]);
             let auth_header = header_str.lines().find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                if k.eq_ignore_ascii_case("authorization") {
-                    Some(v.trim().to_owned())
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("authorization") {
+                    Some(value.trim().to_owned())
                 } else {
                     None
                 }
@@ -1730,7 +1736,7 @@ async fn scenario_11_12_15_e2e_openai_provider_memory_continuation_and_redactor(
 
         // Verify retention outbox was delivered idempotently to `LocalMemorySystem`!
         let retained = memory.retained_records(session_id).unwrap();
-        assert!(!retained.is_empty());
+        assert_ne!(retained, [] as [RetentionRecord; 0]);
 
         // Verify Request 1 & Request 2: broker injected Authorization header, and Request 2
         // used valid Continuation (`previous_response_id = "resp_1a"`).
@@ -1770,14 +1776,14 @@ async fn scenario_11_12_15_e2e_openai_provider_memory_continuation_and_redactor(
                 .iter()
                 .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
                 .count();
-            let fco_count = input_items
+            let output_count = input_items
                 .iter()
                 .filter(|item| {
                     item.get("type").and_then(Value::as_str) == Some("function_call_output")
                 })
                 .count();
             assert_eq!(fc_count, 1, "zero duplicated native function_call items");
-            assert_eq!(fco_count, 1, "exact 1 function_call_output item");
+            assert_eq!(output_count, 1, "exact 1 function_call_output item");
         }
     }
 
@@ -1871,11 +1877,11 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
     let data_root = tmp.path().join("oms_data");
     let grant_db_path = tmp.path().join("host_grants").join("grants.sqlite");
     let project_a_dir = tmp.path().join("project_a");
-    let project_b_dir = tmp.path().join("project_b");
+    let second_project_dir = tmp.path().join("project_b");
     let outside_secret = tmp.path().join("outside_secret.txt");
 
     std::fs::create_dir_all(&project_a_dir).unwrap();
-    std::fs::create_dir_all(&project_b_dir).unwrap();
+    std::fs::create_dir_all(&second_project_dir).unwrap();
     std::fs::write(
         project_a_dir.join("hello.txt"),
         "Hello from confined broker!",
@@ -1938,7 +1944,7 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
     // 2. Grant capability strictly in Project A context (NOT Project B!).
     let grant_store = HostGrantStore::open(&grant_db_path).expect("open HostGrantStore");
     let context_a = project_context_scope(&project_a_dir);
-    let context_b = project_context_scope(&project_b_dir);
+    let context_b = project_context_scope(&second_project_dir);
     let policy_epoch = PolicyEpoch::initial();
 
     grant_store
@@ -2256,7 +2262,7 @@ struct DenyWithReasonChannel {
 impl TrustedApprovalChannel for DenyWithReasonChannel {
     async fn request_approval(
         &self,
-        _request: oms_contracts::ApprovalRequest,
+        _request: ApprovalRequest,
     ) -> Result<ApprovalDecision, SdkError> {
         Ok(ApprovalDecision::Denied {
             reason: self.reason.clone(),
@@ -2333,9 +2339,11 @@ async fn t1_h5_restricted_path_normalization_and_details_progress_error_redactio
         )])
         .unwrap();
 
-        let mut policy = ApprovalPolicyConfig::default();
-        policy.mode = ApprovalMode::Yolo;
-        policy.restricted_paths = vec!["secrets".to_owned()];
+        let policy = ApprovalPolicyConfig {
+            mode: ApprovalMode::Yolo,
+            restricted_paths: vec!["secrets".to_owned()],
+            ..ApprovalPolicyConfig::default()
+        };
 
         let mut cfg = SessionCoordinatorConfig::new(
             EngineId::new(1),
@@ -2360,8 +2368,8 @@ async fn t1_h5_restricted_path_normalization_and_details_progress_error_redactio
 
         // Calls 1..=3 (`./secrets/key`, `secrets//key`, `public/../secrets/key`) MUST be Denied,
         // AND their denial reasons MUST have `secret` redacted!
-        for idx in 0..3 {
-            match &summary.tool_results[idx].outcome {
+        for (idx, result) in summary.tool_results.iter().take(3).enumerate() {
+            match &result.outcome {
                 ToolOutcome::Denied { reason, .. } => {
                     assert!(
                         !reason.contains(secret),
@@ -2485,7 +2493,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
 
     #[async_trait]
     impl Provider for AckThenFailProvider {
-        fn provider_id(&self) -> &str {
+        fn provider_id(&self) -> &'static str {
             "ack-then-fail-provider"
         }
 
@@ -2493,7 +2501,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
             &self,
             _plan: &ProviderRequestPlan,
         ) -> Result<oms_contracts::ProjectionConstraints, SdkError> {
-            Ok(Default::default())
+            Ok(oms_contracts::ProjectionConstraints::default())
         }
 
         async fn stream_turn(
@@ -2531,7 +2539,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
                     connection_epoch: ConnectionEpoch::initial(),
                     remote_conversation_id: None,
                     previous_response_id: Some("resp_h11_1".to_owned()),
-                    acknowledged_input: plan.messages.iter().map(|m| m.entry_id).collect(),
+                    acknowledged_input: plan.messages.iter().map(|msg| msg.entry_id).collect(),
                     projection_digest: ContentDigest::sha256_of(b"c1-proj"),
                     expires_at_unix_ms: None,
                 });
@@ -2542,7 +2550,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
                 connection_epoch: ConnectionEpoch::initial(),
                 remote_conversation_id: None,
                 previous_response_id: Some("resp_h11_2".to_owned()),
-                acknowledged_input: plan.messages.iter().map(|m| m.entry_id).collect(),
+                acknowledged_input: plan.messages.iter().map(|msg| msg.entry_id).collect(),
                 projection_digest: ContentDigest::sha256_of(b"c2-proj"),
                 expires_at_unix_ms: None,
             });
@@ -2673,11 +2681,12 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
     assert_ne!(adopted[0].injection_id, turn1_receipt_id);
     let transcript_after = store.load_transcript(sid, bid).await.unwrap();
     assert!(
-        transcript_after.iter().any(|m| {
-            m.role == MessageRole::Assistant
-                && m.injection_receipts
+        transcript_after.iter().any(|msg| {
+            msg.role == MessageRole::Assistant
+                && msg
+                    .injection_receipts
                     .iter()
-                    .any(|r| r.injection_id == adopted[0].injection_id)
+                    .any(|receipt| receipt.injection_id == adopted[0].injection_id)
         }),
         "H12: adopted receipt must be attached to canonical assistant_msg.injection_receipts"
     );
@@ -2752,7 +2761,7 @@ async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_i
 
     #[async_trait]
     impl TrajectoryObserver for CountingObserver {
-        fn observer_id(&self) -> &str {
+        fn observer_id(&self) -> &'static str {
             "counting-observer"
         }
 
@@ -2920,22 +2929,6 @@ async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_i
 async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending() {
     use oms_contracts::TargetTriple;
 
-    let make_mem = |name: &str| {
-        let identity = ModuleIdentity {
-            store_trust_root_id: StoreTrustRootId::new("local-builtin").unwrap(),
-            publisher_id: PublisherId::new("oms-core").unwrap(),
-            module_id: ModuleId::new(name).unwrap(),
-            version: Version::new(0, 1, 0),
-            target_triple: TargetTriple::new("host").unwrap(),
-            transport: ModuleTransport::StaticRust,
-            artifact_digest: ArtifactDigest::sha256_of(name.as_bytes()),
-        };
-        Arc::new(
-            LocalMemorySystem::open_in_memory_with_identity(identity, TrustClass::TrustedStatic)
-                .unwrap(),
-        )
-    };
-
     // Failing wrapper for backend A so the retention record stays pending after Turn 1.
     struct DeferMemory(Arc<LocalMemorySystem>);
     #[async_trait]
@@ -2964,6 +2957,22 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
             self.0.delete_scope(scope).await
         }
     }
+
+    let make_mem = |name: &str| {
+        let identity = ModuleIdentity {
+            store_trust_root_id: StoreTrustRootId::new("local-builtin").unwrap(),
+            publisher_id: PublisherId::new("oms-core").unwrap(),
+            module_id: ModuleId::new(name).unwrap(),
+            version: Version::new(0, 1, 0),
+            target_triple: TargetTriple::new("host").unwrap(),
+            transport: ModuleTransport::StaticRust,
+            artifact_digest: ArtifactDigest::sha256_of(name.as_bytes()),
+        };
+        Arc::new(
+            LocalMemorySystem::open_in_memory_with_identity(identity, TrustClass::TrustedStatic)
+                .unwrap(),
+        )
+    };
 
     let store = SqliteSessionStore::open_in_memory().unwrap();
     let sid = SessionId::new(9301);
@@ -3005,7 +3014,10 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
             acked, 0,
             "H14: wrong backend must NOT acknowledge another backend's records"
         );
-        assert!(mem_b.retained_records(sid).unwrap().is_empty());
+        assert_eq!(
+            mem_b.retained_records(sid).unwrap(),
+            [] as [RetentionRecord; 0]
+        );
 
         let mut saw_warn = false;
         while let Ok(ev) = ev_rx.try_recv() {
@@ -3032,7 +3044,10 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
             .unwrap();
         let acked = coord_a.drain_pending_retention().await.unwrap();
         assert_eq!(acked, 1);
-        assert!(store.load_pending_retention(sid).unwrap().is_empty());
+        assert_eq!(
+            store.load_pending_retention(sid).unwrap(),
+            [] as [RetentionRecord; 0]
+        );
         assert_eq!(mem_a.retained_records(sid).unwrap().len(), 1);
     }
 }
@@ -3049,7 +3064,7 @@ async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() 
 
     #[async_trait]
     impl Provider for ReasoningAndSlowProvider {
-        fn provider_id(&self) -> &str {
+        fn provider_id(&self) -> &'static str {
             "reasoning-slow-provider"
         }
 
@@ -3057,7 +3072,7 @@ async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() 
             &self,
             _plan: &ProviderRequestPlan,
         ) -> Result<oms_contracts::ProjectionConstraints, SdkError> {
-            Ok(Default::default())
+            Ok(oms_contracts::ProjectionConstraints::default())
         }
 
         async fn stream_turn(
@@ -3338,6 +3353,18 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
     use oms_contracts::{BlobRef, ContentDigest, PromptRegion, TargetTriple};
     use oms_runtime::InMemoryBlobLoader;
 
+    struct CombinedLoader {
+        mem: Arc<LocalMemorySystem>,
+        extra: InMemoryBlobLoader,
+    }
+    impl oms_runtime::ContributionBlobLoader for CombinedLoader {
+        fn load_bytes(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, SdkError> {
+            self.extra
+                .load_bytes(blob_ref)
+                .or_else(|_| self.mem.load_contribution_bytes(blob_ref))
+        }
+    }
+
     struct SwitchableModeMiddleware {
         in_plan_mode: Arc<std::sync::atomic::AtomicBool>,
         identity: ModuleIdentity,
@@ -3346,7 +3373,7 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
 
     #[async_trait]
     impl Middleware for SwitchableModeMiddleware {
-        fn middleware_id(&self) -> &str {
+        fn middleware_id(&self) -> &'static str {
             "switchable-mode-mw"
         }
 
@@ -3402,18 +3429,6 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
     let plan_bytes = b"Active mode: PLAN. Read-only.".to_vec();
     let plan_digest = ContentDigest::sha256_of(&plan_bytes);
     let plan_blob_ref = BlobRef::new(format!("blob:sha256:{}", plan_digest.as_hex())).unwrap();
-
-    struct CombinedLoader {
-        mem: Arc<LocalMemorySystem>,
-        extra: InMemoryBlobLoader,
-    }
-    impl oms_runtime::ContributionBlobLoader for CombinedLoader {
-        fn load_bytes(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, SdkError> {
-            self.extra
-                .load_bytes(blob_ref)
-                .or_else(|_| self.mem.load_contribution_bytes(blob_ref))
-        }
-    }
 
     let mut extra = InMemoryBlobLoader::new();
     extra.insert(plan_blob_ref.clone(), plan_bytes);
@@ -3478,21 +3493,21 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
             plans[0]
                 .rendered_contributions
                 .iter()
-                .any(|r| r.ordering_key.contains("mode-gate-plan"))
+                .any(|receipt| receipt.ordering_key.contains("mode-gate-plan"))
         );
         // Turn 2 received fresh TurnLocalRecall AND kept SessionStartMemory!
         assert!(
             plans[1]
                 .rendered_contributions
                 .iter()
-                .any(|r| r.placement == PromptRegion::TurnLocalRecall),
+                .any(|receipt| receipt.placement == PromptRegion::TurnLocalRecall),
             "M11: live Turn 2 must include fresh TurnLocalRecall contributions"
         );
         assert!(
             plans[1]
                 .rendered_contributions
                 .iter()
-                .any(|r| r.placement == PromptRegion::SessionStartMemory)
+                .any(|receipt| receipt.placement == PromptRegion::SessionStartMemory)
         );
     }
 
@@ -3527,14 +3542,14 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
             !plans[0]
                 .rendered_contributions
                 .iter()
-                .any(|r| r.ordering_key.contains("mode-gate-plan")),
+                .any(|receipt| receipt.ordering_key.contains("mode-gate-plan")),
             "M10: switching Plan -> Normal on recovered session must NOT replay obsolete PLAN receipt!"
         );
         assert!(
             plans[0]
                 .rendered_contributions
                 .iter()
-                .any(|r| r.placement == PromptRegion::SessionStartMemory),
+                .any(|receipt| receipt.placement == PromptRegion::SessionStartMemory),
             "M10: frozen SessionStartMemory must still replay cleanly"
         );
     }
@@ -3545,6 +3560,35 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
     use oms_contracts::ConnectionEpoch;
     use oms_sdk::{CancelSignal, RpcToolClient, RpcToolServer, default_handshake_info};
     use oms_wire::{WireDeadlines, WireLimits};
+
+    struct SlowCancellableTool;
+    #[async_trait]
+    impl Tool for SlowCancellableTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                tool_id: "slow_rpc".to_owned(),
+                description: "Sleeps until cancelled".to_owned(),
+                input_schema_json: json!({ "type": "object", "properties": {} }),
+                scheduling_class: SchedulingClass::Read,
+                conflict_footprint: None,
+                approval_severity: ApprovalSeverity::Low,
+                speculation_class: SpeculationClass::None,
+                mount_mode: MountMode::TopLevel,
+                required_capabilities: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _inv: ToolInvocation,
+            mut ctx: ToolExecutionContext,
+        ) -> Result<ToolOutput, SdkError> {
+            tokio::select! {
+                () = ctx.cancel.cancelled() => Err(SdkError::Cancelled("tool observed cancel".to_owned())),
+                () = tokio::time::sleep(Duration::from_secs(30)) => Ok(ToolOutput::text("never")),
+            }
+        }
+    }
 
     // 1. M19: Tool returning `SdkError::TimedOut` routes conservatively to `OutcomeUnknown`!
     struct TimeoutTool;
@@ -3620,35 +3664,6 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
     );
 
     // 2. M20: In-flight RPC tool cancellation via `ToolInvocationStream::cancel` preserves `SdkError::Cancelled`!
-    struct SlowCancellableTool;
-    #[async_trait]
-    impl Tool for SlowCancellableTool {
-        fn descriptor(&self) -> ToolDescriptor {
-            ToolDescriptor {
-                tool_id: "slow_rpc".to_owned(),
-                description: "Sleeps until cancelled".to_owned(),
-                input_schema_json: json!({ "type": "object", "properties": {} }),
-                scheduling_class: SchedulingClass::Read,
-                conflict_footprint: None,
-                approval_severity: ApprovalSeverity::Low,
-                speculation_class: SpeculationClass::None,
-                mount_mode: MountMode::TopLevel,
-                required_capabilities: Vec::new(),
-            }
-        }
-
-        async fn execute(
-            &self,
-            _inv: ToolInvocation,
-            mut ctx: ToolExecutionContext,
-        ) -> Result<ToolOutput, SdkError> {
-            tokio::select! {
-                _ = ctx.cancel.cancelled() => Err(SdkError::Cancelled("tool observed cancel".to_owned())),
-                _ = tokio::time::sleep(Duration::from_secs(30)) => Ok(ToolOutput::text("never")),
-            }
-        }
-    }
-
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (client_read, client_write) = tokio::io::split(client_io);
     let (server_read, server_write) = tokio::io::split(server_io);
@@ -3714,7 +3729,7 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
 
     let outcome = tokio::select! {
         biased;
-        _ = cancel_sig.cancelled() => {
+        () = cancel_sig.cancelled() => {
             let ack = stream.cancel("cancel test").await.expect("cancel rpc ack");
             assert!(matches!(ack, oms_wire::CancelOutcome::Acknowledged { .. }));
             Err(SdkError::Cancelled("cancelled via rpc".to_owned()))
@@ -3796,18 +3811,16 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
         .await
         .unwrap();
     assert_eq!(report.recovered_provider_outcomes, 1);
-    assert!(
-        store
-            .load_pending_provider_outcomes(sid)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        store.load_pending_provider_outcomes(sid).unwrap(),
+        [] as [JournalEntry; 0]
     );
 
     // Reconstructed assistant text MUST now be present in the canonical transcript!
     let transcript = store.load_transcript(sid, bid).await.unwrap();
-    assert!(transcript.iter().any(|m| {
-        m.role == MessageRole::Assistant
-            && m.content.iter().any(|b| match b {
+    assert!(transcript.iter().any(|msg| {
+        msg.role == MessageRole::Assistant
+            && msg.content.iter().any(|block| match block {
                 ContentBlock::Text { text } => text == "Recovered text from journal!",
                 _ => false,
             })

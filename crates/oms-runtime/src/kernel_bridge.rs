@@ -74,10 +74,10 @@ pub fn canonical_json_bytes(value: &Value) -> Vec<u8> {
 fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Bool(flag) => out.extend_from_slice(if *flag { b"true" } else { b"false" }),
         Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
-        Value::String(s) => {
-            if let Ok(encoded) = serde_json::to_vec(s) {
+        Value::String(text) => {
+            if let Ok(encoded) = serde_json::to_vec(text) {
                 out.extend_from_slice(&encoded);
             }
         }
@@ -134,6 +134,10 @@ fn canonical_op_sha256(tool_name: &str, args_json: &Value) -> [u8; 32] {
 ///
 /// Any change to `tool_name` or ANY argument key/value changes the digest,
 /// causing `oms_kernel::ApprovalBinding::revalidate` to fail with `ApprovalInvalidated`.
+#[expect(
+    clippy::expect_used,
+    reason = "hex-encoding 32 bytes always yields the 64 lowercase hex characters from_hex accepts"
+)]
 pub fn canonical_op_content_digest(tool_name: &str, args_json: &Value) -> ContentDigest {
     let bytes = canonical_op_sha256(tool_name, args_json);
     ContentDigest::from_hex(hex::encode(bytes)).expect("32-byte sha256 produces 64 lowercase hex")
@@ -146,6 +150,12 @@ pub fn canonical_op_digest(tool_name: &str, args_json: &Value) -> Digest256 {
     Digest256::from_bytes(&canonical_op_sha256(tool_name, args_json))
 }
 
+fn non_zero_digest_prefix(digest: &[u8; 32]) -> u64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *digest;
+    let raw = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+    if raw == 0 { 1 } else { raw }
+}
+
 fn hash_domain_u64(domain: &[u8], parts: &[&[u8]]) -> u64 {
     let mut hasher = Sha256::new();
     hasher.update(domain);
@@ -154,11 +164,7 @@ fn hash_domain_u64(domain: &[u8], parts: &[&[u8]]) -> u64 {
         hasher.update(part);
         hasher.update(b"\0");
     }
-    let digest = hasher.finalize();
-    let raw = u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]);
-    if raw == 0 { 1 } else { raw }
+    non_zero_digest_prefix(&hasher.finalize().into())
 }
 
 /// Deterministic non-zero resource identifier bound into `ApprovalBinding` and `ResourceScope`.
@@ -182,26 +188,22 @@ pub fn canonical_resource_id_for_invocation(
             ResourceId::new(canonical_resource_id("", path_str))
         };
     }
-    if handles.len() == 1 {
-        return ResourceId::new(canonical_resource_id(handles[0].as_str(), path_str));
+    if let [handle] = handles {
+        return ResourceId::new(canonical_resource_id(handle.as_str(), path_str));
     }
     let mut sorted: Vec<&str> = handles.iter().map(ResourceHandleId::as_str).collect();
     sorted.sort_unstable();
     sorted.dedup();
     let mut hasher = Sha256::new();
     hasher.update(b"oms-resource-multi:v1\0");
-    for h in sorted {
-        hasher.update((h.len() as u64).to_be_bytes());
-        hasher.update(h.as_bytes());
+    for handle in sorted {
+        hasher.update((handle.len() as u64).to_be_bytes());
+        hasher.update(handle.as_bytes());
         hasher.update(b"\0");
     }
     hasher.update((path_str.len() as u64).to_be_bytes());
     hasher.update(path_str.as_bytes());
-    let digest = hasher.finalize();
-    let raw = u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]);
-    ResourceId::new(if raw == 0 { 1 } else { raw })
+    ResourceId::new(non_zero_digest_prefix(&hasher.finalize().into()))
 }
 
 /// Deterministic `oms_kernel::ToolId` derived from a tool's canonical string name.
@@ -250,6 +252,10 @@ pub fn checked_error_payload(
 
 /// Construct a guaranteed well-formed `oms_kernel::ErrorPayload`, substituting non-empty
 /// defaults if either `code` or `message` is empty.
+#[expect(
+    clippy::expect_used,
+    reason = "from_slices rejects only an empty code or message, and both are replaced above when empty"
+)]
 pub fn non_empty_error_payload(error_code: u32, code: &str, message: &str) -> ErrorPayload {
     let eff_code = if code.trim().is_empty() {
         "runtime_error"
@@ -368,7 +374,7 @@ pub fn capability_set_from_spec(spec: &CapabilitySpec) -> CapabilitySet {
             ..
         } => {
             flags.fs_read = true;
-            let sub = subpath.as_ref().map_or("", |p| p.as_str());
+            let sub = subpath.as_ref().map_or("", |path| path.as_str());
             resource_scope =
                 ResourceScope::Single(canonical_resource_id(root_handle.as_str(), sub));
         }
@@ -378,7 +384,7 @@ pub fn capability_set_from_spec(spec: &CapabilitySpec) -> CapabilitySet {
             ..
         } => {
             flags.fs_write = true;
-            let sub = subpath.as_ref().map_or("", |p| p.as_str());
+            let sub = subpath.as_ref().map_or("", |path| path.as_str());
             resource_scope =
                 ResourceScope::Single(canonical_resource_id(root_handle.as_str(), sub));
         }
@@ -390,11 +396,9 @@ pub fn capability_set_from_spec(spec: &CapabilitySpec) -> CapabilitySet {
             if *allow_network {
                 flags.network_connect = true;
             }
-            if allowed_program_handles.len() == 1 {
-                resource_scope = ResourceScope::Single(canonical_resource_id(
-                    allowed_program_handles[0].as_str(),
-                    "",
-                ));
+            if let [program_handle] = allowed_program_handles.as_slice() {
+                resource_scope =
+                    ResourceScope::Single(canonical_resource_id(program_handle.as_str(), ""));
             } else if !allowed_program_handles.is_empty() {
                 resource_scope = ResourceScope::Single(
                     canonical_resource_id_for_invocation(allowed_program_handles, None).as_u64(),
@@ -603,8 +607,8 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Stri
     }
 
     // 3. String constraints (`minLength`, `maxLength`).
-    if let Some(s) = instance.as_str() {
-        let char_len = s.chars().count();
+    if let Some(text) = instance.as_str() {
+        let char_len = text.chars().count();
         if let Some(min_len) = schema_obj.get("minLength").and_then(Value::as_u64) {
             if (char_len as u64) < min_len {
                 return Err(format!(
@@ -657,7 +661,7 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Stri
             if let Some(prop_map) = props {
                 if let Some(prop_schema) = prop_map.get(key) {
                     validate_json_schema(prop_schema, val)
-                        .map_err(|e| format!("property `{key}`: {e}"))?;
+                        .map_err(|error| format!("property `{key}`: {error}"))?;
                 } else if forbid_additional {
                     return Err(format!("unexpected additional property `{key}`"));
                 }
@@ -671,7 +675,8 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Stri
     if let Some(arr) = instance.as_array() {
         if let Some(item_schema) = schema_obj.get("items") {
             for (idx, item) in arr.iter().enumerate() {
-                validate_json_schema(item_schema, item).map_err(|e| format!("item[{idx}]: {e}"))?;
+                validate_json_schema(item_schema, item)
+                    .map_err(|error| format!("item[{idx}]: {error}"))?;
             }
         }
     }
@@ -688,21 +693,21 @@ mod tests {
 
     #[test]
     fn canonical_op_digest_is_key_order_invariant_and_arg_sensitive() {
-        let a = json!({ "b": 2, "a": { "y": true, "x": "hello" } });
-        let b = json!({ "a": { "x": "hello", "y": true }, "b": 2 });
-        let c = json!({ "a": { "x": "world", "y": true }, "b": 2 });
+        let original = json!({ "b": 2, "a": { "y": true, "x": "hello" } });
+        let reordered = json!({ "a": { "x": "hello", "y": true }, "b": 2 });
+        let changed = json!({ "a": { "x": "world", "y": true }, "b": 2 });
 
         assert_eq!(
-            canonical_op_digest("read_file", &a),
-            canonical_op_digest("read_file", &b)
+            canonical_op_digest("read_file", &original),
+            canonical_op_digest("read_file", &reordered)
         );
         assert_ne!(
-            canonical_op_digest("read_file", &a),
-            canonical_op_digest("read_file", &c)
+            canonical_op_digest("read_file", &original),
+            canonical_op_digest("read_file", &changed)
         );
         assert_ne!(
-            canonical_op_digest("read_file", &a),
-            canonical_op_digest("list_dir", &a)
+            canonical_op_digest("read_file", &original),
+            canonical_op_digest("list_dir", &original)
         );
     }
 

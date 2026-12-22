@@ -30,6 +30,10 @@ const UNTRUSTED_STORE_MARKERS: &[&str] = &[
 
 /// Comprehensive TCB audit result for a single Rust source crate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent audit finding in the public, serialized audit record"
+)]
 pub struct CrateTcbAudit {
     /// `[package].name` declared in `Cargo.toml`.
     pub crate_name: String,
@@ -86,8 +90,8 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
 
     // 2. Inspect crate_dir without following symlinks.
     let dir_meta = match fs::symlink_metadata(crate_dir) {
-        Ok(m) => m,
-        Err(e) => return Err(ProfileBuildError::io(crate_dir, e)),
+        Ok(meta) => meta,
+        Err(error) => return Err(ProfileBuildError::io(crate_dir, error)),
     };
     if dir_meta.file_type().is_symlink() {
         return Err(ProfileBuildError::SymlinkRejected {
@@ -137,9 +141,10 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
                     },
                 );
             }
-            fs::read(&cargo_toml_path).map_err(|e| ProfileBuildError::io(&cargo_toml_path, e))?
+            fs::read(&cargo_toml_path)
+                .map_err(|error| ProfileBuildError::io(&cargo_toml_path, error))?
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
             return Err(
                 ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
                     path: crate_dir.to_path_buf(),
@@ -148,7 +153,7 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
                 },
             );
         }
-        Err(e) => return Err(ProfileBuildError::io(&cargo_toml_path, e)),
+        Err(error) => return Err(ProfileBuildError::io(&cargo_toml_path, error)),
     };
 
     // 5. If `oms-module.toml` exists, verify it is not a symlink and does not declare a non-static trust class.
@@ -161,11 +166,11 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
                 });
             }
             let raw_manifest = fs::read_to_string(&oms_module_path)
-                .map_err(|e| ProfileBuildError::io(&oms_module_path, e))?;
-            let manifest = ModuleManifest::from_toml_str(&raw_manifest).map_err(|e| {
+                .map_err(|error| ProfileBuildError::io(&oms_module_path, error))?;
+            let manifest = ModuleManifest::from_toml_str(&raw_manifest).map_err(|error| {
                 ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
                     path: oms_module_path.clone(),
-                    reason: format!("invalid `oms-module.toml`: {e}"),
+                    reason: format!("invalid `oms-module.toml`: {error}"),
                 }
             })?;
             if manifest.trust_class != TrustClass::TrustedStatic
@@ -182,20 +187,20 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
                 );
             }
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(ProfileBuildError::io(&oms_module_path, e)),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(ProfileBuildError::io(&oms_module_path, error)),
     }
 
     // 6. Parse Cargo.toml to inspect package metadata, build scripts, and proc-macro status.
-    let cargo_toml_str = std::str::from_utf8(&cargo_toml_bytes).map_err(|e| {
+    let cargo_toml_str = std::str::from_utf8(&cargo_toml_bytes).map_err(|error| {
         ProfileBuildError::TomlError(format!(
-            "`{}` is not valid UTF-8: {e}",
+            "`{}` is not valid UTF-8: {error}",
             cargo_toml_path.display()
         ))
     })?;
-    let cargo_doc: toml::Value = toml::from_str(cargo_toml_str).map_err(|e| {
+    let cargo_doc: toml::Value = toml::from_str(cargo_toml_str).map_err(|error| {
         ProfileBuildError::TomlError(format!(
-            "failed to parse `{}`: {e}",
+            "failed to parse `{}`: {error}",
             cargo_toml_path.display()
         ))
     })?;
@@ -222,9 +227,9 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         .to_owned();
 
     let crate_version = match package_tbl.get("version") {
-        Some(toml::Value::String(v)) => v.clone(),
-        Some(toml::Value::Table(t))
-            if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+        Some(toml::Value::String(version)) => version.clone(),
+        Some(toml::Value::Table(table))
+            if table.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
         {
             resolve_workspace_version(crate_dir).unwrap_or_else(|| "0.1.0".to_owned())
         }
@@ -249,10 +254,14 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
     // Collect and validate any explicit `[lib] path = ...` and `[[bin]] path = ...` paths.
     let explicit_target_paths = extract_manifest_target_paths(&cargo_doc, &crate_name)?;
 
-    let has_any_rs = merkle_files.keys().any(|k| k.ends_with(".rs"))
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "Rust module files use a lowercase `.rs` suffix; other target names come from the manifest"
+    )]
+    let has_any_rs = merkle_files.keys().any(|path| path.ends_with(".rs"))
         || explicit_target_paths
             .iter()
-            .any(|p| merkle_files.contains_key(p));
+            .any(|path| merkle_files.contains_key(path));
     if !has_any_rs {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
             "crate `{crate_name}` at `{}` contains no `.rs` source files",
@@ -274,11 +283,13 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
     let mut scan_queue: VecDeque<String> = VecDeque::new();
     let mut scanned: BTreeSet<String> = BTreeSet::new();
 
+    #[expect(
+        clippy::case_sensitive_file_extension_comparisons,
+        reason = "Rust module files use a lowercase `.rs` suffix; `[lib]` and `[[bin]]` paths and directives are queued below, but a build script without that suffix is not scanned"
+    )]
     for rel in merkle_files.keys() {
-        if rel.ends_with(".rs") || rel.ends_with(".inc") {
-            if scanned.insert(rel.clone()) {
-                scan_queue.push_back(rel.clone());
-            }
+        if (rel.ends_with(".rs") || rel.ends_with(".inc")) && scanned.insert(rel.clone()) {
+            scan_queue.push_back(rel.clone());
         }
     }
     for rel in &explicit_target_paths {
@@ -299,9 +310,9 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         let Some(bytes) = merkle_files.get(&rel) else {
             continue;
         };
-        let src = std::str::from_utf8(bytes).map_err(|e| {
+        let src = std::str::from_utf8(bytes).map_err(|error| {
             ProfileBuildError::InvalidProfileSpec(format!(
-                "Rust source/include file `{rel}` in crate `{crate_name}` is not valid UTF-8: {e}"
+                "Rust source/include file `{rel}` in crate `{crate_name}` is not valid UTF-8: {error}"
             ))
         })?;
         let stripped = strip_comments_and_literals(src);
@@ -352,7 +363,7 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
 /// Read a single regular file after verifying via `symlink_metadata` that it is not a symlink,
 /// returning `(sha256_hex, raw_bytes)`.
 pub fn read_regular_file_sha256(path: &Path) -> Result<(String, Vec<u8>), ProfileBuildError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| ProfileBuildError::io(path, e))?;
+    let meta = fs::symlink_metadata(path).map_err(|error| ProfileBuildError::io(path, error))?;
     if meta.file_type().is_symlink() {
         return Err(ProfileBuildError::SymlinkRejected {
             path: path.to_path_buf(),
@@ -364,7 +375,7 @@ pub fn read_regular_file_sha256(path: &Path) -> Result<(String, Vec<u8>), Profil
             reason: "expected a regular file".to_owned(),
         });
     }
-    let bytes = fs::read(path).map_err(|e| ProfileBuildError::io(path, e))?;
+    let bytes = fs::read(path).map_err(|error| ProfileBuildError::io(path, error))?;
     let digest = sha256_hex(&bytes);
     Ok((digest, bytes))
 }
@@ -399,7 +410,7 @@ fn resolve_workspace_version(crate_dir: &Path) -> Option<String> {
                         if let Some(ver) = doc
                             .get("workspace")
                             .and_then(|w| w.get("package"))
-                            .and_then(|p| p.get("version"))
+                            .and_then(|package| package.get("version"))
                             .and_then(toml::Value::as_str)
                         {
                             return Some(ver.to_owned());
@@ -424,10 +435,7 @@ fn detect_proc_macro(cargo_doc: &toml::Value) -> bool {
     }
     for key in ["crate-type", "crate_type"] {
         if let Some(arr) = lib_tbl.get(key).and_then(toml::Value::as_array) {
-            if arr
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| s == "proc-macro"))
-            {
+            if arr.iter().any(|value| value.as_str() == Some("proc-macro")) {
                 return true;
             }
         }
@@ -470,19 +478,19 @@ fn inspect_build_scripts(
                         });
                     }
                     let bytes = fs::read(&build_rs_path)
-                        .map_err(|e| ProfileBuildError::io(&build_rs_path, e))?;
+                        .map_err(|error| ProfileBuildError::io(&build_rs_path, error))?;
                     let digest = sha256_hex(&bytes);
                     sources.insert("build.rs".to_owned(), bytes);
                     Ok((true, Some("build.rs".to_owned()), Some(digest), sources))
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
                     if explicit_true {
                         Ok((true, Some("build.rs".to_owned()), None, sources))
                     } else {
                         Ok((false, None, None, sources))
                     }
                 }
-                Err(e) => Err(ProfileBuildError::io(&build_rs_path, e)),
+                Err(error) => Err(ProfileBuildError::io(&build_rs_path, error)),
             }
         }
         Some(toml::Value::String(custom_rel)) => {
@@ -510,7 +518,7 @@ fn inspect_build_scripts(
             }
             rels.sort();
             let combined_digest = if sources.len() == 1 {
-                sources.values().next().map(|b| sha256_hex(b))
+                sources.values().next().map(|script| sha256_hex(script))
             } else {
                 Some(compute_merkle_root_hex(&sources))
             };
@@ -529,11 +537,11 @@ fn read_validated_rel_file(
     rel_raw: &str,
     crate_name: &str,
 ) -> Result<Vec<u8>, ProfileBuildError> {
-    let validated = RelativeResourcePath::parse(rel_raw).map_err(|e| {
+    let validated = RelativeResourcePath::parse(rel_raw).map_err(|error| {
         ProfileBuildError::UnapprovedBuildScript {
             module_id: crate_name.to_owned(),
             crate_name: crate_name.to_owned(),
-            reason: format!("invalid `[package].build` path `{rel_raw}`: {e}"),
+            reason: format!("invalid `[package].build` path `{rel_raw}`: {error}"),
         }
     })?;
     if validated.is_root() {
@@ -546,17 +554,18 @@ fn read_validated_rel_file(
     let mut cur = crate_dir.to_path_buf();
     for seg in validated.segments() {
         cur.push(seg);
-        let meta =
-            fs::symlink_metadata(&cur).map_err(|e| ProfileBuildError::UnapprovedBuildScript {
+        let meta = fs::symlink_metadata(&cur).map_err(|error| {
+            ProfileBuildError::UnapprovedBuildScript {
                 module_id: crate_name.to_owned(),
                 crate_name: crate_name.to_owned(),
-                reason: format!("cannot stat build script path `{}`: {e}", cur.display()),
-            })?;
+                reason: format!("cannot stat build script path `{}`: {error}", cur.display()),
+            }
+        })?;
         if meta.file_type().is_symlink() {
             return Err(ProfileBuildError::SymlinkRejected { path: cur });
         }
     }
-    fs::read(&cur).map_err(|e| ProfileBuildError::io(&cur, e))
+    fs::read(&cur).map_err(|error| ProfileBuildError::io(&cur, error))
 }
 
 fn collect_crate_files_recursive(
@@ -565,8 +574,8 @@ fn collect_crate_files_recursive(
     out: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<(), ProfileBuildError> {
     let mut entries = Vec::new();
-    for entry_res in fs::read_dir(dir).map_err(|e| ProfileBuildError::io(dir, e))? {
-        let entry = entry_res.map_err(|e| ProfileBuildError::io(dir, e))?;
+    for entry_res in fs::read_dir(dir).map_err(|error| ProfileBuildError::io(dir, error))? {
+        let entry = entry_res.map_err(|error| ProfileBuildError::io(dir, error))?;
         entries.push(entry.path());
     }
     entries.sort();
@@ -576,23 +585,24 @@ fn collect_crate_files_recursive(
         if matches!(file_name, Some("target" | ".git" | ".DS_Store")) {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).map_err(|e| ProfileBuildError::io(&path, e))?;
+        let meta =
+            fs::symlink_metadata(&path).map_err(|error| ProfileBuildError::io(&path, error))?;
         if meta.file_type().is_symlink() {
             return Err(ProfileBuildError::SymlinkRejected { path });
         }
         if meta.is_dir() {
             collect_crate_files_recursive(crate_root, &path, out)?;
         } else if meta.is_file() {
-            let rel = path.strip_prefix(crate_root).map_err(|e| {
+            let rel = path.strip_prefix(crate_root).map_err(|error| {
                 ProfileBuildError::InvalidProfileSpec(format!(
-                    "failed to relativize `{}`: {e}",
+                    "failed to relativize `{}`: {error}",
                     path.display()
                 ))
             })?;
             let rel_norm = normalize_rel_path(rel)?;
-            if !out.contains_key(&rel_norm) {
-                let bytes = fs::read(&path).map_err(|e| ProfileBuildError::io(&path, e))?;
-                out.insert(rel_norm, bytes);
+            if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(rel_norm) {
+                let bytes = fs::read(&path).map_err(|error| ProfileBuildError::io(&path, error))?;
+                slot.insert(bytes);
             }
         }
     }
@@ -606,12 +616,12 @@ fn extract_manifest_target_paths(
     let mut out = Vec::new();
     if let Some(lib_path) = cargo_doc
         .get("lib")
-        .and_then(|l| l.get("path"))
+        .and_then(|lib| lib.get("path"))
         .and_then(toml::Value::as_str)
     {
-        let validated = RelativeResourcePath::parse(lib_path).map_err(|e| {
+        let validated = RelativeResourcePath::parse(lib_path).map_err(|error| {
             ProfileBuildError::InvalidProfileSpec(format!(
-                "invalid `[lib].path` `{lib_path}` in crate `{crate_name}`: {e}"
+                "invalid `[lib].path` `{lib_path}` in crate `{crate_name}`: {error}"
             ))
         })?;
         if validated.is_root() {
@@ -624,9 +634,9 @@ fn extract_manifest_target_paths(
     if let Some(bins) = cargo_doc.get("bin").and_then(toml::Value::as_array) {
         for bin in bins {
             if let Some(bin_path) = bin.get("path").and_then(toml::Value::as_str) {
-                let validated = RelativeResourcePath::parse(bin_path).map_err(|e| {
+                let validated = RelativeResourcePath::parse(bin_path).map_err(|error| {
                     ProfileBuildError::InvalidProfileSpec(format!(
-                        "invalid `[[bin]].path` `{bin_path}` in crate `{crate_name}`: {e}"
+                        "invalid `[[bin]].path` `{bin_path}` in crate `{crate_name}`: {error}"
                     ))
                 })?;
                 if validated.is_root() {
@@ -654,34 +664,30 @@ fn parse_rust_string_literal(src: &str, start: usize) -> Option<(String, usize)>
             return None;
         }
         let body_end = end - 1 - hashes;
-        return Some((src[body_start..body_end].to_owned(), end));
+        return Some((src.get(body_start..body_end)?.to_owned(), end));
     }
-    if bytes[start] == b'"' {
+    if bytes.get(start) == Some(&b'"') {
         let mut i = start + 1;
         let mut out = String::new();
-        while i < bytes.len() {
-            if bytes[i] == b'\\' {
-                if i + 1 >= bytes.len() {
-                    return None;
+        let mut chars = src.get(i..)?.chars();
+        while let Some(ch) = chars.next() {
+            i += ch.len_utf8();
+            if ch == '\\' {
+                let escaped = chars.next()?;
+                i += escaped.len_utf8();
+                match escaped {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    other => out.push(other),
                 }
-                match bytes[i + 1] {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'\\' => out.push('\\'),
-                    b'"' => out.push('"'),
-                    b'0' => out.push('\0'),
-                    other => out.push(other as char),
-                }
-                i += 2;
                 continue;
             }
-            if bytes[i] == b'"' {
-                return Some((out, i + 1));
+            if ch == '"' {
+                return Some((out, i));
             }
-            let ch = src[i..].chars().next()?;
             out.push(ch);
-            i += ch.len_utf8();
         }
     }
     None
@@ -699,27 +705,31 @@ fn extract_include_and_path_directives(
     let mut i = 0usize;
     let mut found = Vec::new();
 
-    while i < len {
-        let b = bytes[i];
+    while let Some(&byte) = bytes.get(i) {
+        #[expect(
+            clippy::string_slice,
+            reason = "`i` only stops beside an ASCII byte, after a whole character, or at the end, so it is a char boundary"
+        )]
+        let rest = &src[i..];
 
         // Skip line comment
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        if rest.starts_with("//") {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|next| *next != b'\n') {
                 i += 1;
             }
             continue;
         }
 
         // Skip nested block comment
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        if rest.starts_with("/*") {
             i += 2;
             let mut depth = 1usize;
             while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
                     depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
                     depth -= 1;
                     i += 2;
                 } else {
@@ -734,86 +744,71 @@ fn extract_include_and_path_directives(
             i = skip_raw_string_body(bytes, after_open, hashes);
             continue;
         }
-        if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"' {
+        if rest.starts_with("b\"") || rest.starts_with("c\"") {
             i = skip_escaped_quoted(bytes, i + 2, b'"');
             continue;
         }
-        if b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+        if rest.starts_with("b'") {
             i = skip_escaped_quoted(bytes, i + 2, b'\'');
             continue;
         }
-        if b == b'"' {
+        if byte == b'"' {
             i = skip_escaped_quoted(bytes, i + 1, b'"');
             continue;
         }
-        if b == b'\'' {
-            if let Some(next_idx) = try_skip_char_literal(&src[i..]) {
+        if byte == b'\'' {
+            if let Some(next_idx) = try_skip_char_literal(rest) {
                 i += next_idx;
                 continue;
             }
         }
 
         // Match `#[path = "..."]` (with optional whitespace)
-        if b == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if src[j..].starts_with("path") && (j + 4 == len || !is_ident_continue(bytes[j + 4])) {
-                j += 4;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < len && bytes[j] == b'=' {
-                    j += 1;
-                    while j < len && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
+        if rest.starts_with("#[") {
+            let mut j = skip_ascii_whitespace(bytes, i + 2);
+            if bytes.get(j..).is_some_and(|tail| tail.starts_with(b"path"))
+                && !is_ident_continue_at(bytes, j + 4)
+            {
+                j = skip_ascii_whitespace(bytes, j + 4);
+                if bytes.get(j) == Some(&b'=') {
+                    j = skip_ascii_whitespace(bytes, j + 1);
                     if let Some((path_val, next_j)) = parse_rust_string_literal(src, j) {
                         found.push(path_val);
                         i = next_j;
                         continue;
-                    } else {
-                        return Err(ProfileBuildError::InvalidProfileSpec(format!(
-                            "unparseable `#[path = ...]` directive in `{rel}` of crate `{crate_name}`"
-                        )));
                     }
+                    return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                        "unparseable `#[path = ...]` directive in `{rel}` of crate `{crate_name}`"
+                    )));
                 }
             }
         }
 
         // Match `include!(...)` / `include![...]` / `include!{...}` (not `include_str!` / `include_bytes!`)
-        if src[i..].starts_with("include") {
-            let left_ok = i == 0 || !is_ident_continue(bytes[i - 1]);
+        if rest.starts_with("include") {
+            let left_ok = !follows_ident_continue(bytes, i);
             let after_word = i + "include".len();
-            let right_ok = after_word < len && !is_ident_continue(bytes[after_word]);
+            let right_ok = after_word < len && !is_ident_continue_at(bytes, after_word);
             if left_ok && right_ok {
-                let mut j = after_word;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < len && bytes[j] == b'!' {
-                    j += 1;
-                    while j < len && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j < len && matches!(bytes[j], b'(' | b'[' | b'{') {
-                        let close = match bytes[j] {
-                            b'(' => b')',
-                            b'[' => b']',
-                            _ => b'}',
-                        };
-                        let mut k = j + 1;
-                        while k < len && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        if let Some((path_val, next_k)) = parse_rust_string_literal(src, k) {
+                let mut j = skip_ascii_whitespace(bytes, after_word);
+                if bytes.get(j) == Some(&b'!') {
+                    j = skip_ascii_whitespace(bytes, j + 1);
+                    let delimiters = match bytes.get(j) {
+                        Some(b'(') => Some((b'(', b')')),
+                        Some(b'[') => Some((b'[', b']')),
+                        Some(b'{') => Some((b'{', b'}')),
+                        _ => None,
+                    };
+                    if let Some((open, close)) = delimiters {
+                        let arg_start = skip_ascii_whitespace(bytes, j + 1);
+                        if let Some((path_val, after_arg)) =
+                            parse_rust_string_literal(src, arg_start)
+                        {
                             found.push(path_val);
-                            i = next_k;
+                            i = after_arg;
                             continue;
                         }
                         // Non-literal `include!(...)` (e.g. concat!(...)): scan string args inside delimiters
-                        let open = bytes[j];
                         let mut depth = 1usize;
                         let mut scan = j + 1;
                         while scan < len && depth > 0 {
@@ -827,9 +822,9 @@ fn extract_include_and_path_directives(
                                 scan = after_lit;
                                 continue;
                             }
-                            if bytes[scan] == open {
+                            if bytes.get(scan) == Some(&open) {
                                 depth += 1;
-                            } else if bytes[scan] == close {
+                            } else if bytes.get(scan) == Some(&close) {
                                 depth -= 1;
                             }
                             scan += 1;
@@ -841,7 +836,7 @@ fn extract_include_and_path_directives(
             }
         }
 
-        let ch = src[i..].chars().next().unwrap_or(' ');
+        let ch = rest.chars().next().unwrap_or(' ');
         i += ch.len_utf8();
     }
 
@@ -859,10 +854,8 @@ fn resolve_and_validate_directive_target(
     if target_raw.is_empty()
         || target_raw.starts_with('/')
         || target_raw.starts_with('\\')
-        || target_raw.bytes().any(|b| b == 0)
-        || (target_raw.len() >= 2
-            && target_raw.as_bytes()[0].is_ascii_alphabetic()
-            && target_raw.as_bytes()[1] == b':')
+        || target_raw.bytes().any(|byte| byte == 0)
+        || matches!(target_raw.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
     {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
             "directive path `{target_raw}` in `{source_rel}` of crate `{crate_name}` escapes crate directory"
@@ -887,7 +880,7 @@ fn resolve_and_validate_directive_target(
     // Rust resolves `include!` and `#[path = ...]` relative to the declaring file's directory.
     let parent_dir = Path::new(source_rel)
         .parent()
-        .and_then(|p| p.to_str())
+        .and_then(|parent| parent.to_str())
         .unwrap_or("");
     let file_rel_candidate = if parent_dir.is_empty() {
         crate_rel_candidate.clone()
@@ -913,13 +906,13 @@ fn normalize_rel_path(rel: &Path) -> Result<String, ProfileBuildError> {
                 rel.display()
             )));
         };
-        let s = os.to_str().ok_or_else(|| {
+        let segment = os.to_str().ok_or_else(|| {
             ProfileBuildError::InvalidProfileSpec(format!(
                 "non-UTF-8 path inside TCB crate: `{}`",
                 rel.display()
             ))
         })?;
-        parts.push(s);
+        parts.push(segment);
     }
     Ok(parts.join("/"))
 }
@@ -930,7 +923,7 @@ fn resolve_crate_root_rel_path(
 ) -> Option<String> {
     if let Some(custom) = cargo_doc
         .get("lib")
-        .and_then(|l| l.get("path"))
+        .and_then(|lib| lib.get("path"))
         .and_then(toml::Value::as_str)
     {
         if files.contains_key(custom) {
@@ -949,9 +942,9 @@ fn resolve_crate_root_rel_path(
 /// Domain-separated RFC 6962 binary SHA-256 Merkle root over sorted `(rel_path, content_bytes)`.
 pub(crate) fn compute_merkle_root_hex(files: &BTreeMap<String, Vec<u8>>) -> String {
     if files.is_empty() {
-        let mut h = Sha256::new();
-        h.update(b"oms-tcb-empty:v1\0");
-        return hex::encode(h.finalize());
+        let mut hasher = Sha256::new();
+        hasher.update(b"oms-tcb-empty:v1\0");
+        return hex::encode(hasher.finalize());
     }
 
     let mut level: Vec<[u8; 32]> = Vec::with_capacity(files.len());
@@ -968,19 +961,16 @@ pub(crate) fn compute_merkle_root_hex(files: &BTreeMap<String, Vec<u8>>) -> Stri
 
     let leaf_count = level.len() as u64;
     while level.len() > 1 {
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut idx = 0;
-        while idx < level.len() {
-            if idx + 1 < level.len() {
+        let mut next: Vec<[u8; 32]> = Vec::with_capacity(level.len().div_ceil(2));
+        for siblings in level.chunks(2) {
+            if let [left, right] = siblings {
                 let mut node = Sha256::new();
                 node.update(b"oms-tcb-node:v1\0");
-                node.update(level[idx]);
-                node.update(level[idx + 1]);
+                node.update(left);
+                node.update(right);
                 next.push(node.finalize().into());
-                idx += 2;
             } else {
-                next.push(level[idx]);
-                idx += 1;
+                next.extend_from_slice(siblings);
             }
         }
         level = next;
@@ -989,6 +979,10 @@ pub(crate) fn compute_merkle_root_hex(files: &BTreeMap<String, Vec<u8>>) -> Stri
     let mut root = Sha256::new();
     root.update(b"oms-tcb-root:v1\0");
     root.update(leaf_count.to_be_bytes());
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`files` is not empty here, so the loop above leaves exactly one digest"
+    )]
     root.update(level[0]);
     hex::encode(root.finalize())
 }
@@ -1006,33 +1000,37 @@ pub(crate) fn strip_comments_and_literals(src: &str) -> String {
     let mut out = String::with_capacity(len);
     let mut i = 0;
 
-    while i < len {
-        let b = bytes[i];
+    while let Some(&byte) = bytes.get(i) {
+        #[expect(
+            clippy::string_slice,
+            reason = "`i` only stops beside an ASCII byte, after a whole character, or at the end, so it is a char boundary"
+        )]
+        let rest = &src[i..];
 
         // 1. Line comment `//...`
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        if rest.starts_with("//") {
             out.push(' ');
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while bytes.get(i).is_some_and(|next| *next != b'\n') {
                 i += 1;
             }
             continue;
         }
 
         // 2. Nested block comment `/* ... /* ... */ ... */`
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        if rest.starts_with("/*") {
             out.push(' ');
             i += 2;
             let mut depth = 1usize;
             while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
                     depth += 1;
                     i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
                     depth -= 1;
                     i += 2;
                 } else {
-                    if bytes[i] == b'\n' {
+                    if bytes.get(i) == Some(&b'\n') {
                         out.push('\n');
                     }
                     i += 1;
@@ -1049,27 +1047,27 @@ pub(crate) fn strip_comments_and_literals(src: &str) -> String {
         }
 
         // 4. Byte or C-string prefix `b"..."`, `c"..."` or byte char literal `b'...'`
-        if (b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"' {
+        if rest.starts_with("b\"") || rest.starts_with("c\"") {
             out.push(' ');
             i = skip_escaped_quoted(bytes, i + 2, b'"');
             continue;
         }
-        if b == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+        if rest.starts_with("b'") {
             out.push(' ');
             i = skip_escaped_quoted(bytes, i + 2, b'\'');
             continue;
         }
 
         // 5. Ordinary string literal `"..."`
-        if b == b'"' {
+        if byte == b'"' {
             out.push(' ');
             i = skip_escaped_quoted(bytes, i + 1, b'"');
             continue;
         }
 
         // 6. Character literal `'x'` or `'\...'` (carefully distinguished from lifetimes `'a`, `'static`)
-        if b == b'\'' {
-            if let Some(next_idx) = try_skip_char_literal(&src[i..]) {
+        if byte == b'\'' {
+            if let Some(next_idx) = try_skip_char_literal(rest) {
                 out.push(' ');
                 i += next_idx;
                 continue;
@@ -1077,7 +1075,7 @@ pub(crate) fn strip_comments_and_literals(src: &str) -> String {
         }
 
         // Normal code character (decode full UTF-8 scalar cleanly)
-        let ch = src[i..].chars().next().unwrap_or(' ');
+        let ch = rest.chars().next().unwrap_or(' ');
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1086,30 +1084,21 @@ pub(crate) fn strip_comments_and_literals(src: &str) -> String {
 }
 
 fn try_match_raw_string_open(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    let prev_is_ident = start > 0 && is_ident_continue(bytes[start - 1]);
-    if prev_is_ident {
+    if follows_ident_continue(bytes, start) {
         return None;
     }
-    let len = bytes.len();
-    let mut i = start;
-    if i < len && (bytes[i] == b'b' || bytes[i] == b'c') {
-        if i + 1 < len && bytes[i + 1] == b'r' {
-            i += 2;
-        } else {
-            return None;
-        }
-    } else if i < len && bytes[i] == b'r' {
-        i += 1;
-    } else {
-        return None;
-    }
+    let mut i = match bytes.get(start) {
+        Some(b'b' | b'c') if bytes.get(start + 1) == Some(&b'r') => start + 2,
+        Some(b'r') => start + 1,
+        _ => return None,
+    };
 
     let mut hashes = 0usize;
-    while i < len && bytes[i] == b'#' {
+    while bytes.get(i) == Some(&b'#') {
         hashes += 1;
         i += 1;
     }
-    if i < len && bytes[i] == b'"' {
+    if bytes.get(i) == Some(&b'"') {
         Some((hashes, i + 1))
     } else {
         None
@@ -1117,11 +1106,10 @@ fn try_match_raw_string_open(bytes: &[u8], start: usize) -> Option<(usize, usize
 }
 
 fn skip_raw_string_body(bytes: &[u8], mut i: usize, hashes: usize) -> usize {
-    let len = bytes.len();
-    while i < len {
-        if bytes[i] == b'"' {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'"' {
             let mut matched = 0usize;
-            while matched < hashes && i + 1 + matched < len && bytes[i + 1 + matched] == b'#' {
+            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
                 matched += 1;
             }
             if matched == hashes {
@@ -1130,17 +1118,17 @@ fn skip_raw_string_body(bytes: &[u8], mut i: usize, hashes: usize) -> usize {
         }
         i += 1;
     }
-    len
+    bytes.len()
 }
 
 fn skip_escaped_quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
     let len = bytes.len();
-    while i < len {
-        if bytes[i] == b'\\' {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'\\' {
             i = (i + 2).min(len);
             continue;
         }
-        if bytes[i] == quote {
+        if byte == quote {
             return i + 1;
         }
         i += 1;
@@ -1150,8 +1138,8 @@ fn skip_escaped_quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
 
 fn try_skip_char_literal(tail: &str) -> Option<usize> {
     // tail starts with `'`
-    let after_open = &tail[1..];
-    let first = after_open.chars().next()?;
+    let mut chars = tail.strip_prefix('\'')?.chars();
+    let first = chars.next()?;
     if first == '\\' {
         // Escaped char literal `'\n'`, `'\x7f'`, `'\u{1F600}'`, `'\''`
         let bytes = tail.as_bytes();
@@ -1159,19 +1147,16 @@ fn try_skip_char_literal(tail: &str) -> Option<usize> {
         if i < bytes.len() {
             i += 1; // skip escaped initial char (even if `'`)
         }
-        while i < bytes.len() && i <= 16 {
-            if bytes[i] == b'\'' {
-                return Some(i + 1);
+        while i <= 16 {
+            match bytes.get(i)? {
+                b'\'' => return Some(i + 1),
+                b'\n' => return None,
+                _ => i += 1,
             }
-            if bytes[i] == b'\n' {
-                return None;
-            }
-            i += 1;
         }
         None
     } else if first != '\'' && first != '\n' && first != '\r' {
-        let rest = &after_open[first.len_utf8()..];
-        if rest.starts_with('\'') {
+        if chars.as_str().starts_with('\'') {
             Some(1 + first.len_utf8() + 1)
         } else {
             None
@@ -1181,30 +1166,45 @@ fn try_skip_char_literal(tail: &str) -> Option<usize> {
     }
 }
 
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_ident_continue_at(bytes: &[u8], index: usize) -> bool {
+    bytes.get(index).copied().is_some_and(is_ident_continue)
+}
+
+fn follows_ident_continue(bytes: &[u8], index: usize) -> bool {
+    index
+        .checked_sub(1)
+        .is_some_and(|previous| is_ident_continue_at(bytes, previous))
+}
+
+fn skip_ascii_whitespace(bytes: &[u8], mut index: usize) -> usize {
+    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+        index += 1;
+    }
+    index
 }
 
 /// Tokenize stripped Rust code into identifier words and single punctuation characters.
-fn compact_no_ws(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace()).collect()
+fn compact_no_ws(source: &str) -> String {
+    source.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
 /// Returns `true` if crate-level `#![forbid(...unsafe_code...)]` appears in stripped source.
 fn contains_crate_forbid_unsafe(stripped: &str) -> bool {
     let compact = compact_no_ws(stripped);
-    let mut search_from = 0usize;
-    while let Some(rel_pos) = compact[search_from..].find("#![forbid(") {
-        let body_start = search_from + rel_pos + "#![forbid(".len();
-        if let Some(close_rel) = compact[body_start..].find(")]") {
-            let inside = &compact[body_start..body_start + close_rel];
+    let mut remaining = compact.as_str();
+    while let Some((_, body)) = remaining.split_once("#![forbid(") {
+        if let Some((inside, after)) = body.split_once(")]") {
             if inside
                 .split(',')
                 .any(|item| item == "unsafe_code" || item == "rust::unsafe_code")
             {
                 return true;
             }
-            search_from = body_start + close_rel + 2;
+            remaining = after;
         } else {
             break;
         }
@@ -1216,19 +1216,16 @@ fn contains_crate_forbid_unsafe(stripped: &str) -> bool {
 fn contains_allow_or_expect_unsafe(stripped: &str) -> bool {
     let compact = compact_no_ws(stripped);
     for needle in ["allow(", "expect("] {
-        let mut search_from = 0usize;
-        while let Some(rel_pos) = compact[search_from..].find(needle) {
-            let attr_pos = search_from + rel_pos;
-            let body_start = attr_pos + needle.len();
-            if let Some(close_rel) = compact[body_start..].find(')') {
-                let inside = &compact[body_start..body_start + close_rel];
+        let mut remaining = compact.as_str();
+        while let Some((_, body)) = remaining.split_once(needle) {
+            if let Some((inside, after)) = body.split_once(')') {
                 if inside
                     .split(',')
                     .any(|item| item == "unsafe_code" || item == "rust::unsafe_code")
                 {
                     return true;
                 }
-                search_from = body_start + close_rel + 1;
+                remaining = after;
             } else {
                 break;
             }
@@ -1242,17 +1239,11 @@ fn contains_unsafe_keyword_token(stripped: &str) -> bool {
     let bytes = stripped.as_bytes();
     let target = b"unsafe";
     let mut i = 0usize;
-    while i + target.len() <= bytes.len() {
-        if &bytes[i..i + target.len()] == target {
-            let left_ok = if i == 0 {
-                true
-            } else if i >= 2 && bytes[i - 2] == b'r' && bytes[i - 1] == b'#' {
-                false
-            } else {
-                !is_ident_continue(bytes[i - 1])
-            };
-            let right_ok =
-                i + target.len() == bytes.len() || !is_ident_continue(bytes[i + target.len()]);
+    while let Some(window) = bytes.get(i..i + target.len()) {
+        if window == target {
+            let is_raw_ident = bytes.get(..i).is_some_and(|before| before.ends_with(b"r#"));
+            let left_ok = !is_raw_ident && !follows_ident_continue(bytes, i);
+            let right_ok = !is_ident_continue_at(bytes, i + target.len());
             if left_ok && right_ok {
                 return true;
             }
@@ -1293,10 +1284,10 @@ pub fn tricky<'a, 'static_like>(input: &'a str) -> &'a str {
 
     #[test]
     fn lexer_detects_real_unsafe_and_allow_unsafe_code() {
-        let sample = r#"
+        let sample = r"
 #[expect(unsafe_code)]
 pub unsafe fn raw_fn() {}
-"#;
+";
         let stripped = strip_comments_and_literals(sample);
         assert!(!contains_crate_forbid_unsafe(&stripped));
         assert!(contains_allow_or_expect_unsafe(&stripped));

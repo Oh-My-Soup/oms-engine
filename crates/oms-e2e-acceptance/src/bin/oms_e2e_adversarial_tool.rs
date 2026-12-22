@@ -3,6 +3,10 @@
 //! - Scenario 8: high-rate progress flooding (`flood_progress`) -> bounded memory + priority cancel.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stderr,
+    reason = "command line output: stdout carries RPC, so the exit error goes to stderr"
+)]
 
 use std::sync::Arc;
 
@@ -42,6 +46,10 @@ impl Tool for CrashNowTool {
         _invocation: ToolInvocation,
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort progress frame; the process exits right after to simulate a crash"
+        )]
         let _ = ctx
             .progress
             .emit("about to crash mid-call".to_owned(), None, None)
@@ -64,7 +72,7 @@ impl Tool for FloodProgressTool {
                 "type": "object",
                 "properties": {
                     "chunk_bytes": { "type": "integer", "minimum": 1, "maximum": 65536 },
-                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 100000 }
+                    "max_frames": { "type": "integer", "minimum": 1, "maximum": 100_000 }
                 }
             }),
             scheduling_class: SchedulingClass::Read,
@@ -84,14 +92,15 @@ impl Tool for FloodProgressTool {
         let chunk_bytes = invocation
             .arguments_json
             .get("chunk_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(2048) as usize;
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(2048)
+            .min(65_536) as usize;
         let max_frames = invocation
             .arguments_json
             .get("max_frames")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(5000);
-        let payload = "X".repeat(chunk_bytes.min(65_536));
+        let payload = "X".repeat(chunk_bytes);
 
         for seq in 1..=max_frames {
             if ctx.cancel.is_cancelled() {
@@ -99,17 +108,13 @@ impl Tool for FloodProgressTool {
                     "flood_progress cancelled after {seq} frames"
                 )));
             }
-            if let Err(err) = ctx
-                .progress
+            ctx.progress
                 .emit(
                     format!("flood-{seq}:{payload}"),
                     Some(seq),
                     Some(max_frames),
                 )
-                .await
-            {
-                return Err(err);
-            }
+                .await?;
         }
 
         Ok(ToolOutput::text(format!(

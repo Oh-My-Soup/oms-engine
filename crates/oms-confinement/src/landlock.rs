@@ -1,5 +1,10 @@
 //! Linux Landlock LSM (ABI v1–v6) probing, ruleset construction, and `pre_exec` enforcement.
 
+#![expect(
+    unsafe_code,
+    reason = "wraps the raw Landlock syscalls and the libc file descriptor calls they need"
+)]
+
 use std::{
     collections::HashSet,
     ffi::CString,
@@ -115,6 +120,8 @@ struct LandlockPathBeneathAttr {
 ///
 /// Fails closed if Landlock is disabled or unsupported (`ENOSYS` / `EOPNOTSUPP` / ABI < 1).
 pub(crate) fn probe_abi_version() -> Result<u32, ConfinementError> {
+    // SAFETY: with LANDLOCK_CREATE_RULESET_VERSION the kernel requires a null attribute pointer
+    // and a zero size, reads no user memory and only returns the ABI version.
     let ret = unsafe {
         libc::syscall(
             SYS_LANDLOCK_CREATE_RULESET,
@@ -134,7 +141,12 @@ pub(crate) fn probe_abi_version() -> Result<u32, ConfinementError> {
         };
         return Err(ConfinementError::LandlockUnavailable { source });
     }
-    Ok(ret as u32)
+    u32::try_from(ret).map_err(|_| ConfinementError::LandlockUnavailable {
+        source: io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unexpected Landlock ABI version: {ret}"),
+        ),
+    })
 }
 
 fn ruleset_attr_for_abi(abi: u32, allow_network: bool) -> (LandlockRulesetAttr, usize) {
@@ -194,16 +206,16 @@ impl PreparedLandlock {
     pub(crate) fn prepare(policy: &ConfinementPolicy) -> Result<Self, ConfinementError> {
         let abi_version = probe_abi_version()?;
 
-        let canonical_exec_path = std::fs::canonicalize(&policy.exec_path).map_err(|e| {
+        let canonical_exec_path = std::fs::canonicalize(&policy.exec_path).map_err(|error| {
             ConfinementError::InvalidExecPath {
                 path: policy.exec_path.clone(),
-                reason: format!("cannot canonicalize executable: {e}"),
+                reason: format!("cannot canonicalize executable: {error}"),
             }
         })?;
-        let exec_meta = std::fs::metadata(&canonical_exec_path).map_err(|e| {
+        let exec_meta = std::fs::metadata(&canonical_exec_path).map_err(|error| {
             ConfinementError::InvalidExecPath {
                 path: canonical_exec_path.clone(),
-                reason: format!("cannot stat executable: {e}"),
+                reason: format!("cannot stat executable: {error}"),
             }
         })?;
         if !exec_meta.is_file() {
@@ -216,10 +228,12 @@ impl PreparedLandlock {
         let (attr, attr_size) = ruleset_attr_for_abi(abi_version, policy.allow_network);
         let handled_fs = attr.handled_access_fs;
 
+        // SAFETY: `attr` is a live `#[repr(C)]` struct of 24 bytes and `attr_size` is at most 24,
+        // so the kernel only reads initialized memory inside it.
         let raw_fd = unsafe {
             libc::syscall(
                 SYS_LANDLOCK_CREATE_RULESET,
-                &attr as *const LandlockRulesetAttr,
+                &raw const attr,
                 attr_size,
                 0u32,
             )
@@ -231,9 +245,12 @@ impl PreparedLandlock {
                 source: io::Error::last_os_error(),
             });
         }
+        // SAFETY: `raw_fd` is non-negative, was just returned by landlock_create_ruleset and has
+        // no other owner.
         let ruleset_fd = unsafe { OwnedFd::from_raw_fd(raw_fd as RawFd) };
 
         // Belt-and-suspenders: ensure FD_CLOEXEC is set on the ruleset descriptor.
+        // SAFETY: `ruleset_fd` is open for the whole call and F_GETFD accesses no user memory.
         let flags = unsafe { libc::fcntl(ruleset_fd.as_raw_fd(), libc::F_GETFD) };
         if flags < 0 {
             return Err(ConfinementError::LandlockSetupFailed {
@@ -242,6 +259,8 @@ impl PreparedLandlock {
                 source: io::Error::last_os_error(),
             });
         }
+        // SAFETY: `ruleset_fd` is open for the whole call and F_SETFD takes an integer argument,
+        // so no user memory is accessed.
         if unsafe {
             libc::fcntl(
                 ruleset_fd.as_raw_fd(),
@@ -362,6 +381,8 @@ fn add_path_rule(
             reason: format!("path '{}' contains an interior NUL byte", path.display()),
         })?;
 
+    // SAFETY: `c_path` is a NUL-terminated string that outlives the call, and no mode argument is
+    // needed because O_CREAT is not set.
     let raw_path_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if raw_path_fd < 0 {
         let err = io::Error::last_os_error();
@@ -374,10 +395,14 @@ fn add_path_rule(
             source: err,
         });
     }
+    // SAFETY: `raw_path_fd` is non-negative, was just returned by open and has no other owner.
     let path_fd = unsafe { OwnedFd::from_raw_fd(raw_path_fd) };
 
+    // SAFETY: `libc::stat` is a C struct made only of integers, so all-zero bytes are a valid
+    // value.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(path_fd.as_raw_fd(), &mut st) } != 0 {
+    // SAFETY: `path_fd` is open and `st` is a live, writable `stat` buffer for the whole call.
+    if unsafe { libc::fstat(path_fd.as_raw_fd(), &raw mut st) } != 0 {
         return Err(ConfinementError::LandlockSetupFailed {
             context: "fstat(O_PATH)",
             path: Some(path.to_path_buf()),
@@ -417,12 +442,14 @@ fn add_path_rule(
         allowed_access,
         parent_fd: path_fd.as_raw_fd(),
     };
+    // SAFETY: `attr` is a live struct with the packed layout the kernel expects for
+    // LANDLOCK_RULE_PATH_BENEATH, and `path_fd` keeps its `parent_fd` open during the call.
     let ret = unsafe {
         libc::syscall(
             SYS_LANDLOCK_ADD_RULE,
             ruleset_fd,
             LANDLOCK_RULE_PATH_BENEATH,
-            &attr as *const LandlockPathBeneathAttr,
+            &raw const attr,
             0u32,
         )
     };
@@ -448,28 +475,38 @@ pub(crate) unsafe fn enforce_in_pre_exec(
     allow_proc_self_status: bool,
 ) -> Result<(), io::Error> {
     if allow_proc_self_status {
-        let status_fd = libc::open(
-            b"/proc/self/status\0".as_ptr().cast::<libc::c_char>(),
-            libc::O_PATH | libc::O_CLOEXEC,
-        );
+        // SAFETY: the path is a static NUL-terminated string, and no mode argument is needed
+        // because O_CREAT is not set.
+        let status_fd = unsafe {
+            libc::open(
+                c"/proc/self/status".as_ptr(),
+                libc::O_PATH | libc::O_CLOEXEC,
+            )
+        };
         if status_fd >= 0 {
             let attr = LandlockPathBeneathAttr {
                 allowed_access: LANDLOCK_ACCESS_FS_READ_FILE,
                 parent_fd: status_fd,
             };
-            let add_ret = libc::syscall(
-                SYS_LANDLOCK_ADD_RULE,
-                ruleset_fd,
-                LANDLOCK_RULE_PATH_BENEATH,
-                &attr as *const LandlockPathBeneathAttr,
-                0u32,
-            );
+            // SAFETY: `attr` is a live struct with the packed layout the kernel expects for
+            // LANDLOCK_RULE_PATH_BENEATH, and its `parent_fd` stays open until after the call.
+            let add_ret = unsafe {
+                libc::syscall(
+                    SYS_LANDLOCK_ADD_RULE,
+                    ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    &raw const attr,
+                    0u32,
+                )
+            };
             let add_err = if add_ret != 0 {
                 Some(io::Error::last_os_error())
             } else {
                 None
             };
-            let _ = libc::close(status_fd);
+            // SAFETY: `status_fd` was opened above, is owned by this function and is not used
+            // again.
+            let _ = unsafe { libc::close(status_fd) };
             if let Some(err) = add_err {
                 return Err(err);
             }
@@ -481,7 +518,8 @@ pub(crate) unsafe fn enforce_in_pre_exec(
         }
     }
 
-    let ret = libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32);
+    // SAFETY: landlock_restrict_self takes only integer arguments and accesses no user memory.
+    let ret = unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
     let restrict_err = if ret != 0 {
         Some(io::Error::last_os_error())
     } else {
@@ -489,7 +527,9 @@ pub(crate) unsafe fn enforce_in_pre_exec(
     };
 
     // Close the ruleset descriptor in the child regardless of outcome.
-    let _ = libc::close(ruleset_fd);
+    // SAFETY: this closes only the forked child's copy of the descriptor, which the child does not
+    // use again. The parent's `OwnedFd` keeps its own copy.
+    let _ = unsafe { libc::close(ruleset_fd) };
 
     if let Some(err) = restrict_err {
         return Err(err);
@@ -542,6 +582,6 @@ mod tests {
 
     #[test]
     fn path_beneath_attr_is_packed_12_bytes() {
-        assert_eq!(std::mem::size_of::<LandlockPathBeneathAttr>(), 12);
+        assert_eq!(size_of::<LandlockPathBeneathAttr>(), 12);
     }
 }

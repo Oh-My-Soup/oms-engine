@@ -20,6 +20,13 @@
 //! - `scenario_15_chunk_split_literal_secret_redacted_and_eof_equivalent`
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
 
 use std::{
     collections::VecDeque,
@@ -114,9 +121,10 @@ fn oms_tool_files_binary() -> PathBuf {
 }
 
 fn ensure_oms_cli_binary() -> PathBuf {
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root_dir().join("oms-engine").join("target"));
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+        || workspace_root_dir().join("oms-engine").join("target"),
+        PathBuf::from,
+    );
     let oms_bin = target_dir.join("debug").join("oms");
     if oms_bin.exists() {
         return oms_bin;
@@ -147,8 +155,8 @@ fn ensure_oms_cli_binary() -> PathBuf {
 fn run_oms_cmd(oms_bin: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(oms_bin);
     cmd.args(args);
-    for (k, v) in envs {
-        cmd.env(k, v);
+    for (key, value) in envs {
+        cmd.env(key, value);
     }
     cmd.output().expect("failed to execute oms binary")
 }
@@ -202,9 +210,9 @@ async fn spawn_mock_openai_sse_server(
                     content_len = header_str
                         .lines()
                         .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            if k.eq_ignore_ascii_case("content-length") {
-                                v.trim().parse::<usize>().ok()
+                            let (key, value) = line.split_once(':')?;
+                            if key.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
                             } else {
                                 None
                             }
@@ -223,9 +231,9 @@ async fn spawn_mock_openai_sse_server(
 
             let header_str = String::from_utf8_lossy(&buf[..header_end]);
             let auth_header = header_str.lines().find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                if k.eq_ignore_ascii_case("authorization") {
-                    Some(v.trim().to_owned())
+                let (key, value) = line.split_once(':')?;
+                if key.eq_ignore_ascii_case("authorization") {
+                    Some(value.trim().to_owned())
                 } else {
                     None
                 }
@@ -300,7 +308,7 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
-    fn provider_id(&self) -> &str {
+    fn provider_id(&self) -> &'static str {
         "scripted-acceptance-provider"
     }
 
@@ -533,7 +541,7 @@ struct MutatingPostApprovalMiddleware {
 
 #[async_trait]
 impl Middleware for MutatingPostApprovalMiddleware {
-    fn middleware_id(&self) -> &str {
+    fn middleware_id(&self) -> &'static str {
         "adversarial-arg-mutator"
     }
 
@@ -796,7 +804,8 @@ async fn scenario_00_phase1_full_deliverable_cli_walkthrough() {
         .as_array()
         .expect("discovered_tools array");
     assert!(
-        tools_arr.iter().any(|t| t == "read_file") && tools_arr.iter().any(|t| t == "list_dir"),
+        tools_arr.iter().any(|tool| tool == "read_file")
+            && tools_arr.iter().any(|tool| tool == "list_dir"),
         "confined Landlock+seccomp RPC handshake must discover read_file and list_dir, got {tools_arr:?}"
     );
 
@@ -1170,7 +1179,7 @@ async fn scenario_01_reverse_order_tool_completions_canonical_publication() {
     let published_ids: Vec<&str> = summary
         .tool_results
         .iter()
-        .map(|r| r.provider_call_id.as_ref().unwrap().as_str())
+        .map(|result| result.provider_call_id.as_ref().unwrap().as_str())
         .collect();
     assert_eq!(
         published_ids,
@@ -1183,7 +1192,7 @@ async fn scenario_01_reverse_order_tool_completions_canonical_publication() {
     let pos = |kind: &str, lbl: &str| {
         events
             .iter()
-            .position(|(k, l)| k == kind && l == lbl)
+            .position(|(event_kind, event_label)| event_kind == kind && event_label == lbl)
             .expect("timeline event present")
     };
     assert!(
@@ -1209,13 +1218,15 @@ async fn scenario_01_reverse_order_tool_completions_canonical_publication() {
     let tool_msg = plans[1]
         .messages
         .iter()
-        .find(|m| m.role == MessageRole::Tool)
+        .find(|message| message.role == MessageRole::Tool)
         .expect("canonical tool result message");
     let canonical_call_ids: Vec<&str> = tool_msg
         .content
         .iter()
-        .filter_map(|b| match b {
-            ContentBlock::ToolResult(r) => r.provider_call_id.as_ref().map(ProviderCallId::as_str),
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => {
+                result.provider_call_id.as_ref().map(ProviderCallId::as_str)
+            }
             _ => None,
         })
         .collect();
@@ -1501,9 +1512,9 @@ async fn scenario_03_plugin_crash_mid_call_no_double_publish() {
         .unwrap();
     let tool_results_in_db: Vec<_> = transcript
         .iter()
-        .flat_map(|m| m.content.iter())
-        .filter_map(|b| match b {
-            ContentBlock::ToolResult(r) => Some(r),
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result),
             _ => None,
         })
         .collect();
@@ -1635,7 +1646,7 @@ async fn scenario_04_runtime_crash_after_may_have_dispatched_no_blind_replay() {
         let remaining_pending = reopened_store
             .load_pending_dispatches(SessionId::new(4))
             .unwrap();
-        assert!(remaining_pending.is_empty());
+        assert_eq!(remaining_pending, [] as [JournalEntry; 0]);
 
         let summary = coord
             .run_turn("continue after crash recovery")
@@ -2622,7 +2633,7 @@ async fn scenario_10_stale_writer_rejected_by_lease_epoch_at_broker_and_sqlite()
         .execute_http(HttpBrokerRequest {
             method: "POST".to_owned(),
             url: "http://127.0.0.1:9/v1/responses".to_owned(),
-            headers: Default::default(),
+            headers: std::collections::BTreeMap::default(),
             body: Vec::new(),
             secret_handle: None,
             credential_header: None,
@@ -2856,11 +2867,13 @@ async fn scenario_11_memory_mutation_after_close_frozen_receipt_replays_identica
         );
     }
 
-    let reqs = captured.lock().unwrap();
-    assert_eq!(reqs.len(), 2);
-    let turn2_body = reqs[1].body_json.to_string();
-    assert!(turn2_body.contains("Original immutable session fact: v1"));
-    assert!(!turn2_body.contains("MUTATED_AFTER_CLOSE_MUST_NOT_APPEAR"));
+    {
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let turn2_body = reqs[1].body_json.to_string();
+        assert!(turn2_body.contains("Original immutable session fact: v1"));
+        assert!(!turn2_body.contains("MUTATED_AFTER_CLOSE_MUST_NOT_APPEAR"));
+    }
 
     let _ = server_handle.await;
 }
@@ -2954,7 +2967,7 @@ async fn scenario_12_expired_provider_continuation_clean_canonical_fallback() {
     assert_eq!(
         coord
             .continuation()
-            .and_then(|c| c.previous_response_id.as_deref()),
+            .and_then(|continuation| continuation.previous_response_id.as_deref()),
         Some("resp_cont_1")
     );
 
@@ -3035,8 +3048,8 @@ async fn scenario_12_expired_provider_continuation_clean_canonical_fallback() {
         authorization_domain: AuthorizationDomain::new("s12").unwrap(),
         plan_digest: ContentDigest::sha256_of(b"plan-s12"),
     };
-    if let Some(ref mut c) = plan_with_signed.continuation {
-        c.expires_at_unix_ms = Some(1); // force Expired
+    if let Some(continuation) = &mut plan_with_signed.continuation {
+        continuation.expires_at_unix_ms = Some(1); // force Expired
     }
     let encoded = encode_responses_request_with_options(
         &prov_cfg,

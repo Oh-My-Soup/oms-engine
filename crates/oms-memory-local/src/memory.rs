@@ -53,6 +53,10 @@ impl std::fmt::Debug for LocalMemorySystem {
 
 impl LocalMemorySystem {
     /// Deterministic default [`ModuleIdentity`] for the built-in `oms-memory-local` module.
+    #[expect(
+        clippy::expect_used,
+        reason = "constant non-empty identifiers always pass validation"
+    )]
     pub fn default_module_identity() -> ModuleIdentity {
         ModuleIdentity {
             store_trust_root_id: StoreTrustRootId::new("local-builtin")
@@ -84,9 +88,9 @@ impl LocalMemorySystem {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
+                std::fs::create_dir_all(parent).map_err(|error| {
                     SdkError::Internal(format!(
-                        "failed to create parent directory `{}`: {e}",
+                        "failed to create parent directory `{}`: {error}",
                         parent.display()
                     ))
                 })?;
@@ -168,7 +172,7 @@ impl LocalMemorySystem {
         let content = content.as_ref();
         let skey = scope_key(scope);
         let scope_json = serde_json::to_string(scope)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize scope: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("failed to serialize scope: {error}")))?;
         let digest = ContentDigest::sha256_of(content.as_bytes());
         let blob_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
         let now = now_unix_ms();
@@ -183,7 +187,7 @@ impl LocalMemorySystem {
             .query_row(
                 "SELECT 1 FROM memory_notes WHERE scope_key = ?1 AND note_key = ?2",
                 params![skey, key],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -265,7 +269,7 @@ impl LocalMemorySystem {
                 "SELECT placement, priority, created_at
                  FROM memory_notes WHERE scope_key = ?1 AND note_key = ?2",
                 params![skey, key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -358,17 +362,17 @@ impl LocalMemorySystem {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![skey], |r| {
+            .query_map(params![skey], |row| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, i64>(8)?,
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })
             .map_err(sqlite_err)?;
@@ -388,7 +392,7 @@ impl LocalMemorySystem {
             ) = row.map_err(sqlite_err)?;
             notes.push(MemoryNote {
                 scope: serde_json::from_str(&scope_json)
-                    .map_err(|e| SdkError::Internal(format!("corrupt scope_json: {e}")))?,
+                    .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?,
                 key,
                 content,
                 placement: region_from_db(&placement_str)?,
@@ -411,7 +415,7 @@ impl LocalMemorySystem {
             .query_row(
                 "SELECT sha256_hex, bytes FROM note_blobs WHERE blob_ref = ?1",
                 params![blob_ref.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -436,7 +440,7 @@ impl LocalMemorySystem {
             .query_row(
                 "SELECT 1 FROM deleted_scopes WHERE scope_key = ?1",
                 params![skey],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -450,13 +454,14 @@ impl LocalMemorySystem {
             .prepare("SELECT scope_json FROM deleted_scopes ORDER BY scope_key ASC")
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map([], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(sqlite_err)?;
-            let scope: ExecutionContextScope = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt deleted scope_json: {e}")))?;
+            let scope: ExecutionContextScope = serde_json::from_str(&json).map_err(|error| {
+                SdkError::Internal(format!("corrupt deleted scope_json: {error}"))
+            })?;
             out.push(scope);
         }
         Ok(out)
@@ -469,7 +474,7 @@ impl LocalMemorySystem {
             .query_row(
                 "SELECT 1 FROM retained_exchanges WHERE idempotency_key = ?1",
                 params![idempotency_key.as_str()],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -491,13 +496,14 @@ impl LocalMemorySystem {
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![sid_i64], |r| r.get::<_, String>(0))
+            .query_map(params![sid_i64], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(sqlite_err)?;
-            let rec: RetentionRecord = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt retained record_json: {e}")))?;
+            let rec: RetentionRecord = serde_json::from_str(&json).map_err(|error| {
+                SdkError::Internal(format!("corrupt retained record_json: {error}"))
+            })?;
             out.push(rec);
         }
         Ok(out)
@@ -513,8 +519,8 @@ impl LocalMemorySystem {
         let notes = self.list_notes(scope)?;
         let query_tokens: Vec<String> = query
             .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .filter(|t| t.len() >= 2)
+            .map(str::to_ascii_lowercase)
+            .filter(|token| token.len() >= 2)
             .collect();
 
         let mut contributions = Vec::new();
@@ -545,7 +551,7 @@ impl LocalMemorySystem {
         Ok(contributions)
     }
 
-    fn retain_exchange_sync(&self, record: RetentionRecord) -> Result<(), SdkError> {
+    fn retain_exchange_sync(&self, record: &RetentionRecord) -> Result<(), SdkError> {
         if record.module_id != self.identity.module_id {
             return Err(SdkError::InvalidArgument(format!(
                 "retention record `{}` addressed to module `{}`, but this LocalMemorySystem is `{}`",
@@ -558,8 +564,9 @@ impl LocalMemorySystem {
         let bid_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
         let entry_i64 = u64_to_i64(record.exchange_entry_id, "exchange_entry_id")?;
         let retained_at_i64 = u64_to_i64(now_unix_ms(), "retained_at")?;
-        let record_json = serde_json::to_string(&record)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize RetentionRecord: {e}")))?;
+        let record_json = serde_json::to_string(record).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize RetentionRecord: {error}"))
+        })?;
 
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -591,7 +598,7 @@ impl LocalMemorySystem {
     fn delete_scope_sync(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
         let skey = scope_key(scope);
         let scope_json = serde_json::to_string(scope)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize scope: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("failed to serialize scope: {error}")))?;
         let deleted_at_i64 = u64_to_i64(now_unix_ms(), "deleted_at")?;
 
         let mut conn = self.lock_conn()?;
@@ -654,14 +661,14 @@ impl MemorySystem for LocalMemorySystem {
             mem.retrieve_contributions_sync(session_id, branch_id, &query, &scope)
         })
         .await
-        .map_err(|e| SdkError::Internal(format!("memory blocking task failed: {e}")))?
+        .map_err(|error| SdkError::Internal(format!("memory blocking task failed: {error}")))?
     }
 
     async fn retain_exchange(&self, record: RetentionRecord) -> Result<(), SdkError> {
         let mem = self.clone();
-        tokio::task::spawn_blocking(move || mem.retain_exchange_sync(record))
+        tokio::task::spawn_blocking(move || mem.retain_exchange_sync(&record))
             .await
-            .map_err(|e| SdkError::Internal(format!("memory blocking task failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("memory blocking task failed: {error}")))?
     }
 
     async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
@@ -669,7 +676,7 @@ impl MemorySystem for LocalMemorySystem {
         let scope = scope.clone();
         tokio::task::spawn_blocking(move || mem.delete_scope_sync(&scope))
             .await
-            .map_err(|e| SdkError::Internal(format!("memory blocking task failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("memory blocking task failed: {error}")))?
     }
 }
 
@@ -695,7 +702,7 @@ pub fn scope_key(scope: &ExecutionContextScope) -> String {
 
 fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<(), SdkError> {
     let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))
+        .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
         .map_err(sqlite_err)?;
     if expect_wal && !mode.eq_ignore_ascii_case("wal") {
         return Err(SdkError::Internal(format!(
@@ -804,10 +811,15 @@ fn now_unix_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "passed by name to `map_err`, which hands over the owned error"
+)]
 fn sqlite_err(err: rusqlite::Error) -> SdkError {
     SdkError::Internal(format!("memory sqlite error: {err}"))
 }

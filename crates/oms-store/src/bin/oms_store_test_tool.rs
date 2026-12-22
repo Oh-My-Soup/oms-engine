@@ -1,7 +1,8 @@
-//! Self-contained ConfinedNative Protobuf RPC test tool binary used by `oms-store`
+//! Self-contained `ConfinedNative` Protobuf RPC test tool binary used by `oms-store`
 //! integration tests to exercise Step 7 confined zero-capability handshakes (R18, R22).
 
 #![forbid(unsafe_code)]
+#![allow(clippy::print_stderr, reason = "test code")]
 
 use std::sync::Arc;
 
@@ -47,7 +48,7 @@ impl Tool for StoreEchoTool {
         let msg = invocation
             .arguments_json
             .get("message")
-            .and_then(|v| v.as_str())
+            .and_then(|value| value.as_str())
             .unwrap_or("");
         Ok(ToolOutput::text(format!("echo:{msg}")))
     }

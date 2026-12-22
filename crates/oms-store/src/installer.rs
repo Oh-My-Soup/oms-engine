@@ -307,11 +307,15 @@ impl StoreManager {
             return Ok(0);
         }
         let mut removed = 0usize;
-        let entries = fs::read_dir(&staging_root)
-            .map_err(|e| StoreError::io(format!("read_dir '{}'", staging_root.display()), e))?;
+        let entries = fs::read_dir(&staging_root).map_err(|error| {
+            StoreError::io(format!("read_dir '{}'", staging_root.display()), error)
+        })?;
         for entry in entries {
-            let entry = entry.map_err(|e| {
-                StoreError::io(format!("read_dir entry '{}'", staging_root.display()), e)
+            let entry = entry.map_err(|error| {
+                StoreError::io(
+                    format!("read_dir entry '{}'", staging_root.display()),
+                    error,
+                )
             })?;
             let path = entry.path();
             remove_tree_best_effort(&path)?;
@@ -339,7 +343,10 @@ impl StoreManager {
     /// Phase 2 Transactional Confined Installation from an HTTP(S) or offline TUF remote store
     /// backed by `oms_store_kernel::TufVerifierState`, `oms_store_kernel::ArchiveBudget`, and
     /// [`TufStateStore`] (RFC-0001 v5 §3.2, §5.1–§5.3, R20–R22, B5).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public API signature must stay stable; each argument is a separate install input"
+    )]
     pub async fn install_from_tuf_remote(
         &self,
         config: &TufRemoteStoreConfig,
@@ -365,7 +372,10 @@ impl StoreManager {
 
     /// Same as [`Self::install_from_tuf_remote`], evaluating TUF metadata expiry/freshness
     /// (`now < expires_at`) against an explicit `now_unix_secs` timestamp.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public signature used by other crates; adds an explicit clock to `install_from_tuf_remote`"
+    )]
     pub async fn install_from_tuf_remote_at(
         &self,
         config: &TufRemoteStoreConfig,
@@ -683,13 +693,13 @@ impl StoreManager {
             )));
         }
         let staged_entrypoint_path = stage_dir.join(target.entrypoint_rel_path.as_str());
-        let entry_fs_meta = fs::symlink_metadata(&staged_entrypoint_path).map_err(|e| {
+        let entry_fs_meta = fs::symlink_metadata(&staged_entrypoint_path).map_err(|error| {
             StoreError::io(
                 format!(
                     "lstat staged entrypoint '{}'",
                     staged_entrypoint_path.display()
                 ),
-                e,
+                error,
             )
         })?;
         if entry_fs_meta.file_type().is_symlink() {
@@ -752,13 +762,13 @@ impl StoreManager {
                 Ok(()) => {
                     stage_guard.disarm();
                     fs::set_permissions(&generation_dir, fs::Permissions::from_mode(0o500))
-                        .map_err(|e| {
+                        .map_err(|error| {
                             StoreError::io(
                                 format!(
                                     "chmod generation dir 0o500 '{}'",
                                     generation_dir.display()
                                 ),
-                                e,
+                                error,
                             )
                         })?;
                     sync_dir(&self.generations_dir())?;
@@ -1027,11 +1037,14 @@ impl StoreManager {
         let mut active_modules = Vec::new();
         if active_dir.exists() {
             let mut entries: Vec<PathBuf> = fs::read_dir(&active_dir)
-                .map_err(|e| StoreError::io(format!("read_dir '{}'", active_dir.display()), e))?
-                .filter_map(|res| res.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.extension().is_some_and(|ext| ext == "json")
-                        && p.file_name()
+                .map_err(|error| {
+                    StoreError::io(format!("read_dir '{}'", active_dir.display()), error)
+                })?
+                .filter_map(|res| res.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "json")
+                        && path
+                            .file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(|n| !n.starts_with(".tmp-"))
                 })
@@ -1061,7 +1074,8 @@ impl StoreManager {
             }
         }
 
-        active_modules.sort_by(|a, b| a.identity.module_id.cmp(&b.identity.module_id));
+        active_modules
+            .sort_by(|left, right| left.identity.module_id.cmp(&right.identity.module_id));
 
         Ok(ProfileSummary {
             context: context.clone(),
@@ -1106,10 +1120,10 @@ impl StoreManager {
         let pointer_path = self.active_pointer_path(pointer.identity.module_id.as_str(), context);
         let previous_pointer_bytes = match fs::symlink_metadata(&pointer_path) {
             Ok(meta) if !meta.file_type().is_symlink() => {
-                Some(fs::read(&pointer_path).map_err(|e| {
+                Some(fs::read(&pointer_path).map_err(|error| {
                     StoreError::io(
                         format!("read previous active pointer '{}'", pointer_path.display()),
-                        e,
+                        error,
                     )
                 })?)
             }
@@ -1122,11 +1136,11 @@ impl StoreManager {
                     ),
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
                 return Err(StoreError::io(
                     format!("lstat active pointer '{}'", pointer_path.display()),
-                    e,
+                    error,
                 ));
             }
         };
@@ -1136,9 +1150,17 @@ impl StoreManager {
             // Best-effort rollback of the active pointer if persisting the lockfile fails.
             match previous_pointer_bytes {
                 Some(prev) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort rollback; the lockfile write error is returned to the caller"
+                    )]
                     let _ = atomic_write_file(&pointer_path, &prev, 0o600);
                 }
                 None => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort rollback; the lockfile write error is returned to the caller"
+                    )]
                     let _ = fs::remove_file(&pointer_path);
                 }
             }
@@ -1179,8 +1201,8 @@ impl StoreManager {
             .with_allow_network(false)
             .with_allow_subprocess(false);
 
-        debug_assert!(policy.read_only_paths.is_empty());
-        debug_assert!(policy.read_write_paths.is_empty());
+        debug_assert_eq!(policy.read_only_paths, [] as [PathBuf; 0]);
+        debug_assert_eq!(policy.read_write_paths, [] as [PathBuf; 0]);
         debug_assert!(!policy.allow_network);
         debug_assert!(!policy.allow_subprocess);
 
@@ -1213,8 +1235,8 @@ impl StoreManager {
                     deadlines,
                 )
                 .await
-                .map_err(|e| {
-                    StoreError::ConfinementHandshakeFailed(format!("RPC handshake failed: {e}"))
+                .map_err(|error| {
+                    StoreError::ConfinementHandshakeFailed(format!("RPC handshake failed: {error}"))
                 })?;
 
                 let peer = client.peer_info().clone();
@@ -1241,8 +1263,8 @@ impl StoreManager {
                     )));
                 }
 
-                let tools = client.list_tools().await.map_err(|e| {
-                    StoreError::ConfinementHandshakeFailed(format!("tool.list RPC failed: {e}"))
+                let tools = client.list_tools().await.map_err(|error| {
+                    StoreError::ConfinementHandshakeFailed(format!("tool.list RPC failed: {error}"))
                 })?;
 
                 client.shutdown();
@@ -1276,6 +1298,10 @@ impl StoreManager {
             };
 
         // Always terminate the entire confined process group and reap cleanly.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort teardown; the smoke-test result is what decides the install, and dropping `child` retries an unfinished kill"
+        )]
         let _ = child.kill_tree().await;
         smoke_result
     }
@@ -1321,6 +1347,10 @@ impl StagingGuard {
 impl Drop for StagingGuard {
     fn drop(&mut self) {
         if self.armed {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "`drop` cannot return an error; a leftover directory stays under `staging/` until a caller runs `gc_staging`"
+            )]
             let _ = remove_tree_best_effort(&self.dir);
         }
     }
@@ -1425,7 +1455,7 @@ fn validate_manifest_against_target(
                 expected: target.entrypoint_rel_path.as_str().to_owned(),
                 actual: other
                     .as_ref()
-                    .map_or_else(|| "<none>".to_owned(), |p| p.as_str().to_owned()),
+                    .map_or_else(|| "<none>".to_owned(), |path| path.as_str().to_owned()),
             });
         }
     }
@@ -1497,14 +1527,18 @@ fn hash_confined_tree(root: &ConfinedRoot) -> Result<BTreeMap<String, ContentDig
 fn sha256_confined_file(root: &ConfinedRoot, rel: &str) -> Result<ContentDigest, StoreError> {
     let mut file = root.open_file_readonly(rel)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 32 * 1024];
+    let mut buf = vec![0u8; 32 * 1024];
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| StoreError::io(format!("read '{rel}' for sha256"), e))?;
+            .map_err(|error| StoreError::io(format!("read '{rel}' for sha256"), error))?;
         if n == 0 {
             break;
         }
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`File::read` returns at most `buf.len()` bytes"
+        )]
         hasher.update(&buf[..n]);
     }
     let hex_str = hex::encode(hasher.finalize());
@@ -1518,10 +1552,11 @@ fn verify_generation_integrity(
     receipt: &GenerationReceipt,
 ) -> Result<usize, StoreError> {
     let module_id = receipt.identity.module_id.as_str();
-    let confined = ConfinedRoot::open(generation_dir).map_err(|e| StoreError::TamperDetected {
-        module_id: module_id.to_owned(),
-        reason: format!("cannot open generation directory safely: {e}"),
-    })?;
+    let confined =
+        ConfinedRoot::open(generation_dir).map_err(|error| StoreError::TamperDetected {
+            module_id: module_id.to_owned(),
+            reason: format!("cannot open generation directory safely: {error}"),
+        })?;
 
     let observed_hashes = hash_confined_tree(&confined).map_err(|err| match err {
         StoreError::TamperDetected { reason, .. } => StoreError::TamperDetected {
@@ -1578,22 +1613,22 @@ fn verify_generation_integrity(
 
 fn load_json_no_symlink<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, StoreError> {
     let meta = fs::symlink_metadata(path)
-        .map_err(|e| StoreError::io(format!("lstat '{}'", path.display()), e))?;
+        .map_err(|error| StoreError::io(format!("lstat '{}'", path.display()), error))?;
     if meta.file_type().is_symlink() {
         return Err(StoreError::TamperDetected {
             module_id: path.display().to_string(),
             reason: format!("refusing symlink metadata file '{}'", path.display()),
         });
     }
-    let bytes =
-        fs::read(path).map_err(|e| StoreError::io(format!("read '{}'", path.display()), e))?;
+    let bytes = fs::read(path)
+        .map_err(|error| StoreError::io(format!("read '{}'", path.display()), error))?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn context_dir_slug(context: &ExecutionContextScope) -> String {
     let key = execution_context_key(context);
     let digest = ContentDigest::sha256_of(key.as_bytes());
-    format!("ctx-{}", &digest.as_hex()[..24])
+    format!("ctx-{:.24}", digest.as_hex())
 }
 
 fn safe_module_key(module_id: &str) -> String {
@@ -1601,13 +1636,13 @@ fn safe_module_key(module_id: &str) -> String {
     let slug: String = module_id
         .chars()
         .take(32)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
             } else {
                 '_'
             }
         })
         .collect();
-    format!("{slug}-{}", &digest.as_hex()[..16])
+    format!("{slug}-{:.16}", digest.as_hex())
 }

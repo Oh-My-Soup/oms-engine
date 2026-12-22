@@ -1,3 +1,5 @@
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
+
 use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
@@ -37,7 +39,7 @@ async fn uds_socket_enforces_0600_permissions_and_rejects_oversized_frame_before
     // Hostile peer advertises a 500 MiB uint32_be length header without sending payload;
     // daemon MUST reject BEFORE allocation and reply with FrameTooLarge error!
     let mut raw_stream = UnixStream::connect(&sock_path).await.unwrap();
-    let oversized_len: u32 = (MAX_IPC_FRAME as u32) + 1;
+    let oversized_len = u32::try_from(MAX_IPC_FRAME).unwrap() + 1;
     raw_stream
         .write_all(&oversized_len.to_be_bytes())
         .await
@@ -330,8 +332,10 @@ async fn uds_auth_broker_etag_snapshots_refresh_cooldown_and_zero_secret_leak_on
     }
 
     let snap = match snap_resp {
-        AuthSnapshotResponse::Snapshot(s) => s,
-        other => panic!("expected full snapshot, got {other:?}"),
+        AuthSnapshotResponse::Snapshot(snapshot) => snapshot,
+        other @ AuthSnapshotResponse::NotModified { .. } => {
+            panic!("expected full snapshot, got {other:?}")
+        }
     };
     assert_eq!(snap.etag, etag1);
     assert_eq!(snap.credentials.len(), 1);
@@ -358,15 +362,17 @@ async fn uds_auth_broker_etag_snapshots_refresh_cooldown_and_zero_secret_leak_on
     assert!(etag2 > etag1);
     let after_block = client.auth_snapshot(Some(etag1)).await.unwrap();
     match after_block {
-        AuthSnapshotResponse::Snapshot(s) => {
-            assert_eq!(s.etag, etag2);
-            assert!(s.credentials[0].is_blocked);
+        AuthSnapshotResponse::Snapshot(snapshot) => {
+            assert_eq!(snapshot.etag, etag2);
+            assert!(snapshot.credentials[0].is_blocked);
             assert_eq!(
-                s.credentials[0].block_reason.as_deref(),
+                snapshot.credentials[0].block_reason.as_deref(),
                 Some("429 rate limited")
             );
         }
-        other => panic!("expected updated snapshot after block, got {other:?}"),
+        other @ AuthSnapshotResponse::NotModified { .. } => {
+            panic!("expected updated snapshot after block, got {other:?}")
+        }
     }
 
     // Server-side refresh runs strictly inside daemon, rotates access_token, clears block, bumps ETag!
@@ -580,7 +586,7 @@ async fn h25_disconnecting_client_cancels_queued_slot_wait_and_releases_held_slo
         // Poll once so the waiter is queued, then signal disconnect.
         tokio::select! {
             _ = &mut acquire_fut => panic!("second slot on capacity-1 lane must queue"),
-            _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+            () = tokio::time::sleep(Duration::from_millis(15)) => {}
         }
         assert_eq!(broker.lane_status(&lane).unwrap().queued_waiters, 1);
 

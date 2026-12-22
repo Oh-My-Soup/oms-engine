@@ -3,6 +3,13 @@
 //! (RFC-0001 v5 §4.3, §5.1–§5.3, §7 Phase 3, R18, R20–R22, B5).
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -41,7 +48,7 @@ use tokio::{
 const BASE_TIME: u64 = 1_850_000_000;
 
 struct Phase3TestEnv {
-    _root: TempDir,
+    root: TempDir,
     store_dir: PathBuf,
     data_root: PathBuf,
     manager: StoreManager,
@@ -59,7 +66,7 @@ impl Phase3TestEnv {
         let manager = StoreManager::new(data_root.clone(), grant_store);
 
         Self {
-            _root: root,
+            root,
             store_dir,
             data_root,
             manager,
@@ -67,7 +74,7 @@ impl Phase3TestEnv {
     }
 
     fn root_path(&self) -> &Path {
-        self._root.path()
+        self.root.path()
     }
 }
 
@@ -267,24 +274,21 @@ async fn handle_oci_v2_connection(
         }
     };
 
-    match lookup {
-        Some((content_type, body)) => {
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nDocker-Distribution-Api-Version: registry/2.0\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = socket.write_all(header.as_bytes()).await;
-            let _ = socket.write_all(&body).await;
-        }
-        None => {
-            let body = br#"{"errors":[{"code":"NAME_UNKNOWN","message":"not found"}]}"#;
-            let header = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = socket.write_all(header.as_bytes()).await;
-            let _ = socket.write_all(body).await;
-        }
+    if let Some((content_type, body)) = lookup {
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nDocker-Distribution-Api-Version: registry/2.0\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(&body).await;
+    } else {
+        let body = br#"{"errors":[{"code":"NAME_UNKNOWN","message":"not found"}]}"#;
+        let header = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(body).await;
     }
     let _ = socket.shutdown().await;
 }
@@ -317,7 +321,7 @@ impl LoopbackStaticHttpServer {
                             let rel = req
                                 .lines()
                                 .next()
-                                .and_then(|l| l.split_whitespace().nth(1))
+                                .and_then(|line| line.split_whitespace().nth(1))
                                 .unwrap_or("/")
                                 .trim_start_matches('/');
                             let candidate = dir.join(rel);
@@ -352,8 +356,8 @@ impl LoopbackStaticHttpServer {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(h) = self.join_handle.take() {
-            let _ = h.await;
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.await;
         }
     }
 }
@@ -1064,7 +1068,7 @@ async fn test_5_legacy_claude_code_plugin_quarantined_and_signed_to_local_store(
     let stdio_srv = quarantined
         .mcp_servers
         .iter()
-        .find(|s| s.name == "helper")
+        .find(|server| server.name == "helper")
         .expect("helper stdio MCP server");
     assert_eq!(stdio_srv.transport, QuarantinedMcpTransport::Stdio);
     assert_eq!(stdio_srv.command.as_deref(), Some("assets/servers/helper"));
@@ -1491,7 +1495,10 @@ async fn test_7_legacy_oh_my_soup_marketplace_index_parsed_quarantined_and_verif
         npm_quarantined.manifest.module_id.as_str(),
         "oh-my-soup-quick-notes"
     );
-    assert!(npm_quarantined.required_capabilities.is_empty());
+    assert_eq!(
+        npm_quarantined.required_capabilities,
+        [] as [CapabilitySpec; 0]
+    );
 
     // Build a `.tar.gz` of `npm_oms_dir` and test `import_legacy_marketplace_plugin_tar_gz`.
     let legacy_tar_gz = tar_gz_directory(&npm_oms_dir);

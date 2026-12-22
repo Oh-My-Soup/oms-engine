@@ -157,9 +157,9 @@ pub fn format_v3_title_slot(
         }
         obj.insert("updatedAt".to_owned(), Value::String(updated_at.to_owned()));
         obj.insert("pad".to_owned(), Value::String(pad.to_owned()));
-        let mut s = serde_json::to_string(&Value::Object(obj)).unwrap_or_default();
-        s.push('\n');
-        s
+        let mut line = serde_json::to_string(&Value::Object(obj)).unwrap_or_default();
+        line.push('\n');
+        line
     };
 
     if build_line("", "").len() > JSONL_V3_TITLE_SLOT_BYTES {
@@ -175,7 +175,7 @@ pub fn format_v3_title_slot(
     let mut best = String::new();
     while low <= high {
         let mid = low + (high - low) / 2;
-        let candidate: String = chars[..mid].iter().collect();
+        let candidate: String = chars.iter().take(mid).collect();
         if build_line(&candidate, "").len() <= JSONL_V3_TITLE_SLOT_BYTES {
             best = candidate;
             low = mid + 1;
@@ -220,7 +220,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT 1 FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -260,8 +260,9 @@ impl SqliteSessionStore {
         let revision_i64 = u64_to_i64(projected.header.revision, "revision")?;
         let lease_holder_i64 = u64_to_i64(writer_id.as_u64(), "lease_holder")?;
         let lease_epoch_i64 = u64_to_i64(lease_epoch.as_u64(), "lease_epoch")?;
-        let header_json = serde_json::to_string(&projected.header)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+        let header_json = serde_json::to_string(&projected.header).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+        })?;
         let scope = session_blob_scope(target_session_id);
 
         let mut conn = self.lock_conn()?;
@@ -273,7 +274,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT 1 FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -308,12 +309,12 @@ impl SqliteSessionStore {
         for msg in &projected.messages {
             let entry_id_i64 = u64_to_i64(msg.entry_id, "entry_id")?;
             let parent_entry_i64 = match msg.parent_entry_id {
-                Some(p) => Some(u64_to_i64(p, "parent_entry_id")?),
+                Some(parent_id) => Some(u64_to_i64(parent_id, "parent_entry_id")?),
                 None => None,
             };
             let created_i64 = u64_to_i64(msg.created_at_unix_ms, "created_at_unix_ms")?;
-            let msg_json = serde_json::to_string(msg).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+            let msg_json = serde_json::to_string(msg).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize CanonicalMessage: {error}"))
             })?;
 
             tx.execute(
@@ -381,7 +382,7 @@ impl SqliteSessionStore {
                 "SELECT header_json, title, revision, move_state
                  FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -390,7 +391,7 @@ impl SqliteSessionStore {
             .ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
         let move_state = MoveState::from_db_str(&move_state_str)?;
         let mut header: SessionHeader = serde_json::from_str(&header_json)
-            .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
         header.revision = i64_to_u64(revision_i64, "revision")?;
 
         // 1. Canonical transcript arena rows (preserving `seq` and `parent_seq`).
@@ -409,20 +410,21 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![session_id_i64], |r| {
+                .query_map(params![session_id_i64], |row| {
                     Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
                     ))
                 })
                 .map_err(sqlite_err)?;
             for row in rows {
                 let (branch_i64, json, erased_int, erased_at_opt) = row.map_err(sqlite_err)?;
                 let branch_id = BranchId::new(i64_to_u64(branch_i64, "branch_id")?);
-                let receipt: InjectionReceipt = serde_json::from_str(&json)
-                    .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+                let receipt: InjectionReceipt = serde_json::from_str(&json).map_err(|error| {
+                    SdkError::Internal(format!("corrupt receipt_json: {error}"))
+                })?;
                 let erased_at_unix_ms = match erased_at_opt {
                     Some(ts) => Some(i64_to_u64(ts, "erased_at")?),
                     None => None,
@@ -449,12 +451,12 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+                .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
                 .map_err(sqlite_err)?;
             for row in rows {
                 let json = row.map_err(sqlite_err)?;
                 let record: RetentionRecord = serde_json::from_str(&json)
-                    .map_err(|e| SdkError::Internal(format!("corrupt record_json: {e}")))?;
+                    .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
                 retention_lines.push(V4RetentionRecordLine {
                     record_type: V4_RETENTION_RECORD_TYPE.to_owned(),
                     schema_version: JSONL_V4_SCHEMA_VERSION,
@@ -474,12 +476,12 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+                .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
                 .map_err(sqlite_err)?;
             for row in rows {
                 let json = row.map_err(sqlite_err)?;
                 let entry: JournalEntry = serde_json::from_str(&json)
-                    .map_err(|e| SdkError::Internal(format!("corrupt entry_json: {e}")))?;
+                    .map_err(|error| SdkError::Internal(format!("corrupt entry_json: {error}")))?;
                 journal_lines.push(V4JournalEntryLine {
                     record_type: V4_JOURNAL_ENTRY_TYPE.to_owned(),
                     schema_version: JSONL_V4_SCHEMA_VERSION,
@@ -507,7 +509,7 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![sess_scope], |r| r.get::<_, String>(0))
+                .query_map(params![sess_scope], |row| row.get::<_, String>(0))
                 .map_err(sqlite_err)?;
             for row in rows {
                 candidate_blob_refs.insert(row.map_err(sqlite_err)?);
@@ -532,7 +534,7 @@ impl SqliteSessionStore {
                 .query_row(
                     "SELECT sha256_hex, bytes FROM blobs WHERE blob_ref = ?1",
                     params![blob_ref_str],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(sqlite_err)?;
@@ -551,12 +553,12 @@ impl SqliteSessionStore {
                     )
                     .map_err(sqlite_err)?;
                 let rows = stmt
-                    .query_map(params![blob_ref_str], |r| r.get::<_, String>(0))
+                    .query_map(params![blob_ref_str], |row| row.get::<_, String>(0))
                     .map_err(sqlite_err)?;
                 for row in rows {
-                    let s = row.map_err(sqlite_err)?;
-                    if allowed_scopes.contains(&s) {
-                        matched_scopes.push(s);
+                    let scope = row.map_err(sqlite_err)?;
+                    if allowed_scopes.contains(&scope) {
+                        matched_scopes.push(scope);
                     }
                 }
             }
@@ -585,8 +587,10 @@ impl SqliteSessionStore {
         }
 
         // Confirm every non-erased adopted receipt's frozen content blob is included.
-        let exported_blob_set: HashSet<&str> =
-            blob_lines.iter().map(|b| b.blob_ref.as_str()).collect();
+        let exported_blob_set: HashSet<&str> = blob_lines
+            .iter()
+            .map(|blob| blob.blob_ref.as_str())
+            .collect();
         for rec_line in &adopted_receipts {
             if !rec_line.erased
                 && !exported_blob_set.contains(rec_line.receipt.rendered_content_ref.as_str())
@@ -695,8 +699,9 @@ impl SqliteSessionStore {
         let revision_i64 = u64_to_i64(header.revision, "revision")?;
         let lease_holder_i64 = u64_to_i64(writer_id.as_u64(), "lease_holder")?;
         let lease_epoch_i64 = u64_to_i64(lease_epoch.as_u64(), "lease_epoch")?;
-        let header_json = serde_json::to_string(&header)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+        let header_json = serde_json::to_string(&header).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+        })?;
 
         let sess_scope = session_blob_scope(session_id);
         let ctx_scope = context_blob_scope(&header.context_scope);
@@ -711,7 +716,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT 1 FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -763,7 +768,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT COALESCE(MAX(seq), 0) FROM canonical_transcript",
                 [],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .map_err(sqlite_err)?;
         let preserve_exact_seq = match parsed.transcript_entries.first() {
@@ -781,8 +786,8 @@ impl SqliteSessionStore {
                 None => None,
             };
             let created_i64 = u64_to_i64(row.created_at_unix_ms, "created_at_unix_ms")?;
-            let msg_json = serde_json::to_string(&row.message).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+            let msg_json = serde_json::to_string(&row.message).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize CanonicalMessage: {error}"))
             })?;
 
             if preserve_exact_seq {
@@ -855,13 +860,13 @@ impl SqliteSessionStore {
                 Some(ts) => Some(u64_to_i64(ts, "delivered_at_unix_ms")?),
                 None => None,
             };
-            let erased_i64: i64 = if rec_line.erased { 1 } else { 0 };
+            let erased_i64: i64 = i64::from(rec_line.erased);
             let erased_at_i64 = match rec_line.erased_at_unix_ms {
                 Some(ts) => Some(u64_to_i64(ts, "erased_at_unix_ms")?),
                 None => None,
             };
-            let receipt_json = serde_json::to_string(&rec_line.receipt).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+            let receipt_json = serde_json::to_string(&rec_line.receipt).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
             })?;
 
             tx.execute(
@@ -896,8 +901,8 @@ impl SqliteSessionStore {
                 Some(ts) => Some(u64_to_i64(ts, "acknowledged_at_unix_ms")?),
                 None => None,
             };
-            let record_json = serde_json::to_string(record).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize RetentionRecord: {e}"))
+            let record_json = serde_json::to_string(record).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize RetentionRecord: {error}"))
             })?;
 
             tx.execute(
@@ -932,8 +937,8 @@ impl SqliteSessionStore {
                 None => None,
             };
             let created_i64 = u64_to_i64(entry.recorded_at_unix_ms, "recorded_at_unix_ms")?;
-            let entry_json = serde_json::to_string(entry).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize JournalEntry: {e}"))
+            let entry_json = serde_json::to_string(entry).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize JournalEntry: {error}"))
             })?;
 
             tx.execute(
@@ -1140,19 +1145,18 @@ fn parse_and_validate_v3(jsonl_text: &str) -> Result<ParsedV3Document, JsonlMigr
         non_empty_lines.push((line_no, trimmed));
     }
 
-    if non_empty_lines.is_empty() {
+    let Some(&(first_line_no, first_line)) = non_empty_lines.first() else {
         return Err(JsonlMigrationError::InvalidFormat {
             line: 1,
             reason: "empty JSONL v3 input".to_owned(),
         });
-    }
+    };
 
     let mut cursor = 0usize;
     let mut had_title_slot = false;
     let mut slot_title: Option<String> = None;
 
     // Inspect line 1 for optional 256-byte `title` slot vs direct `session` header.
-    let (first_line_no, first_line) = non_empty_lines[0];
     let first_obj = parse_json_object(first_line_no, first_line)?;
     let first_type = required_non_empty_str(&first_obj, "type", first_line_no)?;
 
@@ -1162,14 +1166,12 @@ fn parse_and_validate_v3(jsonl_text: &str) -> Result<ParsedV3Document, JsonlMigr
         cursor = 1;
     }
 
-    if cursor >= non_empty_lines.len() {
+    let Some(&(hdr_line_no, hdr_line)) = non_empty_lines.get(cursor) else {
         return Err(JsonlMigrationError::InvalidFormat {
             line: first_line_no,
             reason: "missing JSONL v3 `session` header after `title` slot".to_owned(),
         });
-    }
-
-    let (hdr_line_no, hdr_line) = non_empty_lines[cursor];
+    };
     let hdr_obj = if cursor == 0 {
         first_obj
     } else {
@@ -1198,7 +1200,7 @@ fn parse_and_validate_v3(jsonl_text: &str) -> Result<ParsedV3Document, JsonlMigr
         Vec::with_capacity(non_empty_lines.len().saturating_sub(cursor));
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
 
-    for &(line_no, line_str) in &non_empty_lines[cursor..] {
+    for &(line_no, line_str) in non_empty_lines.iter().skip(cursor) {
         let obj = parse_json_object(line_no, line_str)?;
         let entry = parse_v3_entry(&obj, line_no, header.timestamp_unix_ms)?;
         if index_by_id.contains_key(&entry.id) {
@@ -1227,10 +1229,11 @@ fn parse_json_object(
     line_no: usize,
     raw: &str,
 ) -> Result<serde_json::Map<String, Value>, JsonlMigrationError> {
-    let val: Value = serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
-        line: line_no,
-        reason: format!("malformed JSON: {e}"),
-    })?;
+    let val: Value =
+        serde_json::from_str(raw).map_err(|error| JsonlMigrationError::InvalidFormat {
+            line: line_no,
+            reason: format!("malformed JSON: {error}"),
+        })?;
     match val {
         Value::Object(map) => Ok(map),
         _ => Err(JsonlMigrationError::InvalidFormat {
@@ -1245,19 +1248,19 @@ fn required_non_empty_str<'a>(
     field: &str,
     line_no: usize,
 ) -> Result<&'a str, JsonlMigrationError> {
-    let s = obj.get(field).and_then(Value::as_str).ok_or_else(|| {
+    let text = obj.get(field).and_then(Value::as_str).ok_or_else(|| {
         JsonlMigrationError::InvalidFormat {
             line: line_no,
             reason: format!("missing or non-string required field `{field}`"),
         }
     })?;
-    if s.is_empty() {
+    if text.is_empty() {
         return Err(JsonlMigrationError::InvalidFormat {
             line: line_no,
             reason: format!("field `{field}` must not be empty"),
         });
     }
-    Ok(s)
+    Ok(text)
 }
 
 fn optional_str_field<'a>(
@@ -1267,7 +1270,7 @@ fn optional_str_field<'a>(
 ) -> Result<Option<&'a str>, JsonlMigrationError> {
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(Value::String(text)) => Ok(Some(text.as_str())),
         Some(_) => Err(JsonlMigrationError::InvalidFormat {
             line: line_no,
             reason: format!("field `{field}` must be a string or null"),
@@ -1351,10 +1354,10 @@ fn parse_v3_session_header(
         .unwrap_or("")
         .to_owned();
     let title = optional_str_field(obj, "title", line_no)?
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let parent_session = optional_str_field(obj, "parentSession", line_no)?
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .map(str::to_owned);
     let timestamp_unix_ms =
         parse_optional_timestamp_field(obj, "timestamp", line_no)?.unwrap_or_else(now_unix_ms);
@@ -1384,7 +1387,7 @@ fn parse_v3_entry(
     let id = required_non_empty_str(obj, "id", line_no)?.to_owned();
     let parent_id = match obj.get("parentId") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::String(parent)) if !parent.is_empty() => Some(parent.clone()),
         Some(Value::String(_)) => {
             return Err(JsonlMigrationError::InvalidFormat {
                 line: line_no,
@@ -1402,7 +1405,7 @@ fn parse_v3_entry(
     let active_leaf = match obj.get("activeLeafId") {
         None => ActiveLeafField::Absent,
         Some(Value::Null) => ActiveLeafField::Cleared,
-        Some(Value::String(s)) if !s.is_empty() => ActiveLeafField::Id(s.clone()),
+        Some(Value::String(leaf_id)) if !leaf_id.is_empty() => ActiveLeafField::Id(leaf_id.clone()),
         Some(_) => {
             return Err(JsonlMigrationError::InvalidFormat {
                 line: line_no,
@@ -1525,7 +1528,12 @@ fn parse_v3_message_payload(
                 "user" => MessageRole::User,
                 "developer" => MessageRole::Developer,
                 "system" => MessageRole::System,
-                _ => unreachable!(),
+                _ => {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!("unexpected message role `{role_str}`"),
+                    });
+                }
             };
             let content_val =
                 msg_obj
@@ -1565,13 +1573,19 @@ fn parse_v3_message_payload(
             let model = optional_str_field(msg_obj, "model", line_no)?;
             let provider_model = match (provider, model) {
                 (_, Some("<synthetic>")) => None,
-                (Some(p), Some(m)) if !p.is_empty() && !m.is_empty() => Some(format!("{p}/{m}")),
-                (None, Some(m)) if !m.is_empty() => Some(m.to_owned()),
+                (Some(provider_name), Some(model_name))
+                    if !provider_name.is_empty() && !model_name.is_empty() =>
+                {
+                    Some(format!("{provider_name}/{model_name}"))
+                }
+                (None, Some(model_name)) if !model_name.is_empty() => Some(model_name.to_owned()),
                 _ => None,
             };
             let stop_reason =
                 optional_str_field(msg_obj, "stopReason", line_no)?.map(str::to_owned);
-            let superseded_retry = msg_obj.get("retryRecovery").is_some_and(|v| !v.is_null());
+            let superseded_retry = msg_obj
+                .get("retryRecovery")
+                .is_some_and(|value| !value.is_null());
             let empty_error_turn = parts.is_empty() && stop_reason.as_deref() == Some("error");
 
             Ok(V3MessagePayload::Standard {
@@ -1586,15 +1600,15 @@ fn parse_v3_message_payload(
         }
         "toolResult" => {
             let raw_call_id = required_non_empty_str(msg_obj, "toolCallId", line_no)?;
-            let provider_call_id = ProviderCallId::new(raw_call_id).map_err(|e| {
+            let provider_call_id = ProviderCallId::new(raw_call_id).map_err(|error| {
                 JsonlMigrationError::InvalidFormat {
                     line: line_no,
-                    reason: format!("invalid `toolCallId` `{raw_call_id}`: {e}"),
+                    reason: format!("invalid `toolCallId` `{raw_call_id}`: {error}"),
                 }
             })?;
             let provider_item_id = extract_provider_item_id(msg_obj, line_no)?;
             let tool_name = optional_str_field(msg_obj, "toolName", line_no)?
-                .filter(|s| !s.is_empty())
+                .filter(|value| !value.is_empty())
                 .map(str::to_owned);
             let parts = match msg_obj.get("content") {
                 None | Some(Value::Null) => Vec::new(),
@@ -1668,7 +1682,7 @@ fn parse_v3_user_like_content(
     line_no: usize,
 ) -> Result<Vec<V3ContentPart>, JsonlMigrationError> {
     match val {
-        Value::String(s) => Ok(vec![V3ContentPart::Text(s.clone())]),
+        Value::String(text) => Ok(vec![V3ContentPart::Text(text.clone())]),
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
@@ -1749,7 +1763,7 @@ fn parse_v3_assistant_block(
                 .to_owned();
             let signature = optional_str_field(obj, "thinkingSignature", line_no)?
                 .or(optional_str_field(obj, "signature", line_no)?)
-                .filter(|s| !s.is_empty())
+                .filter(|value| !value.is_empty())
                 .map(str::to_owned);
             Ok(Some(V3ContentPart::Thinking { text, signature }))
         }
@@ -1767,11 +1781,12 @@ fn parse_v3_assistant_block(
         }
         "toolCall" => {
             let raw_id = required_non_empty_str(obj, "id", line_no)?;
-            let provider_call_id =
-                ProviderCallId::new(raw_id).map_err(|e| JsonlMigrationError::InvalidFormat {
+            let provider_call_id = ProviderCallId::new(raw_id).map_err(|error| {
+                JsonlMigrationError::InvalidFormat {
                     line: line_no,
-                    reason: format!("invalid `toolCall.id` `{raw_id}`: {e}"),
-                })?;
+                    reason: format!("invalid `toolCall.id` `{raw_id}`: {error}"),
+                }
+            })?;
             let name = required_non_empty_str(obj, "name", line_no)?.to_owned();
             let arguments = obj
                 .get("arguments")
@@ -1816,9 +1831,9 @@ fn extract_provider_item_id(
     match raw_opt {
         Some(raw) if !raw.is_empty() => {
             let item_id =
-                ProviderItemId::new(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
+                ProviderItemId::new(raw).map_err(|error| JsonlMigrationError::InvalidFormat {
                     line: line_no,
-                    reason: format!("invalid `itemId` `{raw}`: {e}"),
+                    reason: format!("invalid `itemId` `{raw}`: {error}"),
                 })?;
             Ok(Some(item_id))
         }
@@ -1837,12 +1852,16 @@ fn extract_remote_openai_compaction_provider(
     remote
         .get("provider")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .map(str::to_owned)
 }
 
 /// Iterative 3-color DFS detecting any cycle (`A -> B -> A` or `A -> A`) anywhere in the
 /// parsed JSONL v3 `(id, parentId)` entry graph.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "`color` is as long as `entries`, `start_idx` ranges over it, and `index_by_id` only holds positions of parsed `entries`"
+)]
 fn detect_parent_cycles(
     entries: &[V3Entry],
     index_by_id: &HashMap<String, usize>,
@@ -1902,7 +1921,7 @@ fn resolve_v3_active_leaf_index(
                     .iter()
                     .enumerate()
                     .rev()
-                    .find(|(_, e)| e.selected_leaf_id() == Some(e.id.as_str()))
+                    .find(|(_, entry)| entry.selected_leaf_id() == Some(entry.id.as_str()))
                     .map(|(idx, _)| idx)
             }
         }
@@ -1933,6 +1952,23 @@ fn project_v3_session(
     writer_id: EngineId,
     lease_epoch: LeaseEpoch,
 ) -> Result<ProjectedV3Session, SdkError> {
+    #[derive(Debug, Clone)]
+    struct OpenToolCall {
+        raw_id: String,
+        logical_call_id: LogicalCallId,
+        provider_call_id: ProviderCallId,
+        provider_item_id: Option<ProviderItemId>,
+        tool_name: String,
+        assistant_aborted: bool,
+        assistant_ts_ms: u64,
+    }
+
+    #[derive(Debug)]
+    struct MatchedToolResult {
+        block: ToolResultBlock,
+        ts_ms: u64,
+    }
+
     // 1. Resolve title: header.title -> 256-byte line-1 title slot -> chronological `title_change` overrides.
     let mut title = doc.header.title.clone();
     if let Some(slot_t) = &doc.slot_title {
@@ -1948,24 +1984,21 @@ fn project_v3_session(
 
     // 2. Resolve active branch leaf (honoring `activeLeafId` on off-branch bookkeeping entries)
     //    and walk `parentId` from root -> active leaf.
-    let leaf_idx_opt = resolve_v3_active_leaf_index(&doc.entries, &doc.index_by_id);
-    let mut branch_indices: Vec<usize> = Vec::new();
-    if let Some(mut curr_idx) = leaf_idx_opt {
-        loop {
-            branch_indices.push(curr_idx);
-            let Some(pid) = doc.entries[curr_idx].parent_id.as_deref() else {
-                break;
-            };
-            let Some(&parent_idx) = doc.index_by_id.get(pid) else {
-                break;
-            };
-            curr_idx = parent_idx;
-        }
-        branch_indices.reverse();
+    let mut next_idx = resolve_v3_active_leaf_index(&doc.entries, &doc.index_by_id);
+    let mut active_branch: Vec<&V3Entry> = Vec::new();
+    while let Some(curr_idx) = next_idx {
+        let entry = doc.entries.get(curr_idx).ok_or_else(|| {
+            SdkError::Internal(format!("JSONL v3 entry index {curr_idx} is out of range"))
+        })?;
+        active_branch.push(entry);
+        next_idx = entry
+            .parent_id
+            .as_deref()
+            .and_then(|pid| doc.index_by_id.get(pid).copied());
     }
+    active_branch.reverse();
 
-    let active_leaf_id = leaf_idx_opt.map(|idx| doc.entries[idx].id.clone());
-    let active_branch: Vec<&V3Entry> = branch_indices.iter().map(|&i| &doc.entries[i]).collect();
+    let active_leaf_id = active_branch.last().map(|entry| entry.id.clone());
 
     // 3. Resolve branch settings (`active_model`, `thinking_level`) along `root -> active_leaf`.
     let mut active_model: Option<String> = None;
@@ -2004,20 +2037,22 @@ fn project_v3_session(
     // 4. Locate latest `reset_boundary` and latest readable `compaction` along `active_branch`.
     let latest_reset_pos = active_branch
         .iter()
-        .rposition(|e| matches!(e.payload, V3EntryPayload::ResetBoundary));
+        .rposition(|entry| matches!(entry.payload, V3EntryPayload::ResetBoundary));
 
-    let latest_compaction_pos = active_branch.iter().rposition(|e| match &e.payload {
-        V3EntryPayload::Compaction {
-            summary,
-            remote_openai_provider,
-            ..
-        } => is_compaction_readable(
-            summary,
-            remote_openai_provider.as_deref(),
-            active_model.as_deref(),
-        ),
-        _ => false,
-    });
+    let latest_compaction_pos = active_branch
+        .iter()
+        .rposition(|entry| match &entry.payload {
+            V3EntryPayload::Compaction {
+                summary,
+                remote_openai_provider,
+                ..
+            } => is_compaction_readable(
+                summary,
+                remote_openai_provider.as_deref(),
+                active_model.as_deref(),
+            ),
+            _ => false,
+        });
 
     // Apply exact `oh-my-soup` `buildBranchContext` interaction rule (`session-context.ts:759-882`):
     // - If `reset_boundary` appears AFTER the latest readable `compaction`, the reset wins and
@@ -2030,6 +2065,10 @@ fn project_v3_session(
     let mut applied_reset_boundary_id: Option<String> = None;
     let mut applied_compaction_id: Option<String> = None;
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`r_pos` and `c_pos` are `rposition` results on `active_branch`, and `min_pos <= c_pos` because the first arm takes every `r_pos > c_pos`"
+    )]
     match (latest_reset_pos, latest_compaction_pos) {
         (Some(r_pos), Some(c_pos)) if r_pos > c_pos => {
             applied_reset_boundary_id = Some(active_branch[r_pos].id.clone());
@@ -2055,7 +2094,7 @@ fn project_v3_session(
                 if !first_kept_entry_id.is_empty() {
                     if let Some(rel_idx) = active_branch[min_pos..c_pos]
                         .iter()
-                        .position(|e| e.id == *first_kept_entry_id)
+                        .position(|entry| entry.id == *first_kept_entry_id)
                     {
                         let kept_start = min_pos + rel_idx;
                         effective_entries.extend_from_slice(&active_branch[kept_start..c_pos]);
@@ -2125,26 +2164,8 @@ fn project_v3_session(
         )?;
     }
 
-    #[derive(Debug, Clone)]
-    struct OpenToolCall {
-        raw_id: String,
-        logical_call_id: LogicalCallId,
-        provider_call_id: ProviderCallId,
-        provider_item_id: Option<ProviderItemId>,
-        tool_name: String,
-        assistant_aborted: bool,
-        assistant_ts_ms: u64,
-    }
-
-    #[derive(Debug)]
-    struct MatchedToolResult {
-        block: ToolResultBlock,
-        ts_ms: u64,
-    }
-
     let mut idx = 0usize;
-    while idx < effective_entries.len() {
-        let entry = effective_entries[idx];
+    while let Some(&entry) = effective_entries.get(idx) {
         match &entry.payload {
             V3EntryPayload::Message(V3MessagePayload::Standard {
                 role,
@@ -2169,7 +2190,7 @@ fn project_v3_session(
                 let mut blocks: Vec<ContentBlock> = Vec::with_capacity(parts.len());
                 let mut open_calls: Vec<OpenToolCall> = Vec::new();
                 let assistant_aborted =
-                    matches!(stop_reason.as_deref(), Some("aborted") | Some("cancelled"));
+                    matches!(stop_reason.as_deref(), Some("aborted" | "cancelled"));
 
                 for part in parts {
                     match part {
@@ -2237,12 +2258,17 @@ fn project_v3_session(
                 if !open_calls.is_empty() {
                     let mut matched_by_raw_id: HashMap<String, MatchedToolResult> = HashMap::new();
                     let mut extra_unmatched: Vec<MatchedToolResult> = Vec::new();
-                    let open_id_set: HashSet<&str> =
-                        open_calls.iter().map(|c| c.raw_id.as_str()).collect();
+                    let mut open_call_by_raw_id: HashMap<&str, &OpenToolCall> =
+                        HashMap::with_capacity(open_calls.len());
+                    for call in &open_calls {
+                        open_call_by_raw_id
+                            .entry(call.raw_id.as_str())
+                            .or_insert(call);
+                    }
 
                     let mut scan = idx;
-                    while scan < effective_entries.len() {
-                        match &effective_entries[scan].payload {
+                    while let Some(&scanned) = effective_entries.get(scan) {
+                        match &scanned.payload {
                             V3EntryPayload::Message(V3MessagePayload::ToolResult {
                                 tool_call_id,
                                 provider_call_id,
@@ -2253,8 +2279,7 @@ fn project_v3_session(
                                 is_error,
                                 timestamp_unix_ms: res_ts_opt,
                             }) => {
-                                let res_ts =
-                                    res_ts_opt.unwrap_or(effective_entries[scan].timestamp_unix_ms);
+                                let res_ts = res_ts_opt.unwrap_or(scanned.timestamp_unix_ms);
                                 let out_blocks = convert_tool_result_parts(
                                     res_parts,
                                     *is_error,
@@ -2267,13 +2292,10 @@ fn project_v3_session(
                                     artifacts: Vec::new(),
                                 };
 
-                                if open_id_set.contains(tool_call_id.as_str())
-                                    && !matched_by_raw_id.contains_key(tool_call_id)
-                                {
-                                    let spec = open_calls
-                                        .iter()
-                                        .find(|c| c.raw_id == *tool_call_id)
-                                        .expect("checked membership");
+                                let unanswered_call = open_call_by_raw_id
+                                    .get(tool_call_id.as_str())
+                                    .filter(|_| !matched_by_raw_id.contains_key(tool_call_id));
+                                if let Some(spec) = unanswered_call {
                                     matched_by_raw_id.insert(
                                         tool_call_id.clone(),
                                         MatchedToolResult {
@@ -2423,8 +2445,8 @@ fn project_v3_session(
                     let mut blocks = Vec::with_capacity(parts.len());
                     for part in parts {
                         match part {
-                            V3ContentPart::Text(t) => {
-                                blocks.push(ContentBlock::Text { text: t.clone() });
+                            V3ContentPart::Text(text) => {
+                                blocks.push(ContentBlock::Text { text: text.clone() });
                             }
                             V3ContentPart::Image { media_type, bytes } => {
                                 let blob_ref = register_pending_blob(&mut blobs_by_ref, bytes)?;
@@ -2470,10 +2492,9 @@ fn project_v3_session(
 
     let branch_id = BranchId::initial();
     let created_at_unix_ms = doc.header.timestamp_unix_ms;
-    let updated_at_unix_ms = messages
-        .last()
-        .map(|m| m.created_at_unix_ms.max(created_at_unix_ms))
-        .unwrap_or(created_at_unix_ms);
+    let updated_at_unix_ms = messages.last().map_or(created_at_unix_ms, |message| {
+        message.created_at_unix_ms.max(created_at_unix_ms)
+    });
     let revision = u64::try_from(messages.len())
         .map_err(|_| SdkError::Contract(ContractError::IdOverflow("revision")))?;
     let schema_version =
@@ -2662,16 +2683,15 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
         non_empty_lines.push((line_no, trimmed));
     }
 
-    if non_empty_lines.is_empty() {
+    let Some((&(hdr_line_no, hdr_raw), record_lines)) = non_empty_lines.split_first() else {
         return Err(JsonlMigrationError::InvalidFormat {
             line: 1,
             reason: "empty JSONL v4 input".to_owned(),
         }
         .into());
-    }
+    };
 
     // Validate line 1 is `{"type":"oms_session_v4","schema_version":4,...}`.
-    let (hdr_line_no, hdr_raw) = non_empty_lines[0];
     let hdr_obj = parse_json_object(hdr_line_no, hdr_raw)?;
     let hdr_type = required_non_empty_str(&hdr_obj, "type", hdr_line_no)?;
     if hdr_type != JSONL_V4_HEADER_TYPE {
@@ -2704,9 +2724,9 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
     }
 
     let envelope: V4HeaderEnvelope =
-        serde_json::from_str(hdr_raw).map_err(|e| JsonlMigrationError::InvalidFormat {
+        serde_json::from_str(hdr_raw).map_err(|error| JsonlMigrationError::InvalidFormat {
             line: hdr_line_no,
-            reason: format!("invalid `{JSONL_V4_HEADER_TYPE}` header payload: {e}"),
+            reason: format!("invalid `{JSONL_V4_HEADER_TYPE}` header payload: {error}"),
         })?;
     let session_id = envelope.header.session_id;
 
@@ -2723,7 +2743,7 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
     let mut journal_entries: Vec<V4JournalEntryLine> = Vec::new();
     let mut prev_journal_seq: u64 = 0;
 
-    for &(line_no, raw) in &non_empty_lines[1..] {
+    for &(line_no, raw) in record_lines {
         let obj = parse_json_object(line_no, raw)?;
         let rtype = required_non_empty_str(&obj, "type", line_no)?;
         let line_ver = obj.get("schema_version").and_then(Value::as_u64);
@@ -2738,12 +2758,13 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
 
         match rtype {
             V4_BLOB_TYPE => {
-                let b: V4BlobLine =
-                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
+                let blob_line: V4BlobLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
                         line: line_no,
-                        reason: format!("invalid `{V4_BLOB_TYPE}` record: {e}"),
-                    })?;
-                if b.scopes.is_empty() || b.scopes.iter().any(String::is_empty) {
+                        reason: format!("invalid `{V4_BLOB_TYPE}` record: {error}"),
+                    }
+                })?;
+                if blob_line.scopes.is_empty() || blob_line.scopes.iter().any(String::is_empty) {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: "blob `scopes` must contain at least one non-empty scope"
@@ -2751,53 +2772,57 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
                     }
                     .into());
                 }
-                let bytes =
-                    hex::decode(&b.bytes_hex).map_err(|e| JsonlMigrationError::InvalidFormat {
+                let bytes = hex::decode(&blob_line.bytes_hex).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
                         line: line_no,
-                        reason: format!("invalid hex in `bytes_hex`: {e}"),
-                    })?;
-                let expected_digest = ContentDigest::from_hex(&b.sha256_hex)?;
+                        reason: format!("invalid hex in `bytes_hex`: {error}"),
+                    }
+                })?;
+                let expected_digest = ContentDigest::from_hex(&blob_line.sha256_hex)?;
                 let (canonical_ref, computed_hex) =
                     verify_digest_and_blob_ref(&expected_digest, &bytes)?;
-                if canonical_ref != b.blob_ref {
+                if canonical_ref != blob_line.blob_ref {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!(
                             "blob_ref `{}` does not match verified digest ref `{canonical_ref}`",
-                            b.blob_ref
+                            blob_line.blob_ref
                         ),
                     }
                     .into());
                 }
-                blob_hex_by_ref.insert(b.blob_ref.as_str().to_owned(), computed_hex.clone());
+                blob_hex_by_ref
+                    .insert(blob_line.blob_ref.as_str().to_owned(), computed_hex.clone());
                 blobs.push(ValidatedV4Blob {
-                    blob_ref: b.blob_ref,
+                    blob_ref: blob_line.blob_ref,
                     sha256_hex: computed_hex,
-                    scopes: b.scopes,
+                    scopes: blob_line.scopes,
                     bytes,
                 });
             }
 
             V4_TRANSCRIPT_ENTRY_TYPE => {
-                let t: V4TranscriptEntryLine =
-                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
-                        line: line_no,
-                        reason: format!("invalid `{V4_TRANSCRIPT_ENTRY_TYPE}` record: {e}"),
+                let entry_line: V4TranscriptEntryLine =
+                    serde_json::from_str(raw).map_err(|error| {
+                        JsonlMigrationError::InvalidFormat {
+                            line: line_no,
+                            reason: format!("invalid `{V4_TRANSCRIPT_ENTRY_TYPE}` record: {error}"),
+                        }
                     })?;
-                if t.seq == 0 || t.seq <= prev_seq {
+                if entry_line.seq == 0 || entry_line.seq <= prev_seq {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!(
                             "transcript `seq` must be >= 1 and strictly increasing (prev {prev_seq}, got {})",
-                            t.seq
+                            entry_line.seq
                         ),
                     }
                     .into());
                 }
-                if let Some(p_seq) = t.parent_seq {
-                    if p_seq >= t.seq {
+                if let Some(p_seq) = entry_line.parent_seq {
+                    if p_seq >= entry_line.seq {
                         return Err(JsonlMigrationError::CycleDetected {
-                            entry_id: format!("seq:{}", t.seq),
+                            entry_id: format!("seq:{}", entry_line.seq),
                         }
                         .into());
                     }
@@ -2806,21 +2831,21 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
                             line: line_no,
                             reason: format!(
                                 "transcript `parent_seq` {p_seq} not found prior to `seq` {}",
-                                t.seq
+                                entry_line.seq
                             ),
                         }
                         .into());
                     }
                 }
-                if t.branch_id.as_u64() == 0 || t.entry_id == 0 {
+                if entry_line.branch_id.as_u64() == 0 || entry_line.entry_id == 0 {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: "`branch_id` and `entry_id` must be >= 1".to_owned(),
                     }
                     .into());
                 }
-                if t.entry_id != t.message.entry_id
-                    || t.parent_entry_id != t.message.parent_entry_id
+                if entry_line.entry_id != entry_line.message.entry_id
+                    || entry_line.parent_entry_id != entry_line.message.parent_entry_id
                 {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
@@ -2830,67 +2855,76 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
                     }
                     .into());
                 }
-                if let Some(pe) = t.parent_entry_id {
-                    if pe >= t.entry_id {
+                if let Some(pe) = entry_line.parent_entry_id {
+                    if pe >= entry_line.entry_id {
                         return Err(JsonlMigrationError::CycleDetected {
-                            entry_id: format!("entry:{}", t.entry_id),
+                            entry_id: format!("entry:{}", entry_line.entry_id),
                         }
                         .into());
                     }
                 }
-                if !seen_branch_entries.insert((t.branch_id.as_u64(), t.entry_id)) {
+                if !seen_branch_entries.insert((entry_line.branch_id.as_u64(), entry_line.entry_id))
+                {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!(
                             "duplicate transcript `(branch_id={}, entry_id={})`",
-                            t.branch_id, t.entry_id
+                            entry_line.branch_id, entry_line.entry_id
                         ),
                     }
                     .into());
                 }
-                seen_seqs.insert(t.seq);
-                prev_seq = t.seq;
-                transcript_entries.push(t);
+                seen_seqs.insert(entry_line.seq);
+                prev_seq = entry_line.seq;
+                transcript_entries.push(entry_line);
             }
 
             V4_INJECTION_RECEIPT_TYPE => {
-                let r: V4InjectionReceiptLine =
-                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
-                        line: line_no,
-                        reason: format!("invalid `{V4_INJECTION_RECEIPT_TYPE}` record: {e}"),
+                let receipt_line: V4InjectionReceiptLine =
+                    serde_json::from_str(raw).map_err(|error| {
+                        JsonlMigrationError::InvalidFormat {
+                            line: line_no,
+                            reason: format!(
+                                "invalid `{V4_INJECTION_RECEIPT_TYPE}` record: {error}"
+                            ),
+                        }
                     })?;
-                if r.branch_id.as_u64() == 0 {
+                if receipt_line.branch_id.as_u64() == 0 {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: "receipt `branch_id` must be >= 1".to_owned(),
                     }
                     .into());
                 }
-                r.receipt.validate_delivery_invariants()?;
-                if r.receipt.delivery_state != DeliveryState::CanonicallyAdopted {
+                receipt_line.receipt.validate_delivery_invariants()?;
+                if receipt_line.receipt.delivery_state != DeliveryState::CanonicallyAdopted {
                     return Err(SdkError::Contract(ContractError::InvalidDeliveryState(
                         format!(
                             "JSONL v4 exported receipt `{}` must be CanonicallyAdopted, got {:?}",
-                            r.receipt.injection_id, r.receipt.delivery_state
+                            receipt_line.receipt.injection_id, receipt_line.receipt.delivery_state
                         ),
                     )));
                 }
-                if !seen_receipt_ids.insert(r.receipt.injection_id.clone()) {
+                if !seen_receipt_ids.insert(receipt_line.receipt.injection_id.clone()) {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
-                        reason: format!("duplicate injection receipt `{}`", r.receipt.injection_id),
+                        reason: format!(
+                            "duplicate injection receipt `{}`",
+                            receipt_line.receipt.injection_id
+                        ),
                     }
                     .into());
                 }
-                adopted_receipts.push(r);
+                adopted_receipts.push(receipt_line);
             }
 
             V4_RETENTION_RECORD_TYPE => {
-                let ret: V4RetentionRecordLine =
-                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
+                let ret: V4RetentionRecordLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
                         line: line_no,
-                        reason: format!("invalid `{V4_RETENTION_RECORD_TYPE}` record: {e}"),
-                    })?;
+                        reason: format!("invalid `{V4_RETENTION_RECORD_TYPE}` record: {error}"),
+                    }
+                })?;
                 if ret.record.session_id != session_id {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
@@ -2927,11 +2961,12 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
             }
 
             V4_JOURNAL_ENTRY_TYPE => {
-                let j: V4JournalEntryLine =
-                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
+                let j: V4JournalEntryLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
                         line: line_no,
-                        reason: format!("invalid `{V4_JOURNAL_ENTRY_TYPE}` record: {e}"),
-                    })?;
+                        reason: format!("invalid `{V4_JOURNAL_ENTRY_TYPE}` record: {error}"),
+                    }
+                })?;
                 if j.entry.session_id != session_id {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
@@ -3050,15 +3085,15 @@ pub(crate) fn load_transcript_arena_conn(
         .map_err(sqlite_err)?;
 
     let rows = stmt
-        .query_map(params![session_id_i64], |r| {
+        .query_map(params![session_id_i64], |row| {
             Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<i64>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?,
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })
         .map_err(sqlite_err)?;
@@ -3080,7 +3115,7 @@ pub(crate) fn load_transcript_arena_conn(
         };
         let created_at_unix_ms = i64_to_u64(created_i64, "created_at")?;
         let message: CanonicalMessage = serde_json::from_str(&msg_json)
-            .map_err(|e| SdkError::Internal(format!("corrupt message_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt message_json: {error}")))?;
 
         out.push(TranscriptArenaRow {
             seq,
@@ -3123,8 +3158,9 @@ fn collect_blocks_blob_refs(blocks: &[ContentBlock], out: &mut BTreeSet<String>)
 }
 
 fn append_jsonl_line<T: Serialize>(buf: &mut String, record: &T) -> Result<(), SdkError> {
-    let line = serde_json::to_string(record)
-        .map_err(|e| SdkError::Internal(format!("failed to serialize JSONL v4 line: {e}")))?;
+    let line = serde_json::to_string(record).map_err(|error| {
+        SdkError::Internal(format!("failed to serialize JSONL v4 line: {error}"))
+    })?;
     buf.push_str(&line);
     buf.push('\n');
     Ok(())
@@ -3138,12 +3174,16 @@ fn parse_optional_timestamp_field(
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => {
-            if let Some(u) = n.as_u64() {
-                Ok(Some(u))
-            } else if let Some(f) = n.as_f64() {
-                if f.is_finite() && f >= 0.0 {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let ms = f as u64;
+            if let Some(whole_ms) = n.as_u64() {
+                Ok(Some(whole_ms))
+            } else if let Some(float_ms) = n.as_f64() {
+                if float_ms.is_finite() && float_ms >= 0.0 {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "the value is finite and non-negative, and dropping fractional milliseconds is intended"
+                    )]
+                    let ms = float_ms as u64;
                     Ok(Some(ms))
                 } else {
                     Err(JsonlMigrationError::InvalidFormat {
@@ -3158,14 +3198,14 @@ fn parse_optional_timestamp_field(
                 })
             }
         }
-        Some(Value::String(s)) => {
-            if let Ok(raw_ms) = s.parse::<u64>() {
+        Some(Value::String(text)) => {
+            if let Ok(raw_ms) = text.parse::<u64>() {
                 return Ok(Some(raw_ms));
             }
-            parse_iso8601_to_unix_ms(s).map(Some).ok_or_else(|| {
+            parse_iso8601_to_unix_ms(text).map(Some).ok_or_else(|| {
                 JsonlMigrationError::InvalidFormat {
                     line: line_no,
-                    reason: format!("invalid ISO-8601 timestamp `{s}` in `{field}`"),
+                    reason: format!("invalid ISO-8601 timestamp `{text}` in `{field}`"),
                 }
             })
         }
@@ -3178,24 +3218,40 @@ fn parse_optional_timestamp_field(
 
 /// Pure-Rust RFC-3339 / ISO-8601 timestamp parser returning milliseconds since Unix epoch.
 fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    if s.len() < 19 {
+    let text = raw.trim();
+    if text.len() < 19 {
         return None;
     }
-    let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') {
+    let [
+        _,
+        _,
+        _,
+        _,
+        b'-',
+        _,
+        _,
+        b'-',
+        _,
+        _,
+        b'T' | b't' | b' ',
+        _,
+        _,
+        b':',
+        _,
+        _,
+        b':',
+        ..,
+    ] = text.as_bytes()
+    else {
         return None;
-    }
-    if bytes[13] != b':' || bytes[16] != b':' {
-        return None;
-    }
+    };
 
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: u32 = s.get(11..13)?.parse().ok()?;
-    let minute: u32 = s.get(14..16)?.parse().ok()?;
-    let second: u32 = s.get(17..19)?.parse().ok()?;
+    let year: i64 = text.get(0..4)?.parse().ok()?;
+    let month: u32 = text.get(5..7)?.parse().ok()?;
+    let day: u32 = text.get(8..10)?.parse().ok()?;
+    let hour: u32 = text.get(11..13)?.parse().ok()?;
+    let minute: u32 = text.get(14..16)?.parse().ok()?;
+    let second: u32 = text.get(17..19)?.parse().ok()?;
 
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
@@ -3206,31 +3262,34 @@ fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
         return None;
     }
 
-    let mut rest = s.get(19..)?;
+    let mut rest = text.get(19..)?;
     let mut millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digit_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if digit_len == 0 {
             return None;
         }
-        let frac = &after_dot[..digit_len];
+        let (frac, after_frac) = after_dot.split_at_checked(digit_len)?;
         let mut ms_val: i64 = 0;
         for i in 0..3 {
             ms_val *= 10;
-            if let Some(&b) = frac.as_bytes().get(i) {
-                ms_val += i64::from(b - b'0');
+            if let Some(&digit) = frac.as_bytes().get(i) {
+                ms_val += i64::from(digit - b'0');
             }
         }
         millis = ms_val;
-        rest = &after_dot[digit_len..];
+        rest = after_frac;
     }
 
     let offset_seconds: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("Z") {
         0
-    } else if rest.starts_with('+') || rest.starts_with('-') {
-        let sign: i64 = if rest.as_bytes()[0] == b'+' { 1 } else { -1 };
-        let tz = &rest[1..];
-        let (tz_h, tz_m): (u32, u32) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
+    } else {
+        let (sign, tz): (i64, &str) = if let Some(east) = rest.strip_prefix('+') {
+            (1, east)
+        } else {
+            (-1, rest.strip_prefix('-')?)
+        };
+        let (tz_h, tz_m): (u32, u32) = if tz.len() == 5 && tz.as_bytes().get(2) == Some(&b':') {
             (tz.get(0..2)?.parse().ok()?, tz.get(3..5)?.parse().ok()?)
         } else if tz.len() == 4 {
             (tz.get(0..2)?.parse().ok()?, tz.get(2..4)?.parse().ok()?)
@@ -3241,8 +3300,6 @@ fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
             return None;
         }
         sign * (i64::from(tz_h) * 3600 + i64::from(tz_m) * 60)
-    } else {
-        return None;
     };
 
     let days = days_from_civil(year, month, day);
@@ -3258,12 +3315,12 @@ fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
 
 /// Howard Hinnant's exact Gregorian civil-date to Unix epoch day count algorithm.
 const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let m = month as i64;
-    let d = day as i64;
-    let y = year - if m <= 2 { 1 } else { 0 };
+    let month_i64 = month as i64;
+    let day_i64 = day as i64;
+    let y = year - if month_i64 <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doy = (153 * (month_i64 + if month_i64 > 2 { -3 } else { 9 }) + 2) / 5 + day_i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
@@ -3274,30 +3331,33 @@ fn decode_base64_or_raw(input: &str) -> Vec<u8> {
 }
 
 fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
-    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if filtered.is_empty() || filtered.len() % 4 != 0 {
+    let filtered: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if filtered.is_empty() || !filtered.len().is_multiple_of(4) {
         return None;
     }
 
     let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
-    for chunk in filtered.chunks_exact(4) {
+    for chunk in filtered.as_chunks::<4>().0 {
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
+        for (i, (&byte, val)) in chunk.iter().zip(&mut vals).enumerate() {
+            if byte == b'=' {
                 if i < 2 || (i == 2 && chunk[3] != b'=') {
                     return None;
                 }
                 pad += 1;
-                vals[i] = 0;
+                *val = 0;
             } else {
                 if pad > 0 {
                     return None;
                 }
-                vals[i] = match b {
-                    b'A'..=b'Z' => b - b'A',
-                    b'a'..=b'z' => b - b'a' + 26,
-                    b'0'..=b'9' => b - b'0' + 52,
+                *val = match byte {
+                    b'A'..=b'Z' => byte - b'A',
+                    b'a'..=b'z' => byte - b'a' + 26,
+                    b'0'..=b'9' => byte - b'0' + 52,
                     b'+' | b'-' => 62,
                     b'/' | b'_' => 63,
                     _ => return None,

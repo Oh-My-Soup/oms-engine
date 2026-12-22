@@ -1,5 +1,7 @@
 //! Linux seccomp-BPF filter assembly, probing, and async-signal-safe `pre_exec` installation.
 
+#![expect(unsafe_code, reason = "wraps the raw seccomp(2) syscall")]
+
 use std::io;
 
 use crate::error::ConfinementError;
@@ -62,15 +64,15 @@ const AF_UNIX_U32: u32 = libc::AF_UNIX as u32;
 // Syscall numbers not always present in older libc bindings:
 #[cfg(target_arch = "x86_64")]
 mod arch {
-    pub const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
-    pub const X32_SYSCALL_BIT: Option<u32> = Some(0x4000_0000);
+    pub(super) const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+    pub(super) const X32_SYSCALL_BIT: Option<u32> = Some(0x4000_0000);
 
-    pub const SYS_CLONE: u32 = 56;
-    pub const SYS_CLONE3: u32 = 435;
-    pub const SYS_SOCKETPAIR: u32 = 53;
-    pub const SYS_PRCTL: u32 = 157;
+    pub(super) const SYS_CLONE: u32 = 56;
+    pub(super) const SYS_CLONE3: u32 = 435;
+    pub(super) const SYS_SOCKETPAIR: u32 = 53;
+    pub(super) const SYS_PRCTL: u32 = 157;
 
-    pub const ALWAYS_DENIED: &[u32] = &[
+    pub(super) const ALWAYS_DENIED: &[u32] = &[
         101, // ptrace
         103, // syslog
         109, // setpgid
@@ -126,13 +128,13 @@ mod arch {
         448, // process_mrelease
     ];
 
-    pub const SUBPROCESS_DENIED: &[u32] = &[
+    pub(super) const SUBPROCESS_DENIED: &[u32] = &[
         57,  // fork
         58,  // vfork
         322, // execveat
     ];
 
-    pub const NETWORK_DENIED: &[u32] = &[
+    pub(super) const NETWORK_DENIED: &[u32] = &[
         41,  // socket
         42,  // connect
         43,  // accept
@@ -150,15 +152,15 @@ mod arch {
 
 #[cfg(target_arch = "aarch64")]
 mod arch {
-    pub const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
-    pub const X32_SYSCALL_BIT: Option<u32> = None;
+    pub(super) const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+    pub(super) const X32_SYSCALL_BIT: Option<u32> = None;
 
-    pub const SYS_CLONE: u32 = 220;
-    pub const SYS_CLONE3: u32 = 435;
-    pub const SYS_SOCKETPAIR: u32 = 199;
-    pub const SYS_PRCTL: u32 = 167;
+    pub(super) const SYS_CLONE: u32 = 220;
+    pub(super) const SYS_CLONE3: u32 = 435;
+    pub(super) const SYS_SOCKETPAIR: u32 = 199;
+    pub(super) const SYS_PRCTL: u32 = 167;
 
-    pub const ALWAYS_DENIED: &[u32] = &[
+    pub(super) const ALWAYS_DENIED: &[u32] = &[
         117, // ptrace
         116, // syslog
         154, // setpgid
@@ -211,11 +213,11 @@ mod arch {
         448, // process_mrelease
     ];
 
-    pub const SUBPROCESS_DENIED: &[u32] = &[
+    pub(super) const SUBPROCESS_DENIED: &[u32] = &[
         281, // execveat
     ];
 
-    pub const NETWORK_DENIED: &[u32] = &[
+    pub(super) const NETWORK_DENIED: &[u32] = &[
         198, // socket
         203, // connect
         202, // accept
@@ -238,7 +240,7 @@ pub(crate) struct SockFilter {
     pub code: u16,
     pub jt: u8,
     pub jf: u8,
-    pub k: u32,
+    pub operand: u32,
 }
 
 /// Binary representation of Linux `struct sock_fprog`.
@@ -264,7 +266,7 @@ enum PendingInsn {
     Raw(SockFilter),
     JumpCond {
         code: u16,
-        k: u32,
+        operand: u32,
         jt: JumpTarget,
         jf: JumpTarget,
     },
@@ -302,6 +304,10 @@ impl BpfBuilder {
         }
     }
 
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "label_idx returns 0 to 6 and labels has 7 entries"
+    )]
     fn bind(&mut self, label: Label) {
         self.labels[Self::label_idx(label)] = Some(self.insns.len());
     }
@@ -311,7 +317,7 @@ impl BpfBuilder {
             code: BPF_LD_W_ABS,
             jt: 0,
             jf: 0,
-            k: offset,
+            operand: offset,
         }));
     }
 
@@ -320,32 +326,32 @@ impl BpfBuilder {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
-            k: val,
+            operand: val,
         }));
     }
 
-    fn jeq(&mut self, k: u32, jt: JumpTarget, jf: JumpTarget) {
+    fn jeq(&mut self, operand: u32, jt: JumpTarget, jf: JumpTarget) {
         self.insns.push(PendingInsn::JumpCond {
             code: BPF_JMP_JEQ_K,
-            k,
+            operand,
             jt,
             jf,
         });
     }
 
-    fn jge(&mut self, k: u32, jt: JumpTarget, jf: JumpTarget) {
+    fn jge(&mut self, operand: u32, jt: JumpTarget, jf: JumpTarget) {
         self.insns.push(PendingInsn::JumpCond {
             code: BPF_JMP_JGE_K,
-            k,
+            operand,
             jt,
             jf,
         });
     }
 
-    fn jset(&mut self, k: u32, jt: JumpTarget, jf: JumpTarget) {
+    fn jset(&mut self, operand: u32, jt: JumpTarget, jf: JumpTarget) {
         self.insns.push(PendingInsn::JumpCond {
             code: BPF_JMP_JSET_K,
-            k,
+            operand,
             jt,
             jf,
         });
@@ -355,15 +361,21 @@ impl BpfBuilder {
         self.insns.push(PendingInsn::JumpAlways(target));
     }
 
+    fn label_position(&self, label: Label) -> Result<usize, ConfinementError> {
+        self.labels
+            .get(Self::label_idx(label))
+            .copied()
+            .flatten()
+            .ok_or_else(|| ConfinementError::SeccompProgramError {
+                reason: format!("unbound BPF label {label:?}"),
+            })
+    }
+
     fn resolve_rel(&self, from_pc: usize, target: JumpTarget) -> Result<u8, ConfinementError> {
         match target {
             JumpTarget::Next => Ok(0),
             JumpTarget::Label(lbl) => {
-                let dst = self.labels[Self::label_idx(lbl)].ok_or_else(|| {
-                    ConfinementError::SeccompProgramError {
-                        reason: format!("unbound BPF label {lbl:?}"),
-                    }
-                })?;
+                let dst = self.label_position(lbl)?;
                 if dst <= from_pc {
                     return Err(ConfinementError::SeccompProgramError {
                         reason: format!("non-forward BPF jump from {from_pc} to {dst}"),
@@ -392,22 +404,23 @@ impl BpfBuilder {
         for (pc, insn) in self.insns.iter().enumerate() {
             match *insn {
                 PendingInsn::Raw(sf) => out.push(sf),
-                PendingInsn::JumpCond { code, k, jt, jf } => {
-                    let jt_off = self.resolve_rel(pc, jt)?;
-                    let jf_off = self.resolve_rel(pc, jf)?;
+                PendingInsn::JumpCond {
+                    code,
+                    operand,
+                    jt,
+                    jf,
+                } => {
+                    let true_offset = self.resolve_rel(pc, jt)?;
+                    let false_offset = self.resolve_rel(pc, jf)?;
                     out.push(SockFilter {
                         code,
-                        jt: jt_off,
-                        jf: jf_off,
-                        k,
+                        jt: true_offset,
+                        jf: false_offset,
+                        operand,
                     });
                 }
                 PendingInsn::JumpAlways(lbl) => {
-                    let dst = self.labels[Self::label_idx(lbl)].ok_or_else(|| {
-                        ConfinementError::SeccompProgramError {
-                            reason: format!("unbound BPF label {lbl:?}"),
-                        }
-                    })?;
+                    let dst = self.label_position(lbl)?;
                     if dst <= pc {
                         return Err(ConfinementError::SeccompProgramError {
                             reason: format!("non-forward BPF JA from {pc} to {dst}"),
@@ -422,7 +435,7 @@ impl BpfBuilder {
                         code: BPF_JMP_JA,
                         jt: 0,
                         jf: 0,
-                        k: delta,
+                        operand: delta,
                     });
                 }
             }
@@ -444,12 +457,14 @@ pub(crate) fn probe_seccomp_support() -> Result<(), ConfinementError> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         for action in [SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS] {
+            // SAFETY: SECCOMP_GET_ACTION_AVAIL only reads one `u32` through the pointer, and
+            // `action` is a live `u32` for the whole call.
             let ret = unsafe {
                 libc::syscall(
                     libc::SYS_seccomp,
                     SECCOMP_GET_ACTION_AVAIL,
                     0usize,
-                    &action as *const u32,
+                    &raw const action,
                 )
             };
             if ret != 0 {
@@ -482,44 +497,44 @@ impl PreparedSeccomp {
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            let mut b = BpfBuilder::new();
+            let mut builder = BpfBuilder::new();
 
             // 1. Validate syscall architecture (prevent 32-bit/compat syscall number bypasses).
-            b.ld_abs(OFFSET_ARCH);
-            b.jeq(
+            builder.ld_abs(OFFSET_ARCH);
+            builder.jeq(
                 arch::EXPECTED_AUDIT_ARCH,
                 JumpTarget::Next,
                 JumpTarget::Label(Label::Kill),
             );
 
             // 2. Load syscall number and block x32 ABI syscalls on x86_64.
-            b.ld_abs(OFFSET_NR);
+            builder.ld_abs(OFFSET_NR);
             if let Some(x32_bit) = arch::X32_SYSCALL_BIT {
-                b.jge(x32_bit, JumpTarget::Label(Label::Kill), JumpTarget::Next);
+                builder.jge(x32_bit, JumpTarget::Label(Label::Kill), JumpTarget::Next);
             }
 
             // 3. Unconditionally blocked dangerous kernel/escape syscalls -> EPERM.
             for &nr in arch::ALWAYS_DENIED {
-                b.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
+                builder.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
             }
 
             // 4. Subprocess spawning syscalls when `!allow_subprocess` -> EPERM.
             if !allow_subprocess {
                 for &nr in arch::SUBPROCESS_DENIED {
-                    b.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
+                    builder.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
                 }
             }
 
             // 5. Network syscalls when `!allow_network` -> EPERM.
             if !allow_network {
                 for &nr in arch::NETWORK_DENIED {
-                    b.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
+                    builder.jeq(nr, JumpTarget::Label(Label::Eperm), JumpTarget::Next);
                 }
             }
 
             // 6. Always return ENOSYS for clone3 so glibc pthread_create falls back to clone(2),
             //    allowing BPF inspection of clone flags (namespace flags + CLONE_THREAD).
-            b.jeq(
+            builder.jeq(
                 arch::SYS_CLONE3,
                 JumpTarget::Label(Label::Enosys),
                 JumpTarget::Next,
@@ -528,90 +543,90 @@ impl PreparedSeccomp {
             // 7. Inspect clone(flags, ...):
             //    - Always reject non-zero high 32 bits and any CLONE_NEW* namespace flag.
             //    - When `!allow_subprocess`, require CLONE_THREAD (threads OK, fork-via-clone denied).
-            b.jeq(
+            builder.jeq(
                 arch::SYS_CLONE,
                 JumpTarget::Next,
                 JumpTarget::Label(Label::SkipClone),
             );
-            b.ld_abs(OFFSET_ARG0_HI);
-            b.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
-            b.ld_abs(OFFSET_ARG0_LO);
-            b.jset(
+            builder.ld_abs(OFFSET_ARG0_HI);
+            builder.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
+            builder.ld_abs(OFFSET_ARG0_LO);
+            builder.jset(
                 CLONE_NAMESPACE_MASK,
                 JumpTarget::Label(Label::Eperm),
                 JumpTarget::Next,
             );
-            if !allow_subprocess {
-                b.jset(
+            if allow_subprocess {
+                builder.ja(Label::Allow);
+            } else {
+                builder.jset(
                     CLONE_THREAD,
                     JumpTarget::Label(Label::Allow),
                     JumpTarget::Label(Label::Eperm),
                 );
-            } else {
-                b.ja(Label::Allow);
             }
-            b.bind(Label::SkipClone);
+            builder.bind(Label::SkipClone);
 
             // 8. When `!allow_network`, restrict socketpair(domain, ...) to anonymous AF_UNIX only
             //    (cannot bind/connect/sendmsg, purely equivalent to pipe2 for internal runtime signaling).
             if !allow_network {
-                b.jeq(
+                builder.jeq(
                     arch::SYS_SOCKETPAIR,
                     JumpTarget::Next,
                     JumpTarget::Label(Label::SkipSocketpair),
                 );
-                b.ld_abs(OFFSET_ARG0_HI);
-                b.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
-                b.ld_abs(OFFSET_ARG0_LO);
-                b.jeq(
+                builder.ld_abs(OFFSET_ARG0_HI);
+                builder.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
+                builder.ld_abs(OFFSET_ARG0_LO);
+                builder.jeq(
                     AF_UNIX_U32,
                     JumpTarget::Label(Label::Allow),
                     JumpTarget::Label(Label::Eperm),
                 );
-                b.bind(Label::SkipSocketpair);
+                builder.bind(Label::SkipSocketpair);
             }
 
             // 9. Inspect prctl(option, ...): block PR_SET_PDEATHSIG (1), PR_SET_DUMPABLE (4),
             //    and PR_SET_PTRACER (0x59616d61), as well as any non-zero high 32 bits in arg0.
-            b.jeq(
+            builder.jeq(
                 arch::SYS_PRCTL,
                 JumpTarget::Next,
                 JumpTarget::Label(Label::SkipPrctl),
             );
-            b.ld_abs(OFFSET_ARG0_HI);
-            b.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
-            b.ld_abs(OFFSET_ARG0_LO);
-            b.jeq(
+            builder.ld_abs(OFFSET_ARG0_HI);
+            builder.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
+            builder.ld_abs(OFFSET_ARG0_LO);
+            builder.jeq(
                 PR_SET_PDEATHSIG,
                 JumpTarget::Label(Label::Eperm),
                 JumpTarget::Next,
             );
-            b.jeq(
+            builder.jeq(
                 PR_SET_DUMPABLE,
                 JumpTarget::Label(Label::Eperm),
                 JumpTarget::Next,
             );
-            b.jeq(
+            builder.jeq(
                 PR_SET_PTRACER,
                 JumpTarget::Label(Label::Eperm),
                 JumpTarget::Label(Label::Allow),
             );
-            b.bind(Label::SkipPrctl);
+            builder.bind(Label::SkipPrctl);
 
             // Terminal outcomes.
-            b.bind(Label::Allow);
-            b.ret(SECCOMP_RET_ALLOW);
+            builder.bind(Label::Allow);
+            builder.ret(SECCOMP_RET_ALLOW);
 
-            b.bind(Label::Eperm);
-            b.ret(RET_EPERM);
+            builder.bind(Label::Eperm);
+            builder.ret(RET_EPERM);
 
-            b.bind(Label::Enosys);
-            b.ret(RET_ENOSYS);
+            builder.bind(Label::Enosys);
+            builder.ret(RET_ENOSYS);
 
-            b.bind(Label::Kill);
-            b.ret(SECCOMP_RET_KILL_PROCESS);
+            builder.bind(Label::Kill);
+            builder.ret(SECCOMP_RET_KILL_PROCESS);
 
-            let insns = b.finish()?;
+            let insns = builder.finish()?;
             Ok(Self { insns })
         }
     }
@@ -633,12 +648,16 @@ pub(crate) unsafe fn install_in_pre_exec(insns: &[SockFilter]) -> Result<(), io:
         len,
         filter: insns.as_ptr(),
     };
-    let ret = libc::syscall(
-        libc::SYS_seccomp,
-        SECCOMP_SET_MODE_FILTER,
-        0usize,
-        &prog as *const SockFprog,
-    );
+    // SAFETY: `prog` is a live `#[repr(C)]` sock_fprog whose `filter` points to `len` initialized
+    // instructions borrowed from `insns`, and the kernel copies them during the call.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            0usize,
+            &raw const prog,
+        )
+    };
     if ret != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -654,9 +673,9 @@ mod tests {
         let mut data = [0u8; 64];
         data[0..4].copy_from_slice(&nr.to_ne_bytes());
         data[4..8].copy_from_slice(&arch.to_ne_bytes());
-        for (i, a) in args.iter().enumerate() {
-            let off = 16 + i * 8;
-            data[off..off + 8].copy_from_slice(&a.to_ne_bytes());
+        for (index, arg) in args.iter().enumerate() {
+            let off = 16 + index * 8;
+            data[off..off + 8].copy_from_slice(&arg.to_ne_bytes());
         }
 
         let mut acc: u32 = 0;
@@ -668,35 +687,35 @@ mod tests {
             let insn = prog[pc];
             match insn.code {
                 BPF_LD_W_ABS => {
-                    let off = insn.k as usize;
+                    let off = insn.operand as usize;
                     acc = u32::from_ne_bytes(data[off..off + 4].try_into().unwrap());
                     pc += 1;
                 }
                 BPF_JMP_JA => {
-                    pc += 1 + insn.k as usize;
+                    pc += 1 + insn.operand as usize;
                 }
                 BPF_JMP_JEQ_K => {
-                    pc += 1 + if acc == insn.k {
+                    pc += 1 + if acc == insn.operand {
                         insn.jt as usize
                     } else {
                         insn.jf as usize
                     };
                 }
                 BPF_JMP_JGE_K => {
-                    pc += 1 + if acc >= insn.k {
+                    pc += 1 + if acc >= insn.operand {
                         insn.jt as usize
                     } else {
                         insn.jf as usize
                     };
                 }
                 BPF_JMP_JSET_K => {
-                    pc += 1 + if (acc & insn.k) != 0 {
+                    pc += 1 + if (acc & insn.operand) != 0 {
                         insn.jt as usize
                     } else {
                         insn.jf as usize
                     };
                 }
-                BPF_RET_K => return insn.k,
+                BPF_RET_K => return insn.operand,
                 other => panic!("unsupported BPF opcode 0x{other:x}"),
             }
         }
@@ -727,31 +746,46 @@ mod tests {
     fn seccomp_default_policy_enforces_network_subprocess_and_dangerous_syscalls() {
         let filter = PreparedSeccomp::build(false, false).unwrap();
         let prog = filter.as_slice();
-        let a = arch::EXPECTED_AUDIT_ARCH;
+        let audit_arch = arch::EXPECTED_AUDIT_ARCH;
 
         // Every always-denied syscall -> EPERM
         for &nr in arch::ALWAYS_DENIED {
-            assert_eq!(eval_bpf(prog, a, nr, [0; 6]), RET_EPERM, "syscall {nr}");
+            assert_eq!(
+                eval_bpf(prog, audit_arch, nr, [0; 6]),
+                RET_EPERM,
+                "syscall {nr}"
+            );
         }
 
         // Subprocess syscalls -> EPERM
         for &nr in arch::SUBPROCESS_DENIED {
-            assert_eq!(eval_bpf(prog, a, nr, [0; 6]), RET_EPERM, "syscall {nr}");
+            assert_eq!(
+                eval_bpf(prog, audit_arch, nr, [0; 6]),
+                RET_EPERM,
+                "syscall {nr}"
+            );
         }
 
         // Network syscalls -> EPERM
         for &nr in arch::NETWORK_DENIED {
-            assert_eq!(eval_bpf(prog, a, nr, [0; 6]), RET_EPERM, "syscall {nr}");
+            assert_eq!(
+                eval_bpf(prog, audit_arch, nr, [0; 6]),
+                RET_EPERM,
+                "syscall {nr}"
+            );
         }
 
         // clone3 -> ENOSYS (glibc pthread fallback)
-        assert_eq!(eval_bpf(prog, a, arch::SYS_CLONE3, [0; 6]), RET_ENOSYS);
+        assert_eq!(
+            eval_bpf(prog, audit_arch, arch::SYS_CLONE3, [0; 6]),
+            RET_ENOSYS
+        );
 
         // clone with CLONE_THREAD -> ALLOW
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_CLONE,
                 [u64::from(CLONE_THREAD), 0, 0, 0, 0, 0]
             ),
@@ -762,7 +796,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_CLONE,
                 [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]
             ),
@@ -773,7 +807,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_CLONE,
                 [u64::from(CLONE_THREAD | CLONE_NEWUSER), 0, 0, 0, 0, 0]
             ),
@@ -784,7 +818,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_CLONE,
                 [(1u64 << 32) | u64::from(CLONE_THREAD), 0, 0, 0, 0, 0]
             ),
@@ -795,7 +829,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_SOCKETPAIR,
                 [u64::from(AF_UNIX_U32), 0, 0, 0, 0, 0]
             ),
@@ -804,7 +838,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_SOCKETPAIR,
                 [libc::AF_INET as u64, 0, 0, 0, 0, 0]
             ),
@@ -815,7 +849,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_CLONE,
                 [u64::from(CLONE_THREAD | CLONE_NEWTIME), 0, 0, 0, 0, 0]
             ),
@@ -827,7 +861,7 @@ mod tests {
             assert_eq!(
                 eval_bpf(
                     prog,
-                    a,
+                    audit_arch,
                     arch::SYS_PRCTL,
                     [u64::from(blocked_op), 0, 0, 0, 0, 0]
                 ),
@@ -838,7 +872,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_PRCTL,
                 [(1u64 << 32) | u64::from(PR_SET_PDEATHSIG), 0, 0, 0, 0, 0]
             ),
@@ -847,7 +881,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_PRCTL,
                 [libc::PR_GET_NO_NEW_PRIVS as u64, 0, 0, 0, 0, 0]
             ),
@@ -856,11 +890,21 @@ mod tests {
 
         // Normal read/write/execve allowed
         assert_eq!(
-            eval_bpf(prog, a, libc::SYS_read as u32, [0; 6]),
+            eval_bpf(
+                prog,
+                audit_arch,
+                u32::try_from(libc::SYS_read).unwrap(),
+                [0; 6]
+            ),
             SECCOMP_RET_ALLOW
         );
         assert_eq!(
-            eval_bpf(prog, a, libc::SYS_execve as u32, [0; 6]),
+            eval_bpf(
+                prog,
+                audit_arch,
+                u32::try_from(libc::SYS_execve).unwrap(),
+                [0; 6]
+            ),
             SECCOMP_RET_ALLOW
         );
     }
@@ -869,17 +913,21 @@ mod tests {
     fn seccomp_allow_network_and_subprocess_still_blocks_escape_syscalls() {
         let filter = PreparedSeccomp::build(true, true).unwrap();
         let prog = filter.as_slice();
-        let a = arch::EXPECTED_AUDIT_ARCH;
+        let audit_arch = arch::EXPECTED_AUDIT_ARCH;
 
         // Always-denied escape syscalls STILL blocked
         for &nr in arch::ALWAYS_DENIED {
-            assert_eq!(eval_bpf(prog, a, nr, [0; 6]), RET_EPERM, "syscall {nr}");
+            assert_eq!(
+                eval_bpf(prog, audit_arch, nr, [0; 6]),
+                RET_EPERM,
+                "syscall {nr}"
+            );
         }
         // clone with namespace flag STILL blocked
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_CLONE,
                 [u64::from(CLONE_NEWNET), 0, 0, 0, 0, 0]
             ),
@@ -889,7 +937,7 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
+                audit_arch,
                 arch::SYS_CLONE,
                 [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]
             ),
@@ -899,8 +947,8 @@ mod tests {
         assert_eq!(
             eval_bpf(
                 prog,
-                a,
-                libc::SYS_socket as u32,
+                audit_arch,
+                u32::try_from(libc::SYS_socket).unwrap(),
                 [libc::AF_INET as u64, 0, 0, 0, 0, 0]
             ),
             SECCOMP_RET_ALLOW

@@ -44,6 +44,10 @@ const MAX_STORE_SIG_BYTES: usize = 1024;
 const MAX_LOCAL_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Return the compile-time host [`TargetTriple`] (e.g. `x86_64-unknown-linux-gnu`).
+#[expect(
+    clippy::expect_used,
+    reason = "the build script sets this from Cargo's TARGET, which is a short non-empty triple"
+)]
 pub fn current_target_triple() -> TargetTriple {
     TargetTriple::new(env!("OMS_HOST_TARGET_TRIPLE"))
         .expect("compile-time TARGET triple must be a valid TargetTriple")
@@ -84,9 +88,7 @@ impl StoreConfig {
         public_key_hex: impl Into<String>,
         root_path: impl Into<PathBuf>,
     ) -> Result<Self, StoreError> {
-        let public_key_hex = public_key_hex.into();
-        let root_path = root_path.into();
-        let root = TrustedStoreRoot::new(trust_root_id.clone(), public_key_hex.clone(), root_path)?;
+        let root = TrustedStoreRoot::new(trust_root_id, public_key_hex, root_path)?;
         Ok(Self {
             trust_root_id: root.trust_root_id,
             public_key_hex: root.public_key_hex,
@@ -149,8 +151,6 @@ impl StoreConfig {
 
 /// Returns `true` if `source` looks like a remote network/VCS/registry store URI.
 pub fn is_remote_store_uri(source: &str) -> bool {
-    let trimmed = source.trim();
-    let lower = trimmed.to_ascii_lowercase();
     const REMOTE_PREFIXES: &[&str] = &[
         "http://",
         "https://",
@@ -166,7 +166,12 @@ pub fn is_remote_store_uri(source: &str) -> bool {
         "ws://",
         "wss://",
     ];
-    if REMOTE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+    let trimmed = source.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if REMOTE_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
         return true;
     }
     // SCP-style git remote syntax, e.g. `git@github.com:org/repo.git`.
@@ -465,7 +470,7 @@ impl StoreIndex {
         let mut canonical = self.clone();
         canonical
             .targets
-            .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+            .sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
         let mut bytes = serde_json::to_vec_pretty(&canonical)?;
         bytes.push(b'\n');
         Ok(bytes)
@@ -484,21 +489,23 @@ impl StoreIndex {
         self.validate()?;
 
         let requested_version = match version {
-            Some(v) => Some(semver::Version::parse(v).map_err(|e| {
-                StoreError::InvalidStoreIndex(format!("invalid requested version '{v}': {e}"))
+            Some(raw_version) => Some(semver::Version::parse(raw_version).map_err(|error| {
+                StoreError::InvalidStoreIndex(format!(
+                    "invalid requested version '{raw_version}': {error}"
+                ))
             })?),
             None => None,
         };
 
         // Fail closed if caller's casing differs from a case-folding match in the index.
         let requested_lower = module_id.to_lowercase();
-        for t in &self.targets {
-            if t.module_id.as_str().to_lowercase() == requested_lower
-                && t.module_id.as_str() != module_id
+        for target in &self.targets {
+            if target.module_id.as_str().to_lowercase() == requested_lower
+                && target.module_id.as_str() != module_id
             {
                 return Err(StoreError::InvalidStoreIndex(format!(
                     "module_id lookup '{}' collides case-insensitively with indexed module '{}'",
-                    module_id, t.module_id
+                    module_id, target.module_id
                 )));
             }
         }
@@ -506,16 +513,16 @@ impl StoreIndex {
         let mut matches: Vec<&SignedTargetEntry> = self
             .targets
             .iter()
-            .filter(|t| {
-                t.module_id.as_str() == module_id
-                    && &t.target_triple == target_triple
+            .filter(|target| {
+                target.module_id.as_str() == module_id
+                    && &target.target_triple == target_triple
                     && requested_version
                         .as_ref()
-                        .is_none_or(|wanted| &t.version == wanted)
+                        .is_none_or(|wanted| &target.version == wanted)
             })
             .collect();
 
-        matches.sort_by(|a, b| a.version.cmp(&b.version));
+        matches.sort_by(|left, right| left.version.cmp(&right.version));
         matches.pop().ok_or_else(|| StoreError::TargetNotFound {
             module_id: module_id.to_owned(),
             version: version.map(ToOwned::to_owned),
@@ -547,13 +554,13 @@ impl StoreKeypair {
 
     /// Reconstruct a keypair from a 64-character hex-encoded 32-byte Ed25519 secret seed.
     pub fn from_secret_hex(secret_hex: &str) -> Result<Self, StoreError> {
-        let raw = hex::decode(secret_hex.trim()).map_err(|e| {
-            StoreError::InvalidTrustRoot(format!("invalid Ed25519 secret key hex: {e}"))
+        let raw = hex::decode(secret_hex.trim()).map_err(|error| {
+            StoreError::InvalidTrustRoot(format!("invalid Ed25519 secret key hex: {error}"))
         })?;
-        let seed: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+        let seed: [u8; 32] = raw.try_into().map_err(|rejected: Vec<u8>| {
             StoreError::InvalidTrustRoot(format!(
                 "Ed25519 secret key must be 32 bytes, got {}",
-                v.len()
+                rejected.len()
             ))
         })?;
         Ok(Self {
@@ -580,17 +587,18 @@ impl StoreKeypair {
 
 /// Decode a 64-char hex Ed25519 verifying key.
 pub fn decode_verifying_key(public_key_hex: &str) -> Result<VerifyingKey, StoreError> {
-    let raw = hex::decode(public_key_hex.trim()).map_err(|e| {
-        StoreError::InvalidTrustRoot(format!("invalid Ed25519 public key hex: {e}"))
+    let raw = hex::decode(public_key_hex.trim()).map_err(|error| {
+        StoreError::InvalidTrustRoot(format!("invalid Ed25519 public key hex: {error}"))
     })?;
-    let bytes: [u8; 32] = raw.try_into().map_err(|v: Vec<u8>| {
+    let bytes: [u8; 32] = raw.try_into().map_err(|rejected: Vec<u8>| {
         StoreError::InvalidTrustRoot(format!(
             "Ed25519 public key must be 32 bytes, got {}",
-            v.len()
+            rejected.len()
         ))
     })?;
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|e| StoreError::InvalidTrustRoot(format!("invalid Ed25519 public key point: {e}")))
+    VerifyingKey::from_bytes(&bytes).map_err(|error| {
+        StoreError::InvalidTrustRoot(format!("invalid Ed25519 public key point: {error}"))
+    })
 }
 
 /// Verify an Ed25519 detached signature (hex-encoded) over `message` against `public_key_hex`.
@@ -600,20 +608,21 @@ pub fn verify_ed25519_signature(
     signature_hex: &str,
 ) -> Result<(), StoreError> {
     let verifying_key = decode_verifying_key(public_key_hex)?;
-    let sig_raw = hex::decode(signature_hex.trim()).map_err(|e| StoreError::InvalidSignature {
-        reason: format!("invalid Ed25519 signature hex: {e}"),
-    })?;
+    let sig_raw =
+        hex::decode(signature_hex.trim()).map_err(|error| StoreError::InvalidSignature {
+            reason: format!("invalid Ed25519 signature hex: {error}"),
+        })?;
     let sig_bytes: [u8; 64] =
         sig_raw
             .try_into()
-            .map_err(|v: Vec<u8>| StoreError::InvalidSignature {
-                reason: format!("Ed25519 signature must be 64 bytes, got {}", v.len()),
+            .map_err(|rejected: Vec<u8>| StoreError::InvalidSignature {
+                reason: format!("Ed25519 signature must be 64 bytes, got {}", rejected.len()),
             })?;
     let signature = Signature::from_bytes(&sig_bytes);
     verifying_key
         .verify(message, &signature)
-        .map_err(|e| StoreError::InvalidSignature {
-            reason: format!("Ed25519 signature verification failed: {e}"),
+        .map_err(|error| StoreError::InvalidSignature {
+            reason: format!("Ed25519 signature verification failed: {error}"),
         })
 }
 
@@ -695,7 +704,7 @@ pub fn package_module_tar_gz(
     }
 
     // Sort archive entries deterministically by canonical path.
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
 
     let gz_encoder = GzEncoder::new(Vec::new(), Compression::fast());
     let mut tar_builder = tar::Builder::new(gz_encoder);
@@ -710,23 +719,23 @@ pub fn package_module_tar_gz(
         header.set_mtime(0);
         header
             .set_path(&path)
-            .map_err(|e| StoreError::io(format!("set tar header path '{path}'"), e))?;
+            .map_err(|error| StoreError::io(format!("set tar header path '{path}'"), error))?;
         header.set_cksum();
 
         tar_builder
             .append(&header, data)
-            .map_err(|e| StoreError::io(format!("append tar entry '{path}'"), e))?;
+            .map_err(|error| StoreError::io(format!("append tar entry '{path}'"), error))?;
     }
 
     let mut gz_encoder = tar_builder
         .into_inner()
-        .map_err(|e| StoreError::io("finalize tar archive", e))?;
+        .map_err(|error| StoreError::io("finalize tar archive", error))?;
     gz_encoder
         .flush()
-        .map_err(|e| StoreError::io("flush gzip stream", e))?;
+        .map_err(|error| StoreError::io("flush gzip stream", error))?;
     let archive_bytes = gz_encoder
         .finish()
-        .map_err(|e| StoreError::io("finish gzip stream", e))?;
+        .map_err(|error| StoreError::io("finish gzip stream", error))?;
 
     let artifact_digest = ArtifactDigest::sha256_of(&archive_bytes);
 
@@ -820,7 +829,7 @@ pub fn sign_local_store(
     reject_remote_store_uri(&store_root_dir.to_string_lossy())?;
     ensure_private_dir(store_root_dir)?;
 
-    targets.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    targets.sort_by(|left, right| left.sort_key().cmp(&right.sort_key()));
     let index = StoreIndex {
         schema_version: STORE_INDEX_SCHEMA_VERSION,
         store_trust_root_id: trust_root_id.clone(),

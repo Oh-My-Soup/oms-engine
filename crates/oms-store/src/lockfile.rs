@@ -12,7 +12,11 @@
 //! `granted_capabilities`, `trust_roots`, `authority`, etc.) is rejected with
 //! [`StoreError::UntrustedLockfileCannotGrantAuthority`].
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 use oms_contracts::{
     ArtifactDigest, CapabilitySpec, ContentDigest, ModuleId, ModuleIdentity, ModuleTransport,
@@ -134,15 +138,15 @@ impl ProjectLockfile {
     /// with [`StoreError::UntrustedLockfileCannotGrantAuthority`].
     pub fn from_toml_str(input: &str) -> Result<Self, StoreError> {
         let raw_value: toml::Value = toml::from_str(input)
-            .map_err(|e| StoreError::InvalidLockfile(format!("TOML parse error: {e}")))?;
+            .map_err(|error| StoreError::InvalidLockfile(format!("TOML parse error: {error}")))?;
 
         // Pass 1: Explicitly scan the entire TOML tree for any authority/grant spoofing fields
         // BEFORE typed deserialization so callers get the dedicated security error.
         scan_forbidden_authority_fields(&raw_value, "")?;
 
         // Pass 2: Strict typed deserialization (`deny_unknown_fields`).
-        let lockfile: Self = raw_value.try_into().map_err(|e: toml::de::Error| {
-            StoreError::InvalidLockfile(format!("invalid lockfile schema: {e}"))
+        let lockfile: Self = raw_value.try_into().map_err(|error: toml::de::Error| {
+            StoreError::InvalidLockfile(format!("invalid lockfile schema: {error}"))
         })?;
 
         lockfile.validate()?;
@@ -151,16 +155,18 @@ impl ProjectLockfile {
 
     /// Load and strictly validate an `oms.lock` file from disk.
     pub fn load_from_path(path: &Path) -> Result<Self, StoreError> {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| StoreError::io(format!("lstat lockfile '{}'", path.display()), e))?;
+        let meta = fs::symlink_metadata(path).map_err(|error| {
+            StoreError::io(format!("lstat lockfile '{}'", path.display()), error)
+        })?;
         if meta.file_type().is_symlink() {
             return Err(StoreError::InvalidLockfile(format!(
                 "refusing symlink lockfile '{}'",
                 path.display()
             )));
         }
-        let content = fs::read_to_string(path)
-            .map_err(|e| StoreError::io(format!("read lockfile '{}'", path.display()), e))?;
+        let content = fs::read_to_string(path).map_err(|error| {
+            StoreError::io(format!("read lockfile '{}'", path.display()), error)
+        })?;
         Self::from_toml_str(&content)
     }
 
@@ -169,10 +175,10 @@ impl ProjectLockfile {
     pub fn load_or_new(path: &Path) -> Result<Self, StoreError> {
         match fs::symlink_metadata(path) {
             Ok(_) => Self::load_from_path(path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
-            Err(e) => Err(StoreError::io(
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(error) => Err(StoreError::io(
                 format!("lstat lockfile '{}'", path.display()),
-                e,
+                error,
             )),
         }
     }
@@ -187,7 +193,7 @@ impl ProjectLockfile {
         }
 
         let mut casing: HashMap<String, String> = HashMap::new();
-        let mut seen: HashMap<(String, String), ()> = HashMap::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
         for entry in &self.modules {
             let lower_mod = entry.module_id.as_str().to_lowercase();
             if let Some(prev) = casing.get(&lower_mod) {
@@ -202,7 +208,7 @@ impl ProjectLockfile {
             }
 
             let key = (lower_mod, entry.target_triple.as_str().to_lowercase());
-            if seen.insert(key, ()).is_some() {
+            if !seen.insert(key) {
                 return Err(StoreError::InvalidLockfile(format!(
                     "duplicate lockfile entry for ({}, {})",
                     entry.module_id, entry.target_triple
@@ -215,16 +221,22 @@ impl ProjectLockfile {
     /// Upsert a resolved module entry (replacing any previous lock entry for the same
     /// `(module_id, target_triple)`) and maintain deterministic ordering.
     pub fn upsert_entry(&mut self, entry: LockedModuleEntry) {
-        self.modules.retain(|e| {
-            !(e.module_id == entry.module_id && e.target_triple == entry.target_triple)
+        self.modules.retain(|existing| {
+            !(existing.module_id == entry.module_id
+                && existing.target_triple == entry.target_triple)
         });
         self.modules.push(entry);
-        self.modules.sort_by(|a, b| {
-            (a.module_id.as_str(), a.target_triple.as_str(), &a.version).cmp(&(
-                b.module_id.as_str(),
-                b.target_triple.as_str(),
-                &b.version,
-            ))
+        self.modules.sort_by(|left, right| {
+            (
+                left.module_id.as_str(),
+                left.target_triple.as_str(),
+                &left.version,
+            )
+                .cmp(&(
+                    right.module_id.as_str(),
+                    right.target_triple.as_str(),
+                    &right.version,
+                ))
         });
     }
 
@@ -234,16 +246,16 @@ impl ProjectLockfile {
         module_id: &str,
         target_triple: &TargetTriple,
     ) -> Option<&LockedModuleEntry> {
-        self.modules
-            .iter()
-            .find(|e| e.module_id.as_str() == module_id && &e.target_triple == target_triple)
+        self.modules.iter().find(|entry| {
+            entry.module_id.as_str() == module_id && &entry.target_triple == target_triple
+        })
     }
 
     /// Serialize to canonical TOML text.
     pub fn to_toml_string(&self) -> Result<String, StoreError> {
         self.validate()?;
         toml::to_string_pretty(self)
-            .map_err(|e| StoreError::InvalidLockfile(format!("TOML serialize error: {e}")))
+            .map_err(|error| StoreError::InvalidLockfile(format!("TOML serialize error: {error}")))
     }
 
     /// Atomically persist this resolution-only lockfile (temp file + fsync + rename).
@@ -256,19 +268,19 @@ impl ProjectLockfile {
 fn scan_forbidden_authority_fields(value: &toml::Value, prefix: &str) -> Result<(), StoreError> {
     match value {
         toml::Value::Table(table) => {
-            for (k, v) in table {
-                let lower = k.to_ascii_lowercase();
+            for (key, child) in table {
+                let lower = key.to_ascii_lowercase();
                 let full_path = if prefix.is_empty() {
-                    k.clone()
+                    key.clone()
                 } else {
-                    format!("{prefix}.{k}")
+                    format!("{prefix}.{key}")
                 };
                 if FORBIDDEN_AUTHORITY_KEYS.iter().any(|&bad| bad == lower) {
                     return Err(StoreError::UntrustedLockfileCannotGrantAuthority {
                         field: full_path,
                     });
                 }
-                scan_forbidden_authority_fields(v, &full_path)?;
+                scan_forbidden_authority_fields(child, &full_path)?;
             }
         }
         toml::Value::Array(items) => {

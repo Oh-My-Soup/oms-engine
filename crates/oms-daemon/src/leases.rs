@@ -70,11 +70,9 @@ impl SessionLeaseRecord {
 
     /// Project this lease record into the Verus-verified [`oms_kernel::LeaseState`].
     pub fn to_kernel_lease_state(&self, now_unix_ms: u64) -> KernelLeaseState {
-        let holder_id = self
-            .holder
-            .as_ref()
-            .map(|h| KernelWriterId(h.engine_id.as_u64()))
-            .unwrap_or(KernelWriterId(0));
+        let holder_id = self.holder.as_ref().map_or(KernelWriterId(0), |holder| {
+            KernelWriterId(holder.engine_id.as_u64())
+        });
         KernelLeaseState {
             holder: holder_id,
             epoch: KernelLeaseEpoch(self.lease_epoch.as_u64()),
@@ -132,51 +130,48 @@ impl SessionLeaseService {
             .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let expires_at = now_unix_ms.saturating_add(ttl_ms);
 
-        match guard.get_mut(&session_id) {
-            Some(rec) => {
-                if rec.move_state == MoveState::Frozen {
-                    return Err(DaemonError::SessionFrozen(format!(
-                        "{} is frozen under tx {:?}",
-                        rec.lease_key, rec.freeze_tx_id
-                    )));
-                }
-                if rec.is_held_and_valid(now_unix_ms) {
-                    if rec.holder.as_ref() == Some(&holder) {
-                        // Idempotent renewal by same holder keeps current epoch and extends TTL.
-                        rec.expires_at_unix_ms = expires_at;
-                        return Ok(rec.clone());
-                    }
-                    return Err(DaemonError::LeaseConflict(format!(
-                        "{} already held by {:?} (epoch {}) until {}",
-                        rec.lease_key,
-                        rec.holder,
-                        rec.lease_epoch.as_u64(),
-                        rec.expires_at_unix_ms
-                    )));
-                }
-                // Unheld or expired -> strictly increment LeaseEpoch via checked_next()!
-                let next_epoch = rec
-                    .lease_epoch
-                    .checked_next()
-                    .map_err(|e| DaemonError::InvalidArgument(e.to_string()))?;
-                rec.lease_epoch = next_epoch;
-                rec.holder = Some(holder);
-                rec.expires_at_unix_ms = expires_at;
-                Ok(rec.clone())
+        if let Some(rec) = guard.get_mut(&session_id) {
+            if rec.move_state == MoveState::Frozen {
+                return Err(DaemonError::SessionFrozen(format!(
+                    "{} is frozen under tx {:?}",
+                    rec.lease_key, rec.freeze_tx_id
+                )));
             }
-            None => {
-                let rec = SessionLeaseRecord {
-                    lease_key: Self::lease_key(session_id),
-                    session_id,
-                    holder: Some(holder),
-                    lease_epoch: LeaseEpoch::initial(),
-                    expires_at_unix_ms: expires_at,
-                    move_state: MoveState::Active,
-                    freeze_tx_id: None,
-                };
-                guard.insert(session_id, rec.clone());
-                Ok(rec)
+            if rec.is_held_and_valid(now_unix_ms) {
+                if rec.holder.as_ref() == Some(&holder) {
+                    // Idempotent renewal by same holder keeps current epoch and extends TTL.
+                    rec.expires_at_unix_ms = expires_at;
+                    return Ok(rec.clone());
+                }
+                return Err(DaemonError::LeaseConflict(format!(
+                    "{} already held by {:?} (epoch {}) until {}",
+                    rec.lease_key,
+                    rec.holder,
+                    rec.lease_epoch.as_u64(),
+                    rec.expires_at_unix_ms
+                )));
             }
+            // Unheld or expired -> strictly increment LeaseEpoch via checked_next()!
+            let next_epoch = rec
+                .lease_epoch
+                .checked_next()
+                .map_err(|error| DaemonError::InvalidArgument(error.to_string()))?;
+            rec.lease_epoch = next_epoch;
+            rec.holder = Some(holder);
+            rec.expires_at_unix_ms = expires_at;
+            Ok(rec.clone())
+        } else {
+            let rec = SessionLeaseRecord {
+                lease_key: Self::lease_key(session_id),
+                session_id,
+                holder: Some(holder),
+                lease_epoch: LeaseEpoch::initial(),
+                expires_at_unix_ms: expires_at,
+                move_state: MoveState::Active,
+                freeze_tx_id: None,
+            };
+            guard.insert(session_id, rec.clone());
+            Ok(rec)
         }
     }
 
@@ -218,7 +213,7 @@ impl SessionLeaseService {
         let holder_matches = rec
             .holder
             .as_ref()
-            .is_some_and(|h| h.engine_id == engine_id);
+            .is_some_and(|holder| holder.engine_id == engine_id);
         if !holder_matches || rec.lease_epoch != lease_epoch {
             return Err(DaemonError::StaleLeaseEpoch(format!(
                 "{} holder/epoch mismatch (expected epoch {}, got {})",
@@ -257,7 +252,7 @@ impl SessionLeaseService {
         let holder_matches = rec
             .holder
             .as_ref()
-            .is_some_and(|h| h.engine_id == engine_id);
+            .is_some_and(|holder| holder.engine_id == engine_id);
         if !holder_matches || rec.lease_epoch != lease_epoch || !rec.is_held_and_valid(now_unix_ms)
         {
             return Err(DaemonError::StaleLeaseEpoch(format!(
@@ -294,36 +289,33 @@ impl SessionLeaseService {
             .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
         let expires_at = now_unix_ms.saturating_add(ttl_ms);
 
-        match guard.get_mut(&session_id) {
-            Some(rec) => {
-                if rec.move_state == MoveState::Frozen {
-                    return Err(DaemonError::SessionFrozen(format!(
-                        "{} takeover blocked while frozen under tx {:?}",
-                        rec.lease_key, rec.freeze_tx_id
-                    )));
-                }
-                let next_epoch = rec
-                    .lease_epoch
-                    .checked_next()
-                    .map_err(|e| DaemonError::InvalidArgument(e.to_string()))?;
-                rec.lease_epoch = next_epoch;
-                rec.holder = Some(new_holder);
-                rec.expires_at_unix_ms = expires_at;
-                Ok(rec.clone())
+        if let Some(rec) = guard.get_mut(&session_id) {
+            if rec.move_state == MoveState::Frozen {
+                return Err(DaemonError::SessionFrozen(format!(
+                    "{} takeover blocked while frozen under tx {:?}",
+                    rec.lease_key, rec.freeze_tx_id
+                )));
             }
-            None => {
-                let rec = SessionLeaseRecord {
-                    lease_key: Self::lease_key(session_id),
-                    session_id,
-                    holder: Some(new_holder),
-                    lease_epoch: LeaseEpoch::initial(),
-                    expires_at_unix_ms: expires_at,
-                    move_state: MoveState::Active,
-                    freeze_tx_id: None,
-                };
-                guard.insert(session_id, rec.clone());
-                Ok(rec)
-            }
+            let next_epoch = rec
+                .lease_epoch
+                .checked_next()
+                .map_err(|error| DaemonError::InvalidArgument(error.to_string()))?;
+            rec.lease_epoch = next_epoch;
+            rec.holder = Some(new_holder);
+            rec.expires_at_unix_ms = expires_at;
+            Ok(rec.clone())
+        } else {
+            let rec = SessionLeaseRecord {
+                lease_key: Self::lease_key(session_id),
+                session_id,
+                holder: Some(new_holder),
+                lease_epoch: LeaseEpoch::initial(),
+                expires_at_unix_ms: expires_at,
+                move_state: MoveState::Active,
+                freeze_tx_id: None,
+            };
+            guard.insert(session_id, rec.clone());
+            Ok(rec)
         }
     }
 

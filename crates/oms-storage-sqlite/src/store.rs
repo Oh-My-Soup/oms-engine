@@ -130,7 +130,7 @@ pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
                     }
                     true
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     std::fs::create_dir_all(parent).map_err(|err| {
                         SdkError::Internal(format!(
                             "failed to create parent directory `{}`: {err}",
@@ -139,9 +139,9 @@ pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
                     })?;
                     false
                 }
-                Err(e) => {
+                Err(error) => {
                     return Err(SdkError::Internal(format!(
-                        "failed to stat parent directory `{}`: {e}",
+                        "failed to stat parent directory `{}`: {error}",
                         parent.display()
                     )));
                 }
@@ -163,9 +163,9 @@ pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
 
                 if (!existed || owned_by_self) && !is_shared_dir {
                     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|e| {
+                        .map_err(|error| {
                             SdkError::Internal(format!(
-                                "failed to set 0o700 on SQLite parent directory `{}`: {e}",
+                                "failed to set 0o700 on SQLite parent directory `{}`: {error}",
                                 parent.display()
                             ))
                         })?;
@@ -181,12 +181,14 @@ pub(crate) fn harden_sqlite_db_files(path: &Path) -> Result<(), SdkError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
-            SdkError::Internal(format!(
-                "failed to set 0o600 on SQLite database `{}`: {e}",
-                path.display()
-            ))
-        })?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| {
+                SdkError::Internal(format!(
+                    "failed to set 0o600 on SQLite database `{}`: {error}",
+                    path.display()
+                ))
+            },
+        )?;
         // Best-effort restrict WAL/SHM sidecar files if SQLite created them.
         for suffix in ["-wal", "-shm"] {
             let mut sidecar = path.as_os_str().to_os_string();
@@ -194,6 +196,10 @@ pub(crate) fn harden_sqlite_db_files(path: &Path) -> Result<(), SdkError> {
             let sidecar_path = Path::new(&sidecar);
             if let Ok(meta) = std::fs::symlink_metadata(sidecar_path) {
                 if !meta.file_type().is_symlink() && meta.is_file() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best effort: SQLite may remove a sidecar between the stat and the chmod"
+                    )]
                     let _ = std::fs::set_permissions(
                         sidecar_path,
                         std::fs::Permissions::from_mode(0o600),
@@ -274,8 +280,9 @@ impl SqliteSessionStore {
         let revision_i64 = u64_to_i64(header.revision, "revision")?;
         let lease_holder_i64 = u64_to_i64(initial_writer_id.as_u64(), "lease_holder")?;
         let lease_epoch_i64 = u64_to_i64(lease_epoch.as_u64(), "lease_epoch")?;
-        let header_json = serde_json::to_string(&header)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+        let header_json = serde_json::to_string(&header).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+        })?;
 
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -339,7 +346,7 @@ impl SqliteSessionStore {
                 "SELECT header_json, revision, lease_epoch, move_state
                  FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -365,14 +372,15 @@ impl SqliteSessionStore {
         }
 
         let mut header: SessionHeader = serde_json::from_str(&header_json)
-            .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
         header.lease_holder = new_writer_id;
         header.lease_epoch = new_lease_epoch;
         header.revision = i64_to_u64(revision_i64, "revision")?;
         header.updated_at_unix_ms = now_unix_ms();
 
-        let updated_json = serde_json::to_string(&header)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+        let updated_json = serde_json::to_string(&header).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+        })?;
 
         let changed = tx
             .execute(
@@ -479,7 +487,7 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         match state_str {
-            Some(s) => MoveState::from_db_str(&s),
+            Some(stored) => MoveState::from_db_str(&stored),
             None => Err(SdkError::NotFound(format!(
                 "session {session_id} not found"
             ))),
@@ -518,7 +526,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT title FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -611,8 +619,8 @@ impl SqliteSessionStore {
         }
 
         let scope = session_blob_scope(fence.session_id);
-        let receipt_json = serde_json::to_string(receipt).map_err(|e| {
-            SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+        let receipt_json = serde_json::to_string(receipt).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
         })?;
 
         let mut conn = self.lock_conn()?;
@@ -661,8 +669,8 @@ impl SqliteSessionStore {
     ) -> Result<u64, SdkError> {
         receipt.validate_delivery_invariants()?;
 
-        let receipt_json = serde_json::to_string(receipt).map_err(|e| {
-            SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+        let receipt_json = serde_json::to_string(receipt).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
         })?;
 
         let mut conn = self.lock_conn()?;
@@ -743,7 +751,7 @@ impl SqliteSessionStore {
                 "SELECT receipt_json FROM injection_receipts
                  WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
                 params![injection_id, session_id_i64, branch_id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -756,7 +764,7 @@ impl SqliteSessionStore {
         })?;
 
         let mut receipt: InjectionReceipt = serde_json::from_str(&current_json)
-            .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
 
         validate_delivery_transition(receipt.delivery_state, new_state)?;
 
@@ -772,8 +780,8 @@ impl SqliteSessionStore {
         receipt.delivered_at_unix_ms = effective_delivered_at;
         receipt.validate_delivery_invariants()?;
 
-        let updated_json = serde_json::to_string(&receipt).map_err(|e| {
-            SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+        let updated_json = serde_json::to_string(&receipt).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
         })?;
         let delivered_at_i64 = match receipt.delivered_at_unix_ms {
             Some(ts) => Some(u64_to_i64(ts, "delivered_at_unix_ms")?),
@@ -822,15 +830,15 @@ impl SqliteSessionStore {
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![session_id_i64, effect_id_i64], |r| {
-                r.get::<_, String>(0)
+            .query_map(params![session_id_i64, effect_id_i64], |row| {
+                row.get::<_, String>(0)
             })
             .map_err(sqlite_err)?;
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(sqlite_err)?;
             let receipt: InjectionReceipt = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
             out.push(receipt);
         }
         Ok(out)
@@ -846,7 +854,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT receipt_json FROM injection_receipts WHERE injection_id = ?1",
                 params![injection_id],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -854,7 +862,7 @@ impl SqliteSessionStore {
         match json {
             Some(j) => serde_json::from_str(&j)
                 .map(Some)
-                .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}"))),
+                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}"))),
             None => Ok(None),
         }
     }
@@ -867,7 +875,7 @@ impl SqliteSessionStore {
         branch_id: BranchId,
     ) -> Result<Vec<InjectionReceipt>, SdkError> {
         let records = self.load_adopted_receipt_records(session_id, branch_id)?;
-        Ok(records.into_iter().map(|r| r.receipt).collect())
+        Ok(records.into_iter().map(|record| record.receipt).collect())
     }
 
     /// Load all `CanonicallyAdopted` receipts along with their deletion-override erasure metadata.
@@ -892,11 +900,11 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![session_id_i64, branch_id_i64], |r| {
+            .query_map(params![session_id_i64, branch_id_i64], |row| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
                 ))
             })
             .map_err(sqlite_err)?;
@@ -905,7 +913,7 @@ impl SqliteSessionStore {
         for row in rows {
             let (json, erased_int, erased_at_opt) = row.map_err(sqlite_err)?;
             let receipt: InjectionReceipt = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
             let erased_at_unix_ms = match erased_at_opt {
                 Some(ts) => Some(i64_to_u64(ts, "erased_at")?),
                 None => None,
@@ -933,7 +941,7 @@ impl SqliteSessionStore {
                  FROM injection_receipts
                  WHERE injection_id = ?1",
                 params![injection_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -956,7 +964,7 @@ impl SqliteSessionStore {
         }
 
         let receipt: InjectionReceipt = serde_json::from_str(&receipt_json)
-            .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
 
         let scope = session_blob_scope(session_id);
         let bytes = load_blob_scoped_conn(&conn, &receipt.rendered_content_ref, &scope)?;
@@ -1000,12 +1008,15 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .map_err(sqlite_err)?;
             for row in rows {
                 let (id, json) = row.map_err(sqlite_err)?;
-                let receipt: InjectionReceipt = serde_json::from_str(&json)
-                    .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+                let receipt: InjectionReceipt = serde_json::from_str(&json).map_err(|error| {
+                    SdkError::Internal(format!("corrupt receipt_json: {error}"))
+                })?;
                 if &receipt.visibility_scope == scope {
                     matching_ids.push(id);
                 }
@@ -1031,6 +1042,13 @@ impl SqliteSessionStore {
         &self,
         session_id: SessionId,
     ) -> Result<Vec<JournalEntry>, SdkError> {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        enum EffectKey {
+            Effect(u64),
+            LogicalCall(u64),
+            Row(i64),
+        }
+
         let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let conn = self.lock_conn()?;
 
@@ -1043,17 +1061,10 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![session_id_i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            .query_map(params![session_id_i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(sqlite_err)?;
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        enum EffectKey {
-            Effect(u64),
-            LogicalCall(u64),
-            Row(i64),
-        }
 
         let mut resolved_effects: HashSet<u64> = HashSet::new();
         let mut resolved_calls: HashSet<u64> = HashSet::new();
@@ -1062,7 +1073,7 @@ impl SqliteSessionStore {
         for row in rows {
             let (seq, json) = row.map_err(sqlite_err)?;
             let entry: JournalEntry = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt entry_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt entry_json: {error}")))?;
 
             if is_terminal_lifecycle_state(entry.state) {
                 if let Some(eid) = entry.effect_id {
@@ -1129,8 +1140,8 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![session_id_i64], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            .query_map(params![session_id_i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(sqlite_err)?;
 
@@ -1141,7 +1152,7 @@ impl SqliteSessionStore {
         for row in rows {
             let (seq, json) = row.map_err(sqlite_err)?;
             let entry: JournalEntry = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt entry_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt entry_json: {error}")))?;
 
             let kind = entry
                 .payload_json
@@ -1210,7 +1221,7 @@ impl SqliteSessionStore {
             .collect();
 
         pending.sort_by_key(|(seq, _)| *seq);
-        Ok(pending.into_iter().map(|(_, e)| e).collect())
+        Ok(pending.into_iter().map(|(_, entry)| entry).collect())
     }
 
     /// Load durable monotonic high-water ID counters for `session_id` (Astra `H9`).
@@ -1229,7 +1240,7 @@ impl SqliteSessionStore {
                 "SELECT next_run_id, next_attempt_id, next_batch_id, next_trajectory_seq
                  FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -1251,40 +1262,42 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+                .query_map(params![session_id_i64], |columns| {
+                    columns.get::<_, String>(0)
+                })
                 .map_err(sqlite_err)?;
             for row in rows {
                 let json = row.map_err(sqlite_err)?;
                 let entry: JournalEntry = serde_json::from_str(&json)
-                    .map_err(|e| SdkError::Internal(format!("corrupt entry_json: {e}")))?;
-                if let Some(v) = entry
+                    .map_err(|error| SdkError::Internal(format!("corrupt entry_json: {error}")))?;
+                if let Some(value) = entry
                     .payload_json
                     .get("run_id")
                     .and_then(serde_json::Value::as_u64)
                 {
-                    max_run = max_run.max(v);
+                    max_run = max_run.max(value);
                 }
-                if let Some(v) = entry
+                if let Some(value) = entry
                     .payload_json
                     .get("attempt_id")
                     .and_then(serde_json::Value::as_u64)
                 {
-                    max_attempt = max_attempt.max(v);
+                    max_attempt = max_attempt.max(value);
                 }
-                if let Some(v) = entry
+                if let Some(value) = entry
                     .payload_json
                     .get("batch_id")
                     .and_then(serde_json::Value::as_u64)
                 {
-                    max_batch = max_batch.max(v);
+                    max_batch = max_batch.max(value);
                 }
-                if let Some(v) = entry
+                if let Some(value) = entry
                     .payload_json
                     .get("trajectory_seq")
                     .or_else(|| entry.payload_json.get("trajectory_event_id"))
                     .and_then(serde_json::Value::as_u64)
                 {
-                    max_traj = max_traj.max(v);
+                    max_traj = max_traj.max(value);
                 }
             }
         }
@@ -1367,7 +1380,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT continuation_json FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -1377,7 +1390,7 @@ impl SqliteSessionStore {
         match opt_json {
             Some(json) => serde_json::from_str(&json)
                 .map(Some)
-                .map_err(|e| SdkError::Internal(format!("corrupt continuation_json: {e}"))),
+                .map_err(|error| SdkError::Internal(format!("corrupt continuation_json: {error}"))),
             None => Ok(None),
         }
     }
@@ -1497,8 +1510,8 @@ impl SqliteSessionStore {
                 promote_inline_receipt_tx(&tx, fence.session_id, fence.branch_id, receipt)?;
             }
 
-            let message_json = serde_json::to_string(message).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+            let message_json = serde_json::to_string(message).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize CanonicalMessage: {error}"))
             })?;
             let msg_bytes = message_json.as_bytes();
             let msg_digest = ContentDigest::sha256_of(msg_bytes);
@@ -1538,9 +1551,11 @@ impl SqliteSessionStore {
         // 6. Optional continuation update.
         if let Some(cont_opt) = commit.continuation_update {
             let cont_json = match cont_opt {
-                Some(cont) => Some(serde_json::to_string(&cont).map_err(|e| {
-                    SdkError::Internal(format!("failed to serialize Continuation: {e}"))
-                })?),
+                Some(continuation) => {
+                    Some(serde_json::to_string(&continuation).map_err(|error| {
+                        SdkError::Internal(format!("failed to serialize Continuation: {error}"))
+                    })?)
+                }
                 None => None,
             };
             tx.execute(
@@ -1605,7 +1620,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT header_json, title FROM sessions WHERE session_id = ?1",
                 params![parent_sid_i64],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -1613,7 +1628,7 @@ impl SqliteSessionStore {
             SdkError::NotFound(format!("parent session {parent_session_id} not found"))
         })?;
         let parent_header: SessionHeader = serde_json::from_str(&parent_header_json)
-            .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
 
         // 2. Verify from_branch_id exists on parent_session_id.
         let branch_exists = if parent_header.active_branch_id == from_branch_id {
@@ -1623,21 +1638,21 @@ impl SqliteSessionStore {
                 .query_row(
                     "SELECT COUNT(*) FROM canonical_transcript WHERE session_id = ?1 AND branch_id = ?2",
                     params![parent_sid_i64, from_bid_i64],
-                    |r| r.get(0),
+                    |row| row.get(0),
                 )
                 .map_err(sqlite_err)?;
             let ej_count: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM execution_journal WHERE session_id = ?1 AND branch_id = ?2",
                     params![parent_sid_i64, from_bid_i64],
-                    |r| r.get(0),
+                    |row| row.get(0),
                 )
                 .map_err(sqlite_err)?;
             let ir_count: i64 = tx
                 .query_row(
                     "SELECT COUNT(*) FROM injection_receipts WHERE session_id = ?1 AND branch_id = ?2",
                     params![parent_sid_i64, from_bid_i64],
-                    |r| r.get(0),
+                    |row| row.get(0),
                 )
                 .map_err(sqlite_err)?;
             ct_count > 0 || ej_count > 0 || ir_count > 0
@@ -1653,7 +1668,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT 1 FROM sessions WHERE session_id = ?1",
                 params![new_sid_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -1683,8 +1698,9 @@ impl SqliteSessionStore {
             created_at_unix_ms: now,
             updated_at_unix_ms: now,
         };
-        let child_header_json = serde_json::to_string(&child_header)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+        let child_header_json = serde_json::to_string(&child_header).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+        })?;
         let child_title = label.map(str::to_owned).or(parent_title);
 
         tx.execute(
@@ -1722,11 +1738,11 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![parent_sid_i64, from_bid_i64], |r| {
+                .query_map(params![parent_sid_i64, from_bid_i64], |row| {
                     Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
                     ))
                 })
                 .map_err(sqlite_err)?;
@@ -1740,7 +1756,7 @@ impl SqliteSessionStore {
 
         for (json, erased_int, erased_at_opt) in parent_receipts {
             let mut receipt: InjectionReceipt = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
             let old_id = receipt.injection_id.clone();
             let child_id =
                 compute_forked_injection_id(new_session_id, child_branch, &old_id, &receipt);
@@ -1772,8 +1788,8 @@ impl SqliteSessionStore {
                 )?;
             }
 
-            let child_receipt_json = serde_json::to_string(&receipt).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+            let child_receipt_json = serde_json::to_string(&receipt).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
             })?;
             insert_injection_receipt_for_effect_tx(
                 &tx,
@@ -1804,12 +1820,12 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![parent_sid_i64, from_bid_i64], |r| {
+                .query_map(params![parent_sid_i64, from_bid_i64], |row| {
                     Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, Option<i64>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 })
                 .map_err(sqlite_err)?;
@@ -1824,7 +1840,7 @@ impl SqliteSessionStore {
 
         for (entry_id_i64, parent_entry_opt, msg_json, created_i64) in parent_messages {
             let mut msg: CanonicalMessage = serde_json::from_str(&msg_json)
-                .map_err(|e| SdkError::Internal(format!("corrupt message_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt message_json: {error}")))?;
 
             collect_message_blob_refs(&msg, &mut referenced_blobs);
 
@@ -1854,8 +1870,8 @@ impl SqliteSessionStore {
                 Some(pe) => entry_id_to_child_seq.get(&pe).copied(),
                 None => None,
             };
-            let child_msg_json = serde_json::to_string(&msg).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+            let child_msg_json = serde_json::to_string(&msg).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize CanonicalMessage: {error}"))
             })?;
 
             tx.execute(
@@ -1881,7 +1897,7 @@ impl SqliteSessionStore {
                 .query_row(
                     "SELECT 1 FROM blobs WHERE blob_ref = ?1",
                     params![blob_ref_str],
-                    |r| r.get(0),
+                    |row| row.get(0),
                 )
                 .optional()
                 .map_err(sqlite_err)?;
@@ -1912,7 +1928,7 @@ impl SqliteSessionStore {
                 "SELECT parent_session_id, fork_from_branch_id, fork_label
                  FROM sessions WHERE session_id = ?1",
                 params![sid_i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -1921,9 +1937,9 @@ impl SqliteSessionStore {
             row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
 
         match (parent_opt, branch_opt) {
-            (Some(p), Some(b)) => Ok(Some(SessionForkLineage {
-                parent_session_id: SessionId::new(i64_to_u64(p, "parent_session_id")?),
-                from_branch_id: BranchId::new(i64_to_u64(b, "fork_from_branch_id")?),
+            (Some(parent), Some(branch)) => Ok(Some(SessionForkLineage {
+                parent_session_id: SessionId::new(i64_to_u64(parent, "parent_session_id")?),
+                from_branch_id: BranchId::new(i64_to_u64(branch, "fork_from_branch_id")?),
                 label,
             })),
             _ => Ok(None),
@@ -1960,14 +1976,14 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![limit_i64, offset_i64], |r| {
+            .query_map(params![limit_i64, offset_i64], |row| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             })
             .map_err(sqlite_err)?;
@@ -1977,7 +1993,7 @@ impl SqliteSessionStore {
             let (sid_i64, header_json, rev_i64, epoch_i64, move_state, msg_count_i64) =
                 row.map_err(sqlite_err)?;
             let header: SessionHeader = serde_json::from_str(&header_json)
-                .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
             out.push(SessionListItem {
                 session_id: SessionId::new(i64_to_u64(sid_i64, "session_id")?),
                 active_branch_id: header.active_branch_id,
@@ -2010,14 +2026,14 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
 
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(sqlite_err)?;
             let record: RetentionRecord = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt record_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
             out.push(record);
         }
         Ok(out)
@@ -2040,14 +2056,14 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
 
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(sqlite_err)?;
             let record: RetentionRecord = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt record_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
             out.push(record);
         }
         Ok(out)
@@ -2081,7 +2097,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT session_id, status, record_json FROM retention_outbox WHERE idempotency_key = ?1",
                 params![idempotency_key.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -2096,7 +2112,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT move_state FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| r.get(0),
+                |columns| columns.get(0),
             )
             .optional()
             .map_err(sqlite_err)?
@@ -2124,11 +2140,12 @@ impl SqliteSessionStore {
         }
 
         let mut record: RetentionRecord = serde_json::from_str(&record_json)
-            .map_err(|e| SdkError::Internal(format!("corrupt record_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
         record.status = RetentionStatus::BackendAcknowledged;
         record.acknowledged_at_unix_ms = Some(acked_at_unix_ms);
-        let updated_json = serde_json::to_string(&record)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize RetentionRecord: {e}")))?;
+        let updated_json = serde_json::to_string(&record).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize RetentionRecord: {error}"))
+        })?;
 
         let changed = tx
             .execute(
@@ -2169,7 +2186,7 @@ impl SqliteSessionStore {
             .query_row(
                 "SELECT header_json FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -2177,12 +2194,12 @@ impl SqliteSessionStore {
         match row {
             Some(json) => serde_json::from_str(&json)
                 .map(Some)
-                .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}"))),
+                .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}"))),
             None => Ok(None),
         }
     }
 
-    fn upsert_header_sync(&self, header: SessionHeader) -> Result<(), SdkError> {
+    fn upsert_header_sync(&self, header: &SessionHeader) -> Result<(), SdkError> {
         if header.lease_epoch.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
                 "lease_epoch",
@@ -2193,8 +2210,9 @@ impl SqliteSessionStore {
         let revision_i64 = u64_to_i64(header.revision, "revision")?;
         let lease_holder_i64 = u64_to_i64(header.lease_holder.as_u64(), "lease_holder")?;
         let lease_epoch_i64 = u64_to_i64(header.lease_epoch.as_u64(), "lease_epoch")?;
-        let header_json = serde_json::to_string(&header)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+        let header_json = serde_json::to_string(header).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+        })?;
 
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -2206,7 +2224,15 @@ impl SqliteSessionStore {
                 "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state
                  FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -2296,8 +2322,8 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![session_id_i64, branch_id_i64], |r| {
-                r.get::<_, String>(0)
+            .query_map(params![session_id_i64, branch_id_i64], |row| {
+                row.get::<_, String>(0)
             })
             .map_err(sqlite_err)?;
 
@@ -2305,7 +2331,7 @@ impl SqliteSessionStore {
         for row in rows {
             let json = row.map_err(sqlite_err)?;
             let msg: CanonicalMessage = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt message_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt message_json: {error}")))?;
             out.push(msg);
         }
         Ok(out)
@@ -2324,14 +2350,14 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
 
         let mut out = Vec::new();
         for row in rows {
             let json = row.map_err(sqlite_err)?;
             let entry: JournalEntry = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt entry_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt entry_json: {error}")))?;
             out.push(entry);
         }
         Ok(out)
@@ -2454,8 +2480,8 @@ impl SqliteSessionStore {
 
         // 4. Serialize canonical message ONCE, persist its scoped blob when retention records are
         //    enqueued (Astra `H13`), and insert into `canonical_transcript`.
-        let message_json = serde_json::to_string(&message).map_err(|e| {
-            SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+        let message_json = serde_json::to_string(&message).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize CanonicalMessage: {error}"))
         })?;
 
         if !retention_outbox.is_empty() {
@@ -2507,14 +2533,14 @@ impl SessionStore for SqliteSessionStore {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.load_header_sync(session_id))
             .await
-            .map_err(|e| SdkError::Internal(format!("storage blocking task failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("storage blocking task failed: {error}")))?
     }
 
     async fn upsert_header(&self, header: SessionHeader) -> Result<(), SdkError> {
         let store = self.clone();
-        tokio::task::spawn_blocking(move || store.upsert_header_sync(header))
+        tokio::task::spawn_blocking(move || store.upsert_header_sync(&header))
             .await
-            .map_err(|e| SdkError::Internal(format!("storage blocking task failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("storage blocking task failed: {error}")))?
     }
 
     async fn load_transcript(
@@ -2525,14 +2551,14 @@ impl SessionStore for SqliteSessionStore {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.load_transcript_sync(session_id, branch_id))
             .await
-            .map_err(|e| SdkError::Internal(format!("storage blocking task failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("storage blocking task failed: {error}")))?
     }
 
     async fn load_journal(&self, session_id: SessionId) -> Result<Vec<JournalEntry>, SdkError> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.load_journal_sync(session_id))
             .await
-            .map_err(|e| SdkError::Internal(format!("storage blocking task failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("storage blocking task failed: {error}")))?
     }
 
     async fn append_journal_entry(
@@ -2544,7 +2570,7 @@ impl SessionStore for SqliteSessionStore {
         let fence = fence.clone();
         tokio::task::spawn_blocking(move || store.append_journal_entry_sync(&fence, entry))
             .await
-            .map_err(|e| SdkError::Internal(format!("storage blocking task failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("storage blocking task failed: {error}")))?
     }
 
     async fn commit_exchange_atomic(
@@ -2560,7 +2586,7 @@ impl SessionStore for SqliteSessionStore {
             store.commit_exchange_atomic_sync(&fence, message, journal_entry, retention_outbox)
         })
         .await
-        .map_err(|e| SdkError::Internal(format!("storage blocking task failed: {e}")))?
+        .map_err(|error| SdkError::Internal(format!("storage blocking task failed: {error}")))?
     }
 
     async fn store_blob(&self, digest: &ContentDigest, bytes: &[u8]) -> Result<BlobRef, SdkError> {
@@ -2571,7 +2597,7 @@ impl SessionStore for SqliteSessionStore {
             store.store_blob_scoped(UNSCOPED_BLOB_SCOPE, &digest, &bytes)
         })
         .await
-        .map_err(|e| SdkError::Internal(format!("storage blocking task failed: {e}")))?
+        .map_err(|error| SdkError::Internal(format!("storage blocking task failed: {error}")))?
     }
 
     async fn load_blob(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, SdkError> {
@@ -2579,7 +2605,7 @@ impl SessionStore for SqliteSessionStore {
         let blob_ref = blob_ref.clone();
         tokio::task::spawn_blocking(move || store.load_blob_scoped(&blob_ref, UNSCOPED_BLOB_SCOPE))
             .await
-            .map_err(|e| SdkError::Internal(format!("storage blocking task failed: {e}")))?
+            .map_err(|error| SdkError::Internal(format!("storage blocking task failed: {error}")))?
     }
 }
 
@@ -2605,14 +2631,14 @@ fn check_and_bump_fence_tx(
             "SELECT header_json, revision, lease_holder, lease_epoch, lease_valid, move_state
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| {
+            |row| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -2703,11 +2729,12 @@ fn check_and_bump_fence_tx(
     let new_rev_i64 = u64_to_i64(new_rev, "revision")?;
 
     let mut header: SessionHeader = serde_json::from_str(&header_json)
-        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
     header.revision = new_rev;
     header.updated_at_unix_ms = now_unix_ms();
-    let updated_header_json = serde_json::to_string(&header)
-        .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+    let updated_header_json = serde_json::to_string(&header).map_err(|error| {
+        SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+    })?;
 
     let updated = if require_active_move_state {
         tx.execute(
@@ -2772,7 +2799,7 @@ pub(crate) fn insert_journal_entry_tx(
         .query_row(
             "SELECT COALESCE(MAX(journal_seq), 0) FROM execution_journal WHERE session_id = ?1",
             params![session_id_i64],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .map_err(sqlite_err)?;
 
@@ -2802,8 +2829,9 @@ pub(crate) fn insert_journal_entry_tx(
         None => None,
     };
     let created_at_i64 = u64_to_i64(entry.recorded_at_unix_ms, "recorded_at_unix_ms")?;
-    let entry_json = serde_json::to_string(&entry)
-        .map_err(|e| SdkError::Internal(format!("failed to serialize JournalEntry: {e}")))?;
+    let entry_json = serde_json::to_string(&entry).map_err(|error| {
+        SdkError::Internal(format!("failed to serialize JournalEntry: {error}"))
+    })?;
 
     tx.execute(
         "INSERT INTO execution_journal
@@ -2836,7 +2864,7 @@ pub(crate) fn persist_verified_blob_tx(
         .query_row(
             "SELECT sha256_hex, bytes FROM blobs WHERE blob_ref = ?1",
             params![blob_ref.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -2877,7 +2905,7 @@ pub(crate) fn verify_blob_persisted_tx(
         .query_row(
             "SELECT sha256_hex, bytes FROM blobs WHERE blob_ref = ?1",
             params![blob_ref.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -2908,7 +2936,7 @@ fn load_blob_scoped_conn(
         .query_row(
             "SELECT bytes, sha256_hex FROM blobs WHERE blob_ref = ?1",
             params![blob_ref.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -2920,7 +2948,7 @@ fn load_blob_scoped_conn(
         .query_row(
             "SELECT 1 FROM blob_scopes WHERE blob_ref = ?1 AND session_scope = ?2",
             params![blob_ref.as_str(), authorized_scope],
-            |r| r.get(0),
+            |columns| columns.get(0),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -2986,16 +3014,16 @@ pub(crate) fn insert_injection_receipt_for_effect_tx(
             effect_id_i64
         ],
     )
-    .map_err(|e| match &e {
+    .map_err(|error| match &error {
         rusqlite::Error::SqliteFailure(err, _)
             if err.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
             SdkError::FenceConflict(format!(
-                "injection receipt `{}` constraint violation: {e}",
+                "injection receipt `{}` constraint violation: {error}",
                 receipt.injection_id
             ))
         }
-        _ => sqlite_err(e),
+        _ => sqlite_err(error),
     })?;
 
     Ok(())
@@ -3032,7 +3060,15 @@ fn validate_fence_readonly_tx(tx: &Transaction<'_>, fence: &StorageFence) -> Res
             "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -3139,11 +3175,11 @@ fn load_session_context_scope_tx(
         .query_row(
             "SELECT header_json FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .map_err(sqlite_err)?;
     let header: SessionHeader = serde_json::from_str(&header_json)
-        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
     Ok(context_blob_scope(&header.context_scope))
 }
 
@@ -3159,7 +3195,7 @@ fn promote_single_receipt_by_id_tx(
              FROM injection_receipts
              WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
             params![injection_id, session_id_i64, branch_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -3179,7 +3215,7 @@ fn promote_single_receipt_by_id_tx(
     }
 
     let mut receipt: InjectionReceipt = serde_json::from_str(&json)
-        .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
     if erased == 0 {
         verify_blob_persisted_tx(
             tx,
@@ -3191,8 +3227,8 @@ fn promote_single_receipt_by_id_tx(
     if state_str == "Acknowledged" {
         receipt.delivery_state = DeliveryState::CanonicallyAdopted;
         receipt.validate_delivery_invariants()?;
-        let updated_json = serde_json::to_string(&receipt).map_err(|e| {
-            SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+        let updated_json = serde_json::to_string(&receipt).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
         })?;
         let delivered_at_i64 = u64_to_i64(
             receipt.delivered_at_unix_ms.unwrap_or(0),
@@ -3238,17 +3274,17 @@ fn promote_inline_receipt_tx(
             "SELECT delivery_state FROM injection_receipts
              WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
             params![receipt.injection_id, session_id_i64, branch_id_i64],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()
         .map_err(sqlite_err)?;
 
     match existing_state.as_deref() {
-        Some("Acknowledged") | Some("CanonicallyAdopted") => {
+        Some("Acknowledged" | "CanonicallyAdopted") => {
             receipt.delivery_state = DeliveryState::CanonicallyAdopted;
             receipt.validate_delivery_invariants()?;
-            let updated_json = serde_json::to_string(receipt).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+            let updated_json = serde_json::to_string(receipt).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
             })?;
             let delivered_at_i64 = u64_to_i64(
                 receipt.delivered_at_unix_ms.unwrap_or(0),
@@ -3281,8 +3317,8 @@ fn promote_inline_receipt_tx(
         None => {
             receipt.delivery_state = DeliveryState::CanonicallyAdopted;
             receipt.validate_delivery_invariants()?;
-            let receipt_json = serde_json::to_string(receipt).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+            let receipt_json = serde_json::to_string(receipt).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
             })?;
             insert_injection_receipt_tx(tx, session_id, branch_id, receipt, &receipt_json)?;
         }
@@ -3307,31 +3343,30 @@ fn insert_canonical_message_tx(
                 "SELECT seq FROM canonical_transcript
                  WHERE session_id = ?1 AND branch_id = ?2 AND entry_id = ?3",
                 params![session_id_i64, branch_id_i64, parent_entry_i64],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
 
-        match found {
-            Some(seq) => Some(seq),
-            None => {
-                // Fallback for cross-branch forks referencing an ancestor entry in the same session.
-                let cross_branch: Option<i64> = tx
-                    .query_row(
-                        "SELECT seq FROM canonical_transcript
-                         WHERE session_id = ?1 AND entry_id = ?2
-                         ORDER BY seq ASC LIMIT 1",
-                        params![session_id_i64, parent_entry_i64],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sqlite_err)?;
-                Some(cross_branch.ok_or_else(|| {
-                    SdkError::InvalidArgument(format!(
-                        "parent_entry_id {parent_entry_id} not found in canonical_transcript for session {session_id}"
-                    ))
-                })?)
-            }
+        if let Some(seq) = found {
+            Some(seq)
+        } else {
+            // Fallback for cross-branch forks referencing an ancestor entry in the same session.
+            let cross_branch: Option<i64> = tx
+                .query_row(
+                    "SELECT seq FROM canonical_transcript
+                     WHERE session_id = ?1 AND entry_id = ?2
+                     ORDER BY seq ASC LIMIT 1",
+                    params![session_id_i64, parent_entry_i64],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            Some(cross_branch.ok_or_else(|| {
+                SdkError::InvalidArgument(format!(
+                    "parent_entry_id {parent_entry_id} not found in canonical_transcript for session {session_id}"
+                ))
+            })?)
         }
     } else {
         None
@@ -3339,7 +3374,7 @@ fn insert_canonical_message_tx(
 
     let entry_id_i64 = u64_to_i64(message.entry_id, "entry_id")?;
     let parent_entry_i64 = match message.parent_entry_id {
-        Some(p) => Some(u64_to_i64(p, "parent_entry_id")?),
+        Some(parent_id) => Some(u64_to_i64(parent_id, "parent_entry_id")?),
         None => None,
     };
     let msg_created_i64 = u64_to_i64(message.created_at_unix_ms, "created_at_unix_ms")?;
@@ -3358,15 +3393,15 @@ fn insert_canonical_message_tx(
             msg_created_i64
         ],
     )
-    .map_err(|e| match &e {
+    .map_err(|error| match &error {
         rusqlite::Error::SqliteFailure(err, _)
             if err.code == rusqlite::ErrorCode::ConstraintViolation =>
         {
             SdkError::FenceConflict(format!(
-                "canonical transcript constraint violation (duplicate entry_id or invalid parent): {e}"
+                "canonical transcript constraint violation (duplicate entry_id or invalid parent): {error}"
             ))
         }
-        _ => sqlite_err(e),
+        _ => sqlite_err(error),
     })?;
 
     Ok(())
@@ -3392,7 +3427,7 @@ fn verify_retention_blob_authorized_tx(
                 ctx_scope,
                 UNSCOPED_BLOB_SCOPE
             ],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -3416,8 +3451,9 @@ fn insert_retention_record_tx(
         Some(ts) => Some(u64_to_i64(ts, "acknowledged_at_unix_ms")?),
         None => None,
     };
-    let record_json = serde_json::to_string(record)
-        .map_err(|e| SdkError::Internal(format!("failed to serialize RetentionRecord: {e}")))?;
+    let record_json = serde_json::to_string(record).map_err(|error| {
+        SdkError::Internal(format!("failed to serialize RetentionRecord: {error}"))
+    })?;
     tx.execute(
         "INSERT OR IGNORE INTO retention_outbox
             (idempotency_key, session_id, branch_id, module_id, record_json, status, created_at, acked_at)
@@ -3455,7 +3491,7 @@ fn authorize_blob_for_child_tx(
                 parent_ctx_scope,
                 UNSCOPED_BLOB_SCOPE
             ],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -3489,10 +3525,9 @@ fn compute_forked_injection_id(
     hasher.update(receipt.rendered_content_digest.as_hex().as_bytes());
     let hex_str = hex::encode(hasher.finalize());
     format!(
-        "inj:s{}:b{}:{}",
+        "inj:s{}:b{}:{hex_str:.32}",
         child_session_id.as_u64(),
-        child_branch_id.as_u64(),
-        &hex_str[..32]
+        child_branch_id.as_u64()
     )
 }
 
@@ -3510,8 +3545,8 @@ fn adopt_acknowledged_receipts_tx(
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![session_id_i64, branch_id_i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            .query_map(params![session_id_i64, branch_id_i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(sqlite_err)?;
         for row in rows {
@@ -3521,11 +3556,11 @@ fn adopt_acknowledged_receipts_tx(
 
     for (injection_id, json) in to_adopt {
         let mut receipt: InjectionReceipt = serde_json::from_str(&json)
-            .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
         receipt.delivery_state = DeliveryState::CanonicallyAdopted;
         receipt.validate_delivery_invariants()?;
-        let updated_json = serde_json::to_string(&receipt).map_err(|e| {
-            SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+        let updated_json = serde_json::to_string(&receipt).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
         })?;
         tx.execute(
             "UPDATE injection_receipts
@@ -3548,7 +3583,7 @@ fn erase_receipt_content_tx(
         .query_row(
             "SELECT session_id, receipt_json FROM injection_receipts WHERE injection_id = ?1",
             params![injection_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -3558,7 +3593,7 @@ fn erase_receipt_content_tx(
     })?;
 
     let receipt: InjectionReceipt = serde_json::from_str(&receipt_json)
-        .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
 
     let erased_at_i64 = u64_to_i64(erased_at_unix_ms, "erased_at_unix_ms")?;
     tx.execute(
@@ -3577,14 +3612,14 @@ fn erase_receipt_content_tx(
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![session_id_i64, injection_id], |r| {
-                r.get::<_, String>(0)
+            .query_map(params![session_id_i64, injection_id], |columns| {
+                columns.get::<_, String>(0)
             })
             .map_err(sqlite_err)?;
         for row in rows {
             let other_json = row.map_err(sqlite_err)?;
             let other: InjectionReceipt = serde_json::from_str(&other_json)
-                .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
             if other.rendered_content_ref == receipt.rendered_content_ref {
                 still_referenced_in_session = true;
                 break;
@@ -3608,7 +3643,7 @@ fn erase_receipt_content_tx(
         .query_row(
             "SELECT COUNT(*) FROM blob_scopes WHERE blob_ref = ?1",
             params![receipt.rendered_content_ref.as_str()],
-            |r| r.get(0),
+            |columns| columns.get(0),
         )
         .map_err(sqlite_err)?;
 

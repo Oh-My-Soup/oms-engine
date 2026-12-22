@@ -71,6 +71,10 @@ impl DaemonServerHandle {
     }
 
     /// Gracefully stop the server and clean up the socket file.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort cleanup: the accept loop may already have ended, and bind removes a leftover socket"
+    )]
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.accept_task.await;
@@ -89,8 +93,11 @@ pub struct DaemonServer {
 }
 
 fn current_process_uid() -> Result<u32, DaemonError> {
-    let meta = std::fs::metadata("/proc/self")
-        .map_err(|e| DaemonError::Io(format!("failed to read /proc/self metadata for UID: {e}")))?;
+    let meta = std::fs::metadata("/proc/self").map_err(|error| {
+        DaemonError::Io(format!(
+            "failed to read /proc/self metadata for UID: {error}"
+        ))
+    })?;
     Ok(meta.uid())
 }
 
@@ -123,7 +130,7 @@ impl DaemonServer {
                             )));
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         std::fs::create_dir_all(parent).map_err(|err| {
                             DaemonError::Io(format!(
                                 "failed to create socket parent dir `{}`: {err}",
@@ -131,18 +138,18 @@ impl DaemonServer {
                             ))
                         })?;
                     }
-                    Err(e) => {
+                    Err(error) => {
                         return Err(DaemonError::Io(format!(
-                            "failed to stat socket parent dir `{}`: {e}",
+                            "failed to stat socket parent dir `{}`: {error}",
                             parent.display()
                         )));
                     }
                 }
 
                 // Re-check symlink_metadata after creation and enforce strict 0o700 mode.
-                let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| {
+                let parent_meta = std::fs::symlink_metadata(parent).map_err(|error| {
                     DaemonError::Io(format!(
-                        "failed to stat socket parent dir `{}`: {e}",
+                        "failed to stat socket parent dir `{}`: {error}",
                         parent.display()
                     ))
                 })?;
@@ -153,9 +160,9 @@ impl DaemonServer {
                     )));
                 }
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |e| {
+                    |error| {
                         DaemonError::Io(format!(
-                            "failed to chmod 0o700 on socket parent dir `{}`: {e}",
+                            "failed to chmod 0o700 on socket parent dir `{}`: {error}",
                             parent.display()
                         ))
                     },
@@ -178,37 +185,43 @@ impl DaemonServer {
                         path.display()
                     )));
                 }
-                std::fs::remove_file(&path).map_err(|e| {
+                std::fs::remove_file(&path).map_err(|error| {
                     DaemonError::Io(format!(
-                        "failed to remove stale socket `{}`: {e}",
+                        "failed to remove stale socket `{}`: {error}",
                         path.display()
                     ))
                 })?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
                 return Err(DaemonError::Io(format!(
-                    "failed to stat socket path `{}`: {e}",
+                    "failed to stat socket path `{}`: {error}",
                     path.display()
                 )));
             }
         }
 
-        let listener = UnixListener::bind(&path).map_err(|e| {
+        let listener = UnixListener::bind(&path).map_err(|error| {
             DaemonError::Io(format!(
-                "failed to bind UnixListener at `{}`: {e}",
+                "failed to bind UnixListener at `{}`: {error}",
                 path.display()
             ))
         })?;
 
         // Restrict socket file strictly to the owning user (`0o600`).
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
-            let _ = std::fs::remove_file(&path);
-            DaemonError::Io(format!(
-                "failed to chmod 0o600 on socket `{}`: {e}",
-                path.display()
-            ))
-        })?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup: the chmod failure is the error to report"
+                )]
+                let _ = std::fs::remove_file(&path);
+                DaemonError::Io(format!(
+                    "failed to chmod 0o600 on socket `{}`: {error}",
+                    path.display()
+                ))
+            },
+        )?;
 
         Ok(Self {
             socket_path: path,
@@ -331,16 +344,18 @@ async fn handle_connection(
     let (frame_tx, mut frame_rx) =
         mpsc::channel::<Result<Vec<u8>, DaemonError>>(MAX_BUFFERED_CONNECTION_FRAMES);
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a send fails only if the handler has ended or its queue is full, and the connection closes either way"
+    )]
     let reader_task = tokio::spawn(async move {
         loop {
             match read_ipc_frame(&mut read_half).await {
                 Ok(Some(bytes)) => match frame_tx.try_send(Ok(bytes)) {
                     Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        let _ = disconnect_tx.send(true);
-                        break;
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(
+                        mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_),
+                    ) => {
                         let _ = disconnect_tx.send(true);
                         break;
                     }
@@ -366,7 +381,7 @@ async fn handle_connection(
     loop {
         let frame_res = tokio::select! {
             biased;
-            _ = wait_for_watch_true(&mut shutdown_rx) => {
+            () = wait_for_watch_true(&mut shutdown_rx) => {
                 break;
             }
             maybe_frame = frame_rx.recv() => match maybe_frame {
@@ -383,6 +398,10 @@ async fn handle_connection(
                     message: err.to_string(),
                 };
                 if let Ok(encoded) = encode_json_frame(&resp) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the connection closes next whether or not the peer gets this error"
+                    )]
                     let _ = write_ipc_frame(&mut write_half, &encoded).await;
                 }
                 break;
@@ -390,13 +409,17 @@ async fn handle_connection(
         };
 
         let req: DaemonRequest = match decode_json_frame(&raw_payload) {
-            Ok(r) => r,
+            Ok(request) => request,
             Err(err) => {
                 let resp = DaemonResponse::Error {
                     code: err.code(),
                     message: err.to_string(),
                 };
                 if let Ok(encoded) = encode_json_frame(&resp) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a write fails only if the peer is gone, which the reader task detects"
+                    )]
                     let _ = write_ipc_frame(&mut write_half, &encoded).await;
                 }
                 continue;
@@ -414,8 +437,12 @@ async fn handle_connection(
                 }
             };
 
+        #[expect(
+            clippy::expect_used,
+            reason = "the fallback holds only an error code and a short encoding error, far below MAX_IPC_FRAME"
+        )]
         let encoded = match encode_json_frame(&response) {
-            Ok(b) => b,
+            Ok(bytes) => bytes,
             Err(err) => {
                 let fallback = DaemonResponse::Error {
                     code: err.code(),
@@ -516,7 +543,7 @@ async fn dispatch_request(
         } => {
             tokio::select! {
                 biased;
-                _ = wait_for_watch_true(shutdown_rx) => {
+                () = wait_for_watch_true(shutdown_rx) => {
                     Err(DaemonError::Io("daemon shutting down".to_owned()))
                 }
                 grant = services.slots.acquire_slot_cancellable(
@@ -570,9 +597,12 @@ async fn dispatch_request(
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "milliseconds since the Unix epoch fit in u64 for over 500 million years"
+)]
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

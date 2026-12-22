@@ -41,7 +41,7 @@ pub enum ProfileKind {
 }
 
 impl ProfileKind {
-    /// Canonical snake_case profile kind label embedded in manifests, attestations, and CLI output.
+    /// Canonical `snake_case` profile kind label embedded in manifests, attestations, and CLI output.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LinkageProbeAttestation => PROFILE_KIND_LINKAGE_PROBE_ATTESTATION,
@@ -97,7 +97,7 @@ impl ProfileTransport {
         }
     }
 
-    /// Canonical snake_case identifier.
+    /// Canonical `snake_case` identifier.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::TrustedStatic => "trusted_static",
@@ -158,7 +158,7 @@ impl ProfileSlotKind {
         }
     }
 
-    /// Stable snake_case label for generated descriptors and attestations.
+    /// Stable `snake_case` label for generated descriptors and attestations.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Provider => "provider",
@@ -250,28 +250,30 @@ pub struct ProfileSpec {
 impl ProfileSpec {
     /// Parse and validate an `oms-profile.toml` string.
     pub fn from_toml_str(input: &str) -> Result<Self, ProfileBuildError> {
-        let spec: Self =
-            toml::from_str(input).map_err(|e| ProfileBuildError::TomlError(e.to_string()))?;
+        let spec: Self = toml::from_str(input)
+            .map_err(|error| ProfileBuildError::TomlError(error.to_string()))?;
         spec.validate()?;
         Ok(spec)
     }
 
     /// Read, parse, and validate an `oms-profile.toml` file from disk (rejecting symlinks).
     pub fn from_toml_file(path: &Path) -> Result<Self, ProfileBuildError> {
-        let meta = fs::symlink_metadata(path).map_err(|e| ProfileBuildError::io(path, e))?;
+        let meta =
+            fs::symlink_metadata(path).map_err(|error| ProfileBuildError::io(path, error))?;
         if meta.file_type().is_symlink() {
             return Err(ProfileBuildError::SymlinkRejected {
                 path: path.to_path_buf(),
             });
         }
-        let raw = fs::read_to_string(path).map_err(|e| ProfileBuildError::io(path, e))?;
+        let raw = fs::read_to_string(path).map_err(|error| ProfileBuildError::io(path, error))?;
         Self::from_toml_str(&raw)
     }
 
     /// Serialize this validated `ProfileSpec` to deterministic pretty TOML.
     pub fn to_toml_string(&self) -> Result<String, ProfileBuildError> {
         self.validate()?;
-        toml::to_string_pretty(self).map_err(|e| ProfileBuildError::TomlError(e.to_string()))
+        toml::to_string_pretty(self)
+            .map_err(|error| ProfileBuildError::TomlError(error.to_string()))
     }
 
     /// Classification of the binary emitted by `oms-profile-builder` for this profile spec.
@@ -283,7 +285,7 @@ impl ProfileSpec {
         ProfileKind::LinkageProbeAttestation
     }
 
-    /// Canonical snake_case `profile_kind` string (`"linkage_probe_attestation"`).
+    /// Canonical `snake_case` `profile_kind` string (`"linkage_probe_attestation"`).
     pub const fn profile_kind_str(&self) -> &'static str {
         self.profile_kind().as_str()
     }
@@ -291,23 +293,23 @@ impl ProfileSpec {
     /// Return all `(ProfileSlotKind, &ProfileModuleSpec)` entries in canonical slot declaration order.
     pub fn all_modules(&self) -> Vec<(ProfileSlotKind, &ProfileModuleSpec)> {
         let mut out = Vec::new();
-        for m in &self.providers {
-            out.push((ProfileSlotKind::Provider, m));
+        for module in &self.providers {
+            out.push((ProfileSlotKind::Provider, module));
         }
-        if let Some(m) = &self.memory {
-            out.push((ProfileSlotKind::Memory, m));
+        if let Some(module) = &self.memory {
+            out.push((ProfileSlotKind::Memory, module));
         }
-        for m in &self.observers {
-            out.push((ProfileSlotKind::Observer, m));
+        for module in &self.observers {
+            out.push((ProfileSlotKind::Observer, module));
         }
-        for m in &self.tools {
-            out.push((ProfileSlotKind::Tool, m));
+        for module in &self.tools {
+            out.push((ProfileSlotKind::Tool, module));
         }
-        for m in &self.middlewares {
-            out.push((ProfileSlotKind::Middleware, m));
+        for module in &self.middlewares {
+            out.push((ProfileSlotKind::Middleware, module));
         }
-        for m in &self.frontends {
-            out.push((ProfileSlotKind::Frontend, m));
+        for module in &self.frontends {
+            out.push((ProfileSlotKind::Frontend, module));
         }
         out
     }
@@ -338,9 +340,9 @@ impl ProfileSpec {
         let mut seen_crates: BTreeMap<String, (&Path, &str)> = BTreeMap::new();
 
         for (slot_kind, module) in self.all_modules() {
-            ModuleId::new(&module.module_id).map_err(|e| {
+            ModuleId::new(&module.module_id).map_err(|error| {
                 ProfileBuildError::InvalidProfileSpec(format!(
-                    "invalid module_id `{}` in slot `{}`: {e}",
+                    "invalid module_id `{}` in slot `{}`: {error}",
                     module.module_id,
                     slot_kind.as_str()
                 ))
@@ -353,9 +355,9 @@ impl ProfileSpec {
                 )));
             }
 
-            ArtifactDigest::from_hex(&module.expected_tree_sha256).map_err(|e| {
+            ArtifactDigest::from_hex(&module.expected_tree_sha256).map_err(|error| {
                 ProfileBuildError::InvalidProfileSpec(format!(
-                    "invalid expected_tree_sha256 for module `{}`: {e}",
+                    "invalid expected_tree_sha256 for module `{}`: {error}",
                     module.module_id
                 ))
             })?;
@@ -378,9 +380,9 @@ impl ProfileSpec {
                     validate_crate_name(crate_name)?;
 
                     if let Some(expr) = &module.rust_constructor_expr {
-                        validate_rust_constructor_expr(expr).map_err(|e| {
+                        validate_rust_constructor_expr(expr).map_err(|error| {
                             ProfileBuildError::InvalidProfileSpec(format!(
-                                "invalid rust_constructor_expr for module `{}`: {e}",
+                                "invalid rust_constructor_expr for module `{}`: {error}",
                                 module.module_id
                             ))
                         })?;
@@ -439,14 +441,18 @@ pub(crate) fn validate_slug_identifier(
     }
     if !value
         .bytes()
-        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
     {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
             "`{field}` (`{value}`) must match `[a-z0-9_-]+`"
         )));
     }
     if is_binary_name
-        && (value.starts_with('-') || value.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+        && (value.starts_with('-')
+            || value
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_digit()))
     {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
             "`{field}` (`{value}`) must start with `[a-z_]` for Cargo package/binary compatibility"
@@ -473,7 +479,7 @@ pub(crate) fn validate_crate_name(name: &str) -> Result<(), ProfileBuildError> {
             "invalid crate_name `{name}`: must start with ASCII letter or `_`"
         )));
     }
-    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+    if !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-') {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
             "invalid crate_name `{name}`: only `[a-zA-Z0-9_-]` are permitted"
         )));
@@ -573,7 +579,7 @@ pub(crate) fn validate_rust_constructor_expr(expr: &str) -> Result<(), ProfileBu
                 "rust_constructor_expr `{expr}` segment `{segment}` must start with `[A-Za-z_]`"
             )));
         }
-        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        if !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
             return Err(ProfileBuildError::InvalidProfileSpec(format!(
                 "rust_constructor_expr `{expr}` segment `{segment}` contains disallowed characters"
             )));

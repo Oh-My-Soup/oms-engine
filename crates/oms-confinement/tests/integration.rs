@@ -1,3 +1,14 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
+#![expect(
+    unsafe_code,
+    reason = "calls libc pipe, fcntl, getpgrp and kill to check descriptors and processes"
+)]
+
 use std::{
     collections::HashMap,
     fs,
@@ -212,10 +223,11 @@ async fn test_4_tcp_and_udp_sockets_fail_with_eperm_via_seccomp() {
 
 #[tokio::test]
 async fn test_5_no_new_privs_seccomp_env_and_fd_hygiene() {
-    let allowed = TempDir::new("allowed-t5");
-
     // Set a secret environment variable once in the parent process (avoids concurrent env mutation).
     static SET_SECRET_ENV: Once = Once::new();
+
+    let allowed = TempDir::new("allowed-t5");
+
     let secret_key = "SECRET_PARENT_ENV";
     SET_SECRET_ENV.call_once(|| {
         std::env::set_var(secret_key, "super-secret-api-key-value");
@@ -223,11 +235,16 @@ async fn test_5_no_new_privs_seccomp_env_and_fd_hygiene() {
 
     // Open an extra file descriptor WITHOUT O_CLOEXEC to verify FD hygiene strips it across execve.
     let mut pipe_fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: `pipe_fds` is a live, writable array of the two `c_int`s that pipe fills in.
+    let pipe_ret = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) };
+    assert_eq!(pipe_ret, 0);
+    // SAFETY: pipe succeeded, so this is a new open descriptor with no other owner.
     let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+    // SAFETY: pipe succeeded, so this is a new open descriptor with no other owner.
     let write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
     let leaked_candidate_fd = read_fd.as_raw_fd();
     // Explicitly confirm O_CLOEXEC is NOT set on leaked_candidate_fd in the parent.
+    // SAFETY: `read_fd` keeps the descriptor open and F_GETFD accesses no user memory.
     let flags = unsafe { libc::fcntl(leaked_candidate_fd, libc::F_GETFD) };
     assert_eq!(
         flags & libc::FD_CLOEXEC,
@@ -301,8 +318,8 @@ async fn test_6_tokio_current_thread_runtime_works_under_confinement() {
     // Zero direct workspace FS access (empty read_only_paths & read_write_paths) —
     // exact mode used by RPC tools relying on the Host Capability Broker!
     let policy = ConfinementPolicy::new(probe_bin(), "domain-test-6-tokio");
-    assert!(policy.read_only_paths.is_empty());
-    assert!(policy.read_write_paths.is_empty());
+    assert_eq!(policy.read_only_paths, [] as [PathBuf; 0]);
+    assert_eq!(policy.read_write_paths, [] as [PathBuf; 0]);
     assert!(!policy.allow_network);
     assert!(!policy.allow_subprocess);
 
@@ -399,13 +416,15 @@ async fn kill_tree_terminates_process_group_and_is_idempotent() {
         ConfinementPolicy::new(probe_bin(), "domain-kill-tree").with_allow_proc_self_status(false);
 
     let mut child = spawn_confined(&policy, ["sleep-forever"]).expect("spawn sleep-forever");
-    let expected_pid = child.id().expect("child pid") as i32;
-    let expected_pgid = child.pgid();
-    assert_eq!(expected_pid, expected_pgid);
+    let expected_pid =
+        i32::try_from(child.id().expect("child pid")).expect("child pid fits in i32");
+    let expected_group = child.pgid();
+    assert_eq!(expected_pid, expected_group);
 
     // Verify child started in its own process group distinct from parent's pgid.
-    let parent_pgid = unsafe { libc::getpgrp() };
-    assert_ne!(expected_pgid, parent_pgid);
+    // SAFETY: getpgrp takes no arguments and accesses no user memory.
+    let parent_group = unsafe { libc::getpgrp() };
+    assert_ne!(expected_group, parent_group);
 
     let mut stdout_reader = BufReader::new(child.take_stdout().expect("piped stdout"));
     let mut ready_line = String::new();
@@ -418,7 +437,7 @@ async fn kill_tree_terminates_process_group_and_is_idempotent() {
     .expect("read READY");
     assert_eq!(
         ready_line.trim(),
-        format!("READY:{expected_pid}:{expected_pgid}")
+        format!("READY:{expected_pid}:{expected_group}")
     );
 
     // Parent inspects /proc/<pid>/status directly (works even when allow_proc_self_status == false!).
@@ -487,9 +506,10 @@ async fn t1_c3_kill_tree_and_drop_kill_orphaned_grandchild_even_after_leader_wai
     assert!(status.success());
 
     // Confirm orphaned grandchild is STILL alive in the process group!
+    // SAFETY: signal 0 only checks that the process exists, and kill accesses no user memory.
+    let alive_ret = unsafe { libc::kill(grandchild_pid, 0) };
     assert_eq!(
-        unsafe { libc::kill(grandchild_pid, 0) },
-        0,
+        alive_ret, 0,
         "orphaned grandchild {grandchild_pid} should still be alive after leader exited"
     );
 
@@ -499,6 +519,7 @@ async fn t1_c3_kill_tree_and_drop_kill_orphaned_grandchild_even_after_leader_wai
 
     let mut grandchild_dead = false;
     for _ in 0..50 {
+        // SAFETY: signal 0 only checks that the process exists, and kill accesses no user memory.
         if unsafe { libc::kill(grandchild_pid, 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {
@@ -532,12 +553,13 @@ async fn kill_tree_terminates_descendant_grandchild_in_process_group() {
     assert_eq!(parts.len(), 4, "unexpected GRANDCHILD line: {line:?}");
     assert_eq!(parts[0], "GRANDCHILD");
     let child_pid: i32 = parts[1].parse().unwrap();
-    let child_pgid: i32 = parts[2].parse().unwrap();
+    let child_group: i32 = parts[2].parse().unwrap();
     let grandchild_pid: i32 = parts[3].parse().unwrap();
-    assert_eq!(child_pid, child_pgid);
+    assert_eq!(child_pid, child_group);
     assert_ne!(grandchild_pid, child_pid);
 
     // Confirm grandchild is currently alive.
+    // SAFETY: signal 0 only checks that the process exists, and kill accesses no user memory.
     let kill0 = unsafe { libc::kill(grandchild_pid, 0) };
     if kill0 != 0 {
         let err = std::io::Error::last_os_error();
@@ -562,6 +584,7 @@ async fn kill_tree_terminates_descendant_grandchild_in_process_group() {
     // Wait briefly for kernel to reap grandchild (adopted by init/subreaper) and confirm it's gone.
     let mut grandchild_dead = false;
     for _ in 0..50 {
+        // SAFETY: signal 0 only checks that the process exists, and kill accesses no user memory.
         if unsafe { libc::kill(grandchild_pid, 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
         {
@@ -580,7 +603,7 @@ async fn kill_tree_terminates_descendant_grandchild_in_process_group() {
 async fn dropping_confined_child_kills_process_group() {
     let policy = ConfinementPolicy::new(probe_bin(), "domain-drop-kill");
     let mut child = spawn_confined(&policy, ["sleep-forever"]).expect("spawn sleep-forever");
-    let pid = child.id().expect("child pid") as i32;
+    let pid = i32::try_from(child.id().expect("child pid")).expect("child pid fits in i32");
 
     let mut reader = BufReader::new(child.take_stdout().expect("piped stdout"));
     let mut line = String::new();

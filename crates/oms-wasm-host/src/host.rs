@@ -182,7 +182,10 @@ fn matches_allowed_extension(path: &RelativeResourcePath, allowed_extensions: &[
         return true;
     }
     let file_name = path.as_str().rsplit('/').next().unwrap_or("");
-    let Some(ext) = Path::new(file_name).extension().and_then(|e| e.to_str()) else {
+    let Some(ext) = Path::new(file_name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    else {
         return false;
     };
     if ext.is_empty() {
@@ -469,6 +472,10 @@ impl EpochTicker {
 }
 
 impl Drop for EpochTicker {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "send only fails when the ticker thread has already dropped its receiver, and drop cannot report a panic from the joined thread"
+    )]
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(handle) = self.join_handle.take() {
@@ -600,7 +607,7 @@ impl WasmComponentHost {
         let state = HostState::new(config, ctx, max_host_calls);
         let mut store = Store::new(&self.inner.engine, state);
 
-        store.limiter(|s| &mut s.limiter);
+        store.limiter(|host_state| &mut host_state.limiter);
         store.set_fuel(config.max_fuel).map_err(|err| {
             WasmHostError::InstantiationFailed(format!("failed to set store fuel: {err}"))
         })?;
@@ -631,7 +638,7 @@ impl WasmComponentHost {
     fn classify_wasmtime_error(
         &self,
         store: &Store<HostState>,
-        err: wasmtime::Error,
+        err: &wasmtime::Error,
         is_instantiation: bool,
     ) -> WasmHostError {
         let data = store.data();
@@ -645,8 +652,8 @@ impl WasmComponentHost {
         }
         if let Some(violation) = data.limiter.memory_violation() {
             return WasmHostError::MemoryLimitExceeded {
-                requested_bytes: violation.requested_bytes,
-                limit_bytes: violation.limit_bytes,
+                requested_bytes: violation.requested,
+                limit_bytes: violation.limit,
             };
         }
         if data.limiter.table_limit_exceeded() {
@@ -702,13 +709,13 @@ impl WasmComponentHost {
                 &self.inner.linker,
             )
             .await
-            .map_err(|err| self.classify_wasmtime_error(&store, err, true))?;
+            .map_err(|err| self.classify_wasmtime_error(&store, &err, true))?;
 
             let wit_descs = bindings
                 .oms_plugin_tool()
                 .call_list_tools(&mut store)
                 .await
-                .map_err(|err| self.classify_wasmtime_error(&store, err, false))?;
+                .map_err(|err| self.classify_wasmtime_error(&store, &err, false))?;
 
             if wit_descs.len() > MAX_TOOLS_PER_MODULE {
                 return Err(WasmHostError::TooManyTools {
@@ -770,13 +777,13 @@ impl WasmComponentHost {
                 &self.inner.linker,
             )
             .await
-            .map_err(|err| self.classify_wasmtime_error(&store, err, true))?;
+            .map_err(|err| self.classify_wasmtime_error(&store, &err, true))?;
 
             let guest_result = bindings
                 .oms_plugin_tool()
                 .call_invoke(&mut store, &req)
                 .await
-                .map_err(|err| self.classify_wasmtime_error(&store, err, false))?;
+                .map_err(|err| self.classify_wasmtime_error(&store, &err, false))?;
 
             match guest_result {
                 Ok(wit_resp) => {

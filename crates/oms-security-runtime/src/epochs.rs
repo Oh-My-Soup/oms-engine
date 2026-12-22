@@ -78,7 +78,7 @@ impl LiveEpochFence {
         *self
             .inner
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Monotonically advance `lease_epoch` to at least `next` (never regresses backward).
@@ -87,7 +87,7 @@ impl LiveEpochFence {
         let mut guard = self
             .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if next > guard.lease_epoch {
             guard.lease_epoch = next;
         }
@@ -100,7 +100,7 @@ impl LiveEpochFence {
         let mut guard = self
             .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if next > guard.policy_epoch {
             guard.policy_epoch = next;
         }
@@ -113,7 +113,7 @@ impl LiveEpochFence {
         let mut guard = self
             .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if next > guard.capability_epoch {
             guard.capability_epoch = next;
         }
@@ -125,7 +125,7 @@ impl LiveEpochFence {
         let mut guard = self
             .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = guard.lease_epoch.checked_next()?;
         guard.lease_epoch = next;
         Ok(next)
@@ -136,7 +136,7 @@ impl LiveEpochFence {
         let mut guard = self
             .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = guard.policy_epoch.checked_next()?;
         guard.policy_epoch = next;
         Ok(next)
@@ -147,7 +147,7 @@ impl LiveEpochFence {
         let mut guard = self
             .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = guard.capability_epoch.checked_next()?;
         guard.capability_epoch = next;
         Ok(next)

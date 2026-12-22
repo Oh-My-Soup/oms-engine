@@ -438,13 +438,13 @@ impl TwoPhaseMoveCoordinator {
             .query_row(
                 "SELECT COALESCE(MAX(tx_id), 0) FROM move_2pc_transactions",
                 [],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .map_err(sqlite_err)?;
-        let next_tx_u64 = i64_to_u64(max_tx_i64, "tx_id")?
+        let allocated_tx_id = i64_to_u64(max_tx_i64, "tx_id")?
             .checked_add(1)
             .ok_or(SdkError::Contract(ContractError::IdOverflow("tx_id")))?;
-        let next_tx_i64 = u64_to_i64(next_tx_u64, "tx_id")?;
+        let next_tx_i64 = u64_to_i64(allocated_tx_id, "tx_id")?;
 
         tx.execute(
             "INSERT INTO move_2pc_transactions (
@@ -464,7 +464,7 @@ impl TwoPhaseMoveCoordinator {
         .map_err(sqlite_err)?;
 
         tx.commit().map_err(sqlite_err)?;
-        Ok(MoveTxId::new(next_tx_u64))
+        Ok(MoveTxId::new(allocated_tx_id))
     }
 
     /// Return `true` iff `tx_id` exists in the coordinator log and is still in the pre-prepare
@@ -645,13 +645,13 @@ impl TwoPhaseMoveCoordinator {
                         src_obs.as_ref(),
                         dst_obs.as_ref(),
                         new_dest_writer,
-                    )?;
+                    );
                     ensure_machine_inv(&machine)?;
                     machine
                         .decide_commit(WriterId::new(new_dest_writer.as_u64()))
-                        .map_err(|e| {
+                        .map_err(|error| {
                             SessionMoveError::from_kernel_err(
-                                e,
+                                error,
                                 Some(tx_id.as_u64()),
                                 Some(session_id),
                                 None,
@@ -684,7 +684,7 @@ impl TwoPhaseMoveCoordinator {
                 .ok_or(SessionMoveError::Kernel(MoveKernelError::TxMismatch))?,
         );
 
-        let Some(dst) = dst_obs else {
+        let Some(inbound) = dst_obs else {
             // Destination is still Unallocated (`p1` in Move2pcMachine::inv); drive kernel for
             // exact verified rejection (`InvalidPhaseTransition`).
             let mut machine = build_pending_p1_machine(
@@ -698,9 +698,11 @@ impl TwoPhaseMoveCoordinator {
                 0,
             )?;
             ensure_machine_inv(&machine)?;
-            let err = machine
-                .decide_commit(WriterId::new(new_dest_writer.as_u64()))
-                .expect_err("decide_commit with unallocated dest must fail");
+            let Err(err) = machine.decide_commit(WriterId::new(new_dest_writer.as_u64())) else {
+                return Err(SessionMoveError::Storage(SdkError::Internal(
+                    "decide_commit with unallocated dest must fail".to_owned(),
+                )));
+            };
             return Err(SessionMoveError::from_kernel_err(
                 err,
                 Some(tx_id.as_u64()),
@@ -709,12 +711,12 @@ impl TwoPhaseMoveCoordinator {
             ));
         };
 
-        if dst.move_state != MoveState::PreparedInbound {
+        if inbound.move_state != MoveState::PreparedInbound {
             return Err(SessionMoveError::Kernel(
                 MoveKernelError::InvalidPhaseTransition,
             ));
         }
-        let dst_meta = dst.move_meta.ok_or(SessionMoveError::Kernel(
+        let dst_meta = inbound.move_meta.ok_or(SessionMoveError::Kernel(
             MoveKernelError::InvalidPhaseTransition,
         ))?;
         if dst_meta.role != NodeRole::Destination
@@ -726,13 +728,13 @@ impl TwoPhaseMoveCoordinator {
         }
 
         let live_src_digest = src.live_digest.unwrap_or(src_meta.snapshot_digest);
-        let live_dst_digest = dst.live_digest.unwrap_or(dst_meta.snapshot_digest);
+        let live_dst_digest = inbound.live_digest.unwrap_or(dst_meta.snapshot_digest);
 
-        if dst.revision != src.revision {
+        if inbound.revision != src.revision {
             return Err(SessionMoveError::RevisionMismatch {
                 session_id,
                 expected: src.revision,
-                observed: dst.revision,
+                observed: inbound.revision,
             });
         }
         if live_dst_digest != live_src_digest
@@ -765,10 +767,10 @@ impl TwoPhaseMoveCoordinator {
             dest: DestNodeState {
                 node_id: dest_node_id,
                 mode: NodeMoveMode::PreparedInbound,
-                rev: SessionRev::new(dst.revision),
+                rev: SessionRev::new(inbound.revision),
                 snapshot_digest: live_dst_digest,
-                lease_holder: WriterId::new(dst.lease_holder),
-                lease_epoch: KernelLeaseEpoch::new(dst.lease_epoch),
+                lease_holder: WriterId::new(inbound.lease_holder),
+                lease_epoch: KernelLeaseEpoch::new(inbound.lease_epoch),
                 lease_valid: false,
                 active_tx: Some(tx_id),
                 source_node: Some(source_node_id),
@@ -777,9 +779,9 @@ impl TwoPhaseMoveCoordinator {
         ensure_machine_inv(&machine)?;
         machine
             .decide_commit(WriterId::new(new_dest_writer.as_u64()))
-            .map_err(|e| {
+            .map_err(|error| {
                 SessionMoveError::from_kernel_err(
-                    e,
+                    error,
                     Some(tx_id.as_u64()),
                     Some(session_id),
                     Some(src.move_state),
@@ -795,7 +797,7 @@ impl TwoPhaseMoveCoordinator {
         let digest_hex = hex::encode(live_src_digest.as_bytes());
         let writer_i64 = u64_to_i64(new_dest_writer.as_u64(), "new_dest_writer")?;
         let src_ep_i64 = u64_to_i64(src.lease_epoch, "source_lease_epoch")?;
-        let dst_ep_i64 = u64_to_i64(dst.lease_epoch, "dest_lease_epoch")?;
+        let dst_ep_i64 = u64_to_i64(inbound.lease_epoch, "dest_lease_epoch")?;
         let now_i64 = u64_to_i64(now_unix_ms(), "updated_at")?;
 
         tx.execute(
@@ -869,7 +871,15 @@ impl SqliteSessionStore {
                 "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state
                  FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -980,21 +990,21 @@ pub fn prepare_source_move_out(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
 
-    let row: Option<(String, Option<String>, i64, i64, i64, i64, String, Option<i64>)> = tx
+    let row: Option<SourceSessionRow> = tx
         .query_row(
             "SELECT header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, move_tx_id
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| {
+            |row| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
@@ -1020,7 +1030,7 @@ pub fn prepare_source_move_out(
     let observed_epoch = i64_to_u64(epoch_i64, "lease_epoch")?;
     let move_state = MoveState::from_db_str(&move_state_str)?;
     let obs_move_tx_id = match move_tx_id_opt {
-        Some(t) => Some(i64_to_u64(t, "move_tx_id")?),
+        Some(stored_tx_id) => Some(i64_to_u64(stored_tx_id, "move_tx_id")?),
         None => None,
     };
     let existing_meta = load_node_move_meta_conn(&tx, session_id_i64)?;
@@ -1048,9 +1058,9 @@ pub fn prepare_source_move_out(
             0,
         )?;
         ensure_machine_inv(&machine)?;
-        let idemp_epoch = machine.prepare_source().map_err(|e| {
+        let idemp_epoch = machine.prepare_source().map_err(|error| {
             SessionMoveError::from_kernel_err(
-                e,
+                error,
                 Some(tx_id.as_u64()),
                 Some(session_id),
                 Some(move_state),
@@ -1123,9 +1133,9 @@ pub fn prepare_source_move_out(
                     active_tx: meta.active_tx_id.map(MoveTxId::new),
                     source_node: meta.peer_node_id.map(NodeId::new),
                 };
-                let promoted = committed_dst.into_active_source().map_err(|e| {
+                let promoted = committed_dst.into_active_source().map_err(|error| {
                     SessionMoveError::from_kernel_err(
-                        e,
+                        error,
                         Some(tx_id.as_u64()),
                         Some(session_id),
                         Some(move_state),
@@ -1165,9 +1175,9 @@ pub fn prepare_source_move_out(
 
     let mut machine =
         Move2pcMachine::init_move(tx_id, src_state, dest_node_id, KernelLeaseEpoch::new(0))
-            .map_err(|e| {
+            .map_err(|error| {
                 SessionMoveError::from_kernel_err(
-                    e,
+                    error,
                     Some(tx_id.as_u64()),
                     Some(session_id),
                     Some(move_state),
@@ -1175,9 +1185,9 @@ pub fn prepare_source_move_out(
             })?;
     ensure_machine_inv(&machine)?;
 
-    let bumped_epoch = machine.prepare_source().map_err(|e| {
+    let bumped_epoch = machine.prepare_source().map_err(|error| {
         SessionMoveError::from_kernel_err(
-            e,
+            error,
             Some(tx_id.as_u64()),
             Some(session_id),
             Some(move_state),
@@ -1186,11 +1196,12 @@ pub fn prepare_source_move_out(
     ensure_machine_inv(&machine)?;
 
     let mut updated_header: SessionHeader = serde_json::from_str(&header_json)
-        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
     updated_header.revision = observed_rev;
     updated_header.lease_epoch = LeaseEpoch::new(bumped_epoch.as_u64());
-    let updated_header_json = serde_json::to_string(&updated_header)
-        .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+    let updated_header_json = serde_json::to_string(&updated_header).map_err(|error| {
+        SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+    })?;
     bundle.header = updated_header;
     let bumped_epoch_i64 = u64_to_i64(bumped_epoch.as_u64(), "lease_epoch")?;
     let tx_id_i64 = u64_to_i64(tx_id.as_u64(), "move_tx_id")?;
@@ -1301,7 +1312,7 @@ pub fn prepare_dest_move_in(
             "SELECT revision, lease_holder, lease_epoch, move_state
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -1375,7 +1386,7 @@ pub fn prepare_dest_move_in(
                 ensure_machine_inv(&machine)?;
                 let idemp_dest_epoch = machine
                     .prepare_dest(SessionRev::new(bundle.header.revision), incoming_digest)
-                    .map_err(|e| match e {
+                    .map_err(|error| match error {
                         MoveKernelError::DigestMismatch => SessionMoveError::DigestMismatch {
                             context: format!("idempotent prepare_dest for session {session_id}"),
                             expected: meta.snapshot_digest_hex.clone(),
@@ -1463,12 +1474,12 @@ pub fn prepare_dest_move_in(
         dest_node_id,
         KernelLeaseEpoch::new(initial_dest_epoch),
     )
-    .map_err(|e| {
-        SessionMoveError::from_kernel_err(e, Some(tx_id.as_u64()), Some(session_id), None)
+    .map_err(|error| {
+        SessionMoveError::from_kernel_err(error, Some(tx_id.as_u64()), Some(session_id), None)
     })?;
     ensure_machine_inv(&machine)?;
-    machine.prepare_source().map_err(|e| {
-        SessionMoveError::from_kernel_err(e, Some(tx_id.as_u64()), Some(session_id), None)
+    machine.prepare_source().map_err(|error| {
+        SessionMoveError::from_kernel_err(error, Some(tx_id.as_u64()), Some(session_id), None)
     })?;
     ensure_machine_inv(&machine)?;
 
@@ -1486,8 +1497,9 @@ pub fn prepare_dest_move_in(
         .ok_or(SessionMoveError::Kernel(MoveKernelError::CounterOverflow))?;
     let mut staged_header = bundle.header.clone();
     staged_header.lease_epoch = LeaseEpoch::new(tentative_dest_epoch);
-    let staged_header_json = serde_json::to_string(&staged_header)
-        .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+    let staged_header_json = serde_json::to_string(&staged_header).map_err(|error| {
+        SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+    })?;
 
     tx.execute(
         "INSERT INTO sessions
@@ -1515,7 +1527,7 @@ pub fn prepare_dest_move_in(
     let (staged_rev, staged_digest) = compute_session_snapshot_from_conn(&tx, session_id)?;
     let dest_epoch = machine
         .prepare_dest(SessionRev::new(staged_rev), staged_digest)
-        .map_err(|e| match e {
+        .map_err(|error| match error {
             MoveKernelError::DigestMismatch => SessionMoveError::DigestMismatch {
                 context: format!("staged destination snapshot for session {session_id}"),
                 expected: hex::encode(expected_digest.as_bytes()),
@@ -1625,14 +1637,14 @@ pub fn commit_dest_move_in(
             "SELECT header_json, revision, lease_holder, lease_epoch, lease_valid, move_state
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| {
+            |row| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -1701,9 +1713,9 @@ pub fn commit_dest_move_in(
         ensure_machine_inv(&machine)?;
         let idemp_epoch = machine
             .commit_dest(WriterId::new(new_dest_writer.as_u64()))
-            .map_err(|e| {
+            .map_err(|error| {
                 SessionMoveError::from_kernel_err(
-                    e,
+                    error,
                     Some(tx_id.as_u64()),
                     Some(session_id),
                     Some(move_state),
@@ -1713,7 +1725,7 @@ pub fn commit_dest_move_in(
         assert_eq!(idemp_epoch.as_u64(), obs_epoch);
 
         let mut current_header: SessionHeader = serde_json::from_str(&header_json)
-            .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+            .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
         current_header.revision = obs_rev;
         tx.commit().map_err(sqlite_err)?;
         return Ok(current_header);
@@ -1772,9 +1784,9 @@ pub fn commit_dest_move_in(
     ensure_machine_inv(&machine)?;
     let committed_epoch = machine
         .commit_dest(WriterId::new(new_dest_writer.as_u64()))
-        .map_err(|e| {
+        .map_err(|error| {
             SessionMoveError::from_kernel_err(
-                e,
+                error,
                 Some(tx_id.as_u64()),
                 Some(session_id),
                 Some(move_state),
@@ -1783,13 +1795,14 @@ pub fn commit_dest_move_in(
     ensure_machine_inv(&machine)?;
 
     let mut header: SessionHeader = serde_json::from_str(&header_json)
-        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
     header.revision = staged_rev;
     header.lease_holder = new_dest_writer;
     header.lease_epoch = LeaseEpoch::new(committed_epoch.as_u64());
     header.updated_at_unix_ms = now_unix_ms();
-    let updated_header_json = serde_json::to_string(&header)
-        .map_err(|e| SdkError::Internal(format!("failed to serialize SessionHeader: {e}")))?;
+    let updated_header_json = serde_json::to_string(&header).map_err(|error| {
+        SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+    })?;
 
     let changed = tx
         .execute(
@@ -1891,7 +1904,7 @@ pub fn finalize_source_moved_out(
             "SELECT revision, lease_holder, lease_epoch, move_state
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -1968,9 +1981,9 @@ pub fn finalize_source_moved_out(
         },
     };
     ensure_machine_inv(&machine)?;
-    machine.finalize_source_moved_out().map_err(|e| {
+    machine.finalize_source_moved_out().map_err(|error| {
         SessionMoveError::from_kernel_err(
-            e,
+            error,
             Some(tx_id.as_u64()),
             Some(session_id),
             Some(src_move_state),
@@ -2085,14 +2098,14 @@ pub fn abort_two_phase_move(
     if coord_is_reserved {
         let src_prepared_for_this_tx = src_obs.move_state == MoveState::PreparingMove
             && src_obs.move_tx_id == Some(tx_id.as_u64())
-            && src_obs.move_meta.as_ref().is_some_and(|m| {
-                m.role == NodeRole::Source && m.active_tx_id == Some(tx_id.as_u64())
+            && src_obs.move_meta.as_ref().is_some_and(|meta| {
+                meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64())
             });
-        let dst_prepared_for_this_tx = dst_obs.as_ref().is_some_and(|d| {
-            d.move_state == MoveState::PreparedInbound
-                && d.move_tx_id == Some(tx_id.as_u64())
-                && d.move_meta.as_ref().is_some_and(|m| {
-                    m.role == NodeRole::Destination && m.active_tx_id == Some(tx_id.as_u64())
+        let dst_prepared_for_this_tx = dst_obs.as_ref().is_some_and(|observed| {
+            observed.move_state == MoveState::PreparedInbound
+                && observed.move_tx_id == Some(tx_id.as_u64())
+                && observed.move_meta.as_ref().is_some_and(|meta| {
+                    meta.role == NodeRole::Destination && meta.active_tx_id == Some(tx_id.as_u64())
                 })
         });
 
@@ -2107,7 +2120,7 @@ pub fn abort_two_phase_move(
                 &hex::encode(expected_digest.as_bytes()),
                 restored_source_writer,
                 src_obs.lease_epoch.max(1),
-                dst_obs.as_ref().map_or(0, |d| d.lease_epoch),
+                dst_obs.as_ref().map_or(0, |observed| observed.lease_epoch),
             )?;
             let header = load_session_header_sync(source, session_id)?;
             return Ok(header);
@@ -2130,11 +2143,14 @@ pub fn abort_two_phase_move(
                 Some(&src_obs),
                 dst_obs.as_ref(),
                 committed_writer,
-            )?;
+            );
             ensure_machine_inv(&machine)?;
-            let err = machine
-                .decide_and_abort(WriterId::new(restored_source_writer.as_u64()))
-                .expect_err("decide_and_abort after Commit must be rejected by kernel");
+            let Err(err) = machine.decide_and_abort(WriterId::new(restored_source_writer.as_u64()))
+            else {
+                return Err(SessionMoveError::Storage(SdkError::Internal(
+                    "decide_and_abort after Commit must be rejected by kernel".to_owned(),
+                )));
+            };
             assert_eq!(err, MoveKernelError::CommitAlreadyDecided);
             return Err(SessionMoveError::CommitAlreadyDecided {
                 tx_id: tx_id.as_u64(),
@@ -2148,7 +2164,7 @@ pub fn abort_two_phase_move(
             && dst
                 .move_meta
                 .as_ref()
-                .is_some_and(|m| m.active_tx_id == Some(tx_id.as_u64()))
+                .is_some_and(|meta| meta.active_tx_id == Some(tx_id.as_u64()))
         {
             return Err(SessionMoveError::CommitAlreadyDecided {
                 tx_id: tx_id.as_u64(),
@@ -2167,19 +2183,21 @@ pub fn abort_two_phase_move(
         }
         _ => {
             // Fresh conservative abort from `CoordinatorDecision::Pending`!
-            let dst_staged_for_tx = dst_obs.as_ref().filter(|d| {
-                d.move_state == MoveState::PreparedInbound
-                    && (d.move_tx_id.is_none() || d.move_tx_id == Some(tx_id.as_u64()))
-                    && d.move_meta
+            let dst_staged_for_tx = dst_obs.as_ref().filter(|observed| {
+                observed.move_state == MoveState::PreparedInbound
+                    && (observed.move_tx_id.is_none()
+                        || observed.move_tx_id == Some(tx_id.as_u64()))
+                    && observed
+                        .move_meta
                         .as_ref()
-                        .is_some_and(|m| m.active_tx_id == Some(tx_id.as_u64()))
+                        .is_some_and(|meta| meta.active_tx_id == Some(tx_id.as_u64()))
             });
 
             let mut machine = if src_obs.move_state == MoveState::PreparingMove {
                 // Astra `C3`: NEVER abort/restore a `PreparingMove` owned by a DIFFERENT `tx_id`!
                 let src_matches_tx = src_obs.move_tx_id == Some(tx_id.as_u64())
-                    && src_obs.move_meta.as_ref().is_some_and(|m| {
-                        m.role == NodeRole::Source && m.active_tx_id == Some(tx_id.as_u64())
+                    && src_obs.move_meta.as_ref().is_some_and(|meta| {
+                        meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64())
                     });
                 if !src_matches_tx {
                     return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
@@ -2223,7 +2241,7 @@ pub fn abort_two_phase_move(
                         expected_digest,
                         src_obs.lease_holder,
                         src_obs.lease_epoch,
-                        dst_obs.as_ref().map_or(0, |d| d.lease_epoch),
+                        dst_obs.as_ref().map_or(0, |observed| observed.lease_epoch),
                     )?
                 }
             } else if src_obs.move_state == MoveState::Active {
@@ -2241,11 +2259,13 @@ pub fn abort_two_phase_move(
                         target_dest: None,
                     },
                     dest_node_id,
-                    KernelLeaseEpoch::new(dst_obs.as_ref().map_or(0, |d| d.lease_epoch)),
+                    KernelLeaseEpoch::new(
+                        dst_obs.as_ref().map_or(0, |observed| observed.lease_epoch),
+                    ),
                 )
-                .map_err(|e| {
+                .map_err(|error| {
                     SessionMoveError::from_kernel_err(
-                        e,
+                        error,
                         Some(tx_id.as_u64()),
                         Some(session_id),
                         Some(src_obs.move_state),
@@ -2260,9 +2280,9 @@ pub fn abort_two_phase_move(
             ensure_machine_inv(&machine)?;
             let bumped_src_epoch = machine
                 .decide_and_abort(WriterId::new(restored_source_writer.as_u64()))
-                .map_err(|e| {
+                .map_err(|error| {
                     SessionMoveError::from_kernel_err(
-                        e,
+                        error,
                         Some(tx_id.as_u64()),
                         Some(session_id),
                         Some(src_obs.move_state),
@@ -2281,7 +2301,7 @@ pub fn abort_two_phase_move(
                 &hex::encode(expected_digest.as_bytes()),
                 restored_source_writer,
                 bumped_src_epoch.as_u64(),
-                dst_obs.as_ref().map_or(0, |d| d.lease_epoch),
+                dst_obs.as_ref().map_or(0, |observed| observed.lease_epoch),
             )?;
 
             (bumped_src_epoch.as_u64(), restored_source_writer)
@@ -2323,7 +2343,9 @@ pub fn abort_two_phase_move(
             rev: SessionRev::new(expected_rev),
             snapshot_digest: expected_digest,
             lease_holder: WriterId::new(0),
-            lease_epoch: KernelLeaseEpoch::new(dst_obs.as_ref().map_or(0, |d| d.lease_epoch)),
+            lease_epoch: KernelLeaseEpoch::new(
+                dst_obs.as_ref().map_or(0, |observed| observed.lease_epoch),
+            ),
             lease_valid: false,
             active_tx: Some(tx_id),
             source_node: Some(source_node_id),
@@ -2337,7 +2359,10 @@ pub fn abort_two_phase_move(
 /// Execute a complete end-to-end distributed 2PC session move from `source` to `dest` across
 /// `coordinator` (`prepare_source` -> `register_pending` -> `prepare_dest` -> `record_commit` ->
 /// `commit_dest` -> `finalize_source_moved_out`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public API; the three stores and the move identities are independent inputs"
+)]
 pub fn execute_two_phase_session_move(
     coordinator: &TwoPhaseMoveCoordinator,
     source: &SqliteSessionStore,
@@ -2401,10 +2426,10 @@ pub fn recover_two_phase_session_move(
             })?;
             let dest_pre_obs = inspect_node_session_state(dest, coord_rec.session_id, false)?;
             let staged_prepare_epoch = match &dest_pre_obs {
-                Some(d) if d.move_state == MoveState::PreparedInbound => {
-                    LeaseEpoch::new(d.lease_epoch)
+                Some(observed) if observed.move_state == MoveState::PreparedInbound => {
+                    LeaseEpoch::new(observed.lease_epoch)
                 }
-                Some(d) => LeaseEpoch::new(d.lease_epoch.saturating_sub(1).max(1)),
+                Some(observed) => LeaseEpoch::new(observed.lease_epoch.saturating_sub(1).max(1)),
                 None => LeaseEpoch::new(coord_rec.dest_lease_epoch.max(1)),
             };
 
@@ -2420,8 +2445,9 @@ pub fn recover_two_phase_session_move(
             let src_post = inspect_node_session_state(source, coord_rec.session_id, false)?;
             let source_final_epoch = LeaseEpoch::new(
                 src_post
-                    .map(|s| s.lease_epoch)
-                    .unwrap_or(coord_rec.source_lease_epoch)
+                    .map_or(coord_rec.source_lease_epoch, |observed| {
+                        observed.lease_epoch
+                    })
                     .max(1),
             );
 
@@ -2448,7 +2474,7 @@ pub fn recover_two_phase_session_move(
     // Coordinator decision is `Pending` (or not yet logged) or `Abort` -> conservative abort!
     let effective_writer = coordinator
         .load_transaction(tx_id)?
-        .and_then(|r| r.restored_writer)
+        .and_then(|record| record.restored_writer)
         .unwrap_or(fallback_restored_source_writer);
 
     let restored_source_header =
@@ -2457,7 +2483,7 @@ pub fn recover_two_phase_session_move(
     let dest_move_state = match dest.move_state(session_id) {
         Ok(ms) => Some(ms),
         Err(SdkError::NotFound(_)) => None,
-        Err(e) => return Err(SessionMoveError::Storage(e)),
+        Err(error) => return Err(SessionMoveError::Storage(error)),
     };
 
     Ok(MoveRecoveryOutcome::AbortedBackToSource {
@@ -2471,6 +2497,42 @@ pub fn recover_two_phase_session_move(
 // ============================================================================
 // Internal SQLite & Canonical Digest Helpers
 // ============================================================================
+
+type SourceSessionRow = (
+    String,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    i64,
+    String,
+    Option<i64>,
+);
+
+type CoordinatorTxRow = (
+    i64,
+    i64,
+    i64,
+    i64,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    i64,
+);
+
+type NodeMoveMetaRow = (i64, String, Option<i64>, Option<i64>, i64, String);
+
+type AuthoritativeSessionState = (
+    SessionHeader,
+    Option<String>,
+    Vec<TranscriptArenaRow>,
+    Vec<JournalEntry>,
+    Vec<SessionMoveReceiptRecord>,
+    Vec<RetentionRecord>,
+    Vec<SessionMoveBlob>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeRole {
@@ -2548,12 +2610,15 @@ fn initialize_coordinator_schema(conn: &Connection) -> Result<(), SdkError> {
         .query_row(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'move_2pc_transactions'",
             [],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    if ddl.as_deref().is_some_and(|s| !s.contains("'Reserved'")) {
+    if ddl
+        .as_deref()
+        .is_some_and(|sql| !sql.contains("'Reserved'"))
+    {
         conn.execute_batch(
             "BEGIN IMMEDIATE;
              CREATE TABLE move_2pc_transactions_v2 (
@@ -2599,36 +2664,25 @@ fn load_coordinator_tx_with_reserved_conn(
     tx_id: u64,
 ) -> Result<Option<(CoordinatorTxRecord, bool)>, SessionMoveError> {
     let tx_id_i64 = u64_to_i64(tx_id, "tx_id")?;
-    let row: Option<(
-        i64,
-        i64,
-        i64,
-        i64,
-        String,
-        String,
-        Option<i64>,
-        Option<i64>,
-        i64,
-        i64,
-    )> = conn
+    let row: Option<CoordinatorTxRow> = conn
         .query_row(
             "SELECT session_id, source_node_id, dest_node_id, expected_revision,
                     snapshot_digest_hex, decision, new_dest_writer, restored_writer,
                     source_lease_epoch, dest_lease_epoch
              FROM move_2pc_transactions WHERE tx_id = ?1",
             params![tx_id_i64],
-            |r| {
+            |row| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                    r.get(9)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
@@ -2701,7 +2755,7 @@ fn load_session_header_sync(
         .query_row(
             "SELECT header_json, revision FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -2709,12 +2763,15 @@ fn load_session_header_sync(
         return Err(SessionMoveError::SessionNotFound(session_id));
     };
     let mut header: SessionHeader = serde_json::from_str(&header_json)
-        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
     header.revision = i64_to_u64(rev_i64, "revision")?;
     Ok(header)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one column of the coordinator abort record"
+)]
 fn record_abort_in_coordinator(
     coordinator: &TwoPhaseMoveCoordinator,
     tx_id: u64,
@@ -2776,19 +2833,19 @@ fn load_node_move_meta_conn(
     conn: &Connection,
     session_id_i64: i64,
 ) -> Result<Option<NodeMoveMeta>, SessionMoveError> {
-    let row: Option<(i64, String, Option<i64>, Option<i64>, i64, String)> = conn
+    let row: Option<NodeMoveMetaRow> = conn
         .query_row(
             "SELECT local_node_id, role, active_tx_id, peer_node_id, snapshot_revision, snapshot_digest_hex
              FROM session_move_node_state WHERE session_id = ?1",
             params![session_id_i64],
-            |r| {
+            |row| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -2801,11 +2858,11 @@ fn load_node_move_meta_conn(
 
     let digest_bytes = decode_digest_hex_32(&digest_hex)?;
     let active_tx_id = match active_tx_opt {
-        Some(t) => Some(i64_to_u64(t, "active_tx_id")?),
+        Some(active_id) => Some(i64_to_u64(active_id, "active_tx_id")?),
         None => None,
     };
     let peer_node_id = match peer_opt {
-        Some(p) => Some(i64_to_u64(p, "peer_node_id")?),
+        Some(peer_id) => Some(i64_to_u64(peer_id, "peer_node_id")?),
         None => None,
     };
 
@@ -2832,7 +2889,7 @@ fn find_node_meta_by_active_tx(
              WHERE active_tx_id = ?1
              ORDER BY session_id ASC LIMIT 1",
             params![tx_id_i64],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -2847,7 +2904,10 @@ fn find_node_meta_by_active_tx(
     Ok(Some((session_id, meta)))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument after the transaction is one column of session_move_node_state"
+)]
 fn upsert_node_move_meta_tx(
     tx: &Transaction<'_>,
     session_id_i64: i64,
@@ -2860,11 +2920,11 @@ fn upsert_node_move_meta_tx(
 ) -> Result<(), SdkError> {
     let local_i64 = u64_to_i64(local_node_id, "local_node_id")?;
     let active_tx_i64 = match active_tx_id {
-        Some(t) => Some(u64_to_i64(t, "active_tx_id")?),
+        Some(active_id) => Some(u64_to_i64(active_id, "active_tx_id")?),
         None => None,
     };
     let peer_i64 = match peer_node_id {
-        Some(p) => Some(u64_to_i64(p, "peer_node_id")?),
+        Some(peer_id) => Some(u64_to_i64(peer_id, "peer_node_id")?),
         None => None,
     };
     let rev_i64 = u64_to_i64(snapshot_revision, "snapshot_revision")?;
@@ -2910,14 +2970,14 @@ fn inspect_node_session_state(
             "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state, move_tx_id
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| {
+            |row| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -2931,7 +2991,7 @@ fn inspect_node_session_state(
 
     let move_state = MoveState::from_db_str(&move_state_str)?;
     let move_tx_id = match move_tx_id_opt {
-        Some(t) => Some(i64_to_u64(t, "move_tx_id")?),
+        Some(stored_tx_id) => Some(i64_to_u64(stored_tx_id, "move_tx_id")?),
         None => None,
     };
     let move_meta = load_node_move_meta_conn(&conn, session_id_i64)?;
@@ -2957,7 +3017,10 @@ fn inspect_node_session_state(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument seeds one independent field of the kernel machine state"
+)]
 fn build_pending_p1_machine(
     tx_id: MoveTxId,
     source_node_id: NodeId,
@@ -3011,25 +3074,24 @@ fn build_committed_machine_view(
     src_obs: Option<&ObservedNodeSession>,
     dst_obs: Option<&ObservedNodeSession>,
     committed_writer: EngineId,
-) -> Result<Move2pcMachine, SessionMoveError> {
+) -> Move2pcMachine {
     let tx_id = MoveTxId::new(rec.tx_id);
     let source_node_id = NodeId::new(rec.source_node_id);
     let dest_node_id = NodeId::new(rec.dest_node_id);
 
-    let src_mode = match src_obs.map(|s| s.move_state) {
+    let src_mode = match src_obs.map(|observed| observed.move_state) {
         Some(MoveState::MovedOut) => NodeMoveMode::MovedOut,
         _ => NodeMoveMode::PreparingMove,
     };
-    let dst_active = dst_obs.is_some_and(|d| d.move_state == MoveState::Active && d.lease_valid);
-    let dst_mode = if dst_active {
-        NodeMoveMode::Active
-    } else if src_mode == NodeMoveMode::MovedOut {
+    let dst_active = dst_obs
+        .is_some_and(|observed| observed.move_state == MoveState::Active && observed.lease_valid);
+    let dst_mode = if dst_active || src_mode == NodeMoveMode::MovedOut {
         NodeMoveMode::Active
     } else {
         NodeMoveMode::PreparedInbound
     };
 
-    Ok(Move2pcMachine {
+    Move2pcMachine {
         tx_id,
         expected_rev: SessionRev::new(rec.expected_revision),
         expected_digest: rec.snapshot_digest,
@@ -3039,9 +3101,9 @@ fn build_committed_machine_view(
             mode: src_mode,
             rev: SessionRev::new(rec.expected_revision),
             snapshot_digest: rec.snapshot_digest,
-            lease_holder: WriterId::new(src_obs.map_or(1, |s| s.lease_holder)),
+            lease_holder: WriterId::new(src_obs.map_or(1, |observed| observed.lease_holder)),
             lease_epoch: KernelLeaseEpoch::new(
-                src_obs.map_or(rec.source_lease_epoch, |s| s.lease_epoch),
+                src_obs.map_or(rec.source_lease_epoch, |observed| observed.lease_epoch),
             ),
             lease_valid: false,
             active_tx: Some(tx_id),
@@ -3054,13 +3116,13 @@ fn build_committed_machine_view(
             snapshot_digest: rec.snapshot_digest,
             lease_holder: WriterId::new(committed_writer.as_u64()),
             lease_epoch: KernelLeaseEpoch::new(
-                dst_obs.map_or(rec.dest_lease_epoch, |d| d.lease_epoch),
+                dst_obs.map_or(rec.dest_lease_epoch, |observed| observed.lease_epoch),
             ),
             lease_valid: dst_mode == NodeMoveMode::Active,
             active_tx: Some(tx_id),
             source_node: Some(source_node_id),
         },
-    })
+    }
 }
 
 fn clean_and_mark_dest_aborted_inbound(
@@ -3079,7 +3141,7 @@ fn clean_and_mark_dest_aborted_inbound(
         .query_row(
             "SELECT move_state, move_tx_id FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -3090,15 +3152,14 @@ fn clean_and_mark_dest_aborted_inbound(
     };
     let move_state = MoveState::from_db_str(&move_state_str)?;
     let obs_move_tx_id = match move_tx_id_opt {
-        Some(t) => Some(i64_to_u64(t, "move_tx_id")?),
+        Some(stored_tx_id) => Some(i64_to_u64(stored_tx_id, "move_tx_id")?),
         None => None,
     };
     let meta = load_node_move_meta_conn(&tx, session_id_i64)?;
 
-    let owned_by_tx = meta
-        .as_ref()
-        .is_some_and(|m| m.role == NodeRole::Destination && m.active_tx_id == Some(tx_id))
-        && (obs_move_tx_id.is_none() || obs_move_tx_id == Some(tx_id));
+    let owned_by_tx = meta.as_ref().is_some_and(|node_meta| {
+        node_meta.role == NodeRole::Destination && node_meta.active_tx_id == Some(tx_id)
+    }) && (obs_move_tx_id.is_none() || obs_move_tx_id == Some(tx_id));
 
     if owned_by_tx {
         if move_state == MoveState::Active {
@@ -3148,14 +3209,14 @@ fn restore_source_after_abort(
             "SELECT header_json, revision, lease_epoch, lease_valid, move_state, move_tx_id
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| {
+            |row| {
                 Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
@@ -3172,22 +3233,22 @@ fn restore_source_after_abort(
     let obs_epoch = i64_to_u64(obs_epoch_i64, "lease_epoch")?;
     let move_state = MoveState::from_db_str(&move_state_str)?;
     let obs_move_tx_id = match move_tx_id_opt {
-        Some(t) => Some(i64_to_u64(t, "move_tx_id")?),
+        Some(stored_tx_id) => Some(i64_to_u64(stored_tx_id, "move_tx_id")?),
         None => None,
     };
     let meta_opt = load_node_move_meta_conn(&tx, session_id_i64)?;
 
     let mut header: SessionHeader = serde_json::from_str(&header_json)
-        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
     header.revision = obs_rev;
 
     match move_state {
         MoveState::PreparingMove => {
             // Astra `C3`: Verify BOTH `sessions.move_tx_id` AND `session_move_node_state.active_tx_id`
             // match the exact `tx_id` being restored — NEVER clobber a newer prepared move!
-            let meta_matches = meta_opt
-                .as_ref()
-                .is_some_and(|m| m.role == NodeRole::Source && m.active_tx_id == Some(tx_id));
+            let meta_matches = meta_opt.as_ref().is_some_and(|meta| {
+                meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id)
+            });
             if obs_move_tx_id != Some(tx_id) || !meta_matches {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
             }
@@ -3198,8 +3259,8 @@ fn restore_source_after_abort(
             header.lease_holder = restored_writer;
             header.lease_epoch = LeaseEpoch::new(restored_epoch);
             header.updated_at_unix_ms = now_unix_ms();
-            let updated_header_json = serde_json::to_string(&header).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize SessionHeader: {e}"))
+            let updated_header_json = serde_json::to_string(&header).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
             })?;
 
             let changed = tx
@@ -3280,8 +3341,8 @@ fn restore_source_after_abort(
             header.lease_holder = restored_writer;
             header.lease_epoch = LeaseEpoch::new(restored_epoch);
             header.updated_at_unix_ms = now_unix_ms();
-            let updated_header_json = serde_json::to_string(&header).map_err(|e| {
-                SdkError::Internal(format!("failed to serialize SessionHeader: {e}"))
+            let updated_header_json = serde_json::to_string(&header).map_err(|error| {
+                SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
             })?;
 
             let changed = tx
@@ -3345,7 +3406,7 @@ fn purge_session_child_rows_and_blobs_tx(
             .prepare("SELECT blob_ref FROM blob_scopes WHERE session_scope = ?1")
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![sess_scope], |r| r.get::<_, String>(0))
+            .query_map(params![sess_scope], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
         for row in rows {
             scoped_refs.push(row.map_err(sqlite_err)?);
@@ -3384,7 +3445,7 @@ fn purge_session_child_rows_and_blobs_tx(
             .query_row(
                 "SELECT COUNT(*) FROM blob_scopes WHERE blob_ref = ?1",
                 params![blob_ref],
-                |r| r.get(0),
+                |row| row.get(0),
             )
             .map_err(sqlite_err)?;
         if remaining == 0 {
@@ -3484,29 +3545,17 @@ fn compute_session_snapshot_from_conn(
     Ok((header.revision, digest))
 }
 
-#[allow(clippy::type_complexity)]
 fn read_authoritative_session_state_conn(
     conn: &Connection,
     session_id: SessionId,
-) -> Result<
-    (
-        SessionHeader,
-        Option<String>,
-        Vec<TranscriptArenaRow>,
-        Vec<JournalEntry>,
-        Vec<SessionMoveReceiptRecord>,
-        Vec<RetentionRecord>,
-        Vec<SessionMoveBlob>,
-    ),
-    SessionMoveError,
-> {
+) -> Result<AuthoritativeSessionState, SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let session_row: Option<(String, Option<String>, i64)> = conn
         .query_row(
             "SELECT header_json, title, revision
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
@@ -3515,7 +3564,7 @@ fn read_authoritative_session_state_conn(
         return Err(SessionMoveError::SessionNotFound(session_id));
     };
     let mut header: SessionHeader = serde_json::from_str(&header_json)
-        .map_err(|e| SdkError::Internal(format!("corrupt header_json: {e}")))?;
+        .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
     header.revision = i64_to_u64(revision_i64, "revision")?;
 
     // 1. Canonical transcript arena rows.
@@ -3532,12 +3581,12 @@ fn read_authoritative_session_state_conn(
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
         for row in rows {
             let json = row.map_err(sqlite_err)?;
             let entry: JournalEntry = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt entry_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt entry_json: {error}")))?;
             execution_journal.push(entry);
         }
     }
@@ -3554,12 +3603,12 @@ fn read_authoritative_session_state_conn(
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![session_id_i64], |r| {
+            .query_map(params![session_id_i64], |row| {
                 Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
                 ))
             })
             .map_err(sqlite_err)?;
@@ -3567,7 +3616,7 @@ fn read_authoritative_session_state_conn(
             let (branch_i64, json, erased_int, erased_at_opt) = row.map_err(sqlite_err)?;
             let branch_id = BranchId::new(i64_to_u64(branch_i64, "branch_id")?);
             let receipt: InjectionReceipt = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt receipt_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
             let erased_at_unix_ms = match erased_at_opt {
                 Some(ts) => Some(i64_to_u64(ts, "erased_at")?),
                 None => None,
@@ -3592,12 +3641,12 @@ fn read_authoritative_session_state_conn(
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![session_id_i64], |r| r.get::<_, String>(0))
+            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
         for row in rows {
             let json = row.map_err(sqlite_err)?;
             let record: RetentionRecord = serde_json::from_str(&json)
-                .map_err(|e| SdkError::Internal(format!("corrupt record_json: {e}")))?;
+                .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
             retention_outbox.push(record);
         }
     }
@@ -3620,7 +3669,7 @@ fn read_authoritative_session_state_conn(
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![sess_scope], |r| r.get::<_, String>(0))
+            .query_map(params![sess_scope], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
         for row in rows {
             candidate_blob_refs.insert(row.map_err(sqlite_err)?);
@@ -3641,7 +3690,7 @@ fn read_authoritative_session_state_conn(
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![ctx_scope], |r| r.get::<_, String>(0))
+            .query_map(params![ctx_scope], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
         for row in rows {
             candidate_blob_refs.insert(row.map_err(sqlite_err)?);
@@ -3665,7 +3714,7 @@ fn read_authoritative_session_state_conn(
             .query_row(
                 "SELECT sha256_hex, bytes FROM blobs WHERE blob_ref = ?1",
                 params![blob_ref_str],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
@@ -3684,12 +3733,12 @@ fn read_authoritative_session_state_conn(
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![blob_ref_str], |r| r.get::<_, String>(0))
+                .query_map(params![blob_ref_str], |row| row.get::<_, String>(0))
                 .map_err(sqlite_err)?;
             for row in rows {
-                let s = row.map_err(sqlite_err)?;
-                if allowed_scopes.contains(&s) {
-                    matched_scopes.push(s);
+                let scope = row.map_err(sqlite_err)?;
+                if allowed_scopes.contains(&scope) {
+                    matched_scopes.push(scope);
                 }
             }
         }
@@ -3698,16 +3747,13 @@ fn read_authoritative_session_state_conn(
         }
 
         let digest = ContentDigest::from_hex(&sha256_hex).map_err(SdkError::from)?;
-        let (canonical_ref, computed_hex) = match verify_digest_and_blob_ref(&digest, &bytes) {
-            Ok(ok) => ok,
-            Err(_) => {
-                let actual = hex::encode(Sha256::digest(&bytes));
-                return Err(SessionMoveError::DigestMismatch {
-                    context: format!("stored blob `{blob_ref_str}`"),
-                    expected: sha256_hex,
-                    actual,
-                });
-            }
+        let Ok((canonical_ref, computed_hex)) = verify_digest_and_blob_ref(&digest, &bytes) else {
+            let actual = hex::encode(Sha256::digest(&bytes));
+            return Err(SessionMoveError::DigestMismatch {
+                context: format!("stored blob `{blob_ref_str}`"),
+                expected: sha256_hex,
+                actual,
+            });
         };
         if canonical_ref.as_str() != blob_ref_str {
             return Err(SessionMoveError::DigestMismatch {
@@ -3726,7 +3772,7 @@ fn read_authoritative_session_state_conn(
     }
 
     // Confirm every non-erased injection receipt's frozen content blob is present & verified.
-    let exported_set: HashSet<&str> = blobs.iter().map(|b| b.blob_ref.as_str()).collect();
+    let exported_set: HashSet<&str> = blobs.iter().map(|blob| blob.blob_ref.as_str()).collect();
     for rec in &injection_receipts {
         if !rec.erased && !exported_set.contains(rec.receipt.rendered_content_ref.as_str()) {
             return Err(SessionMoveError::InvalidBundle(format!(
@@ -3768,7 +3814,7 @@ fn stage_transcript_arena_tx(
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM canonical_transcript",
             [],
-            |r| r.get(0),
+            |row| row.get(0),
         )
         .map_err(sqlite_err)?;
 
@@ -3820,8 +3866,8 @@ fn stage_transcript_arena_tx(
             None => None,
         };
         let created_i64 = u64_to_i64(row.created_at_unix_ms, "created_at_unix_ms")?;
-        let msg_json = serde_json::to_string(&row.message).map_err(|e| {
-            SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+        let msg_json = serde_json::to_string(&row.message).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize CanonicalMessage: {error}"))
         })?;
 
         if preserve_exact_seq {
@@ -3901,8 +3947,9 @@ fn stage_execution_journal_tx(
             None => None,
         };
         let created_i64 = u64_to_i64(entry.recorded_at_unix_ms, "recorded_at_unix_ms")?;
-        let entry_json = serde_json::to_string(entry)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize JournalEntry: {e}")))?;
+        let entry_json = serde_json::to_string(entry).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize JournalEntry: {error}"))
+        })?;
 
         tx.execute(
             "INSERT INTO execution_journal
@@ -3940,8 +3987,8 @@ fn stage_injection_receipts_tx(
                 rec.receipt.rendered_content_digest.as_hex(),
             )?;
         }
-        let receipt_json = serde_json::to_string(&rec.receipt).map_err(|e| {
-            SdkError::Internal(format!("failed to serialize InjectionReceipt: {e}"))
+        let receipt_json = serde_json::to_string(&rec.receipt).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
         })?;
         insert_injection_receipt_tx(tx, session_id, rec.branch_id, &rec.receipt, &receipt_json)?;
         if rec.erased {
@@ -3992,8 +4039,9 @@ fn stage_retention_outbox_tx(
             Some(ts) => Some(u64_to_i64(ts, "acknowledged_at_unix_ms")?),
             None => None,
         };
-        let record_json = serde_json::to_string(record)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize RetentionRecord: {e}")))?;
+        let record_json = serde_json::to_string(record).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize RetentionRecord: {error}"))
+        })?;
 
         tx.execute(
             "INSERT INTO retention_outbox
@@ -4076,8 +4124,8 @@ fn parse_and_verify_declared_bundle_digest(
 }
 
 fn decode_digest_hex_32(hex_str: &str) -> Result<[u8; 32], SessionMoveError> {
-    let raw = hex::decode(hex_str).map_err(|e| {
-        SessionMoveError::InvalidBundle(format!("invalid 64-char SHA-256 hex `{hex_str}`: {e}"))
+    let raw = hex::decode(hex_str).map_err(|error| {
+        SessionMoveError::InvalidBundle(format!("invalid 64-char SHA-256 hex `{hex_str}`: {error}"))
     })?;
     let arr: [u8; 32] = raw.try_into().map_err(|_| {
         SessionMoveError::InvalidBundle(format!(
@@ -4108,14 +4156,14 @@ fn compute_canonical_snapshot_digest(
     hash_u64(&mut hasher, header.revision);
     hash_canonical_value(
         &mut hasher,
-        &serde_json::to_value(&header.context_scope).map_err(json_err)?,
+        &serde_json::to_value(&header.context_scope).map_err(|error| json_err(&error))?,
     );
     hash_bytes(&mut hasher, header.schema_version.to_string().as_bytes());
     hash_u64(&mut hasher, header.created_at_unix_ms);
     match title {
-        Some(t) => {
+        Some(text) => {
             hasher.update([1u8]);
-            hash_bytes(&mut hasher, t.as_bytes());
+            hash_bytes(&mut hasher, text.as_bytes());
         }
         None => hasher.update([0u8]),
     }
@@ -4144,26 +4192,29 @@ fn compute_canonical_snapshot_digest(
         hash_u64(&mut hasher, row.created_at_unix_ms);
         hash_canonical_value(
             &mut hasher,
-            &serde_json::to_value(&row.message).map_err(json_err)?,
+            &serde_json::to_value(&row.message).map_err(|error| json_err(&error))?,
         );
     }
 
     // 3. Execution journal rows (sorted by `journal_seq ASC`).
     let mut sorted_journal: Vec<&JournalEntry> = execution_journal.iter().collect();
-    sorted_journal.sort_by_key(|e| e.journal_seq);
+    sorted_journal.sort_by_key(|entry| entry.journal_seq);
     hash_u64(&mut hasher, sorted_journal.len() as u64);
     for entry in sorted_journal {
-        hash_canonical_value(&mut hasher, &serde_json::to_value(entry).map_err(json_err)?);
+        hash_canonical_value(
+            &mut hasher,
+            &serde_json::to_value(entry).map_err(|error| json_err(&error))?,
+        );
     }
 
     // 4. Injection receipts (sorted by `(branch_id, ordering_key, injection_id)`).
     let mut sorted_receipts: Vec<&SessionMoveReceiptRecord> = injection_receipts.iter().collect();
-    sorted_receipts.sort_by(|a, b| {
-        a.branch_id
+    sorted_receipts.sort_by(|left, right| {
+        left.branch_id
             .as_u64()
-            .cmp(&b.branch_id.as_u64())
-            .then_with(|| a.receipt.ordering_key.cmp(&b.receipt.ordering_key))
-            .then_with(|| a.receipt.injection_id.cmp(&b.receipt.injection_id))
+            .cmp(&right.branch_id.as_u64())
+            .then_with(|| left.receipt.ordering_key.cmp(&right.receipt.ordering_key))
+            .then_with(|| left.receipt.injection_id.cmp(&right.receipt.injection_id))
     });
     hash_u64(&mut hasher, sorted_receipts.len() as u64);
     for rec in sorted_receipts {
@@ -4172,21 +4223,28 @@ fn compute_canonical_snapshot_digest(
         hash_opt_u64(&mut hasher, rec.erased_at_unix_ms);
         hash_canonical_value(
             &mut hasher,
-            &serde_json::to_value(&rec.receipt).map_err(json_err)?,
+            &serde_json::to_value(&rec.receipt).map_err(|error| json_err(&error))?,
         );
     }
 
     // 5. Retention outbox records (sorted by `idempotency_key`).
     let mut sorted_retention: Vec<&RetentionRecord> = retention_outbox.iter().collect();
-    sorted_retention.sort_by(|a, b| a.idempotency_key.as_str().cmp(b.idempotency_key.as_str()));
+    sorted_retention.sort_by(|left, right| {
+        left.idempotency_key
+            .as_str()
+            .cmp(right.idempotency_key.as_str())
+    });
     hash_u64(&mut hasher, sorted_retention.len() as u64);
     for rec in sorted_retention {
-        hash_canonical_value(&mut hasher, &serde_json::to_value(rec).map_err(json_err)?);
+        hash_canonical_value(
+            &mut hasher,
+            &serde_json::to_value(rec).map_err(|error| json_err(&error))?,
+        );
     }
 
     // 6. Content-addressed scoped blobs (sorted by `blob_ref`, hashing both metadata and raw bytes).
     let mut sorted_blobs: Vec<&SessionMoveBlob> = blobs.iter().collect();
-    sorted_blobs.sort_by(|a, b| a.blob_ref.as_str().cmp(b.blob_ref.as_str()));
+    sorted_blobs.sort_by(|left, right| left.blob_ref.as_str().cmp(right.blob_ref.as_str()));
     hash_u64(&mut hasher, sorted_blobs.len() as u64);
     for blob in sorted_blobs {
         hash_bytes(&mut hasher, blob.blob_ref.as_str().as_bytes());
@@ -4195,8 +4253,8 @@ fn compute_canonical_snapshot_digest(
         scopes.sort_unstable();
         scopes.dedup();
         hash_u64(&mut hasher, scopes.len() as u64);
-        for s in scopes {
-            hash_bytes(&mut hasher, s.as_bytes());
+        for scope in scopes {
+            hash_bytes(&mut hasher, scope.as_bytes());
         }
         hash_bytes(&mut hasher, &blob.bytes);
     }
@@ -4205,7 +4263,7 @@ fn compute_canonical_snapshot_digest(
     Ok(PayloadDigest256::new(digest_arr))
 }
 
-fn json_err(err: serde_json::Error) -> SessionMoveError {
+fn json_err(err: &serde_json::Error) -> SessionMoveError {
     SessionMoveError::Storage(SdkError::Internal(format!(
         "canonical snapshot JSON serialization failed: {err}"
     )))
@@ -4217,9 +4275,9 @@ fn hash_u64(hasher: &mut Sha256, val: u64) {
 
 fn hash_opt_u64(hasher: &mut Sha256, val: Option<u64>) {
     match val {
-        Some(v) => {
+        Some(number) => {
             hasher.update([1u8]);
-            hash_u64(hasher, v);
+            hash_u64(hasher, number);
         }
         None => hasher.update([0u8]),
     }
@@ -4239,9 +4297,9 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
             hasher.update([0x03]);
             hash_bytes(hasher, n.to_string().as_bytes());
         }
-        Value::String(s) => {
+        Value::String(text) => {
             hasher.update([0x04]);
-            hash_bytes(hasher, s.as_bytes());
+            hash_bytes(hasher, text.as_bytes());
         }
         Value::Array(arr) => {
             hasher.update([0x05]);
@@ -4252,11 +4310,14 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
         }
         Value::Object(map) => {
             hasher.update([0x06]);
-            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let sorted: BTreeMap<&str, &Value> = map
+                .iter()
+                .map(|(key, value)| (key.as_str(), value))
+                .collect();
             hash_u64(hasher, sorted.len() as u64);
-            for (k, v) in sorted {
-                hash_bytes(hasher, k.as_bytes());
-                hash_canonical_value(hasher, v);
+            for (key, value) in sorted {
+                hash_bytes(hasher, key.as_bytes());
+                hash_canonical_value(hasher, value);
             }
         }
     }

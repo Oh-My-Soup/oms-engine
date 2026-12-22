@@ -4,6 +4,13 @@
 //! (RFC-0001 v5 §3.2, §5.1–§5.3, R20–R22, B5).
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
 
 use std::{
     collections::BTreeMap,
@@ -39,7 +46,7 @@ use tokio::{
 const BASE_TIME: u64 = 1_800_000_000;
 
 struct TufTestEnv {
-    _root: TempDir,
+    root: TempDir,
     repo_dir: PathBuf,
     data_root: PathBuf,
     tuf_db_path: PathBuf,
@@ -62,7 +69,7 @@ impl TufTestEnv {
         let manager = StoreManager::new(data_root.clone(), grant_store);
 
         Self {
-            _root: root,
+            root,
             repo_dir,
             data_root,
             tuf_db_path,
@@ -73,7 +80,7 @@ impl TufTestEnv {
     }
 
     fn root_path(&self) -> &Path {
-        self._root.path()
+        self.root.path()
     }
 }
 
@@ -198,33 +205,34 @@ async fn handle_static_http_connection(socket: &mut tokio::net::TcpStream, repo_
         confined
             .read_file_bounded(rel_path, 64 * 1024 * 1024)
             .ok()
-            .filter(|r| !r.truncated)
-            .map(|r| r.bytes)
+            .filter(|read| !read.truncated)
+            .map(|read| read.bytes)
     });
 
-    match served_bytes {
-        Some(body) => {
-            let content_type = if rel_path.ends_with(".json") {
-                "application/json"
-            } else {
-                "application/octet-stream"
-            };
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = socket.write_all(header.as_bytes()).await;
-            let _ = socket.write_all(&body).await;
-        }
-        None => {
-            let body = b"not found";
-            let header = format!(
-                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = socket.write_all(header.as_bytes()).await;
-            let _ = socket.write_all(body).await;
-        }
+    if let Some(body) = served_bytes {
+        #[expect(
+            clippy::case_sensitive_file_extension_comparisons,
+            reason = "the publisher only writes lowercase `.json` metadata names"
+        )]
+        let content_type = if rel_path.ends_with(".json") {
+            "application/json"
+        } else {
+            "application/octet-stream"
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(&body).await;
+    } else {
+        let body = b"not found";
+        let header = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = socket.write_all(header.as_bytes()).await;
+        let _ = socket.write_all(body).await;
     }
     let _ = socket.shutdown().await;
 }
@@ -291,7 +299,7 @@ fn build_test_manifest(
 }
 
 fn key_map(keys: &[&TufSigningKey]) -> BTreeMap<u64, String> {
-    keys.iter().map(|k| k.public_key_entry()).collect()
+    keys.iter().map(|key| key.public_key_entry()).collect()
 }
 
 fn flip_one_byte(path: &Path) {

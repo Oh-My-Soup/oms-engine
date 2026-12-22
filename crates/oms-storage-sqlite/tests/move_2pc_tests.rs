@@ -1,6 +1,13 @@
 //! Comprehensive integration & crash-recovery tests for Distributed Two-Phase Session Moves (`2PC`)
 //! in `oms-storage-sqlite` wired onto `oms-move-kernel` (RFC-0001 v5 §3.2, §4.4 Slot 4, §7 Phase 3).
 
+#![allow(
+    clippy::expect_used,
+    clippy::let_underscore_must_use,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
+
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -457,9 +464,9 @@ async fn test_1_end_to_end_distributed_2pc_move_lossless_state_and_next_turn_app
     assert_eq!(pending_ret[0].idempotency_key, seeded.retention_pending_key);
     let all_ret = dest.load_all_retention(sid).unwrap();
     assert_eq!(all_ret.len(), 2);
-    assert!(all_ret.iter().any(|r| {
-        r.idempotency_key == seeded.retention_acked_key
-            && r.status == RetentionStatus::BackendAcknowledged
+    assert!(all_ret.iter().any(|record| {
+        record.idempotency_key == seeded.retention_acked_key
+            && record.status == RetentionStatus::BackendAcknowledged
     }));
 
     // New writer on `dest` appends Turn 3 (`entry_id = 3`, `parent_entry_id = Some(2)`) cleanly!
@@ -880,10 +887,22 @@ async fn test_4_crash_recovery_pre_commit_conservative_abort_and_refusal_after_c
 
     // 1. Destination is `AbortedInbound`, staged child rows were purged, and mutations fail closed!
     assert_eq!(dest.move_state(sid).unwrap(), MoveState::AbortedInbound);
-    assert!(dest.load_transcript(sid, bid).await.unwrap().is_empty());
-    assert!(dest.load_journal(sid).await.unwrap().is_empty());
-    assert!(dest.load_adopted_receipts(sid, bid).unwrap().is_empty());
-    assert!(dest.load_all_retention(sid).unwrap().is_empty());
+    assert_eq!(
+        dest.load_transcript(sid, bid).await.unwrap(),
+        [] as [CanonicalMessage; 0]
+    );
+    assert_eq!(
+        dest.load_journal(sid).await.unwrap(),
+        [] as [JournalEntry; 0]
+    );
+    assert_eq!(
+        dest.load_adopted_receipts(sid, bid).unwrap(),
+        [] as [InjectionReceipt; 0]
+    );
+    assert_eq!(
+        dest.load_all_retention(sid).unwrap(),
+        [] as [RetentionRecord; 0]
+    );
 
     let dst_fence = StorageFence {
         session_id: sid,
@@ -1088,7 +1107,10 @@ async fn test_6_tampered_bundle_digest_rejection_fails_closed_before_activation(
     );
     // Destination rolled back 100%: zero session row, zero transcript rows, zero leaked blobs!
     assert!(matches!(dest.move_state(sid), Err(SdkError::NotFound(_))));
-    assert!(dest.load_transcript(sid, bid).await.unwrap().is_empty());
+    assert_eq!(
+        dest.load_transcript(sid, bid).await.unwrap(),
+        [] as [CanonicalMessage; 0]
+    );
     assert!(matches!(
         dest.load_blob_scoped(&seeded.artifact_blob_ref, &session_blob_scope(sid)),
         Err(SdkError::NotFound(_))

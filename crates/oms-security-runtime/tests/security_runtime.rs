@@ -1,6 +1,14 @@
 //! Comprehensive integration and adversarial security test suite for `oms-security-runtime`
 //! covering RFC-0001 Scenarios 7, 10, 15 and requirements R7, R13, R19, B3, B5.
 
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
+
 use std::{
     collections::BTreeMap,
     os::unix::fs::symlink,
@@ -51,9 +59,9 @@ fn assert_streaming_properties(
 
     let expected_holdback = secrets
         .iter()
-        .map(|s| s.literal.len())
+        .map(|secret| secret.literal.len())
         .max()
-        .map_or(0, |m| m - 1);
+        .map_or(0, |longest| longest - 1);
     assert_eq!(redactor.max_holdback_bytes(), expected_holdback);
     assert!(redactor.max_holdback_bytes() <= max_pattern_bytes.saturating_sub(1));
 
@@ -99,15 +107,15 @@ fn assert_streaming_properties(
 
     // Verify no secret literal appears anywhere in the redacted output (for secrets whose
     // literals are not themselves substrings of any replacement).
-    for s in secrets {
+    for secret in secrets {
         let literal_in_any_replacement = secrets
             .iter()
-            .any(|other| contains_subslice(&other.replacement, &s.literal));
+            .any(|other| contains_subslice(&other.replacement, &secret.literal));
         if !literal_in_any_replacement {
             assert!(
-                !contains_subslice(&emitted, &s.literal),
+                !contains_subslice(&emitted, &secret.literal),
                 "unredacted secret '{}' leaked in output",
-                s.id
+                secret.id
             );
         }
     }
@@ -218,9 +226,9 @@ impl MockHttpServer {
                         if line.is_empty() {
                             continue;
                         }
-                        if let Some((k, v)) = line.split_once(':') {
-                            let key = k.trim().to_ascii_lowercase();
-                            let val = v.trim().to_owned();
+                        if let Some((name, value)) = line.split_once(':') {
+                            let key = name.trim().to_ascii_lowercase();
+                            let val = value.trim().to_owned();
                             if key == "content-length" {
                                 content_length = val.parse().unwrap_or(0);
                             }
@@ -256,8 +264,11 @@ impl MockHttpServer {
                         resp.reason,
                         resp.body.len()
                     );
-                    for (k, v) in resp.headers {
-                        wire.push_str(&format!("{k}: {v}\r\n"));
+                    for (name, value) in resp.headers {
+                        wire.push_str(&name);
+                        wire.push_str(": ");
+                        wire.push_str(&value);
+                        wire.push_str("\r\n");
                     }
                     wire.push_str("\r\n");
 
@@ -332,7 +343,7 @@ fn scenario_15_debug_never_prints_secret_literal_or_buffer() {
         StreamingLiteralRedactor::with_default_limit(vec![secret]).expect("valid redactor");
     // Hold a partial prefix of the secret inside the internal buffer.
     let emitted = redactor.push_chunk(b"sk-proj-ULTRA-SEC");
-    assert!(emitted.is_empty());
+    assert_eq!(emitted, [] as [u8; 0]);
     assert!(redactor.buffered_len() > 0);
 
     let debug_redactor = format!("{redactor:?}");
@@ -378,7 +389,7 @@ fn scenario_15_redactor_rejects_empty_and_oversized_patterns() {
     assert_eq!(noop.max_holdback_bytes(), 0);
     assert_eq!(noop.push_chunk(b"hello world"), b"hello world");
     assert_eq!(noop.buffered_len(), 0);
-    assert!(noop.finish().is_empty());
+    assert_eq!(noop.finish(), [] as [u8; 0]);
 }
 
 #[test]
@@ -477,14 +488,14 @@ fn scenario_15_overlapping_shared_prefix_and_tiebreak_exhaustive() {
         // Exhaustive all 2-chunk splits (0..=len).
         for split in 0..=input.len() {
             let expected = redact_whole(&secrets, input).unwrap();
-            let mut r = StreamingLiteralRedactor::new(secrets.clone(), 16).unwrap();
-            let mut out = r.push_chunk(&input[..split]);
-            assert!(r.buffered_len() <= r.max_holdback_bytes());
+            let mut redactor = StreamingLiteralRedactor::new(secrets.clone(), 16).unwrap();
+            let mut out = redactor.push_chunk(&input[..split]);
+            assert!(redactor.buffered_len() <= redactor.max_holdback_bytes());
             assert!(expected.starts_with(&out));
-            out.extend_from_slice(&r.push_chunk(&input[split..]));
-            assert!(r.buffered_len() <= r.max_holdback_bytes());
+            out.extend_from_slice(&redactor.push_chunk(&input[split..]));
+            assert!(redactor.buffered_len() <= redactor.max_holdback_bytes());
             assert!(expected.starts_with(&out));
-            out.extend_from_slice(&r.finish());
+            out.extend_from_slice(&redactor.finish());
             assert_eq!(out, expected);
         }
     }
@@ -555,6 +566,10 @@ fn scenario_15_utf8_multibyte_and_binary_streams() {
 }
 
 #[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "sizes are reduced to at most 64 before the cast, and alphabet indices are random values reduced by the alphabet length after it"
+)]
 fn scenario_15_repeating_prefix_backtracking_and_randomized_property_suite() {
     // KMP-style repeating prefix backtracking ("aaab" against "aaaaaaaaaaab").
     let repeat_secrets = vec![
@@ -572,12 +587,12 @@ fn scenario_15_repeating_prefix_backtracking_and_randomized_property_suite() {
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_u64 = || {
         state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         state
     };
 
-    let alphabet = [b'a', b'b', b'c'];
+    let alphabet = *b"abc";
     for trial in 0..100 {
         let num_secrets = ((next_u64() % 6) + 1) as usize;
         let mut secrets = Vec::with_capacity(num_secrets);
@@ -886,7 +901,7 @@ async fn http_broker_blocks_cross_origin_redirects_with_zero_evil_requests() {
         allowed_srv
             .recorded_requests()
             .iter()
-            .all(|r| r.path != "/admin/private"),
+            .all(|request| request.path != "/admin/private"),
         "/admin/private must never be fetched"
     );
 
@@ -909,7 +924,7 @@ async fn http_broker_blocks_cross_origin_redirects_with_zero_evil_requests() {
     let final_req = allowed_srv
         .recorded_requests()
         .into_iter()
-        .find(|r| r.path == "/v1/allowed/final")
+        .find(|request| request.path == "/v1/allowed/final")
         .expect("redirected request reached /v1/allowed/final");
     assert_eq!(
         final_req.headers.get("authorization").map(String::as_str),
@@ -1499,7 +1514,7 @@ async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mi
     );
 
     // 4. Revoking a secret mid-redirect fails closed BEFORE hop 2 (0 hits on /hop2)!
-    let hop2_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hop2_hits = Arc::new(AtomicUsize::new(0));
     let hop2_hits_srv = Arc::clone(&hop2_hits);
 
     let fence2 = LiveEpochFence::initial();
@@ -1515,7 +1530,7 @@ async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mi
             MockHttpResponse::redirect(302, "/hop2")
         }
         "/hop2" => {
-            hop2_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hop2_hits_srv.fetch_add(1, Ordering::SeqCst);
             MockHttpResponse::ok("should-never-reach-hop2")
         }
         _ => MockHttpResponse::ok("unexpected"),
@@ -1553,7 +1568,7 @@ async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mi
         "revoke_secret must bump capability_epoch"
     );
     assert_eq!(
-        hop2_hits.load(std::sync::atomic::Ordering::SeqCst),
+        hop2_hits.load(Ordering::SeqCst),
         0,
         "/hop2 must NEVER be contacted after mid-redirect secret revocation"
     );

@@ -92,7 +92,7 @@ impl ConfinedFsCapBroker {
         let mut guard = self
             .roots
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.insert(root.handle.clone(), Arc::new(root));
     }
 
@@ -101,7 +101,7 @@ impl ConfinedFsCapBroker {
         let mut guard = self
             .roots
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.remove(handle).is_some()
     }
 
@@ -110,7 +110,7 @@ impl ConfinedFsCapBroker {
         let guard = self
             .roots
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.contains_key(handle)
     }
 
@@ -123,7 +123,7 @@ impl ConfinedFsCapBroker {
         let guard = self
             .roots
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(handle).cloned().ok_or_else(|| {
             SdkError::CapabilityDenied(format!(
                 "unknown or revoked filesystem root handle '{handle}'"

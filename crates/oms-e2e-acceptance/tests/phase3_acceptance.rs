@@ -9,6 +9,13 @@
 //! 5. `phase3_scenario_05_governed_board_dibs_halt_and_beads_dag_through_confined_runtime`
 
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    reason = "test code"
+)]
 
 use std::{
     collections::VecDeque,
@@ -74,9 +81,10 @@ fn workspace_root_dir() -> PathBuf {
 }
 
 fn ensure_oms_cli_binary() -> PathBuf {
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root_dir().join("oms-engine").join("target"));
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+        || workspace_root_dir().join("oms-engine").join("target"),
+        PathBuf::from,
+    );
     let oms_bin = target_dir.join("debug").join("oms");
     if oms_bin.exists() {
         return oms_bin;
@@ -141,8 +149,7 @@ fn write_secret_file_0600(path: &Path, contents: &str) {
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(1_797_627_034)
+        .map_or(1_797_627_034, |duration| duration.as_secs())
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -171,7 +178,7 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
-    fn provider_id(&self) -> &str {
+    fn provider_id(&self) -> &'static str {
         "phase3-scripted-provider"
     }
 
@@ -297,7 +304,7 @@ async fn spawn_local_oci_v2_registry(
             let Ok((mut socket, _)) = accepted else {
                 break;
             };
-            let b = Arc::clone(&bundle);
+            let served = Arc::clone(&bundle);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 2048];
@@ -323,18 +330,18 @@ async fn spawn_local_oci_v2_registry(
 
                 let expected_manifest_path = format!(
                     "/v2/{}/manifests/sha256:{}",
-                    b.repository,
-                    b.manifest_digest.as_hex()
+                    served.repository,
+                    served.manifest_digest.as_hex()
                 );
                 let expected_config_path = format!(
                     "/v2/{}/blobs/sha256:{}",
-                    b.repository,
-                    b.config_digest.as_hex()
+                    served.repository,
+                    served.config_digest.as_hex()
                 );
                 let expected_layer_path = format!(
                     "/v2/{}/blobs/sha256:{}",
-                    b.repository,
-                    b.layer_digest.as_hex()
+                    served.repository,
+                    served.layer_digest.as_hex()
                 );
 
                 let response: Option<(&str, &[u8], String)> = if raw_path == "/v2/" {
@@ -342,28 +349,28 @@ async fn spawn_local_oci_v2_registry(
                 } else if raw_path == expected_manifest_path {
                     Some((
                         OCI_IMAGE_MANIFEST_MEDIA_TYPE,
-                        b.manifest_bytes.as_slice(),
+                        served.manifest_bytes.as_slice(),
                         format!(
                             "Docker-Content-Digest: sha256:{}\r\n",
-                            b.manifest_digest.as_hex()
+                            served.manifest_digest.as_hex()
                         ),
                     ))
                 } else if raw_path == expected_config_path {
                     Some((
                         OMS_MODULE_CONFIG_MEDIA_TYPE,
-                        b.config_bytes.as_slice(),
+                        served.config_bytes.as_slice(),
                         format!(
                             "Docker-Content-Digest: sha256:{}\r\n",
-                            b.config_digest.as_hex()
+                            served.config_digest.as_hex()
                         ),
                     ))
                 } else if raw_path == expected_layer_path {
                     Some((
                         OMS_MODULE_LAYER_MEDIA_TYPE,
-                        b.layer_bytes.as_slice(),
+                        served.layer_bytes.as_slice(),
                         format!(
                             "Docker-Content-Digest: sha256:{}\r\n",
-                            b.layer_digest.as_hex()
+                            served.layer_digest.as_hex()
                         ),
                     ))
                 } else {
@@ -391,7 +398,7 @@ async fn spawn_local_oci_v2_registry(
     (host_port, shutdown_tx, handle)
 }
 
-/// Synthesize a valid zero-unsafe x86_64 ELF64 binary with `.text`, `.rodata`, `.symtab`,
+/// Synthesize a valid zero-unsafe `x86_64` ELF64 binary with `.text`, `.rodata`, `.symtab`,
 /// `.strtab`, and `.shstrtab` sections for reverse-engineering E2E verification.
 fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     let mut text_code: Vec<u8> = Vec::new();
@@ -415,26 +422,26 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     symtab.push(0x12);
     symtab.push(0);
     symtab.extend_from_slice(&1u16.to_le_bytes());
-    symtab.extend_from_slice(&0x401000u64.to_le_bytes());
+    symtab.extend_from_slice(&0x40_1000u64.to_le_bytes());
     symtab.extend_from_slice(&13u64.to_le_bytes());
     // entry 2: phase3_helper (STB_LOCAL | STT_FUNC = 0x02, section 1)
     symtab.extend_from_slice(&helper_str_off.to_le_bytes());
     symtab.push(0x02);
     symtab.push(0);
     symtab.extend_from_slice(&1u16.to_le_bytes());
-    symtab.extend_from_slice(&0x401010u64.to_le_bytes());
+    symtab.extend_from_slice(&0x40_1010u64.to_le_bytes());
     symtab.extend_from_slice(&6u64.to_le_bytes());
 
     let shstrtab = b"\0.text\0.rodata\0.symtab\0.strtab\0.shstrtab\0".to_vec();
     let mut img = vec![0u8; 0x80];
     let text_off = img.len();
     img.extend_from_slice(&text_code);
-    while img.len() % 16 != 0 {
+    while !img.len().is_multiple_of(16) {
         img.push(0);
     }
     let rodata_off = img.len();
     img.extend_from_slice(&rodata);
-    while img.len() % 8 != 0 {
+    while !img.len().is_multiple_of(8) {
         img.push(0);
     }
     let symtab_off = img.len();
@@ -443,7 +450,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     img.extend_from_slice(&strtab);
     let shstrtab_off = img.len();
     img.extend_from_slice(&shstrtab);
-    while img.len() % 8 != 0 {
+    while !img.len().is_multiple_of(8) {
         img.push(0);
     }
     let shoff = img.len();
@@ -477,7 +484,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
         1,
         1,
         0x6,
-        0x401000,
+        0x40_1000,
         text_off as u64,
         text_code.len() as u64,
         0,
@@ -490,7 +497,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
         7,
         1,
         0x2,
-        0x402000,
+        0x40_2000,
         rodata_off as u64,
         rodata.len() as u64,
         0,
@@ -545,7 +552,7 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
     img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
     img[20..24].copy_from_slice(&1u32.to_le_bytes());
-    img[24..32].copy_from_slice(&0x401000u64.to_le_bytes());
+    img[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
     img[32..40].copy_from_slice(&64u64.to_le_bytes());
     img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
     img[52..54].copy_from_slice(&64u16.to_le_bytes());
@@ -558,8 +565,8 @@ fn build_synthetic_elf64_x86_64() -> Vec<u8> {
     img[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
     img[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
     img[72..80].copy_from_slice(&(text_off as u64).to_le_bytes());
-    img[80..88].copy_from_slice(&0x401000u64.to_le_bytes());
-    img[88..96].copy_from_slice(&0x401000u64.to_le_bytes());
+    img[80..88].copy_from_slice(&0x40_1000u64.to_le_bytes());
+    img[88..96].copy_from_slice(&0x40_1000u64.to_le_bytes());
     img[96..104].copy_from_slice(&(text_code.len() as u64).to_le_bytes());
     img[104..112].copy_from_slice(&(text_code.len() as u64).to_le_bytes());
     img[112..120].copy_from_slice(&0x1000u64.to_le_bytes());
@@ -1141,7 +1148,10 @@ async fn phase3_scenario_02_distributed_2pc_session_move_cli_fences_source_and_r
     .expect("recover moved session on dest.sqlite");
 
     assert_eq!(recovery_report.revision, pre_move_rev);
-    assert!(recovery_report.recovered_effects.is_empty());
+    assert_eq!(
+        recovery_report.recovered_effects,
+        [] as [oms_runtime::RecoveredEffect; 0]
+    );
     assert_eq!(
         recovery_report
             .replayed_contributions
@@ -1334,8 +1344,16 @@ async fn phase3_scenario_03_oci_v2_registry_pull_and_legacy_claude_marketplace_q
     assert_eq!(oci_json["activated"], true);
     assert_eq!(oci_json["grant_authorized"], true);
     let oci_tools = oci_json["discovered_tools"].as_array().unwrap();
-    assert!(oci_tools.iter().any(|t| t.as_str() == Some("read_file")));
-    assert!(oci_tools.iter().any(|t| t.as_str() == Some("list_dir")));
+    assert!(
+        oci_tools
+            .iter()
+            .any(|tool| tool.as_str() == Some("read_file"))
+    );
+    assert!(
+        oci_tools
+            .iter()
+            .any(|tool| tool.as_str() == Some("list_dir"))
+    );
 
     let _ = shutdown_oci.send(true);
     let _ = oci_server_task.await;
@@ -1565,7 +1583,7 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
         .index
         .targets
         .iter()
-        .map(|t| t.module_id.as_str())
+        .map(|target| target.module_id.as_str())
         .collect();
     for expected_mod in [
         "oms/tool-files",
@@ -1585,8 +1603,9 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
     }
     for target in &verified_dev_index.index.targets {
         let archive_path = dev_store_dir.join(target.archive_rel_path.as_str());
-        let archive_bytes = std::fs::read(&archive_path)
-            .unwrap_or_else(|e| panic!("missing archive `{}`: {e}", archive_path.display()));
+        let archive_bytes = std::fs::read(&archive_path).unwrap_or_else(|error| {
+            panic!("missing archive `{}`: {error}", archive_path.display())
+        });
         assert_eq!(
             sha256_hex(&archive_bytes),
             target.artifact_digest.as_hex(),
@@ -1885,14 +1904,14 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
             .to_owned(),
         other => panic!("expected initial ax_delta Completed, got {other:?}"),
     };
-    assert!(!baseline_gen.is_empty());
+    assert_ne!(baseline_gen, "");
 
     match &summary.tool_results[3].outcome {
         ToolOutcome::Completed { output } => {
             let rows = output.details_json["query"]["rows"]
                 .as_array()
                 .expect("disasm query rows");
-            let fn_names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
+            let fn_names: Vec<&str> = rows.iter().filter_map(|row| row["name"].as_str()).collect();
             assert!(
                 fn_names.contains(&"main"),
                 "decoded functions: {fn_names:?}"
@@ -2122,7 +2141,7 @@ async fn phase3_scenario_05_governed_board_dibs_halt_and_beads_dag_through_confi
                         "thread": 1,
                         "type": "DIBS",
                         "symbol": "path:src/lib.rs",
-                        "ttl": 120000,
+                        "ttl": 120_000,
                         "body": "Claiming exclusive turf on src/lib.rs"
                     }),
                 ),

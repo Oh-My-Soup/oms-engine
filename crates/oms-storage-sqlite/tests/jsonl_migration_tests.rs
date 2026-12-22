@@ -1,6 +1,8 @@
 //! Comprehensive tests for Phase 2 JSONL v3 Importer & JSONL v4 Interchange Exporter/Importer
 //! (RFC-0001 v5 §4.4 Slot 4, §7 Phase 2, §8.2).
 
+#![allow(clippy::expect_used, reason = "test code")]
+
 use oms_contracts::{
     ArtifactDigest, BranchId, CanonicalMessage, ContentBlock, ContentDigest, DeliveryState,
     EffectId, EffectLifecycleState, EngineId, ExecutionContextScope, ExecutionOwner,
@@ -512,12 +514,18 @@ async fn test_1_import_realistic_oh_my_soup_jsonl_v3_transcript() {
         json!({"type":"reset_boundary","id":"rb-after","parentId":"c-old","timestamp":"2026-12-18T10:00:03.000Z"}),
         json!({"type":"message","id":"m2","parentId":"rb-after","timestamp":"2026-12-18T10:00:04.000Z","message":{"role":"user","content":"fresh post-reset prompt"}}),
     );
-    let rep2 = store
+    let post_reset_report = store
         .import_jsonl_v3(&post_reset_v3, sid_post_reset, writer, epoch)
         .expect("import post-reset v3");
-    assert_eq!(rep2.title.as_deref(), Some("Slot Title Without Override"));
-    assert_eq!(rep2.applied_reset_boundary_id.as_deref(), Some("rb-after"));
-    assert_eq!(rep2.applied_compaction_id, None);
+    assert_eq!(
+        post_reset_report.title.as_deref(),
+        Some("Slot Title Without Override")
+    );
+    assert_eq!(
+        post_reset_report.applied_reset_boundary_id.as_deref(),
+        Some("rb-after")
+    );
+    assert_eq!(post_reset_report.applied_compaction_id, None);
     let tr2 = store
         .load_transcript(sid_post_reset, BranchId::initial())
         .await

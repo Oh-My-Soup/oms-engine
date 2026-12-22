@@ -130,6 +130,8 @@ where
         let allow_proc_self_status = prepared_landlock.allow_proc_self_status();
         let canonical_exec_path = prepared_landlock.canonical_exec_path().to_path_buf();
         let fallback_max_fd = prepared_rlimits.parent_nofile_fallback_cap();
+        #[expect(unsafe_code, reason = "calls getpid(2) through libc")]
+        // SAFETY: `getpid` takes no arguments, accesses no caller memory and cannot fail.
         let parent_pid = unsafe { libc::getpid() };
 
         // 2. Build tokio::process::Command with clean env, controlled CWD, and requested stdio.
@@ -142,8 +144,8 @@ where
 
         // Clear all inherited environment variables and apply explicit allowlist only.
         cmd.env_clear();
-        for (k, v) in &policy.allowed_env {
-            cmd.env(k, v);
+        for (key, value) in &policy.allowed_env {
+            cmd.env(key, value);
         }
 
         // Prevent leaking host CWD unless explicitly configured.
@@ -157,6 +159,10 @@ where
         }
 
         // 3. Install async-signal-safe, zero-allocation confinement sequence in `pre_exec`.
+        #[expect(
+            unsafe_code,
+            reason = "installs the pre_exec hook that applies setpgid, prctl, setrlimit, Landlock and seccomp"
+        )]
         // SAFETY: Every operation inside this closure uses precomputed values and raw Linux
         // syscalls with zero heap allocations and zero mutex acquisitions.
         unsafe {
@@ -212,7 +218,7 @@ where
         let pid = child.id().ok_or_else(|| ConfinementError::SpawnFailed {
             source: io::Error::other("spawned confined child did not report a PID"),
         })?;
-        let pgid = i32::try_from(pid).map_err(|_| ConfinementError::SpawnFailed {
+        let process_group = i32::try_from(pid).map_err(|_| ConfinementError::SpawnFailed {
             source: io::Error::other(format!("spawned child PID {pid} exceeds i32::MAX")),
         })?;
 
@@ -220,7 +226,7 @@ where
             authorization_domain_id: policy.authorization_domain_id.clone(),
             exec_path: canonical_exec_path,
             pid,
-            pgid,
+            pgid: process_group,
             landlock_abi_version,
             seccomp_installed: true,
             no_new_privs: true,
@@ -231,7 +237,7 @@ where
 
         Ok(ConfinedChild {
             child,
-            pgid,
+            pgid: process_group,
             applied,
             exit_status: None,
             pgid_killed: false,
@@ -326,8 +332,8 @@ impl ConfinedChild {
             return Ok(Some(status));
         }
         let status = self.child.try_wait()?;
-        if let Some(s) = status {
-            self.exit_status = Some(s);
+        if let Some(exit_status) = status {
+            self.exit_status = Some(exit_status);
         }
         Ok(status)
     }
@@ -351,6 +357,10 @@ impl ConfinedChild {
         if !self.pgid_killed {
             #[cfg(target_os = "linux")]
             if self.pgid > 0 {
+                #[expect(unsafe_code, reason = "calls kill(2) through libc")]
+                // SAFETY: `kill` takes two integers and accesses no caller memory. `self.pgid` is
+                // positive here, so negating it cannot overflow and never yields 0, which would
+                // target the caller's own process group.
                 let ret = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
                 if ret != 0 {
                     let err = io::Error::last_os_error();
@@ -367,8 +377,8 @@ impl ConfinedChild {
         // Fallback/belt-and-suspenders on the leader PID itself.
         match self.child.start_kill() {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
-            Err(e) => Err(e),
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
@@ -390,6 +400,10 @@ impl ConfinedChild {
 impl Drop for ConfinedChild {
     fn drop(&mut self) {
         if !self.pgid_killed || (self.exit_status.is_none() && self.child.id().is_some()) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "drop cannot return an error, so the kill is best effort here"
+            )]
             let _ = self.start_kill_tree();
         }
     }
