@@ -448,6 +448,7 @@ SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assu
 - These parts of Wasmtime `51.0` are assumed correct: Cranelift code generation, linear memory sandboxing, fuel accounting, `StoreLimits` and epoch interruption.
 - Guests use the WIT world `oms:plugin@0.1.0/tool-plugin` in a new `wasmtime::Store` for each call (`B5`).
 - Guests get no ambient WASI p2 authority: no preopened directories, environment, arguments, network or sockets, and clocks fixed at zero.
+- A thread of its own advances the epoch. A guest that never yields is therefore interrupted even while all threads of the async runtime are busy.
 - `WasmComponentHost` and `RpcToolClient` require an `AuthorizationBinding` owned by the host. A missing binding fails, and epochs sent by the guest are not trusted.
 - Both check `granted_capabilities` before calling `ConfinedFsCapBroker`: `root_handle`, `subpath`, `allow_subdirectories`, `allowed_extensions` and `max_read_bytes`.
 - The capabilities of a call come from the tool descriptor, limited by the grant in `grants.sqlite`. A tool that asks for more than the grant stops the load. A module started without a grant gets no capability.

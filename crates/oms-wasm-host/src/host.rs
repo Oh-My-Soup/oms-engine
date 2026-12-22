@@ -8,7 +8,6 @@
 use std::{
     path::Path,
     sync::Arc,
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -21,7 +20,6 @@ use oms_sdk::{
     fs_grant::{authorize_fs_read, scrub_stale_epoch},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
 use wasmtime::{
     Config, Engine, Store, Trap, UpdateDeadline,
     component::{Component, HasSelf, Linker, ResourceTable},
@@ -31,6 +29,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use crate::{
     bindings::{self, ToolPlugin, oms::plugin::host_caps},
     config::WasmComponentConfig,
+    epoch_ticker::EpochTicker,
     error::WasmHostError,
     limiter::TrackedStoreLimits,
     tool_adapter::WasmComponentTool,
@@ -281,73 +280,6 @@ impl host_caps::Host for HostState {
                 self.last_broker_error = Some(scrubbed_err);
                 Ok(Err(guest_msg))
             }
-        }
-    }
-}
-
-/// Dedicated background `tokio::time::interval` ticker driving `engine.increment_epoch()`.
-///
-/// Running the ticker on its own lightweight Tokio timer thread guarantees that
-/// even a CPU-spinning Wasm guest on a single-threaded caller runtime (such as
-/// default `#[tokio::test]`) is still interrupted deterministically at its epoch deadline.
-struct EpochTicker {
-    shutdown_tx: watch::Sender<bool>,
-    join_handle: Option<JoinHandle<()>>,
-}
-
-impl EpochTicker {
-    fn start(engine: Engine, tick_interval: Duration) -> Result<Self, WasmHostError> {
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let join_handle = std::thread::Builder::new()
-            .name("oms-wasm-epoch-ticker".to_owned())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_time()
-                    .build()
-                else {
-                    return;
-                };
-                rt.block_on(async move {
-                    let mut ticker = tokio::time::interval(tick_interval);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    // Consume the immediate initial tick so the first epoch increment
-                    // happens after one full `tick_interval`.
-                    ticker.tick().await;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            changed = shutdown_rx.changed() => {
-                                if changed.is_err() || *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                            _ = ticker.tick() => {
-                                engine.increment_epoch();
-                            }
-                        }
-                    }
-                });
-            })
-            .map_err(|err| {
-                WasmHostError::Io(format!("failed to spawn wasm epoch ticker thread: {err}"))
-            })?;
-
-        Ok(Self {
-            shutdown_tx,
-            join_handle: Some(join_handle),
-        })
-    }
-}
-
-impl Drop for EpochTicker {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "send only fails when the ticker thread has already dropped its receiver, and drop cannot report a panic from the joined thread"
-    )]
-    fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
-        if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
         }
     }
 }
