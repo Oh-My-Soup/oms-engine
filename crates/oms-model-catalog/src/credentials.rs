@@ -14,9 +14,21 @@ use url::Url;
 
 use crate::profile::{LoadedLiveModelProfile, ResolvedLiveModelProfile};
 
+fn is_official_openai_endpoint(endpoint_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(endpoint_url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+        && parsed.port().is_none_or(|port| port == 443)
+}
+
 pub(crate) fn resolve_provider_api_key<F>(
     provider_id: &str,
     provider_val: &Value,
+    endpoint_url: &str,
     env_lookup: &F,
 ) -> Result<String, OpenAiError>
 where
@@ -59,15 +71,20 @@ where
         }
     }
 
-    if let Some(fallback_env) = env_lookup("OPENAI_API_KEY")
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(fallback_env);
+    if is_official_openai_endpoint(endpoint_url) {
+        if let Some(fallback_env) = env_lookup("OPENAI_API_KEY")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            return Ok(fallback_env);
+        }
+        return Err(OpenAiError::InvalidConfig(format!(
+            "provider `{provider_id}` in models.yml has no non-empty `apiKey` (and OPENAI_API_KEY is unset)"
+        )));
     }
 
     Err(OpenAiError::InvalidConfig(format!(
-        "provider `{provider_id}` in models.yml has no non-empty `apiKey` (and OPENAI_API_KEY is unset)"
+        "provider `{provider_id}` in models.yml has no non-empty `apiKey` (OPENAI_API_KEY fallback is restricted to https://api.openai.com)"
     )))
 }
 

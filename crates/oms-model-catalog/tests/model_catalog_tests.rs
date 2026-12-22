@@ -318,6 +318,43 @@ fn a_key_that_is_not_text_is_not_replaced_by_the_openai_key() {
     assert_eq!(loaded.protected_secret.literal, b"1234567890123");
 }
 
+#[test]
+fn missing_api_key_in_catalog_only_falls_back_for_official_openai_endpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let load_with_url = |base_url: &str| {
+        std::fs::write(
+            tmp.path().join("models.yml"),
+            format!(
+                "providers:\n  custom:\n    baseUrl: {base_url}\n    models:\n      - id: mock\n"
+            ),
+        )
+        .unwrap();
+        load_live_model_from_agent_dir_with_env(tmp.path(), None, None, |name| {
+            (name == "OPENAI_API_KEY").then(|| "sk-of-openai-0123456789".to_owned())
+        })
+    };
+
+    let err = load_with_url("https://other.example.com/v1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("restricted to https://api.openai.com"),
+        "{err}"
+    );
+    assert!(!err.contains("sk-of-openai-0123456789"), "{err}");
+
+    let err_http = load_with_url("http://api.openai.com/v1")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_http.contains("restricted to https://api.openai.com"),
+        "{err_http}"
+    );
+
+    let loaded = load_with_url("https://api.openai.com/v1").unwrap();
+    assert_eq!(loaded.protected_secret.literal, b"sk-of-openai-0123456789");
+}
+
 #[tokio::test]
 async fn catalog_key_is_bound_to_its_account_and_endpoint_and_can_be_retargeted() {
     let load = |api_key: &str| {

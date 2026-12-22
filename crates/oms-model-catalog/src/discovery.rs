@@ -293,7 +293,7 @@ where
         compat = apply_compat_overlay(compat, m_compat)?;
     }
 
-    let api_key = resolve_provider_api_key(provider_id, provider_val, env_lookup)?;
+    let api_key = resolve_provider_api_key(provider_id, provider_val, &endpoint_url, env_lookup)?;
 
     register_brokered_profile(
         ResolvedProfileMetadata {
