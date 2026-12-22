@@ -11,7 +11,8 @@
 //!   of the secret: provider instance and account, methods, widest redirect policy and expiry.
 //! - Implicit redirects disabled (`reqwest::redirect::Policy::none()`) with explicit per-hop
 //!   [`RedirectPolicy`](oms_contracts::RedirectPolicy) enforcement and secret-scope
-//!   reauthorization.
+//!   reauthorization. Credential headers that a caller has set itself are not sent on to another
+//!   origin.
 //! - An error after a request may have reached the server is `TimedOut` or `ConnectionLost`, never
 //!   a definite failure. That includes a response over the size limit.
 //! - Diagnostic scrubbing through [`StreamingLiteralRedactor`] and registered secret literals so

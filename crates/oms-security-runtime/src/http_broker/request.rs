@@ -299,6 +299,16 @@ impl Hop {
             self.headers
                 .retain(|(name, _)| *name != header::CONTENT_TYPE);
         }
+        // A credential that the caller has set itself was meant for the first server only.
+        if origin != self.origin {
+            self.headers.retain(|(name, _)| {
+                !is_credential_header(name)
+                    && !matches!(
+                        name.as_str(),
+                        "api-key" | "x-goog-api-key" | "x-amz-security-token"
+                    )
+            });
+        }
         self.url = url;
         self.origin = origin;
     }

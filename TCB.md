@@ -528,6 +528,7 @@ Legacy marketplace plugins (`oms-store::marketplace`):
 - It refuses to put a credential in these headers: `host`, `cookie`, `content-length`, `transfer-encoding`, `connection`, `upgrade` and `te`.
 - Callers cannot set `host`, `transfer-encoding` or `content-length`. When a secret is used, they also cannot set `authorization`, `proxy-authorization`, `x-api-key`, `cookie` or the credential header.
 - It looks the secret up again on every redirect hop. The method that a redirect leads to must be allowed too.
+- If a redirect leaves the origin, it drops the credential headers that the caller has set itself.
 - It raises `capability_epoch` when a secret is revoked or its scope, methods, redirects or lifetime are narrowed.
 
 All 9 model provider repos default to `RedirectPolicy::DenyAll`. They also accept `SameOriginOnly` and refuse `AllowListedOrigins`. The providers are OpenAI (Responses and Chat Completions), Anthropic Messages, Google Gemini, Amazon Bedrock, Ollama, Azure OpenAI, Google Vertex AI, OpenRouter and xAI Grok.

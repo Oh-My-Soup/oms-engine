@@ -1755,6 +1755,50 @@ async fn redirect_that_changes_the_method_is_checked_against_the_allowed_methods
     assert_eq!(resp.redirect_count, 1);
 }
 
+/// The broker does not know such a credential, so it cannot check whether the other server may
+/// have it.
+#[tokio::test]
+async fn a_redirect_to_another_origin_drops_credentials_that_the_caller_has_set() {
+    let other = MockHttpServer::start(|_req| MockHttpResponse::ok("ok")).await;
+    let other_url = other.url("/next");
+    let first = MockHttpServer::start(move |req| match req.path.as_str() {
+        "/start" => MockHttpResponse::redirect(307, "/same-origin"),
+        _ => MockHttpResponse::redirect(307, other_url.as_str()),
+    })
+    .await;
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).unwrap();
+    let mut req = base_http_request(
+        first.url("/start"),
+        None,
+        RedirectPolicy::AllowListedOrigins {
+            origins: vec![first.origin.clone(), other.origin.clone()],
+        },
+        fence.current(),
+    );
+    let credentials = ["authorization", "x-amz-security-token", "cookie"];
+    for name in credentials.into_iter().chain(["x-trace"]) {
+        req.headers.insert(name.to_owned(), "value".to_owned());
+    }
+    broker.execute_http(req).await.unwrap();
+
+    let sent_to = |server: &MockHttpServer| -> Vec<Vec<String>> {
+        server
+            .recorded_requests()
+            .into_iter()
+            .map(|request| {
+                let names = request.headers.into_keys();
+                names
+                    .filter(|name| name == "x-trace" || credentials.contains(&name.as_str()))
+                    .collect()
+            })
+            .collect()
+    };
+    let all = ["authorization", "cookie", "x-amz-security-token", "x-trace"];
+    assert_eq!(sent_to(&first), [all, all]);
+    assert_eq!(sent_to(&other), [["x-trace"]]);
+}
+
 #[tokio::test]
 async fn dropping_the_stream_receiver_closes_the_connection_at_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
