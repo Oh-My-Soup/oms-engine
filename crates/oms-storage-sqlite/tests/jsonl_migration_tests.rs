@@ -1351,3 +1351,150 @@ async fn test_5_v4_rejects_v3_and_tampered_blobs_and_supports_erased_receipts_an
     assert!(!recs[0].erased);
     assert!(recs[1].erased);
 }
+
+const WRITER: EngineId = EngineId::new(5);
+const EPOCH: LeaseEpoch = LeaseEpoch::new(1);
+
+/// A v4 export of a session with ID 601 and two messages.
+fn small_v4_export() -> String {
+    let store = SqliteSessionStore::open_in_memory().expect("open store");
+    let v3 = format!(
+        "{}\n{}\n{}\n",
+        json!({"type":"session","version":3,"id":"small","cwd":"/tmp","timestamp":"2026-12-18T10:00:00.000Z"}),
+        json!({"type":"message","id":"p1","parentId":null,"timestamp":"2026-12-18T10:00:01.000Z","message":{"role":"user","content":"one"}}),
+        json!({"type":"message","id":"p2","parentId":"p1","timestamp":"2026-12-18T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"two"}]}}),
+    );
+    store
+        .import_jsonl_v3(&v3, SessionId::new(601), WRITER, EPOCH)
+        .expect("import v3");
+    store.export_jsonl_v4(SessionId::new(601)).expect("export")
+}
+
+/// Change each JSON line of `jsonl`.
+fn edit_lines(jsonl: &str, mut edit: impl FnMut(&mut Value)) -> String {
+    let mut out = String::new();
+    for line in jsonl.lines() {
+        let mut value: Value = serde_json::from_str(line).expect("JSON line");
+        edit(&mut value);
+        out.push_str(&value.to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// Every line of a file that was cut off at a line end is valid by itself, so only the number of
+/// records shows that some are missing.
+#[test]
+fn a_v4_file_that_was_cut_off_is_not_imported() {
+    let sid = SessionId::new(601);
+    let exported = small_v4_export();
+    let complete_lines: Vec<&str> = exported.lines().collect();
+    assert_eq!(complete_lines.len(), 3);
+
+    for kept in 1..complete_lines.len() {
+        let cut = format!("{}\n", complete_lines[..kept].join("\n"));
+        let store = SqliteSessionStore::open_in_memory().expect("open store");
+        let error = store
+            .import_jsonl_v4(&cut, WRITER, EPOCH)
+            .expect_err("records are missing");
+        assert!(error.to_string().contains("incomplete"), "{error}");
+        assert_store_completely_empty_for_session(&store, sid);
+    }
+
+    // Older builds wrote no number.
+    let older = edit_lines(&exported, |line| {
+        if let Some(fields) = line.as_object_mut() {
+            fields.remove("record_count");
+        }
+    });
+    assert!(!older.contains("record_count"));
+    let store = SqliteSessionStore::open_in_memory().expect("open store");
+    store
+        .import_jsonl_v4(&older, WRITER, EPOCH)
+        .expect("import a file of an older build");
+    assert_eq!(store.load_transcript_arena(sid).expect("arena").len(), 2);
+}
+
+/// SQLite numbers new transcript rows above the highest one of the whole database. A file with the
+/// highest possible number must not take the remaining ones away from the other sessions.
+#[test]
+fn an_import_leaves_row_numbers_for_other_sessions() {
+    let highest = i64::MAX.unsigned_abs();
+    let hostile = edit_lines(&small_v4_export(), |line| {
+        if line["type"] == json!("oms_transcript_entry_v4") {
+            let is_last = line["entry_id"] == json!(2);
+            line["seq"] = json!(if is_last { highest } else { highest - 1 });
+            if is_last {
+                line["parent_seq"] = json!(highest - 1);
+            }
+        }
+    });
+    let store = SqliteSessionStore::open_in_memory().expect("open store");
+    store
+        .import_jsonl_v4(&hostile, WRITER, EPOCH)
+        .expect("import with renumbered rows");
+    let arena = store
+        .load_transcript_arena(SessionId::new(601))
+        .expect("arena");
+    assert_eq!(arena[1].parent_seq, Some(arena[0].seq));
+
+    let v3 = format!(
+        "{}\n{}\n",
+        json!({"type":"session","version":3,"id":"next","cwd":"/tmp","timestamp":"2026-12-18T10:00:00.000Z"}),
+        json!({"type":"message","id":"n1","parentId":null,"timestamp":"2026-12-18T10:00:01.000Z","message":{"role":"user","content":"next"}}),
+    );
+    store
+        .import_jsonl_v3(&v3, SessionId::new(602), WRITER, EPOCH)
+        .expect("another session can still add messages");
+}
+
+/// New sessions get the ID after the highest one.
+#[test]
+fn an_import_leaves_session_ids_for_new_sessions() {
+    let sid = SessionId::new(i64::MAX.unsigned_abs());
+    let hostile = edit_lines(&small_v4_export(), |line| {
+        if line["type"] == json!(JSONL_V4_HEADER_TYPE) {
+            line["header"]["session_id"] = json!(sid.as_u64());
+        }
+    });
+    let store = SqliteSessionStore::open_in_memory().expect("open store");
+    let error = store
+        .import_jsonl_v4(&hostile, WRITER, EPOCH)
+        .expect_err("no higher ID would be left");
+    assert!(error.to_string().contains("too large"), "{error}");
+    assert_store_completely_empty_for_session(&store, sid);
+}
+
+/// `oh-my-soup` keeps large images outside of the session file. The text of the reference is not
+/// image data, and a provider would refuse it with every later request.
+#[tokio::test]
+async fn a_v3_image_outside_of_the_file_becomes_a_note() {
+    let reference = format!("blob:sha256:{}", "ab".repeat(32));
+    let v3 = format!(
+        "{}\n{}\n",
+        json!({"type":"session","version":3,"id":"image","cwd":"/tmp","timestamp":"2026-12-18T10:00:00.000Z"}),
+        json!({"type":"message","id":"i1","parentId":null,"timestamp":"2026-12-18T10:00:01.000Z","message":{"role":"user","content":[
+            {"type":"image","mimeType":"image/png","data":reference},
+            {"type":"image","mimeType":"image/png","data":"T01T"}
+        ]}}),
+    );
+    let store = SqliteSessionStore::open_in_memory().expect("open store");
+    let sid = SessionId::new(603);
+    store
+        .import_jsonl_v3(&v3, sid, WRITER, EPOCH)
+        .expect("import v3");
+
+    let messages = store
+        .load_transcript(sid, BranchId::initial())
+        .await
+        .expect("transcript");
+    let [ContentBlock::Text { text }, ContentBlock::ImageRef { .. }] =
+        messages[0].content.as_slice()
+    else {
+        panic!(
+            "expected a note and an image, got {:?}",
+            messages[0].content
+        );
+    };
+    assert!(text.contains("image omitted"), "{text}");
+}

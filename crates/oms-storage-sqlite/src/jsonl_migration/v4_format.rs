@@ -49,6 +49,10 @@ pub(super) struct V4HeaderEnvelope {
     /// Files from older builds do not have the ID counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) id_counters: Option<SessionIdCounters>,
+    /// Number of records after this line, by which an import notices a file that was cut off.
+    /// Files from older builds do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) record_count: Option<u64>,
 }
 
 fn default_oms_session_schema() -> String {
@@ -200,6 +204,19 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
             reason: format!("invalid `{JSONL_V4_HEADER_TYPE}` header payload: {error}"),
         })?;
     let session_id = envelope.header.session_id;
+
+    let found_records = record_lines.len() as u64;
+    if let Some(announced) = envelope.record_count {
+        if announced != found_records {
+            return Err(JsonlMigrationError::InvalidFormat {
+                line: hdr_line_no,
+                reason: format!(
+                    "the header announces {announced} records, but {found_records} follow; the file is incomplete or was changed"
+                ),
+            }
+            .into());
+        }
+    }
 
     let mut blobs: Vec<ValidatedV4Blob> = Vec::new();
     let mut blob_hex_by_ref: HashMap<String, String> = HashMap::new();
@@ -528,7 +545,7 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
         }
     }
 
-    // Verify every non-deleted retention outbox record has a matching verified blob in the v4 bundle (Astra `H13`).
+    // Verify every non-deleted retention outbox record has a matching verified blob in the v4 bundle.
     for ret in &retention_records {
         if ret.record.status != RetentionStatus::Deleted {
             let expected_hex = sha256_hex_from_blob_ref(&ret.record.payload_ref)?;
