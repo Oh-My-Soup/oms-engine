@@ -1,0 +1,82 @@
+# Verifies the kernels with Verus whenever a kernel or a proof script changes.
+name: Proofs
+
+on:
+  push:
+    branches: [main]
+    paths: &kernel-paths
+      - .github/workflows/proofs.yml
+      - Cargo.lock
+      - Cargo.toml
+      - TCB.md
+      - crates/*-kernel/**
+      - rust-toolchain.toml
+      - scripts/**
+  pull_request:
+    paths: *kernel-paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  VERUS_SHA256: 89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865
+  VERUS_VERSION: 0.2026.12.13.c2ee748
+
+jobs:
+  verus:
+    name: Verus
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: oms-engine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: oms-engine
+          persist-credentials: false
+
+      - name: Clone sibling repos
+        working-directory: .
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          # A sibling branch with the same name wins, as in the shared Rust workflow.
+          for sibling in oms-contracts oms-frontend-tui oms-platform oms-provider-openai; do
+            url="https://github.com/$OWNER/$sibling"
+            git clone --quiet --depth 1 --branch "$BRANCH" "$url" 2>/dev/null ||
+              git clone --quiet --depth 1 "$url"
+          done
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: oms-engine
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache Verus
+        id: verus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/verus-x86-linux
+          key: verus-${{ env.VERUS_VERSION }}-${{ env.VERUS_SHA256 }}
+
+      - name: Download Verus
+        if: steps.verus.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error --output verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"
+          echo "$VERUS_SHA256  verus.zip" | sha256sum --check
+          unzip -q verus.zip -d ~
+
+      - name: Verify the kernels
+        run: VERUS_BIN_DIR="$HOME/verus-x86-linux" ./scripts/verify-kernels.sh
