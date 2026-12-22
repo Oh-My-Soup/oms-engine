@@ -1659,9 +1659,9 @@ async fn test_8_quarantined_plugin_published_and_installed_via_live_oci_v2_regis
 }
 
 // ============================================================================
-// Regression Tests: T1-M2 (subpath_covers, canonical NetworkConnect origin,
-// NODE_OPTIONS / bare ".." MCP arg rejection) & T1-M7 (expired / mismatched
-// VerifiedTufCatalog rejection on OCI pull)
+// Capability matching (subpath_covers, canonical NetworkConnect origin),
+// NODE_OPTIONS / bare ".." MCP arg rejection, and expired / mismatched
+// VerifiedTufCatalog rejection on OCI pull
 // ============================================================================
 
 #[test]
@@ -1715,7 +1715,7 @@ fn packaging_a_plugin_refuses_a_store_with_only_one_index_file() {
 }
 
 #[test]
-fn t1_m2_subpath_covers_and_canonical_origin_matching() {
+fn subpath_covers_and_canonical_origin_matching() {
     let root = ResourceHandleId::new("ws-root").unwrap();
     let grant_flat = vec![CapabilitySpec::FsRead {
         root_handle: root.clone(),
@@ -1790,7 +1790,7 @@ fn t1_m2_subpath_covers_and_canonical_origin_matching() {
 }
 
 #[test]
-fn t1_m2_marketplace_rejects_node_options_env_and_bare_dotdot_arg() {
+fn marketplace_rejects_node_options_env_and_bare_dotdot_arg() {
     let tmp = TempDir::new().unwrap();
 
     // 1. Forbidden runtime loader / proxy env keys (`NODE_OPTIONS`, `PYTHONPATH`, `HTTP_PROXY`, etc.)
@@ -1858,7 +1858,7 @@ fn t1_m2_marketplace_rejects_node_options_env_and_bare_dotdot_arg() {
 }
 
 #[tokio::test]
-async fn t1_m7_expired_or_mismatched_verified_tuf_catalog_rejected_on_oci_pull() {
+async fn expired_or_mismatched_verified_tuf_catalog_rejected_on_oci_pull() {
     let env = Phase3TestEnv::new();
     let manifest = build_confined_native_manifest(
         "oms-store-test-tool",
