@@ -450,7 +450,8 @@ fn failure_before_send(error: SdkError) -> FailedCall {
 
 /// Classify an error of a call that the tool may have started. Only an answer of the tool itself
 /// is a definite failure. Everything that ended the connection or the wait leaves the outcome
-/// unknown (RFC-0001 §2.2 rule 3).
+/// unknown (RFC-0001 §2.2 rule 3). Every error is named here, so that a new one is not taken for
+/// a definite failure.
 fn failure_after_send(error: SdkError) -> FailedCall {
     let unknown = |status, code, reason| FailedCall::Unknown {
         status,
@@ -483,12 +484,18 @@ fn failure_after_send(error: SdkError) -> FailedCall {
                 ..
             },
         ) => unknown(503, "plugin_outcome_unknown", error.to_string()),
-        SdkError::Wire(error) if !matches!(error, WireError::RemoteFault { .. }) => {
-            unknown(503, "plugin_outcome_unknown", error.to_string())
+        SdkError::Wire(error @ WireError::RemoteFault { .. }) => {
+            failed(500, "tool_execution_failed", error.to_string())
         }
+        SdkError::Wire(error) => unknown(503, "plugin_outcome_unknown", error.to_string()),
         SdkError::CapabilityDenied(reason) => failed(403, "capability_denied", reason),
         SdkError::StaleEpoch(reason) => failed(409, "stale_epoch", reason),
-        error => failed(500, "tool_execution_failed", error.to_string()),
+        error @ (SdkError::NotFound(_)
+        | SdkError::InvalidArgument(_)
+        | SdkError::FenceConflict(_)
+        | SdkError::MemoryDeleted(_)
+        | SdkError::Contract(_)
+        | SdkError::Internal(_)) => failed(500, "tool_execution_failed", error.to_string()),
     }
 }
 

@@ -11,19 +11,23 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, BranchId, CapabilitySpec,
-    ConflictFootprint, ExecutionContextScope, MiddlewareProposal, MountMode, PromptContribution,
-    ResourceHandleId, SchedulingClass, SessionId, SpeculationClass, ToolDescriptor, ToolInvocation,
-    ToolOutcome, ToolOutput,
+    ConflictFootprint, ContentBlock, ExecutionContextScope, MiddlewareProposal, MountMode,
+    PromptContribution, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutcome, ToolOutput,
 };
 use oms_kernel::ApprovalMode;
-use oms_runtime::{ApprovalPolicyConfig, ToolRegistry, readonly_workspace_authority_layers};
-use oms_sdk::{Middleware, SdkError, Tool, ToolExecutionContext, TrustedApprovalChannel};
+use oms_runtime::{
+    ApprovalPolicyConfig, RuntimeError, ToolRegistry, readonly_workspace_authority_layers,
+};
+use oms_sdk::{
+    CancelSignal, Middleware, SdkError, Tool, ToolExecutionContext, TrustedApprovalChannel,
+};
 use oms_security_runtime::LiveEpochFence;
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::HostGrantStore;
 use oms_wire::WireError;
 use serde_json::{Value, json};
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, watch};
 
 use crate::{
     RecordingChannel, config, configured_session, denial, journaled_ends, outcomes, session,
@@ -306,6 +310,73 @@ async fn a_failing_approval_channel_denies_the_call() {
     assert!(denial(&results[0]).contains("the terminal is gone"));
     assert!(matches!(results[1], ToolOutcome::Completed { .. }));
     assert_eq!(write.runs(), 0);
+}
+
+/// Cancels the turn and leaves the prompt open.
+struct CancellingChannel {
+    cancel: watch::Sender<bool>,
+    requests: AtomicUsize,
+}
+
+#[async_trait]
+impl TrustedApprovalChannel for CancellingChannel {
+    async fn request_approval(&self, _req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.cancel.send(true).unwrap();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancelling_the_turn_withdraws_an_open_prompt() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let write = TestTool::new("write", Action::Finish).needing(write_access());
+    let (cancel, cancelled) = CancelSignal::channel();
+    let channel = Arc::new(CancellingChannel {
+        cancel,
+        requests: AtomicUsize::new(0),
+    });
+    let batch = vec![("write", json!({})), ("write", json!({}))];
+    let mut coordinator = session(&store, vec![batch])
+        .with_tools(registry(&[&write]))
+        .with_approval_channel(Arc::clone(&channel) as _)
+        .create_session()
+        .await
+        .unwrap();
+
+    let run = coordinator.run_turn_cancellable("go", cancelled);
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the run must not wait for the prompt")
+        .unwrap_err();
+    assert!(matches!(error, RuntimeError::Cancelled), "{error:?}");
+    assert_eq!(channel.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(write.runs(), 0);
+    let recorded: Vec<&ToolOutcome> = coordinator
+        .transcript()
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(&result.outcome),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            recorded[..],
+            [
+                ToolOutcome::Cancelled {
+                    non_execution_proven: true,
+                    ..
+                },
+                ToolOutcome::Cancelled {
+                    non_execution_proven: true,
+                    ..
+                }
+            ]
+        ),
+        "{recorded:?}"
+    );
 }
 
 #[tokio::test]
