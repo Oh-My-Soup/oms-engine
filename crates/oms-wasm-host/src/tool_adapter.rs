@@ -37,9 +37,9 @@ impl WasmComponentTool {
         wit_desc: &WasmToolDescriptor,
         required_capabilities: Vec<CapabilitySpec>,
     ) -> Result<Self, WasmHostError> {
-        if wit_desc.name.is_empty() {
+        if wit_desc.name.trim().is_empty() {
             return Err(WasmHostError::InvalidToolDescriptor {
-                tool_name: String::new(),
+                tool_name: wit_desc.name.clone(),
                 reason: "tool name must not be empty".to_owned(),
             });
         }

@@ -40,7 +40,10 @@ use oms_sdk::{
     HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence};
-use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmHostError, WasmInvocationContext};
+use oms_wasm_host::{
+    WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError,
+    WasmInvocationContext, WasmToolDescriptor,
+};
 
 static BASE_HOST: OnceLock<WasmComponentHost> = OnceLock::new();
 
@@ -1094,5 +1097,25 @@ async fn test_oversized_guest_err_message_trips_output_limit_exceeded() {
             assert!(actual_bytes > 8192);
         }
         other => panic!("expected OutputLimitExceeded for oversized Err(message), got: {other:?}"),
+    }
+}
+
+/// The runtime registers no tool without a name. If the component were not refused here, its other
+/// tools would already be registered by then.
+#[test]
+fn a_tool_with_a_blank_name_is_refused() {
+    let host = shared_host_with_config(WasmComponentConfig::default());
+    for name in ["", " ", "\u{3000}"] {
+        let descriptor = WasmToolDescriptor {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema_json: "{}".to_owned(),
+        };
+        let tool =
+            WasmComponentTool::from_wit_descriptor_with_caps(host.clone(), &descriptor, Vec::new());
+        assert!(
+            matches!(tool, Err(WasmHostError::InvalidToolDescriptor { .. })),
+            "{name:?}"
+        );
     }
 }
