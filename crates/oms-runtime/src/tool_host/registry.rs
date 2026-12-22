@@ -146,25 +146,15 @@ impl ToolRegistry {
             "build": self.build_identity.as_deref().unwrap_or(DEFAULT_BUILD_IDENTITY),
             "descriptor": serde_json::to_value(tool.descriptor())?,
         });
-        let digest = ArtifactDigest::sha256_of(&canonical_json_bytes(&identity));
-        self.register_static_with_digest(tool, digest)
-    }
-
-    /// Register a trusted in-process Rust tool with an explicit [`ArtifactDigest`].
-    pub fn register_static_with_digest(
-        &mut self,
-        tool: Arc<dyn Tool>,
-        module_digest: ArtifactDigest,
-    ) -> Result<(), RuntimeError> {
+        let module_digest = ArtifactDigest::sha256_of(&canonical_json_bytes(&identity));
         let descriptor = tool.descriptor();
         if descriptor.tool_id.trim().is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "tool_id must not be empty".to_owned(),
             ));
         }
-        let tool_id = descriptor.tool_id.clone();
         self.tools.insert(
-            tool_id,
+            descriptor.tool_id.clone(),
             RegisteredTool {
                 descriptor,
                 module_digest,
@@ -206,49 +196,18 @@ impl ToolRegistry {
         Ok(())
     }
 
-    /// Register a Wasmtime Component Model tool (`TrustClass::ConfinedComponent`).
-    pub fn register_wasm(&mut self, tool: Arc<WasmComponentTool>) -> Result<(), RuntimeError> {
-        let descriptor = tool.descriptor();
-        let digest =
-            ArtifactDigest::sha256_of(format!("confined-wasm:{}", descriptor.tool_id).as_bytes());
-        self.register_wasm_with_digest(tool, digest)
-    }
-
-    /// Register a Wasmtime Component Model tool (`TrustClass::ConfinedComponent`) bound to an
-    /// explicit `.wasm` [`ArtifactDigest`].
-    pub fn register_wasm_with_digest(
-        &mut self,
-        tool: Arc<WasmComponentTool>,
-        module_digest: ArtifactDigest,
-    ) -> Result<(), RuntimeError> {
-        self.insert_wasm(tool, module_digest, None)
-    }
-
-    /// Register a component tool that runs under a verified `grant`.
-    pub(super) fn register_granted_wasm(
-        &mut self,
-        tool: Arc<WasmComponentTool>,
-        module_digest: ArtifactDigest,
-        grant: Arc<ModuleGrant>,
-    ) -> Result<(), RuntimeError> {
-        self.insert_wasm(tool, module_digest, Some(grant))
-    }
-
-    fn insert_wasm(
+    /// Register a tool of the WebAssembly component with the digest `module_digest`. Its name was
+    /// checked when the component was loaded. `grant` is the verified grant of a component from a
+    /// store.
+    pub(super) fn register_wasm(
         &mut self,
         tool: Arc<WasmComponentTool>,
         module_digest: ArtifactDigest,
         grant: Option<Arc<ModuleGrant>>,
-    ) -> Result<(), RuntimeError> {
+    ) {
         let descriptor = tool.descriptor();
-        if descriptor.tool_id.trim().is_empty() {
-            return Err(RuntimeError::InvalidArgument(
-                "wasm tool_id must not be empty".to_owned(),
-            ));
-        }
-        let tool_id = descriptor.tool_id.clone();
         self.tools.insert(
-            tool_id,
+            descriptor.tool_id.clone(),
             RegisteredTool {
                 descriptor,
                 module_digest,
@@ -258,7 +217,6 @@ impl ToolRegistry {
                 backend: ToolBackend::ConfinedWasm(tool),
             },
         );
-        Ok(())
     }
 
     /// Look up a registered tool by `tool_id`.
@@ -288,8 +246,8 @@ impl ToolRegistry {
 
     /// Shut down all unique [`ConfinedRpcToolHandle`] processes referenced by this registry.
     ///
-    /// Always attempts cleanup of EVERY unique handle even when an earlier handle returns an
-    /// error, returning the first error encountered after all handles have been shut down (`L5`).
+    /// Always attempts cleanup of every unique handle even when an earlier one returns an error,
+    /// and returns the first error after all handles have been shut down.
     pub async fn shutdown_confined_tools(&self) -> Result<(), RuntimeError> {
         let mut seen: Vec<Arc<ConfinedRpcToolHandle>> = Vec::new();
         for reg in self.tools.values() {

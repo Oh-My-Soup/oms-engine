@@ -399,8 +399,8 @@ impl SessionCoordinator {
                 }
                 let error = non_empty_error_payload(status, code, &reason);
                 if cancelled {
-                    // `M20`: Without verifiable non-execution proof after `Dispatched` ->
-                    // `resolve_cancel_ack_call(NoNonExecutionProof)` -> `OutcomeUnknown` (`B1` rule 4)!
+                    // The tool may have run before it saw the cancellation, and nothing proves
+                    // that it did not (`B1`), so the call ends as `OutcomeUnknown`.
                     batch.kernel.resolve_cancel_ack_call(
                         slot_idx,
                         NonExecutionProof::NoNonExecutionProof,
@@ -463,7 +463,7 @@ fn failure_after_send(error: SdkError) -> FailedCall {
         reason,
     };
     match error {
-        // `M19`: Execution timeout after `Dispatched` -> conservatively `OutcomeUnknown`!
+        // The tool was still running when its time was up.
         SdkError::TimedOut(reason) => unknown(504, "tool_execution_timed_out", reason),
         SdkError::Cancelled(reason) => FailedCall::Unknown {
             status: 499,
@@ -586,7 +586,7 @@ fn first_open_call(batch: &ToolBatch) -> usize {
 }
 
 /// Move ended calls to `Recorded` in the kernel, strictly in call order. Public
-/// `EngineEvent::ToolCallFinished` events follow only after the exchange was committed (`C1`).
+/// `EngineEvent::ToolCallFinished` events follow only after the exchange was committed.
 fn publish_ready_outcomes(batch: &mut ToolBatch) {
     let _published = batch.kernel.flush_canonical_publications();
 }

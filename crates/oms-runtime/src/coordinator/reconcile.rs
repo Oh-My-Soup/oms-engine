@@ -445,7 +445,10 @@ impl SessionCoordinator {
                 DeliveryState::Frozen => {
                     &[DeliveryState::Submitted, DeliveryState::DeliveryUnknown]
                 }
-                _ => continue,
+                DeliveryState::Acknowledged
+                | DeliveryState::CanonicallyAdopted
+                | DeliveryState::NotDelivered
+                | DeliveryState::DeliveryUnknown => continue,
             };
             self.submitted_record(&receipt, effect_id)?
                 .mark_delivery_unknown()?;

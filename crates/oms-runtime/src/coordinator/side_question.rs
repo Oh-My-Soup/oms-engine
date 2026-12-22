@@ -26,7 +26,7 @@ use crate::{
 pub(super) const SIDE_QUESTION_KIND: &str = "side_question";
 
 impl SessionCoordinator {
-    /// Ask the configured provider a question about the current conversation (`H32`).
+    /// Ask the configured provider a question about the current conversation.
     ///
     /// The question and the answer are not added to the transcript, to memory or to the provider
     /// continuation. The request itself is an effect with its own IDs, so its frozen plan and its

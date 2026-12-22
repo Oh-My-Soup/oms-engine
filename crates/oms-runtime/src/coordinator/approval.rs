@@ -6,12 +6,12 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalDecision, ApprovalRequest, ApprovalSeverity, AuthorizationBinding, CapabilitySpec,
-    RelativeResourcePath, ResourceHandleId, TrustClass,
+    ApprovalDecision, ApprovalRequest, ApprovalSeverity, CapabilitySpec, RelativeResourcePath,
+    ResourceHandleId, TrustClass,
 };
 use oms_kernel::{
-    ApprovalBinding, ApprovalChannel, ApprovalMode, AuthorityLayers, CapabilitySet, DenyReason,
-    PolicyDecision, PolicyEvalInput, admit_capability, evaluate_policy,
+    ApprovalChannel, ApprovalMode, AuthorityLayers, CapabilitySet, DenyReason, PolicyDecision,
+    PolicyEvalInput, admit_capability, evaluate_policy,
 };
 use oms_sdk::{SdkError, TrustedApprovalChannel};
 use serde_json::Value;
@@ -19,16 +19,13 @@ use serde_json::Value;
 use self::restricted_paths::RestrictedPaths;
 use super::session::{SessionCoordinator, now_unix_ms};
 use crate::{
-    error::RuntimeError,
-    kernel_bridge::{
-        approval_context_from_binding, authority_layers_for_request, canonical_op_content_digest,
-        capability_set_from_spec,
-    },
+    kernel_bridge::{authority_layers_for_request, capability_set_from_spec},
     tool_host::{ModuleGrant, RegisteredTool, ToolBackend},
 };
 
 /// Trusted approval channel that approves every request bound strictly to its exact
-/// [`AuthorizationBinding`]. Useful for automated workflows and tests.
+/// [`AuthorizationBinding`](oms_contracts::AuthorizationBinding). Useful for automated workflows
+/// and tests.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AutoApproveTrustedChannel;
 
@@ -187,7 +184,7 @@ impl SessionCoordinator {
                         cacheable: previous,
                         ..
                     } => previous && cacheable,
-                    _ => cacheable,
+                    PolicyDecision::Allow | PolicyDecision::Deny { .. } => cacheable,
                 };
                 combined = PolicyDecision::Prompt {
                     cacheable: all_cacheable,
@@ -338,40 +335,4 @@ impl ResolvedCall {
             capabilities,
         }
     }
-}
-
-/// Standalone audited helper for testing/verifying post-approval argument or resource mutation
-/// directly against `oms_kernel::ApprovalBinding::revalidate` (RFC-0001 Scenario 5).
-pub fn revalidate_approval_for_args(
-    approved_binding: &ApprovalBinding,
-    original_contract_binding: &AuthorizationBinding,
-    new_args_json: &Value,
-    resolved_path: Option<&str>,
-    live_epochs: oms_security_runtime::LiveEpochs,
-) -> Result<(), RuntimeError> {
-    let updated_contract = AuthorizationBinding {
-        finalized_op_digest: canonical_op_content_digest(
-            &original_contract_binding.tool_id,
-            new_args_json,
-        ),
-        lease_epoch: live_epochs.lease_epoch,
-        policy_epoch: live_epochs.policy_epoch,
-        capability_epoch: live_epochs.capability_epoch,
-        ..original_contract_binding.clone()
-    };
-    let updated_ctx = approval_context_from_binding(&updated_contract, resolved_path);
-    approved_binding
-        .revalidate(&updated_ctx)
-        .map_err(RuntimeError::from)
-}
-
-/// Convenience helper for minting a verified `oms_kernel::ApprovalBinding` from a contract
-/// [`AuthorizationBinding`] over an explicit [`ApprovalChannel`].
-pub fn mint_kernel_approval(
-    channel: ApprovalChannel,
-    binding: &AuthorizationBinding,
-    resolved_path: Option<&str>,
-) -> Result<ApprovalBinding, RuntimeError> {
-    let ctx = approval_context_from_binding(binding, resolved_path);
-    ApprovalBinding::mint(channel, ctx).map_err(RuntimeError::from)
 }

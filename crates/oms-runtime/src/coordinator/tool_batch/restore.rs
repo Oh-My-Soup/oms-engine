@@ -194,7 +194,10 @@ fn journaled_calls(exchange: &InterruptedExchange<'_>) -> BTreeMap<usize, Journa
             | EffectLifecycleState::OutcomeUnknown => {
                 call.outcome = Some(stored_outcome(entry));
             }
-            _ => {}
+            EffectLifecycleState::Proposed
+            | EffectLifecycleState::Prepared
+            | EffectLifecycleState::Authorized
+            | EffectLifecycleState::Recorded => {}
         }
     }
     calls

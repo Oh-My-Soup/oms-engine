@@ -40,7 +40,7 @@ impl RunContributions {
 
 impl SessionCoordinator {
     /// Freeze everything that this run adds to the prompt, before its first request
-    /// (`B1`, `R12`, `H10`, `M10`, `M11`, Scenario 11).
+    /// (`B1`, `R12`, Scenario 11).
     ///
     /// Session memory is queried once per session. Until an exchange has adopted it, a new run
     /// resends the frozen bytes and does not query again. Recall for one turn is queried in every
@@ -85,10 +85,9 @@ impl SessionCoordinator {
             }
         }
 
-        // `M10`: Always recompute live `Middleware::contribute_prompt` contributions fresh on
-        // EVERY turn (including recovered sessions!), completely separate from historical
-        // memory receipt replay, so switching `ModeGateMiddleware` (e.g. `Plan` -> `Normal`)
-        // never replays obsolete instructions!
+        // Ask the middleware again in every run, also after a resume, and never replay what it
+        // said before. A switch of `ModeGateMiddleware` from `Plan` to `Normal` then takes effect
+        // at once.
         let mut contributed = Vec::new();
         for middleware in &self.middlewares {
             contributed.append(
@@ -156,7 +155,6 @@ impl SessionCoordinator {
             cfg.cache_epoch = replay.cache_epoch;
             self.planner = PromptPlanner::new(cfg);
         }
-        self.last_replay = Some(replay);
         Ok(())
     }
 

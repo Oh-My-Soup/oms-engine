@@ -25,7 +25,8 @@ use super::{
 };
 use crate::error::RuntimeError;
 
-/// The last connection epoch that this process gave to a module.
+/// The last connection epoch that this process gave to a module. All tool hosts of the process
+/// share it, because no two connections may have the same epoch.
 static LAST_CONNECTION_EPOCH: StdMutex<u64> = StdMutex::new(0);
 
 /// A connection epoch that no earlier connection used. It starts from the clock, so that a new
@@ -57,7 +58,6 @@ pub(super) struct ModuleLaunch {
     pub(super) args: Vec<OsString>,
     pub(super) host_caps: Arc<dyn HostCapProxy>,
     pub(super) grant: Arc<ModuleGrant>,
-    pub(super) limits: WireLimits,
     pub(super) deadlines: WireDeadlines,
 }
 
@@ -117,12 +117,13 @@ impl ModuleLaunch {
         child: &mut ConfinedChild,
         connection_epoch: ConnectionEpoch,
     ) -> Result<(Arc<RpcToolClient>, Vec<ToolDescriptor>), RuntimeError> {
+        let limits = WireLimits::default();
         let host_info = default_handshake_info(
             "oms-runtime",
             env!("CARGO_PKG_VERSION"),
             TrustClass::TrustedStatic,
             &[ContractSlot::Tool],
-            &self.limits,
+            &limits,
         );
         let missing = |stream: &str| {
             RuntimeError::Internal(format!("the confined module has no piped {stream}"))
@@ -133,7 +134,7 @@ impl ModuleLaunch {
             connection_epoch,
             host_info,
             Arc::clone(&self.host_caps),
-            self.limits.clone(),
+            limits,
             self.deadlines.clone(),
         )
         .await?;

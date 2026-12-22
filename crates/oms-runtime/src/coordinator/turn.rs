@@ -64,8 +64,7 @@ impl SessionCoordinator {
             .await
     }
 
-    /// Cooperative-cancellable variant of [`Self::run_turn`] (`H7`, `H17`, `H19`, `C1`, `C2`,
-    /// `H9`, `H10`, `H11`, `H12`, `H13`, `M7`, `M10`, `M11`, `M19`, `M20`, `M22`).
+    /// Cooperative-cancellable variant of [`Self::run_turn`].
     ///
     /// - Tracks the live `(run_id, turn_id)` via [`Self::active_run`] and [`Self::active_run_tracker`].
     /// - Propagates `cancel` into provider streaming and tool execution (`TrustedStatic`,
@@ -147,7 +146,7 @@ impl SessionCoordinator {
             return Err(RuntimeError::Cancelled);
         }
 
-        // Newly frozen receipts are bound to the first provider effect of the run (`H12`).
+        // Newly frozen receipts are bound to the first provider effect of the run.
         let first_effect_id = self.allocate_effect_id()?;
         let contributions = self
             .plan_run_contributions(&user_prompt, first_effect_id)
@@ -227,7 +226,7 @@ impl SessionCoordinator {
     }
 
     /// Persist the canonical user message atomically under fenced CAS, without adopting any
-    /// receipt (`H12`, `H9`).
+    /// receipt.
     async fn commit_user_message(
         &mut self,
         run_id: RunId,
@@ -407,7 +406,7 @@ impl SessionCoordinator {
         call.effect.begin_dispatch()?;
 
         // Stream with bounded-literal secret redaction. An observed `RequestAcknowledged`
-        // timestamp is kept even if streaming fails (`H11`).
+        // timestamp is kept even if streaming fails.
         let (stream_res, observed_ack_ts) = self
             .execute_provider_stream(run.run_id, turn_id, plan, cancel.clone())
             .await;
@@ -457,7 +456,7 @@ impl SessionCoordinator {
     }
 
     /// Commit the final assistant text with this turn's exact receipts, its retention records,
-    /// replay attachments, continuation and ID counters in one transaction (`C2`, `H12`, `H13`).
+    /// replay attachments, continuation and ID counters in one transaction.
     async fn adopt_final_answer(
         &mut self,
         mut run: RunState,

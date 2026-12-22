@@ -91,7 +91,12 @@ impl SessionCoordinator {
                     active_frozen_contributions.push((existing, k_rec));
                     return Ok(existing_id);
                 }
-                _ => {
+                DeliveryState::Frozen
+                | DeliveryState::Submitted
+                | DeliveryState::Acknowledged
+                | DeliveryState::CanonicallyAdopted
+                | DeliveryState::NotDelivered
+                | DeliveryState::DeliveryUnknown => {
                     // The earlier attempt failed, or its content was erased. Preserve its
                     // immutable audit row and mint a distinct attempt-scoped ID for this one!
                     let suffix = provider_effect_id.map_or(0, EffectId::as_u64);

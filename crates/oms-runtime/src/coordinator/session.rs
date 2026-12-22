@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeSet,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -19,7 +19,7 @@ use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator, KernelError,
     LogicalCallIdAllocator as KernelLogicalCallIdAllocator, NativeCorrelationPolicy,
 };
-use oms_memory_local::{PromptPlanner, ReplayResult};
+use oms_memory_local::PromptPlanner;
 use oms_sdk::{
     HostCapProxy, MemorySystem, Middleware, Provider, TrajectoryObserver, TrustedApprovalChannel,
 };
@@ -43,7 +43,7 @@ use crate::{
     tool_host::ToolRegistry,
 };
 
-/// Live snapshot of the coordinator's currently executing `(run_id, turn_id)` (`H19`).
+/// The `(run_id, turn_id)` that a coordinator is executing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActiveRunHandle {
     pub run_id: RunId,
@@ -111,16 +111,15 @@ pub struct SessionCoordinator {
 
     pub(super) transcript: Vec<CanonicalMessage>,
     pub(super) active_compacted_transcript: Option<Vec<CanonicalMessage>>,
-    pub(super) last_replay: Option<ReplayResult>,
     pub(super) session_start_memory_retrieved: bool,
     /// Whether every run queries the memory, and not only the first one of the session.
     pub(super) retrieve_memory_every_run: bool,
     pub(super) historical_middleware_injection_ids: BTreeSet<String>,
-    pub(super) active_run: Arc<std::sync::Mutex<Option<ActiveRunHandle>>>,
+    pub(super) active_run: Arc<Mutex<Option<ActiveRunHandle>>>,
     pub(super) user_message_state: UserMessageState,
     /// Set while a provider call has no terminal state or its response is not in the transcript.
     pub(super) needs_reconciliation: bool,
-    pub(super) observer_losses: std::sync::Mutex<ObserverLosses>,
+    pub(super) observer_losses: Mutex<ObserverLosses>,
     pub(super) retention: RetentionWorker,
     pub(super) late_evidence: LateEvidence,
 
@@ -206,10 +205,6 @@ impl SessionCoordinator {
         &self.tools
     }
 
-    pub fn tools_mut(&mut self) -> &mut ToolRegistry {
-        &mut self.tools
-    }
-
     pub fn continuation(&self) -> Option<&Continuation> {
         self.continuation.as_ref()
     }
@@ -226,24 +221,23 @@ impl SessionCoordinator {
         &self.transcript
     }
 
-    /// Borrow the active compacted transcript overlay if [`Self::compact_session`] has been applied (`H27`).
+    /// The transcript as the last [`Self::compact_session`] left it, with the messages since then.
     pub fn active_compacted_transcript(&self) -> Option<&[CanonicalMessage]> {
         self.active_compacted_transcript.as_deref()
     }
 
-    /// Snapshot the coordinator's live executing `(run_id, turn_id)` if a turn is currently running (`H19`).
+    /// The run that is executing, if there is one.
     pub fn active_run(&self) -> Option<ActiveRunHandle> {
         *self
             .active_run
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Shared lock-free-from-coordinator slot tracking the active `(run_id, turn_id)` (`H19`).
+    /// Shared slot with the value of [`Self::active_run`].
     ///
-    /// Frontends such as ACP/TUI can read the live `(run_id, turn_id)` without acquiring the
-    /// coordinator mutex.
-    pub fn active_run_tracker(&self) -> Arc<std::sync::Mutex<Option<ActiveRunHandle>>> {
+    /// Frontends such as ACP/TUI can read it while a run borrows the coordinator.
+    pub fn active_run_tracker(&self) -> Arc<Mutex<Option<ActiveRunHandle>>> {
         Arc::clone(&self.active_run)
     }
 
@@ -251,10 +245,6 @@ impl SessionCoordinator {
     /// run starts.
     pub fn last_user_message_state(&self) -> UserMessageState {
         self.user_message_state
-    }
-
-    pub fn last_replay(&self) -> Option<&ReplayResult> {
-        self.last_replay.as_ref()
     }
 
     pub fn authority_layers(&self) -> &AuthorityLayers {
@@ -269,10 +259,6 @@ impl SessionCoordinator {
         self.crash_hook = hook;
     }
 
-    pub fn set_pre_tool_io_hook(&mut self, hook: Option<PreToolIoHook>) {
-        self.pre_tool_io_hook = hook;
-    }
-
     /// Borrow all configured [`TrajectoryObserver`]s attached to this coordinator.
     pub fn observers(&self) -> &[Arc<dyn TrajectoryObserver>] {
         &self.observers
@@ -282,7 +268,7 @@ impl SessionCoordinator {
         *self
             .active_run
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
+            .unwrap_or_else(PoisonError::into_inner) = handle;
     }
 
     pub(super) fn current_id_counters(&self) -> SessionIdCounters {
@@ -370,7 +356,7 @@ impl SessionCoordinator {
 
     /// Build the read-only transcript projection sent in [`ProviderRequestPlan::messages`].
     ///
-    /// Uses `active_compacted_transcript` when compaction is active (`H27`), and strips
+    /// Uses `active_compacted_transcript` when compaction is active, and strips
     /// inline `injection_receipts` on projected `Assistant` copies (leaving SQLite and
     /// `self.transcript` intact!) because assistant message text does NOT embed frozen
     /// contribution bytes — providers resolve contributions authoritatively via

@@ -18,7 +18,7 @@ use oms_store::{GrantCheck, HostGrantRecord, StoreError, StoreManager, execution
 use oms_wasm_host::{
     WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError, WasmToolDescriptor,
 };
-use oms_wire::{WireDeadlines, WireLimits};
+use oms_wire::WireDeadlines;
 
 use super::{
     confined_process::ConfinedRpcToolHandle,
@@ -28,8 +28,7 @@ use super::{
 };
 use crate::error::RuntimeError;
 
-/// Handle returned by [`ToolHost::load_active_from_store_any`] identifying the loaded
-/// confined backend (`ConfinedNative` RPC subprocess vs `ConfinedComponent` Wasm) (`M18`).
+/// The module that [`ToolHost::load_active_from_store_any`] loaded, by the kind of its confinement.
 #[derive(Clone)]
 pub enum LoadedStoreModule {
     /// OS-confined native Protobuf RPC subprocess (`TrustClass::ConfinedNative`).
@@ -79,7 +78,6 @@ struct ConfinedModule {
 /// Supervisor managing OS-confined Protobuf RPC tool subprocesses with strict
 /// authorization-domain isolation and pre-spawn store integrity verification.
 pub struct ToolHost {
-    limits: WireLimits,
     deadlines: WireDeadlines,
     next_instance_id: ModuleInstanceId,
     processes: HashMap<DomainProcessKey, Arc<ConfinedRpcToolHandle>>,
@@ -105,20 +103,13 @@ impl Default for ToolHost {
 }
 
 impl ToolHost {
-    /// Construct a new [`ToolHost`] with default [`WireLimits`] and R17 [`WireDeadlines`].
+    /// Construct a new [`ToolHost`] with default R17 [`WireDeadlines`].
     pub fn new() -> Self {
         Self {
-            limits: WireLimits::default(),
             deadlines: WireDeadlines::default(),
             next_instance_id: ModuleInstanceId::initial(),
             processes: HashMap::new(),
         }
-    }
-
-    /// Override RPC framing, concurrency, and flow-control [`WireLimits`].
-    pub fn with_wire_limits(mut self, limits: WireLimits) -> Self {
-        self.limits = limits;
-        self
     }
 
     /// Override R17 stalled-peer [`WireDeadlines`].
@@ -358,7 +349,6 @@ impl ToolHost {
             args,
             host_caps: module.host_caps,
             grant: module.grant,
-            limits: self.limits.clone(),
             deadlines: self.deadlines.clone(),
         };
         let handle = Arc::new(launch.start().await?);
@@ -369,22 +359,6 @@ impl ToolHost {
 
         self.processes.insert(pool_key, Arc::clone(&handle));
         Ok(handle)
-    }
-
-    /// Compile, validate, and discover all tools exported by a `wasm32-wasip2` WebAssembly
-    /// Component (`package oms:plugin@0.1.0`, `world tool-plugin`), registering each discovered
-    /// tool into `registry` as [`ToolBackend::ConfinedWasm`] (`TrustClass::ConfinedComponent`)
-    /// with default-deny empty `required_capabilities`.
-    ///
-    /// [`ToolBackend::ConfinedWasm`]: super::ToolBackend::ConfinedWasm
-    pub async fn load_wasm_component(
-        &self,
-        wasm_bytes: &[u8],
-        config: WasmComponentConfig,
-        registry: &mut ToolRegistry,
-    ) -> Result<Vec<Arc<WasmComponentTool>>, RuntimeError> {
-        self.load_wasm_component_with_caps(wasm_bytes, config, registry, |_| Vec::new())
-            .await
     }
 
     /// Compile, validate, and discover all tools exported by a `wasm32-wasip2` WebAssembly
@@ -406,15 +380,15 @@ impl ToolHost {
         let mut registered = Vec::with_capacity(tools.len());
         for tool in tools {
             let arc_tool = Arc::new(tool);
-            registry.register_wasm_with_digest(Arc::clone(&arc_tool), module_digest.clone())?;
+            registry.register_wasm(Arc::clone(&arc_tool), module_digest.clone(), None);
             registered.push(arc_tool);
         }
         Ok(registered)
     }
 
     /// Verify an installed module in [`StoreManager`] at `policy_epoch`, enforce its
-    /// context-bound local grant, and dispatch seamlessly by verified [`TrustClass`] /
-    /// [`ModuleTransport`] (`M18`):
+    /// context-bound local grant, and load it by its verified [`TrustClass`] and
+    /// [`ModuleTransport`]:
     /// - `TrustClass::ConfinedNative` (`ModuleTransport::NativeRpcStdio`) -> spawns under
     ///   zero-FS fail-closed OS confinement (`oms-confinement`) via [`Self::spawn_confined_binary`].
     /// - `TrustClass::ConfinedComponent` (`ModuleTransport::WasmComponent`) -> compiles and
@@ -478,11 +452,11 @@ impl ToolHost {
                 let mut registered = Vec::with_capacity(tools.len());
                 for tool in tools {
                     let arc_tool = Arc::new(tool);
-                    registry.register_granted_wasm(
+                    registry.register_wasm(
                         Arc::clone(&arc_tool),
                         report.identity.artifact_digest.clone(),
-                        Arc::clone(&grant),
-                    )?;
+                        Some(Arc::clone(&grant)),
+                    );
                     registered.push(arc_tool);
                 }
                 Ok(LoadedStoreModule::ConfinedComponent {
@@ -503,8 +477,8 @@ impl ToolHost {
 
     /// Gracefully shut down and kill+reap all supervised confined tool subprocesses.
     ///
-    /// Always attempts cleanup of EVERY unique handle even when an earlier handle returns an
-    /// error, returning the first error encountered after all handles have been shut down (`L5`).
+    /// Always attempts cleanup of every handle even when an earlier one returns an error, and
+    /// returns the first error after all handles have been shut down.
     pub async fn shutdown_all(&mut self) -> Result<(), RuntimeError> {
         let handles: Vec<Arc<ConfinedRpcToolHandle>> =
             self.processes.drain().map(|(_, handle)| handle).collect();
@@ -604,7 +578,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn l5_shutdown_collects_first_error_and_cleans_up_all_remaining_handles() {
+    async fn shutdown_returns_the_first_error_and_still_cleans_up_every_handle() {
         let cleaned = Arc::new(StdMutex::new(Vec::<usize>::new()));
         let cleaned_ref = Arc::clone(&cleaned);
 
@@ -624,12 +598,12 @@ mod tests {
         assert_eq!(
             *cleaned.lock().unwrap(),
             vec![1, 2, 3, 4],
-            "L5: shutdown must attempt cleanup of EVERY remaining handle even after earlier errors"
+            "every handle is cleaned up, also after an error"
         );
         let err = res.expect_err("first error must be returned");
         assert!(
             err.to_string().contains("handle-1-failed"),
-            "L5: expected first error 'handle-1-failed', got: {err}"
+            "expected first error 'handle-1-failed', got: {err}"
         );
     }
 }

@@ -142,7 +142,14 @@ impl SessionCoordinator {
             .iter()
             .find_map(|spec| match spec {
                 CapabilitySpec::NetworkConnect { origin, .. } => Some(origin),
-                _ => None,
+                CapabilitySpec::FsRead { .. }
+                | CapabilitySpec::FsWrite { .. }
+                | CapabilitySpec::ProcessSpawn { .. }
+                | CapabilitySpec::SecretUse { .. }
+                | CapabilitySpec::SessionRead { .. }
+                | CapabilitySpec::SessionAppend { .. }
+                | CapabilitySpec::ArtifactRead { .. }
+                | CapabilitySpec::Delegate { .. } => None,
             });
         ResourceId::new(origin.map_or(0, |name| canonical_resource_id("origin", name)))
     }

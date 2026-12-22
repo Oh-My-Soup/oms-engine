@@ -33,11 +33,10 @@ pub mod tool_host;
 
 pub use coordinator::{
     ActiveRunHandle, ApprovalPolicyConfig, AutoApproveTrustedChannel, CompactionResult,
-    ContributionBlobLoader, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_MAX_TURN_STEPS,
-    DEFAULT_PROMPT_BUDGET_BYTES, DenyAllApprovalChannel, InMemoryBlobLoader, ObserverLosses,
-    PreToolIoHook, RecoveredEffect, RecoveryReport, SessionCoordinator, SessionCoordinatorBuilder,
-    SessionCoordinatorConfig, TurnSummary, UserMessageState, erase_memory_scope,
-    mint_kernel_approval, revalidate_approval_for_args, static_module_digest,
+    ContributionBlobLoader, DEFAULT_EVENT_CHANNEL_CAPACITY, DenyAllApprovalChannel,
+    InMemoryBlobLoader, ObserverLosses, PreToolIoHook, RecoveredEffect, RecoveryReport,
+    SessionCoordinator, SessionCoordinatorBuilder, SessionCoordinatorConfig, TurnSummary,
+    UserMessageState, erase_memory_scope,
 };
 pub use error::{CrashFaultPoint, RuntimeError};
 pub use kernel_bridge::{
