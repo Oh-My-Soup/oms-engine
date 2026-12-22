@@ -330,6 +330,96 @@ fn run_refuses_a_workspace_that_exposes_the_home_directory() {
     }
 }
 
+#[test]
+fn tui_refuses_a_directory_that_contains_the_home_directory() {
+    let dir = TempDir::new();
+    let outside = TempDir::new();
+    let home = dir.path("home");
+    fs::create_dir_all(&home).unwrap();
+    let output = oms(
+        &home,
+        [
+            OsStr::new("tui"),
+            OsStr::new("--offline"),
+            OsStr::new("--workspace"),
+            dir.0.as_os_str(),
+            OsStr::new("--data-dir"),
+            outside.path("data").as_os_str(),
+        ],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("contains the home directory"), "{stderr}");
+}
+
+// ============================================================================
+// `oms build`
+// ============================================================================
+
+/// A crate from a stranger, whose name and file names try to control the terminal.
+fn write_hostile_crate(dir: &Path, manifest_end: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!("[package]\nname = \"a\\u001B]52;c;eA==\\u0007b\\u009B2Jc\"\n{manifest_end}"),
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.rs"), "").unwrap();
+}
+
+fn compute_tcb_digest(dir: &TempDir, json_output: bool) -> Command {
+    let mut command = oms_command(&dir.0);
+    if json_output {
+        command.arg("--json");
+    }
+    command
+        .args(["build", "compute-tcb-digest", "--crate-dir"])
+        .arg(&dir.0);
+    command
+}
+
+#[test]
+fn text_of_an_audited_crate_does_not_control_the_terminal() {
+    let dir = TempDir::new();
+    write_hostile_crate(&dir.0, "");
+    let accepted = compute_tcb_digest(&dir, false).output().unwrap();
+    assert_success(&accepted);
+    let stdout = String::from_utf8(accepted.stdout).unwrap();
+    assert!(stdout.contains("ab2Jc@"), "{stdout:?}");
+
+    write_hostile_crate(&dir.0, "[lib]\npath = \"missing.rs\"\n");
+    for json_output in [false, true] {
+        let refused = compute_tcb_digest(&dir, json_output).output().unwrap();
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains("missing.rs"), "{stderr:?}");
+        for output in [&stdout, &stderr] {
+            assert!(
+                !output.contains(['\x1b', '\x07', '\u{009B}']),
+                "control character in {output:?}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_is_an_error_and_not_a_panic() {
+    let dir = TempDir::new();
+    write_hostile_crate(&dir.0, "");
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = compute_tcb_digest(&dir, true)
+        .stdout(full)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("failed to write to stdout"), "{stderr}");
+}
+
 // ============================================================================
 // `oms store`
 // ============================================================================

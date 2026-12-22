@@ -368,9 +368,17 @@ pub(crate) struct TuiArgs {
     #[arg(long)]
     pub(crate) session_id: Option<u64>,
     /// Built-in `oh-my-soup` theme preset (`dark` [default], `light`, `alabaster`, `amethyst`).
+    #[expect(
+        rustdoc::broken_intra_doc_links,
+        reason = "clap prints this comment as help text"
+    )]
     #[arg(long)]
     pub(crate) theme: Option<String>,
     /// Built-in composer frame shape (`band` [default], `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`).
+    #[expect(
+        rustdoc::broken_intra_doc_links,
+        reason = "clap prints this comment as help text"
+    )]
     #[arg(long)]
     pub(crate) shape: Option<String>,
     /// Optional model selector override (`provider/model:effort`, role name, or model ID).
@@ -425,7 +433,11 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     pub(crate) model: Option<String>,
     /// OpenAI API wire dialect (`auto` [default], `responses`, or `chat-completions`).
-    #[expect(clippy::doc_markdown, reason = "clap prints this comment as help text")]
+    #[expect(
+        clippy::doc_markdown,
+        rustdoc::broken_intra_doc_links,
+        reason = "clap prints this comment as help text"
+    )]
     #[arg(long, default_value = "auto")]
     pub(crate) api: String,
     /// Load model, endpoint, dialect compat flags, and brokered secret handle from `~/.oms/agent/{config.yml,models.yml}`.

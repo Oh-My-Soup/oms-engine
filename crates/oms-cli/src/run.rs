@@ -22,7 +22,7 @@ use oms_runtime::{
     SessionCoordinatorConfig, ToolHost, ToolRegistry, TurnSummary, WasmComponentConfig,
     readonly_workspace_authority_layers,
 };
-use oms_sdk::{CancelSignal, SdkError, SessionStore};
+use oms_sdk::{CancelSignal, SdkError};
 use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs};
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{HostGrantStore, StoreManager, execution_context_key, project_context_scope};
@@ -40,7 +40,8 @@ use crate::{
     },
     redaction::scrub_text_with_optional_redactor,
     retention_flush::{flush_retention, record_late_answers},
-    workspace_policy::{is_inside, reject_workspace_with_home},
+    session_choice::next_unused_session_id,
+    workspace_policy::{is_inside, reject_workspace_with_home, workspace_instructions},
 };
 
 #[derive(Debug, Serialize)]
@@ -143,23 +144,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         (None, true) => {
             return Err("--session-id is required when using --resume".to_owned());
         }
-        (None, false) => {
-            let mut candidate = 1u64;
-            loop {
-                let sid = SessionId::new(candidate);
-                let exists = session_store
-                    .load_header(sid)
-                    .await
-                    .map_err(|error| format!("failed checking session {candidate}: {error}"))?
-                    .is_some();
-                if !exists {
-                    break sid;
-                }
-                candidate = candidate
-                    .checked_add(1)
-                    .ok_or_else(|| "exhausted session IDs".to_owned())?;
-            }
-        }
+        (None, false) => next_unused_session_id(&session_store).await?,
     };
 
     // 4. Construct shared `LiveEpochFence` synchronized with `HostGrantStore`.
@@ -223,11 +208,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
 
         apply_catalog_overrides(&mut loaded, args.endpoint.as_deref(), api_flag_override)?;
 
-        let ws_instructions = format!(
-            "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
-            ws_handle.as_str(),
-            ws_handle.as_str()
-        );
+        let ws_instructions = workspace_instructions(&ws_handle);
         let prov = build_any_openai_provider_from_loaded(
             &loaded,
             epochs.clone(),
@@ -300,11 +281,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         SessionCoordinatorConfig::new(engine_id, session_id, branch_id, &effective_model);
     coord_cfg.context_scope = context_scope.clone();
     coord_cfg.authorization_domain = auth_domain;
-    coord_cfg.system_instructions = format!(
-        "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
-        ws_handle.as_str(),
-        ws_handle.as_str()
-    );
+    coord_cfg.system_instructions = workspace_instructions(&ws_handle);
 
     let output_redactor = redactor.clone();
     let mut builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
@@ -359,7 +336,12 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     // 9. Subscribe to `EngineEvent` stream and print streaming updates cleanly.
     let event_rx = coordinator.subscribe_events();
     let stream_human_stdout = !json_output;
-    let event_task = tokio::spawn(print_events(event_rx, stream_human_stdout));
+    let event_task = tokio::spawn(print_events(
+        event_rx,
+        stream_human_stdout,
+        std::io::stdout(),
+        std::io::stderr(),
+    ));
 
     // 10. Execute turn & ALWAYS shut down confined tool processes cleanly.
     let turn_res = run_turn_until_interrupted(&mut coordinator, &args.prompt).await;
@@ -368,11 +350,8 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let shutdown_host_res = tool_host.shutdown_all().await;
     let retention_warning = flush_retention(&coordinator, output_redactor.as_ref()).await;
     drop(coordinator);
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "a printer task panic is already reported; the turn result takes priority"
-    )]
-    let _ = event_task.await;
+    // A panic of the printer has already printed its message.
+    let printed_everything = event_task.await.unwrap_or(false);
     if stream_human_stdout {
         for warning in evidence_warning.iter().chain(&retention_warning) {
             eprintln!("warning: {warning}");
@@ -424,6 +403,10 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     if json_output {
         print_json(&out)?;
     } else {
+        if !printed_everything {
+            eprintln!("[warning:stream_reconciled] the answer above has gaps; complete answer:");
+            println!("{}", clean_terminal_text(&out.final_text));
+        }
         if let Some(ref thought) = out.thinking_summary {
             eprintln!("[thinking] {}", clean_terminal_text(thought));
         }

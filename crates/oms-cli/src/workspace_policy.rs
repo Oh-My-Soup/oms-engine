@@ -2,7 +2,7 @@
 
 use std::{fs, path::Path};
 
-use oms_contracts::ExecutionContextScope;
+use oms_contracts::{ExecutionContextScope, ResourceHandleId};
 use oms_store::project_context_scope;
 
 use crate::CliResult;
@@ -29,6 +29,13 @@ pub(crate) fn reject_workspace_with_home(workspace: &Path, home: Option<&Path>) 
         ));
     }
     Ok(())
+}
+
+/// Tells the model how to name the workspace in the arguments of filesystem tools.
+pub(crate) fn workspace_instructions(root_handle: &ResourceHandleId) -> String {
+    format!(
+        "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{root_handle}\"; pass root_handle: \"{root_handle}\" when invoking filesystem tools such as read_file or list_dir."
+    )
 }
 
 pub(crate) fn resolve_tui_workspace_policy(
@@ -77,7 +84,7 @@ mod tests {
     }
 
     #[test]
-    fn t1_h4_tui_workspace_policy_protects_home_and_rejects_data_dir_inside_workspace() {
+    fn tui_workspace_policy_protects_home_and_rejects_data_dir_inside_workspace() {
         let ws = Path::new("/tmp/proj");
         let data_inside = Path::new("/tmp/proj/data");
         let data_outside = Path::new("/tmp/oms-data");

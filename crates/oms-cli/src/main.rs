@@ -30,10 +30,15 @@ mod prompt_worker;
 mod redaction;
 mod retention_flush;
 mod run;
+mod session_choice;
 mod tui;
 mod workspace_policy;
 
-use std::process::ExitCode;
+use std::{
+    io::{self, Write},
+    process::ExitCode,
+    time::Duration,
+};
 
 use clap::Parser;
 use oms_admin::{
@@ -46,6 +51,7 @@ use oms_admin::{
     session_commands::{self, ImportV3Summary},
     session_move_commands::{self, MoveDatabasePaths, MoveRequest, RecoverMoveRequest},
     store_commands::{self, InitDevRequest, InstallRequest, PublishDevRequest},
+    terminal_text::{clean_terminal_text, escape_json_controls},
     tuf_commands::{self, InstallTufRequest, PublishTufRequest},
 };
 
@@ -57,6 +63,9 @@ use crate::{
     run::cmd_run,
     tui::cmd_tui,
 };
+
+/// Longest wait for tasks and blocked calls after a command ended.
+const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(1);
 
 type CliResult<T> = Result<T, String>;
 
@@ -75,18 +84,25 @@ fn main() -> ExitCode {
 
     let json_output = cli.json;
     let res = rt.block_on(dispatch(cli));
-    match res {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            if json_output {
-                let payload = serde_json::json!({ "error": msg });
-                eprintln!("{payload}");
-            } else {
-                eprintln!("error: {msg}");
-            }
-            ExitCode::FAILURE
-        }
-    }
+    // Dropping the runtime instead would wait without limit for a blocked call, such as a DNS
+    // lookup.
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_LIMIT);
+
+    let Err(msg) = res else {
+        return ExitCode::SUCCESS;
+    };
+    // The message can repeat text from a file, a module or a server.
+    let report = if json_output {
+        escape_json_controls(&serde_json::json!({ "error": msg }).to_string())
+    } else {
+        format!("error: {}", clean_terminal_text(&msg))
+    };
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "stderr may be closed, and the exit code still reports the failure"
+    )]
+    let _ = writeln!(io::stderr(), "{report}");
+    ExitCode::FAILURE
 }
 
 async fn dispatch(cli: Cli) -> CliResult<()> {

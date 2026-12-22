@@ -1,7 +1,7 @@
 //! Builds the provider for `oms run` without a model catalog: the key comes from an environment
 //! variable, the endpoint from the command line.
 
-use std::sync::Arc;
+use std::{env::VarError, sync::Arc};
 
 use oms_contracts::{
     CapabilitySpec, CredentialScope, ProviderAccountAffinity, RedirectPolicy, SecretHandleId,
@@ -84,18 +84,7 @@ pub(crate) fn build_env_key_provider(
         Vec::new()
     };
 
-    let api_key = std::env::var(&args.api_key_env).map_err(|_| {
-        format!(
-            "API key environment variable `{}` is not set",
-            args.api_key_env
-        )
-    })?;
-    if api_key.trim().is_empty() {
-        return Err(format!(
-            "API key environment variable `{}` must not be empty",
-            args.api_key_env
-        ));
-    }
+    let api_key = check_api_key(&args.api_key_env, std::env::var(&args.api_key_env))?;
 
     let secret_handle = SecretHandleId::new("openai-api-key")
         .map_err(|error| format!("invalid secret handle: {error}"))?;
@@ -184,4 +173,47 @@ pub(crate) fn build_env_key_provider(
         model_name,
         redactor,
     ))
+}
+
+/// Take the key from the value of the environment variable `name`.
+///
+/// Spaces and line ends around it do not belong to the key. The redactor would otherwise look for
+/// them too, and miss the key in the text of a model.
+fn check_api_key(name: &str, value: Result<String, VarError>) -> CliResult<String> {
+    let value = value.map_err(|error| match error {
+        VarError::NotPresent => format!("API key environment variable `{name}` is not set"),
+        // The error itself would print the value.
+        VarError::NotUnicode(_) => {
+            format!("API key environment variable `{name}` is not valid UTF-8")
+        }
+    })?;
+    let key = value.trim();
+    if key.is_empty() {
+        return Err(format!(
+            "API key environment variable `{name}` must not be empty"
+        ));
+    }
+    Ok(key.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_used_without_the_space_around_it() {
+        let key = check_api_key("KEY", Ok(" sk-test-0123456789\n".to_owned()));
+        assert_eq!(key.as_deref(), Ok("sk-test-0123456789"));
+    }
+
+    #[test]
+    fn a_missing_key_and_an_unreadable_key_are_told_apart() {
+        let missing = check_api_key("KEY", Err(VarError::NotPresent)).unwrap_err();
+        assert!(missing.contains("not set"), "{missing}");
+        let unreadable =
+            check_api_key("KEY", Err(VarError::NotUnicode("sk-x".into()))).unwrap_err();
+        assert!(unreadable.contains("not valid UTF-8"), "{unreadable}");
+        assert!(!unreadable.contains("sk-x"), "{unreadable}");
+        assert!(check_api_key("KEY", Ok(" ".to_owned())).is_err());
+    }
 }

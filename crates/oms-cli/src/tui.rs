@@ -34,6 +34,7 @@ use oms_sdk::{SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs};
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{HostGrantStore, StoreManager, default_data_dir};
+use tokio::sync::mpsc::Sender;
 
 use crate::{
     CliResult,
@@ -46,8 +47,17 @@ use crate::{
     retention_flush::{
         LATE_ANSWER_LIMIT, RETENTION_FLUSH_LIMIT, flush_retention, record_late_answers,
     },
-    workspace_policy::{is_inside, resolve_tui_workspace_policy},
+    session_choice::next_unused_session_id,
+    workspace_policy::{
+        is_inside, reject_workspace_with_home, resolve_tui_workspace_policy, workspace_instructions,
+    },
 };
+
+/// Longest wait for the worker after the UI has ended: for the running turn, the late answers of
+/// tools and the memory backend.
+const WORKER_EXIT_LIMIT: Duration = Duration::from_secs(3)
+    .saturating_add(LATE_ANSWER_LIMIT)
+    .saturating_add(RETENTION_FLUSH_LIMIT);
 
 /// Directory name of the default data directory of `oms`.
 const DATA_DIR_NAME: &str = "oms-v2";
@@ -91,6 +101,16 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         Some(dir) => dir,
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
+    let home = home_dir();
+    let ws_canon = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
+    let running_in_home = home
+        .as_deref()
+        .is_some_and(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_owned()) == ws_canon);
+    // The home directory itself is opened without file tools. A directory around it cannot be.
+    if !running_in_home {
+        reject_workspace_with_home(&workspace, home.as_deref())?;
+    }
+
     let explicit_data_dir = args.data_dir.is_some();
     let data_dir = match args.data_dir {
         Some(dir) => dir,
@@ -118,11 +138,6 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let grant_store = HostGrantStore::open_for_data_dir(&data_dir)
         .map_err(|error| format!("failed to open grants.sqlite: {error}"))?;
 
-    let home = home_dir();
-    let ws_canon = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
-    let running_in_home = home
-        .as_deref()
-        .is_some_and(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_owned()) == ws_canon);
     let data_dir_inside_workspace =
         is_inside(&data_dir, &workspace) || grant_store.assert_outside_project(&workspace).is_err();
 
@@ -172,21 +187,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             .is_some();
         (sid, exists)
     } else {
-        let mut candidate = 1u64;
-        loop {
-            let sid = SessionId::new(candidate);
-            let exists = session_store
-                .load_header(sid)
-                .await
-                .map_err(|error| format!("failed checking session {candidate}: {error}"))?
-                .is_some();
-            if !exists {
-                break (sid, false);
-            }
-            candidate = candidate
-                .checked_add(1)
-                .ok_or_else(|| "exhausted session IDs".to_owned())?;
-        }
+        (next_unused_session_id(&session_store).await?, false)
     };
 
     // 5. Discover live model profile from `~/.oms/agent/{config.yml,models.yml}` or env fallback.
@@ -280,12 +281,17 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         // Collect explicit `--module` requests plus any authorized active modules from `data_dir`.
         let explicit_set: BTreeSet<String> = args.modules.iter().cloned().collect();
         let mut auto_modules: Vec<String> = Vec::new();
-        if let Ok(profile_summary) = store_mgr.show_profile(&context_scope) {
-            for active in profile_summary.active_modules {
-                let mid = active.identity.module_id.as_str().to_owned();
-                if active.grant_check.is_authorized() && !explicit_set.contains(&mid) {
-                    auto_modules.push(mid);
+        match store_mgr.show_profile(&context_scope) {
+            Ok(profile_summary) => {
+                for active in profile_summary.active_modules {
+                    let mid = active.identity.module_id.as_str().to_owned();
+                    if active.grant_check.is_authorized() && !explicit_set.contains(&mid) {
+                        auto_modules.push(mid);
+                    }
                 }
+            }
+            Err(err) => {
+                warn_about_modules(&update_tx, format!("no installed module was loaded: {err}"));
             }
         }
 
@@ -328,26 +334,17 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                 )
                 .await
             {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "advisory UI warning; dropped when the UI channel is full or gone"
-                )]
-                let _ =
-                    update_tx.try_send(InteractiveRuntimeUpdate::Engine(EngineEvent::Warning {
-                        code: "MODULE_SKIP".to_owned(),
-                        message: format!("skipped auto-loading module `{module_id}`: {err}"),
-                    }));
+                warn_about_modules(
+                    &update_tx,
+                    format!("skipped auto-loading module `{module_id}`: {err}"),
+                );
             }
         }
 
         let streamed_chars = Arc::new(AtomicU64::new(0));
 
         let ws_instructions = if expose_workspace_root {
-            format!(
-                "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
-                ws_handle.as_str(),
-                ws_handle.as_str()
-            )
+            workspace_instructions(&ws_handle)
         } else {
             "You are OMS v2, a formally verified modular Rust coding assistant. Direct filesystem tool roots are disabled while launched from $HOME to protect local OMS credentials and grant stores; launch `oms` inside a project directory to enable workspace file tools.".to_owned()
         };
@@ -478,7 +475,21 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let warning = EngineEvent::Warning {
+                            code: "EVENTS_LOST".to_owned(),
+                            message: format!(
+                                "{skipped} updates were lost, so the text above can have gaps"
+                            ),
+                        };
+                        if update_tx_events
+                            .send(InteractiveRuntimeUpdate::Engine(warning))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -581,8 +592,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     )]
     let _ = shutdown_tx.send(true);
     let abort_handle = worker_handle.abort_handle();
-    let worker_limit = Duration::from_secs(3) + LATE_ANSWER_LIMIT + RETENTION_FLUSH_LIMIT;
-    if tokio::time::timeout(worker_limit, worker_handle)
+    if tokio::time::timeout(WORKER_EXIT_LIMIT, worker_handle)
         .await
         .is_err()
     {
@@ -590,4 +600,16 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     }
 
     run_res.map_err(|error| format!("interactive TUI session error: {error}"))
+}
+
+/// Show a warning about modules in the UI, which has not started yet.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "advisory UI warning; dropped when the UI channel is full or gone"
+)]
+fn warn_about_modules(update_tx: &Sender<InteractiveRuntimeUpdate>, message: String) {
+    let _ = update_tx.try_send(InteractiveRuntimeUpdate::Engine(EngineEvent::Warning {
+        code: "MODULE_SKIP".to_owned(),
+        message,
+    }));
 }

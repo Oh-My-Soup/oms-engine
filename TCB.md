@@ -551,7 +551,7 @@ The terminal UI is `oms-frontend-tui`, started by `oms-cli` with `oms` or `oms t
 - `details_json`, `ToolOutcome`, `ToolProgress` and `provider_turn_error` are redacted recursively.
 - Shutdown uses a `watch` channel. It cancels a running turn, which records its outcome in the journal, and stops confined tools.
 - Approvals use the separate `TrustedTuiApprovalChannel`, which needs a `TrustedInputToken` (`R16`).
-- Running `oms` from `$HOME` never registers `$HOME` as an unrestricted `BrokeredRoot`. Tools therefore cannot reach `grants.sqlite` or `~/.oms/agent/models.yml`. `oms run` refuses a `--workspace` that is `$HOME` or contains it.
+- Running `oms` from `$HOME` never registers `$HOME` as an unrestricted `BrokeredRoot`. Tools therefore cannot reach `grants.sqlite` or `~/.oms/agent/models.yml`. `oms run` refuses a `--workspace` that is `$HOME` or contains it. `oms tui` and `oms-next` refuse one that contains it.
 - Local secrets are written to a new `0o600` temporary file (`O_CREAT | O_EXCL`), then moved into place with `rename`.
 
 `oms-frontend-acp` and `oms-tool-mcp-bridge` narrow authority with `oms_kernel::delegate_capabilities` (`G_bridge ⊆ G_session`). `AcpPermissionGate` fails closed.
