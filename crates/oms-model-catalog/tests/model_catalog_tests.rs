@@ -341,6 +341,7 @@ fn missing_api_key_in_catalog_only_falls_back_for_official_openai_endpoint() {
         err.contains("restricted to https://api.openai.com"),
         "{err}"
     );
+    assert!(err.contains("apiKey: ${OPENAI_API_KEY}"), "{err}");
     assert!(!err.contains("sk-of-openai-0123456789"), "{err}");
 
     let err_http = load_with_url("http://api.openai.com/v1")

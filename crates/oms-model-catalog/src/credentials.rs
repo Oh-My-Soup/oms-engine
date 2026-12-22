@@ -84,7 +84,7 @@ where
     }
 
     Err(OpenAiError::InvalidConfig(format!(
-        "provider `{provider_id}` in models.yml has no non-empty `apiKey` (OPENAI_API_KEY fallback is restricted to https://api.openai.com)"
+        "provider `{provider_id}` in models.yml has no non-empty `apiKey` (OPENAI_API_KEY fallback is restricted to https://api.openai.com); set `apiKey: ${{OPENAI_API_KEY}}` if that key is meant for this server, or any text if it needs none"
     )))
 }
 
