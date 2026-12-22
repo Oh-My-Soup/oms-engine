@@ -22,7 +22,15 @@ pub(crate) fn resolve_provider_api_key<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(raw_key) = provider_val.get("apiKey").and_then(Value::as_str) {
+    let configured = provider_val.get("apiKey").filter(|key| !key.is_null());
+    // YAML reads an unquoted `12345678` as a number. Without this check the key of OpenAI from the
+    // environment would be sent to this provider instead.
+    if configured.is_some_and(|key| !key.is_string()) {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "`apiKey` of provider `{provider_id}` in models.yml is not text; put it in quotes"
+        )));
+    }
+    if let Some(raw_key) = configured.and_then(Value::as_str) {
         let trimmed = raw_key.trim();
         if let Some(env_var) = trimmed
             .strip_prefix("${")
