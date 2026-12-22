@@ -97,8 +97,7 @@ impl SqliteSessionStore {
 
     /// Crash-recovery query returning completed provider response journal entries
     /// (`logical_call_id IS NULL`, `effect_id IS NOT NULL`, `state == Completed`) that have NOT
-    /// yet been canonically adopted by a subsequent `Recorded` (or terminal error) journal entry
-    /// (Astra `C2`).
+    /// yet been canonically adopted by a subsequent `Recorded` (or terminal error) journal entry.
     ///
     /// Allows `SessionCoordinator::recover_session` to reconstruct and adopt completed-but-unadopted
     /// provider turns without re-invoking the provider.

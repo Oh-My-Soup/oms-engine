@@ -1324,13 +1324,12 @@ async fn test_7_multi_hop_2pc_chaining_node1_to_node2_to_node3_and_back() {
     assert_eq!(node1.load_transcript(sid, bid).await.unwrap().len(), 3);
 }
 
-/// Astra C3:
 /// Stale aborted move recovery for `tx_1` MUST be rejected (`TxMismatch`) when `source` has
 /// moved on to a newer prepared move `tx_2`, NEVER clobbering `tx_2`'s `PreparingMove` state or
 /// rewinding `lease_epoch`!
 #[tokio::test]
-async fn c3_stale_aborted_recovery_rejected_against_newer_prepared_move() {
-    let cluster = Temp2pcCluster::new("c3_stale_abort_vs_newer");
+async fn stale_aborted_recovery_rejected_against_newer_prepared_move() {
+    let cluster = Temp2pcCluster::new("stale_abort_vs_newer");
     let sid = SessionId::new(801);
     let bid = BranchId::new(1);
     let writer_src = EngineId::new(11);
@@ -1395,13 +1394,12 @@ async fn c3_stale_aborted_recovery_rejected_against_newer_prepared_move() {
     assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
 }
 
-/// Astra H15:
 /// `ack_retention_at` MUST fail closed with `SdkError::FenceConflict` while session `move_state`
 /// is `PreparingMove` or `MovedOut`, preventing mutation of frozen 2PC snapshots behind the
 /// snapshot digest's back.
 #[tokio::test]
-async fn h15_ack_retention_refused_during_preparing_move_and_moved_out() {
-    let cluster = Temp2pcCluster::new("h15_retention_ack_fenced");
+async fn ack_retention_refused_during_preparing_move_and_moved_out() {
+    let cluster = Temp2pcCluster::new("retention_ack_fenced");
     let sid = SessionId::new(802);
     let bid = BranchId::new(1);
     let writer_src = EngineId::new(11);
@@ -1479,14 +1477,13 @@ async fn h15_ack_retention_refused_during_preparing_move_and_moved_out() {
     );
 }
 
-/// Astra H16:
 /// `TwoPhaseMoveCoordinator::reserve_next_move_tx` atomically allocates strictly increasing
 /// transaction IDs inside `BEGIN IMMEDIATE` and inserts `Reserved` rows that upgrade cleanly on
 /// `register_pending_move` AND abort cleanly during crash recovery (both before and after
 /// `prepare_source_move_out`).
 #[tokio::test]
-async fn h16_atomic_reserve_next_move_tx_and_reserved_crash_recovery() {
-    let cluster = Temp2pcCluster::new("h16_reserve_move_tx");
+async fn atomic_reserve_next_move_tx_and_reserved_crash_recovery() {
+    let cluster = Temp2pcCluster::new("reserve_move_tx");
     let sid = SessionId::new(803);
     let bid = BranchId::new(1);
     let writer_src = EngineId::new(11);
@@ -1573,15 +1570,14 @@ async fn h16_atomic_reserve_next_move_tx_and_reserved_crash_recovery() {
     assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
 }
 
-/// Astra H13:
 /// Canonical message blobs persisted by `commit_grouped_exchange_atomic` survive end-to-end 2PC
 /// move AND JSONL v4 export/import cleanly, and missing mandatory retention blobs surface explicit
 /// errors rather than being silently dropped.
 #[tokio::test]
-async fn h13_grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed() {
+async fn grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed() {
     use oms_storage_sqlite::GroupedExchangeCommit;
 
-    let cluster = Temp2pcCluster::new("h13_retention_blobs");
+    let cluster = Temp2pcCluster::new("retention_blobs");
     let sid = SessionId::new(804);
     let bid = BranchId::new(1);
     let writer_src = EngineId::new(11);

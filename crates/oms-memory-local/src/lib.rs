@@ -1,4 +1,4 @@
-//! `oms-memory-local` — Local SQLite [`MemorySystem`] and deterministic runtime
+//! `oms-memory-local` — Local SQLite [`MemorySystem`](oms_sdk::MemorySystem) and deterministic runtime
 //! [`PromptPlanner`] for OMS v2 (RFC-0001 §4.4 Slot 2, R12, B1, Scenario 11).
 //!
 //! # Guarantees
@@ -18,6 +18,5 @@ mod planner;
 pub use memory::{LocalMemorySystem, MemoryNote, scope_key};
 pub use planner::{
     FrozenPromptPlan, PromptPlanner, PromptPlannerConfig, RenderedPromptSegment, ReplayResult,
-    UnauthorizedSystemPlacementPolicy, canonical_ordering_key, compute_scoped_injection_id,
-    placement_region_rank, render_contribution_canonical,
+    UnauthorizedSystemPlacementPolicy, render_contribution_canonical,
 };

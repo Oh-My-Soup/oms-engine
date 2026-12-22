@@ -55,7 +55,7 @@ pub(crate) use replay_attachments::{
 };
 pub use retention::ScopedRetentionRecord;
 
-/// Paginated session summary returned by [`SqliteSessionStore::list_sessions`] (Astra `L2`).
+/// Paginated session summary returned by [`SqliteSessionStore::list_sessions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListItem {
     pub session_id: SessionId,
@@ -126,7 +126,7 @@ impl SqliteSessionStore {
     }
 
     /// Paginated indexed listing of sessions ordered by `session_id ASC` with accurate
-    /// aggregated canonical message counts (works for sparse IDs and IDs `> 10_000`) (Astra `L2`).
+    /// aggregated canonical message counts (works for sparse IDs and IDs `> 10_000`).
     pub fn list_sessions(
         &self,
         limit: usize,

@@ -13,8 +13,8 @@
 //!   run beside the turns. Erasing a memory scope is authorized by the user: it advances the
 //!   lease epoch of every session in the scope, which fences off their writers.
 //! - A blob is collected only if it is older than a day and no record of its session names it.
-//! - Engine IDs and connection epochs come from counters in the database, and every session keeps
-//!   counters of its other IDs, so an ID is never used twice.
+//! - Engine IDs come from a counter in the database, and every session keeps counters of its other
+//!   IDs, so an ID is never used twice.
 //! - Atomic legacy `oh-my-soup` JSONL v3 session importer (`SqliteSessionStore::import_jsonl_v3`)
 //!   and lossless versioned JSONL v4 interchange exporter/importer
 //!   (`SqliteSessionStore::export_jsonl_v4` / `SqliteSessionStore::import_jsonl_v4`).
@@ -29,15 +29,15 @@ mod store;
 mod transcript_arena;
 
 pub use jsonl_migration::{
-    JSONL_V3_SESSION_VERSION, JSONL_V3_TITLE_SLOT_BYTES, JSONL_V4_HEADER_TYPE,
-    JSONL_V4_SCHEMA_VERSION, JsonlMigrationError, V3ImportReport, format_v3_title_slot,
+    JSONL_V3_TITLE_SLOT_BYTES, JSONL_V4_HEADER_TYPE, JSONL_V4_SCHEMA_VERSION, JsonlMigrationError,
+    V3ImportReport, format_v3_title_slot,
 };
 pub use move_2pc::{
     CompletedSessionMoveReport, CoordinatorTxRecord, MoveRecoveryOutcome, PreparedDestMove,
-    PreparedSourceMove, SESSION_MOVE_SNAPSHOT_DOMAIN, SessionMoveBlob, SessionMoveBundle,
-    SessionMoveError, SessionMoveReceiptRecord, TwoPhaseMoveCoordinator, abort_two_phase_move,
-    commit_dest_move_in, execute_two_phase_session_move, finalize_source_moved_out,
-    prepare_dest_move_in, prepare_source_move_out, recover_two_phase_session_move,
+    PreparedSourceMove, SessionMoveBlob, SessionMoveBundle, SessionMoveError,
+    SessionMoveReceiptRecord, TwoPhaseMoveCoordinator, abort_two_phase_move, commit_dest_move_in,
+    execute_two_phase_session_move, finalize_source_moved_out, prepare_dest_move_in,
+    prepare_source_move_out, recover_two_phase_session_move,
 };
 pub use oms_move_kernel::{
     CoordinatorDecision, MoveKernelError, MoveTxId, NodeId, NodeMoveMode, PayloadDigest256,

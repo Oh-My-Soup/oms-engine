@@ -51,8 +51,8 @@ mod snapshot;
 
 pub use abort::abort_two_phase_move;
 pub use bundle::{
-    PreparedDestMove, PreparedSourceMove, SESSION_MOVE_SNAPSHOT_DOMAIN, SessionMoveBlob,
-    SessionMoveBundle, SessionMoveReceiptRecord,
+    PreparedDestMove, PreparedSourceMove, SessionMoveBlob, SessionMoveBundle,
+    SessionMoveReceiptRecord,
 };
 pub use commit::{commit_dest_move_in, finalize_source_moved_out};
 pub use coordinator::{CoordinatorTxRecord, TwoPhaseMoveCoordinator};

@@ -37,7 +37,7 @@ impl SqliteSessionStore {
     }
 
     /// Variant of [`Self::store_frozen_receipt`] that optionally binds the receipt to a specific
-    /// `provider_effect_id` (Astra `C2`, `H12`).
+    /// `provider_effect_id`.
     pub fn store_frozen_receipt_for_effect(
         &self,
         fence: &StorageFence,
@@ -106,7 +106,7 @@ impl SqliteSessionStore {
     }
 
     /// Variant of [`Self::record_injection_receipt`] that optionally records the associated
-    /// `provider_effect_id` on `injection_receipts` (Astra `C2`, `H12`).
+    /// `provider_effect_id` on `injection_receipts`.
     pub fn record_injection_receipt_for_effect(
         &self,
         fence: &StorageFence,
@@ -169,7 +169,7 @@ impl SqliteSessionStore {
     }
 
     /// Variant of [`Self::transition_injection_receipt`] that optionally records or updates
-    /// `provider_effect_id` on the receipt row in the same atomic transaction (Astra `C2`, `H12`).
+    /// `provider_effect_id` on the receipt row in the same atomic transaction.
     pub fn transition_injection_receipt_for_effect(
         &self,
         fence: &StorageFence,

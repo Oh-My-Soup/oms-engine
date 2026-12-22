@@ -119,7 +119,7 @@ impl SqliteSessionStore {
 
     /// Deterministic-timestamp variant of [`Self::ack_retention`].
     ///
-    /// Enforces Astra `H15`: runs inside `BEGIN IMMEDIATE` and fails closed with
+    /// Runs inside `BEGIN IMMEDIATE` and fails closed with
     /// [`SdkError::FenceConflict`] whenever the session's `move_state` is not `Active`
     /// (e.g. `PreparingMove`, `MovedOut`, `Frozen`, `PreparedInbound`, `AbortedInbound`).
     pub fn ack_retention_at(

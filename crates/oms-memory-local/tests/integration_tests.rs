@@ -1054,13 +1054,12 @@ async fn local_memory_system_idempotent_retention_and_scope_isolation() {
     );
 }
 
-/// Astra H10:
 /// Two independent sessions (and branches) consuming identical `UserGlobal` / `Project` memory
 /// contributions produce purely content-addressed identical `rendered_content_digest`s while
 /// receiving disjoint `(session_id, branch_id)`-scoped `injection_id`s so they NEVER collide on
 /// `injection_receipts.injection_id PRIMARY KEY` in a shared `SqliteSessionStore`.
 #[tokio::test]
-async fn h10_scoped_injection_ids_prevent_cross_session_and_cross_branch_pk_collisions() {
+async fn scoped_injection_ids_prevent_cross_session_and_cross_branch_pk_collisions() {
     let store = SqliteSessionStore::open_in_memory().expect("open shared store");
     let memory = LocalMemorySystem::open_in_memory().expect("open memory");
     let planner = PromptPlanner::default();
@@ -1246,11 +1245,10 @@ async fn h10_scoped_injection_ids_prevent_cross_session_and_cross_branch_pk_coll
     );
 }
 
-/// Astra H14:
 /// `LocalMemorySystem::retain_exchange` must reject records addressed to a different `module_id`
 /// with `SdkError::InvalidArgument` and zero side-effects.
 #[tokio::test]
-async fn h14_local_memory_rejects_retention_record_for_different_module_id() {
+async fn local_memory_rejects_retention_record_for_different_module_id() {
     let memory = LocalMemorySystem::open_in_memory().expect("open memory");
     let sid = SessionId::new(88);
     let bid = BranchId::new(1);

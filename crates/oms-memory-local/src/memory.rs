@@ -671,7 +671,7 @@ fn region_from_db(raw: &str) -> Result<PromptRegion, SdkError> {
 
 fn u64_to_i64(value: u64, field: &str) -> Result<i64, SdkError> {
     i64::try_from(value)
-        .map_err(|_| SdkError::InvalidArgument(format!("`{field}` exceeds i64::MAX")))
+        .map_err(|_| SdkError::InvalidArgument(format!("`{field}` value {value} exceeds i64::MAX")))
 }
 
 fn i64_to_u64(value: i64, field: &str) -> Result<u64, SdkError> {

@@ -27,7 +27,7 @@ use crate::schema::{
 };
 
 /// Atomic multi-message exchange, journal, targeted receipt adoption, retention outbox,
-/// continuation, and ID-counter commit bundle (Astra `C1`, `C2`, `H12`, `H13`).
+/// continuation, and ID-counter commit bundle.
 #[derive(Debug, Clone)]
 pub struct GroupedExchangeCommit {
     pub fence: StorageFence,
@@ -43,7 +43,7 @@ pub struct GroupedExchangeCommit {
 }
 
 impl SqliteSessionStore {
-    /// Read the optional persisted provider [`Continuation`] for `session_id` (Astra `C1`/`C2`).
+    /// Read the optional persisted provider [`Continuation`] for `session_id`.
     pub fn load_continuation(
         &self,
         session_id: SessionId,
@@ -73,7 +73,7 @@ impl SqliteSessionStore {
     /// canonical messages (each serialized once with its scoped content-addressed blob persisted
     /// in the same transaction), targeted adoption of ONLY `adopted_injection_ids`, verified
     /// retention outbox records, optional continuation update, monotonic ID counters, and replay
-    /// attachments — inside a single `BEGIN IMMEDIATE` transaction (Astra `C1`, `C2`, `H12`, `H13`).
+    /// attachments — inside a single `BEGIN IMMEDIATE` transaction.
     pub fn commit_grouped_exchange_atomic(
         &self,
         mut commit: GroupedExchangeCommit,
@@ -354,8 +354,8 @@ impl SqliteSessionStore {
 
         // 2. Validate & adopt explicitly referenced injection receipts on the message.
         //    When `message.injection_receipts` is non-empty, promote ONLY those specific receipt
-        //    IDs (Astra `H12`). Keep fallback branch promotion ONLY when `injection_receipts` is
-        //    empty for backwards compatibility with callers not yet on `commit_grouped_exchange_atomic`.
+        //    IDs. Keep fallback branch promotion ONLY when `injection_receipts` is empty for
+        //    backwards compatibility with callers not yet on `commit_grouped_exchange_atomic`.
         let has_explicit_receipts = !message.injection_receipts.is_empty();
         for receipt in &mut message.injection_receipts {
             promote_inline_receipt_tx(&tx, fence.session_id, fence.branch_id, receipt)?;
@@ -367,7 +367,7 @@ impl SqliteSessionStore {
         }
 
         // 4. Serialize canonical message ONCE, persist its scoped blob when retention records are
-        //    enqueued (Astra `H13`), and insert into `canonical_transcript`.
+        //    enqueued, and insert into `canonical_transcript`.
         let message_json = serde_json::to_string(&message).map_err(|error| {
             SdkError::Internal(format!("failed to serialize CanonicalMessage: {error}"))
         })?;

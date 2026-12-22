@@ -17,7 +17,7 @@ use crate::schema::now_unix_ms;
 /// Legacy `oh-my-soup` JSONL session version supported by [`SqliteSessionStore::import_jsonl_v3`].
 ///
 /// [`SqliteSessionStore::import_jsonl_v3`]: crate::SqliteSessionStore::import_jsonl_v3
-pub const JSONL_V3_SESSION_VERSION: u64 = 3;
+pub(super) const JSONL_V3_SESSION_VERSION: u64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ActiveLeafField {
