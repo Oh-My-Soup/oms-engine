@@ -40,7 +40,10 @@ use oms_sdk::{
     HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence};
-use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmHostError, WasmInvocationContext};
+use oms_wasm_host::{
+    WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError,
+    WasmInvocationContext, WasmToolDescriptor,
+};
 
 static BASE_HOST: OnceLock<WasmComponentHost> = OnceLock::new();
 
@@ -739,7 +742,7 @@ async fn test_epoch_deadline_interrupts_stall() {
         "epoch deadline interruption should fire promptly (~60-120ms), took {elapsed:?}"
     );
 
-    // M19: WasmComponentTool::execute must preserve SdkError::TimedOut (NOT SdkError::Internal)!
+    // WasmComponentTool::execute must preserve SdkError::TimedOut (NOT SdkError::Internal)!
     let tools = host.load_tools().await.expect("load_tools");
     let loop_tool = tools
         .into_iter()
@@ -764,7 +767,7 @@ async fn test_epoch_deadline_interrupts_stall() {
         .expect_err("timed-out WasmComponentTool::execute must fail");
     assert!(
         matches!(tool_err, SdkError::TimedOut(_)),
-        "M19: expected SdkError::TimedOut, got {tool_err:?}"
+        "expected SdkError::TimedOut, got {tool_err:?}"
     );
 }
 
@@ -805,7 +808,7 @@ async fn test_cancel_signal_interrupts_spinning_guest() {
 }
 
 #[tokio::test]
-async fn test_t1_c1_missing_authorization_binding_fails_closed() {
+async fn test_missing_authorization_binding_fails_closed() {
     let (_dir, _epochs, broker, _root_handle) = setup_confined_broker();
     let host = shared_host_with_config(WasmComponentConfig::default());
     let spy = Arc::new(CountingHostCapProxy::new(broker));
@@ -868,7 +871,7 @@ async fn test_t1_c1_missing_authorization_binding_fails_closed() {
 }
 
 #[tokio::test]
-async fn test_t1_c1_ungranted_fs_read_fails_closed_before_broker() {
+async fn test_ungranted_fs_read_fails_closed_before_broker() {
     let (_dir, epochs, broker, root_handle) = setup_confined_broker();
     let host = shared_host_with_config(WasmComponentConfig::default());
     let live = epochs.current();
@@ -1012,7 +1015,7 @@ async fn test_t1_c1_ungranted_fs_read_fails_closed_before_broker() {
 }
 
 #[tokio::test]
-async fn test_t1_c1_stale_epoch_error_scrubs_live_epoch_digits() {
+async fn test_stale_epoch_error_scrubs_live_epoch_digits() {
     let (_dir, epochs, broker, _root_handle) = setup_confined_broker();
     let host = shared_host_with_config(WasmComponentConfig::default());
     let stale_live = epochs.current();
@@ -1061,7 +1064,7 @@ async fn test_t1_c1_stale_epoch_error_scrubs_live_epoch_digits() {
 }
 
 #[tokio::test]
-async fn test_t1_m3_oversized_guest_err_message_trips_output_limit_exceeded() {
+async fn test_oversized_guest_err_message_trips_output_limit_exceeded() {
     let (_dir, epochs, broker, _root_handle) = setup_confined_broker();
     let output_cap = 2048;
     let config = WasmComponentConfig::default().with_max_output_bytes(output_cap);
@@ -1094,5 +1097,25 @@ async fn test_t1_m3_oversized_guest_err_message_trips_output_limit_exceeded() {
             assert!(actual_bytes > 8192);
         }
         other => panic!("expected OutputLimitExceeded for oversized Err(message), got: {other:?}"),
+    }
+}
+
+/// The runtime registers no tool without a name. If the component were not refused here, its other
+/// tools would already be registered by then.
+#[test]
+fn a_tool_with_a_blank_name_is_refused() {
+    let host = shared_host_with_config(WasmComponentConfig::default());
+    for name in ["", " ", "\u{3000}"] {
+        let descriptor = WasmToolDescriptor {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema_json: "{}".to_owned(),
+        };
+        let tool =
+            WasmComponentTool::from_wit_descriptor_with_caps(host.clone(), &descriptor, Vec::new());
+        assert!(
+            matches!(tool, Err(WasmHostError::InvalidToolDescriptor { .. })),
+            "{name:?}"
+        );
     }
 }

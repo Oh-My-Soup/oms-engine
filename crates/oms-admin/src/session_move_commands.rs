@@ -1,9 +1,10 @@
 //! `session move` and `session recover-move`: move a session between two databases with a
 //! two-phase commit.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
-use std::{fmt::Debug, path::Path};
+use std::{
+    fmt::{Debug, Display},
+    path::Path,
+};
 
 use oms_contracts::{EngineId, SessionId};
 use oms_move_kernel::{MoveTxId, NodeId};
@@ -15,7 +16,7 @@ use serde::Serialize;
 
 use crate::{
     AdminResult,
-    json_output::print_json,
+    json_output::{print_json, print_line},
     session_commands::{allocate_engine_id, require_session_id},
 };
 
@@ -144,9 +145,12 @@ fn select_move_tx_id(
     }
 }
 
-/// Text of a move state, or `fallback` if it cannot be read.
-fn state_text<T: Debug, E>(state: Result<T, E>, fallback: &str) -> String {
-    state.map_or_else(|_| fallback.to_owned(), |state| format!("{state:?}"))
+/// Text of a move state, or why it cannot be read.
+fn state_text<T: Debug, E: Display>(state: Result<T, E>) -> String {
+    match state {
+        Ok(state) => format!("{state:?}"),
+        Err(error) => format!("unknown ({error})"),
+    }
 }
 
 /// Move a session from the source database to the destination database.
@@ -186,7 +190,13 @@ pub fn move_session(request: &MoveRequest<'_>, json_output: bool) -> AdminResult
         dest_node_id,
         new_writer_id,
     )
-    .map_err(|error| format!("2PC session move failed: {error}"))?;
+    .map_err(|error| {
+        format!(
+            "2PC session move failed: {error} (transaction {}; `session recover-move --tx-id {}` ends the move if it had started)",
+            tx_id.as_u64(),
+            tx_id.as_u64()
+        )
+    })?;
 
     let out = SessionMoveOutput {
         tx_id: report.tx_id,
@@ -200,26 +210,44 @@ pub fn move_session(request: &MoveRequest<'_>, json_output: bool) -> AdminResult
         dest_active_epoch: report.dest_active_epoch.as_u64(),
         dest_lease_holder: report.dest_lease_holder.as_u64(),
         coordinator_decision: format!("{:?}", report.coordinator_decision),
-        source_move_state: state_text(databases.source.move_state(report.session_id), "MovedOut"),
-        dest_move_state: state_text(databases.dest.move_state(report.session_id), "Active"),
+        source_move_state: state_text(databases.source.move_state(report.session_id)),
+        dest_move_state: state_text(databases.dest.move_state(report.session_id)),
     };
 
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Completed Verus-verified 2PC session move:");
-        println!("  tx_id               : {}", out.tx_id);
-        println!("  session_id          : {}", out.session_id);
-        println!(
+        print_line(format_args!("Completed Verus-verified 2PC session move:"))?;
+        print_line(format_args!("  tx_id               : {}", out.tx_id))?;
+        print_line(format_args!("  session_id          : {}", out.session_id))?;
+        print_line(format_args!(
             "  nodes               : {} -> {}",
             out.source_node_id, out.dest_node_id
-        );
-        println!("  committed_revision  : {}", out.committed_revision);
-        println!("  snapshot_sha256     : {}", out.snapshot_digest_hex);
-        println!("  source_move_state   : {}", out.source_move_state);
-        println!("  dest_move_state     : {}", out.dest_move_state);
-        println!("  dest_lease_holder   : {}", out.dest_lease_holder);
-        println!("  dest_active_epoch   : {}", out.dest_active_epoch);
+        ))?;
+        print_line(format_args!(
+            "  committed_revision  : {}",
+            out.committed_revision
+        ))?;
+        print_line(format_args!(
+            "  snapshot_sha256     : {}",
+            out.snapshot_digest_hex
+        ))?;
+        print_line(format_args!(
+            "  source_move_state   : {}",
+            out.source_move_state
+        ))?;
+        print_line(format_args!(
+            "  dest_move_state     : {}",
+            out.dest_move_state
+        ))?;
+        print_line(format_args!(
+            "  dest_lease_holder   : {}",
+            out.dest_lease_holder
+        ))?;
+        print_line(format_args!(
+            "  dest_active_epoch   : {}",
+            out.dest_active_epoch
+        ))?;
     }
     Ok(())
 }
@@ -249,17 +277,26 @@ pub fn recover_move(request: &RecoverMoveRequest<'_>, json_output: bool) -> Admi
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Recovered 2PC session move:");
-        println!("  tx_id               : {}", out.tx_id);
-        println!("  outcome             : {}", out.outcome);
-        println!("  session_id          : {}", out.session_id);
-        println!("  revision            : {}", out.revision);
-        println!("  source_move_state   : {}", out.source_move_state);
+        print_line(format_args!("Recovered 2PC session move:"))?;
+        print_line(format_args!("  tx_id               : {}", out.tx_id))?;
+        print_line(format_args!("  outcome             : {}", out.outcome))?;
+        print_line(format_args!("  session_id          : {}", out.session_id))?;
+        print_line(format_args!("  revision            : {}", out.revision))?;
+        print_line(format_args!(
+            "  source_move_state   : {}",
+            out.source_move_state
+        ))?;
         if let Some(ref dms) = out.dest_move_state {
-            println!("  dest_move_state     : {dms}");
+            print_line(format_args!("  dest_move_state     : {dms}"))?;
         }
-        println!("  active_lease_holder : {}", out.active_lease_holder);
-        println!("  active_lease_epoch  : {}", out.active_lease_epoch);
+        print_line(format_args!(
+            "  active_lease_holder : {}",
+            out.active_lease_holder
+        ))?;
+        print_line(format_args!(
+            "  active_lease_epoch  : {}",
+            out.active_lease_epoch
+        ))?;
     }
     Ok(())
 }
@@ -277,12 +314,8 @@ fn recovery_output(
             active_lease_holder: rep.dest_lease_holder.as_u64(),
             active_lease_epoch: rep.dest_active_epoch.as_u64(),
             snapshot_digest_hex: Some(rep.snapshot_digest_hex),
-            source_move_state: state_text(databases.source.move_state(rep.session_id), "MovedOut"),
-            dest_move_state: databases
-                .dest
-                .move_state(rep.session_id)
-                .ok()
-                .map(|ms| format!("{ms:?}")),
+            source_move_state: state_text(databases.source.move_state(rep.session_id)),
+            dest_move_state: Some(state_text(databases.dest.move_state(rep.session_id))),
         },
         MoveRecoveryOutcome::AbortedBackToSource {
             tx_id,
@@ -297,7 +330,7 @@ fn recovery_output(
             active_lease_holder: restored_source_header.lease_holder.as_u64(),
             active_lease_epoch: restored_source_header.lease_epoch.as_u64(),
             snapshot_digest_hex: None,
-            source_move_state: state_text(databases.source.move_state(session_id), "Active"),
+            source_move_state: state_text(databases.source.move_state(session_id)),
             dest_move_state: dest_move_state.map(|ms| format!("{ms:?}")),
         },
     }
@@ -305,6 +338,11 @@ fn recovery_output(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
     use super::*;
 
     #[test]
@@ -325,5 +363,39 @@ mod tests {
         let first = reserve(10);
         let second = reserve(11);
         assert_ne!(first, second, "two moves must not share a transaction ID");
+    }
+
+    #[test]
+    fn an_unreadable_move_state_is_not_reported_as_the_expected_one() {
+        assert_eq!(state_text::<_, String>(Ok(1)), "1");
+        let unreadable = state_text::<u8, _>(Err("database is locked"));
+        assert_eq!(unreadable, "unknown (database is locked)");
+    }
+
+    #[test]
+    fn a_failed_move_names_the_transaction_to_recover() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("oms-admin-move-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let request = MoveRequest {
+            databases: MoveDatabasePaths {
+                source_db: &dir.join("source.sqlite"),
+                dest_db: &dir.join("dest.sqlite"),
+                coordinator_db: &dir.join("coordinator.sqlite"),
+            },
+            session_id: 1,
+            tx_id: None,
+            source_node_id: 1,
+            dest_node_id: 2,
+            new_writer_id: None,
+            reserve_error: "reserve failed",
+        };
+        let error = move_session(&request, true).unwrap_err();
+        assert!(error.contains("--tx-id 1"), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::{SqliteSessionStore, lease::validate_fence_readonly_tx};
 use crate::schema::{i64_to_u64, sqlite_err, u64_to_i64};
 
-/// Durable monotonic high-water ID counters stored on `sessions` (Astra `H9`).
+/// Durable monotonic high-water ID counters stored on `sessions`.
 ///
 /// An ID below its counter may have been handed out, even if no row names it, and is never
 /// handed out again (RFC-0001 §2.2).
@@ -40,7 +40,7 @@ impl Default for SessionIdCounters {
 }
 
 impl SqliteSessionStore {
-    /// Load durable monotonic high-water ID counters for `session_id` (Astra `H9`).
+    /// Load durable monotonic high-water ID counters for `session_id`.
     ///
     /// For legacy databases where the counter columns defaulted to `1`, conservatively takes
     /// `max(stored, derived_max_from_journal + 1)` so IDs never regress after recovery. The effect
@@ -151,7 +151,7 @@ impl SqliteSessionStore {
 
     /// Monotonically advance persistent session ID counters inside `BEGIN IMMEDIATE` after
     /// validating `fence` (`lease_valid`, `lease_holder`, `lease_epoch`, `expected_rev`, `Active`
-    /// move state), without modifying `sessions.revision` (Astra `H9`).
+    /// move state), without modifying `sessions.revision`.
     pub fn advance_session_id_counters(
         &self,
         session_id: SessionId,

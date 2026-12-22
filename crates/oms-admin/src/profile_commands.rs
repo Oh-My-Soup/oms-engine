@@ -1,13 +1,13 @@
 //! `profile show`: active modules and grants of a context.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::path::Path;
 
 use oms_store::StoreManager;
 
 use crate::{
-    AdminResult, context_scope::parse_context_scope, json_output::print_json,
+    AdminResult,
+    context_scope::parse_context_scope,
+    json_output::{print_json, print_line},
     store_access::open_grant_store,
 };
 
@@ -30,13 +30,28 @@ pub fn show(
     if json_output {
         return print_json(&summary);
     }
-    println!("{heading}");
-    println!("  context_key      : {}", summary.context_key);
-    println!("  data_root        : {}", summary.data_root.display());
-    println!("  lockfile         : {}", summary.lockfile_path.display());
-    println!("  policy_epoch     : {}", summary.policy_epoch.as_u64());
-    println!("  capability_epoch : {}", summary.capability_epoch.as_u64());
-    println!("  active_modules   : {}", summary.active_modules.len());
+    print_line(format_args!("{heading}"))?;
+    print_line(format_args!("  context_key      : {}", summary.context_key))?;
+    print_line(format_args!(
+        "  data_root        : {}",
+        summary.data_root.display()
+    ))?;
+    print_line(format_args!(
+        "  lockfile         : {}",
+        summary.lockfile_path.display()
+    ))?;
+    print_line(format_args!(
+        "  policy_epoch     : {}",
+        summary.policy_epoch.as_u64()
+    ))?;
+    print_line(format_args!(
+        "  capability_epoch : {}",
+        summary.capability_epoch.as_u64()
+    ))?;
+    print_line(format_args!(
+        "  active_modules   : {}",
+        summary.active_modules.len()
+    ))?;
     for module in &summary.active_modules {
         let tools: Vec<&str> = module
             .discovered_tools
@@ -45,7 +60,7 @@ pub fn show(
             .collect();
         let digest_hex = module.identity.artifact_digest.as_hex();
         let digest_short = digest_hex.get(..16).unwrap_or(digest_hex);
-        println!(
+        print_line(format_args!(
             "    - {}@{} (trust_root={}, digest={}..., authorized={}, tools=[{}])",
             module.identity.module_id,
             module.identity.version,
@@ -53,8 +68,11 @@ pub fn show(
             digest_short,
             module.grant_check.is_authorized(),
             tools.join(", ")
-        );
+        ))?;
     }
-    println!("  context_grants   : {}", summary.context_grants.len());
+    print_line(format_args!(
+        "  context_grants   : {}",
+        summary.context_grants.len()
+    ))?;
     Ok(())
 }

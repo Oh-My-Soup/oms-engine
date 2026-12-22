@@ -218,7 +218,7 @@ impl SqliteSessionStore {
                 )));
             }
         }
-        // Confirm every non-deleted retention outbox record's payload blob is included (Astra `H13`).
+        // Confirm every non-deleted retention outbox record's payload blob is included.
         for ret_line in &retention_lines {
             if ret_line.record.status != RetentionStatus::Deleted
                 && !exported_blob_set.contains(ret_line.record.payload_ref.as_str())
@@ -246,6 +246,17 @@ impl SqliteSessionStore {
 
         // 6. Emit deterministic JSONL v4 lines: envelope header -> blobs -> arena -> receipts -> retention -> journal
         //    -> replay attachments.
+        let record_count = [
+            blob_lines.len(),
+            arena_rows.len(),
+            adopted_receipts.len(),
+            retention_lines.len(),
+            journal_lines.len(),
+            replay_attachments.len(),
+        ]
+        .into_iter()
+        .map(|count| count as u64)
+        .sum();
         let mut out = String::new();
         let envelope = V4HeaderEnvelope {
             record_type: JSONL_V4_HEADER_TYPE.to_owned(),
@@ -255,6 +266,7 @@ impl SqliteSessionStore {
             title,
             move_state,
             id_counters,
+            record_count: Some(record_count),
         };
         append_jsonl_line(&mut out, &envelope)?;
         for blob in &blob_lines {

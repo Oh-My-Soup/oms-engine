@@ -2,7 +2,6 @@
 
 use std::path::PathBuf;
 
-use ed25519_dalek::VerifyingKey;
 use oms_contracts::{ContentDigest, StoreTrustRootId};
 use oms_platform_fs_safe::ConfinedRoot;
 use serde::{Deserialize, Serialize};
@@ -110,7 +109,7 @@ impl StoreConfig {
 }
 
 /// Returns `true` if `source` looks like a remote network/VCS/registry store URI.
-pub fn is_remote_store_uri(source: &str) -> bool {
+fn is_remote_store_uri(source: &str) -> bool {
     const REMOTE_PREFIXES: &[&str] = &[
         "http://",
         "https://",
@@ -147,7 +146,7 @@ pub fn is_remote_store_uri(source: &str) -> bool {
 }
 
 /// Reject any remote mutable store URI under Phase 1 policy (`R20`).
-pub fn reject_remote_store_uri(source: &str) -> Result<(), StoreError> {
+pub(super) fn reject_remote_store_uri(source: &str) -> Result<(), StoreError> {
     if is_remote_store_uri(source) {
         return Err(StoreError::RemoteMutableStoreDisabledUntilTuf {
             uri: source.trim().to_owned(),
@@ -192,11 +191,6 @@ impl TrustedStoreRoot {
         Ok(root)
     }
 
-    /// Convert a [`StoreConfig`] into a [`TrustedStoreRoot`] enforcing Phase 1 policy (`R20`).
-    pub fn from_config(config: &StoreConfig) -> Result<Self, StoreError> {
-        config.admit_phase1()
-    }
-
     /// Validate that `root_path` is local (not a remote URI) and `public_key_hex` is a
     /// valid 32-byte Ed25519 verifying key.
     pub fn validate(&self) -> Result<(), StoreError> {
@@ -207,13 +201,8 @@ impl TrustedStoreRoot {
                 "root_path must not be empty".to_owned(),
             ));
         }
-        let _ = self.verifying_key()?;
+        let _ = decode_verifying_key(&self.public_key_hex)?;
         Ok(())
-    }
-
-    /// Decode the independently bootstrapped Ed25519 verifying key.
-    pub fn verifying_key(&self) -> Result<VerifyingKey, StoreError> {
-        decode_verifying_key(&self.public_key_hex)
     }
 
     /// Path to `store-index.json` inside `root_path`.
@@ -252,8 +241,8 @@ impl TrustedStoreRoot {
         }
 
         let sig_hex = std::str::from_utf8(&sig_read.bytes)
-            .map_err(|_| StoreError::InvalidSignature {
-                reason: format!("{STORE_INDEX_SIG_FILENAME} is not valid UTF-8"),
+            .map_err(|error| StoreError::InvalidSignature {
+                reason: format!("{STORE_INDEX_SIG_FILENAME} is not valid UTF-8: {error}"),
             })?
             .trim();
 

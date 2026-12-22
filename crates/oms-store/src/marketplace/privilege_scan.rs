@@ -92,8 +92,10 @@ pub(super) fn scan_json_for_privilege_escalation(
 pub(super) fn inspect_embedded_oms_toml_for_escalation(
     raw_toml_bytes: &[u8],
 ) -> Result<(), StoreError> {
-    let text = std::str::from_utf8(raw_toml_bytes).map_err(|_| {
-        StoreError::MarketplaceManifestInvalid("embedded oms-module.toml is not UTF-8".to_owned())
+    let text = std::str::from_utf8(raw_toml_bytes).map_err(|error| {
+        StoreError::MarketplaceManifestInvalid(format!(
+            "embedded oms-module.toml is not UTF-8: {error}"
+        ))
     })?;
     let val: toml::Value = toml::from_str(text).map_err(|error| {
         StoreError::MarketplaceManifestInvalid(format!("invalid embedded oms-module.toml: {error}"))

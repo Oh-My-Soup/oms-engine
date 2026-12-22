@@ -1,7 +1,5 @@
 //! TUF repositories: publish a module to one and install a module from one (Phase 2).
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::{collections::BTreeMap, fs, path::Path};
 
 use oms_contracts::StoreTrustRootId;
@@ -15,7 +13,7 @@ use crate::{
     AdminResult,
     context_scope::parse_context_scope,
     installed_module::InstallOutput,
-    json_output::print_json,
+    json_output::{print_json, print_line},
     private_file::write_public_file,
     signing_keys::{load_store_keypair, write_store_keypair},
     store_access::{current_policy_epoch, now_unix_secs, open_grant_store, parse_trust_root_id},
@@ -152,10 +150,13 @@ fn load_targets_signed_by(
         .signed
         .validate(trust_root_id)
         .map_err(|error| format!("existing `{}` is invalid: {error}", path.display()))?;
-    Ok((
-        parsed.signed.targets,
-        parsed.signed.version.saturating_add(1),
-    ))
+    let next_version = parsed.signed.version.checked_add(1).ok_or_else(|| {
+        format!(
+            "existing `{}` has the highest possible version; no update can follow it",
+            path.display()
+        )
+    })?;
+    Ok((parsed.signed.targets, next_version))
 }
 
 /// Check that the operator can vouch for the `1.root.json` of an existing repository before it is
@@ -194,41 +195,49 @@ fn check_existing_root(
     ))
 }
 
-/// Return the version and the bytes of `1.root.json`. With `--key-in`, an existing root is kept.
-/// Otherwise a new root is published.
-fn existing_or_new_root(
+/// Read and check the `1.root.json` that a publication with `--key-in` keeps. Returns its version
+/// and its bytes, or `None` if a new root has to be published. Writes nothing.
+fn existing_root(
     request: &PublishTufRequest<'_>,
-    publisher: &TufRepositoryPublisher,
     signer: &TufSigningKey,
     trust_root_id: &StoreTrustRootId,
     now: u64,
+) -> AdminResult<Option<(u64, Vec<u8>)>> {
+    let existing_root_path = request.repo_dir.join("1.root.json");
+    if request.key_in.is_none() || !existing_root_path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&existing_root_path).map_err(|error| {
+        format!(
+            "failed to read existing `{}`: {error}",
+            existing_root_path.display()
+        )
+    })?;
+    // Clients accept an expired first root only if a newer one replaces it.
+    let is_rotated = request.repo_dir.join("2.root.json").exists();
+    let parsed = if is_rotated {
+        TufBootstrapRoot::from_trusted_json(trust_root_id.clone(), &bytes)
+    } else {
+        TufBootstrapRoot::from_json_bytes(trust_root_id.clone(), &bytes, now)
+    }
+    .map_err(|error| format!("existing 1.root.json failed validation: {error}"))?;
+    check_existing_root(
+        signer,
+        &parsed,
+        &bytes,
+        request.repo_dir,
+        request.bootstrap_out,
+    )?;
+    Ok(Some((parsed.signed_root.signed.version, bytes)))
+}
+
+/// Publish a new `1.root.json`, and return its version and its bytes.
+fn publish_new_root(
+    request: &PublishTufRequest<'_>,
+    publisher: &TufRepositoryPublisher,
+    signer: &TufSigningKey,
     expires_at: u64,
 ) -> AdminResult<(u64, Vec<u8>)> {
-    let existing_root_path = request.repo_dir.join("1.root.json");
-    if request.key_in.is_some() && existing_root_path.exists() {
-        let bytes = fs::read(&existing_root_path).map_err(|error| {
-            format!(
-                "failed to read existing `{}`: {error}",
-                existing_root_path.display()
-            )
-        })?;
-        // Clients accept an expired first root only if a newer one replaces it.
-        let is_rotated = request.repo_dir.join("2.root.json").exists();
-        let parsed = if is_rotated {
-            TufBootstrapRoot::from_trusted_json(trust_root_id.clone(), &bytes)
-        } else {
-            TufBootstrapRoot::from_json_bytes(trust_root_id.clone(), &bytes, now)
-        }
-        .map_err(|error| format!("existing 1.root.json failed validation: {error}"))?;
-        check_existing_root(
-            signer,
-            &parsed,
-            &bytes,
-            request.repo_dir,
-            request.bootstrap_out,
-        )?;
-        return Ok((parsed.signed_root.signed.version, bytes));
-    }
     let keys = BTreeMap::from([signer.public_key_entry()]);
     let signed_root = publisher
         .publish_initial_root(request.threshold, keys, &[signer], expires_at)
@@ -256,7 +265,6 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
         Some(key_in) => TufSigningKey::from_keypair(1, load_store_keypair("--key-in", key_in)?),
         None => TufSigningKey::generate(1),
     };
-    write_store_keypair(&signer.keypair, request.key_out, request.pubkey_out)?;
     let (manifest, binary_bytes) =
         read_module_source(request.manifest, request.binary, request.target)?;
 
@@ -276,23 +284,23 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
         (Vec::new(), 1u64)
     };
 
-    let (root_version, bootstrap_bytes) = existing_or_new_root(
-        request,
-        &publisher,
-        &signer,
-        &trust_root_id,
-        now,
-        expires_at,
-    )?;
-    write_public_file(request.bootstrap_out, &bootstrap_bytes)?;
-
     let meta_version = request.metadata_version.unwrap_or(auto_version);
     if meta_version == 0 {
         return Err("--metadata-version must be >= 1".to_owned());
     }
-
+    let kept_root = existing_root(request, &signer, &trust_root_id, now)?;
     let packaged = package_module_tar_gz(&manifest, &binary_bytes, &[])
         .map_err(|error| format!("failed to package module archive: {error}"))?;
+
+    // The new key replaces the file at `--key-out`, which can hold the only key of the repository.
+    // So it is written after all checks, and before the root that names it.
+    write_store_keypair(&signer.keypair, request.key_out, request.pubkey_out)?;
+    let (root_version, bootstrap_bytes) = match kept_root {
+        Some(root) => root,
+        None => publish_new_root(request, &publisher, &signer, expires_at)?,
+    };
+    write_public_file(request.bootstrap_out, &bootstrap_bytes)?;
+
     let target = publisher
         .add_packaged_artifact(&packaged)
         .map_err(|error| format!("failed to write packaged artifact to TUF repo: {error}"))?;
@@ -339,16 +347,25 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Published signed TUF repository:");
-        println!("  trust_root      : {}", out.trust_root_id);
-        println!("  repo_dir        : {}", out.repo_dir.display());
-        println!("  bootstrap_root  : {}", out.bootstrap_root_path.display());
-        println!("  module_id       : {}@{}", out.module_id, out.version);
-        println!("  artifact_sha256 : {}", out.artifact_digest);
-        println!(
+        print_line(format_args!("Published signed TUF repository:"))?;
+        print_line(format_args!("  trust_root      : {}", out.trust_root_id))?;
+        print_line(format_args!(
+            "  repo_dir        : {}",
+            out.repo_dir.display()
+        ))?;
+        print_line(format_args!(
+            "  bootstrap_root  : {}",
+            out.bootstrap_root_path.display()
+        ))?;
+        print_line(format_args!(
+            "  module_id       : {}@{}",
+            out.module_id, out.version
+        ))?;
+        print_line(format_args!("  artifact_sha256 : {}", out.artifact_digest))?;
+        print_line(format_args!(
             "  role_versions   : root={}, targets={}, snapshot={}, timestamp={}",
             out.root_version, out.targets_version, out.snapshot_version, out.timestamp_version
-        );
+        ))?;
     }
     Ok(())
 }
@@ -390,8 +407,8 @@ pub async fn install_tuf(request: &InstallTufRequest<'_>, json_output: bool) -> 
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Installed TUF-verified confined module:");
-        out.print_details();
+        print_line(format_args!("Installed TUF-verified confined module:"))?;
+        out.print_details()?;
     }
     Ok(())
 }

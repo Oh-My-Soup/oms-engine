@@ -11,9 +11,7 @@ const ACCOUNT_TAG_HEX_LEN: usize = 16;
 /// another. Use it for long-lived API keys. A token that is replaced during normal use would
 /// change the tag, so take a stable account name (a project, a profile) for those.
 pub fn account_tag(credential: &str) -> String {
-    let mut input = Vec::with_capacity(ACCOUNT_TAG_DOMAIN.len() + credential.len());
-    input.extend_from_slice(ACCOUNT_TAG_DOMAIN);
-    input.extend_from_slice(credential.as_bytes());
+    let input = [ACCOUNT_TAG_DOMAIN, credential.as_bytes()].concat();
     ContentDigest::sha256_of(&input)
         .as_hex()
         .chars()

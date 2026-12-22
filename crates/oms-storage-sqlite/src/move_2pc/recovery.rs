@@ -52,6 +52,9 @@ pub enum MoveRecoveryOutcome {
 /// Execute a complete end-to-end distributed 2PC session move from `source` to `dest` across
 /// `coordinator` (`prepare_source` -> `register_pending` -> `prepare_dest` -> `record_commit` ->
 /// `commit_dest` -> `finalize_source_moved_out`).
+///
+/// `tx_id` must be new, reserved for exactly this move, or the one of an unfinished attempt at it.
+/// Otherwise the call fails before it freezes the source.
 #[expect(
     clippy::too_many_arguments,
     reason = "public API; the three stores and the move identities are independent inputs"
@@ -66,6 +69,19 @@ pub fn execute_two_phase_session_move(
     dest_node_id: NodeId,
     new_dest_writer: EngineId,
 ) -> Result<CompletedSessionMoveReport, SessionMoveError> {
+    let observed = inspect_node_session_state(source, session_id, false)?
+        .ok_or(SessionMoveError::SessionNotFound(session_id))?;
+    let source_is_frozen = observed.move_state == MoveState::PreparingMove
+        && observed.move_tx_id == Some(tx_id.as_u64());
+    // Recovery finds the frozen session through the coordinator, so the coordinator has to know
+    // about it first.
+    coordinator.claim_move_tx(
+        tx_id,
+        session_id,
+        source_node_id,
+        dest_node_id,
+        source_is_frozen,
+    )?;
     let prepared_src =
         prepare_source_move_out(source, tx_id, session_id, source_node_id, dest_node_id)?;
     coordinator.register_pending_move(&prepared_src)?;
@@ -410,7 +426,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE move_2pc_transactions SET decision = 'Commit', new_dest_writer = ?1",
-                params![DEST_WRITER.as_u64()],
+                params![i64::try_from(DEST_WRITER.as_u64()).unwrap()],
             )
             .unwrap();
 

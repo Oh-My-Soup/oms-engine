@@ -4,11 +4,12 @@ use oms_contracts::{ContractError, EngineId, LeaseEpoch, SessionHeader};
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use super::v4_format::parse_and_validate_v4;
+use super::{error::JsonlMigrationError, v4_format::parse_and_validate_v4};
 use crate::{
     schema::{UNSCOPED_BLOB_SCOPE, context_blob_scope, session_blob_scope, sqlite_err, u64_to_i64},
     session_rows::{
-        TranscriptWriter, insert_journal_row_tx, insert_receipt_row_tx, insert_retention_row_tx,
+        MAX_IMPORTED_ROW_NUMBER, TranscriptWriter, insert_journal_row_tx, insert_receipt_row_tx,
+        insert_retention_row_tx,
     },
     store::{
         SqliteSessionStore, advance_id_counters_tx, insert_replay_attachment_tx,
@@ -21,7 +22,8 @@ impl SqliteSessionStore {
     /// under an active write lease `(writer_id, lease_epoch)` (RFC-0001 §4.4 Slot 4, §8.2).
     ///
     /// Strictly rejects legacy `v3` files, wrong `schema_version`s, corrupt digests, and cyclic or
-    /// invalid `(seq, parent_seq)` arena invariants *before* writing any SQLite rows.
+    /// invalid `(seq, parent_seq)` arena invariants *before* writing any SQLite rows. A file that
+    /// was cut off is rejected too, unless an older build without a record count wrote it.
     pub fn import_jsonl_v4(
         &self,
         jsonl_v4: &str,
@@ -57,6 +59,15 @@ impl SqliteSessionStore {
 
         let session_id = header.session_id;
         let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        if session_id_i64 > MAX_IMPORTED_ROW_NUMBER {
+            return Err(JsonlMigrationError::InvalidFormat {
+                line: 1,
+                reason: format!(
+                    "session ID {session_id} is too large, because new sessions get higher IDs than all existing ones"
+                ),
+            }
+            .into());
+        }
         let revision_i64 = u64_to_i64(header.revision, "revision")?;
         let lease_holder_i64 = u64_to_i64(writer_id.as_u64(), "lease_holder")?;
         let lease_epoch_i64 = u64_to_i64(lease_epoch.as_u64(), "lease_epoch")?;
@@ -154,7 +165,7 @@ impl SqliteSessionStore {
             )?;
         }
 
-        // Restore RetentionRecord outbox rows (verifying mandatory payload blobs exist, Astra `H13`).
+        // Restore RetentionRecord outbox rows (verifying mandatory payload blobs exist).
         for ret_line in &parsed.retention_records {
             insert_retention_row_tx(
                 &tx,

@@ -7,9 +7,10 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use oms_contracts::LeaseEpoch;
 use oms_platform_ipc::{LocalListener, LocalStream};
 use tokio::{
     sync::{mpsc, watch},
@@ -17,14 +18,14 @@ use tokio::{
 };
 
 use crate::{
-    auth_broker::AuthBrokerService,
+    auth_broker::{AuthBrokerService, UnavailableRefresher},
     error::DaemonError,
     leases::SessionLeaseService,
     protocol::{
         DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
         write_ipc_frame,
     },
-    slots::ProviderSlotBroker,
+    slots::{ProviderSlotBroker, wait_until_true},
 };
 
 /// Wait after a failed accept. Without free file descriptors every attempt fails at once.
@@ -52,9 +53,23 @@ impl DaemonServices {
             auth_broker: Arc::new(AuthBrokerService::default()),
         }
     }
+
+    /// Services of a daemon that other programs rely on.
+    ///
+    /// Lease epochs start at the current time in milliseconds. They are therefore higher than those
+    /// of an earlier daemon, unless the clock was set back in between.
+    pub fn for_user() -> Self {
+        Self {
+            leases: Arc::new(SessionLeaseService::with_first_epoch(LeaseEpoch::new(
+                now_unix_ms().max(1),
+            ))),
+            slots: Arc::new(ProviderSlotBroker::new()),
+            auth_broker: Arc::new(AuthBrokerService::new(Arc::new(UnavailableRefresher))),
+        }
+    }
 }
 
-/// Handle to a running background [`DaemonServer`].
+/// Handle to a running background [`DaemonServer`]. Dropping it stops the server.
 pub struct DaemonServerHandle {
     socket_path: PathBuf,
     services: DaemonServices,
@@ -121,17 +136,14 @@ impl DaemonServer {
         let socket_path = self.socket_path.clone();
         let services = self.services.clone();
         let next_conn_id = Arc::new(AtomicU64::new(1));
+        let clock = SteadyClock::start();
 
         let accept_task = tokio::spawn(async move {
             let mut accept_failing = false;
             loop {
                 tokio::select! {
                     biased;
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
+                    () = wait_until_true(&mut shutdown_rx) => break,
                     accepted = self.listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
@@ -140,7 +152,7 @@ impl DaemonServer {
                                 let svc = self.services.clone();
                                 let conn_shutdown = shutdown_rx.clone();
                                 tokio::spawn(async move {
-                                    handle_connection(stream, conn_id, svc, conn_shutdown).await;
+                                    handle_connection(stream, conn_id, svc, conn_shutdown, clock).await;
                                 });
                             }
                             Err(error) => {
@@ -203,15 +215,47 @@ enum DispatchOutcome {
     Disconnected,
 }
 
-async fn wait_for_watch_true(rx: &mut watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow_and_update() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
+/// Unix time that is read once and then only moves forward with the uptime of the daemon, so that
+/// a change of the system clock neither ends a lease early nor revives an expired one.
+///
+/// It can stand still while the computer sleeps. Only leases use it: a provider counts the
+/// lifetime of a token and a cooldown in real time, so credentials need the system clock.
+#[derive(Clone, Copy)]
+struct SteadyClock {
+    started: Instant,
+    started_unix_ms: u64,
+}
+
+impl SteadyClock {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            started_unix_ms: now_unix_ms(),
         }
     }
+
+    fn now_unix_ms(self) -> u64 {
+        self.started_unix_ms
+            .saturating_add(whole_millis(self.started.elapsed()))
+    }
+}
+
+fn error_response(error: &DaemonError) -> DaemonResponse {
+    DaemonResponse::Error {
+        code: error.code(),
+        message: error.to_string(),
+    }
+}
+
+/// Encode a response, or the error that it does not fit into a frame.
+#[expect(
+    clippy::expect_used,
+    reason = "the fallback holds only an error code and a short encoding error, far below MAX_IPC_FRAME"
+)]
+fn encode_response(response: &DaemonResponse) -> Vec<u8> {
+    encode_json_frame(response).unwrap_or_else(|error| {
+        encode_json_frame(&error_response(&error)).expect("small error frame always encodes")
+    })
 }
 
 async fn handle_connection(
@@ -219,6 +263,7 @@ async fn handle_connection(
     conn_id: u64,
     services: DaemonServices,
     mut shutdown_rx: watch::Receiver<bool>,
+    clock: SteadyClock,
 ) {
     let _slot_guard = ConnectionSlotGuard {
         conn_id,
@@ -270,7 +315,7 @@ async fn handle_connection(
     loop {
         let frame_res = tokio::select! {
             biased;
-            () = wait_for_watch_true(&mut shutdown_rx) => {
+            () = wait_until_true(&mut shutdown_rx) => {
                 break;
             }
             maybe_frame = frame_rx.recv() => match maybe_frame {
@@ -282,67 +327,44 @@ async fn handle_connection(
         let raw_payload = match frame_res {
             Ok(bytes) => bytes,
             Err(err) => {
-                let resp = DaemonResponse::Error {
-                    code: err.code(),
-                    message: err.to_string(),
-                };
-                if let Ok(encoded) = encode_json_frame(&resp) {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "the connection closes next whether or not the peer gets this error"
-                    )]
-                    let _ = write_ipc_frame(&mut write_half, &encoded).await;
-                }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the connection closes next whether or not the peer gets this error"
+                )]
+                let _ =
+                    write_ipc_frame(&mut write_half, &encode_response(&error_response(&err))).await;
                 break;
             }
         };
 
-        let req: DaemonRequest = match decode_json_frame(&raw_payload) {
-            Ok(request) => request,
-            Err(err) => {
-                let resp = DaemonResponse::Error {
-                    code: err.code(),
-                    message: err.to_string(),
-                };
-                if let Ok(encoded) = encode_json_frame(&resp) {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "a write fails only if the peer is gone, which the reader task detects"
-                    )]
-                    let _ = write_ipc_frame(&mut write_half, &encoded).await;
+        let response = match decode_json_frame(&raw_payload) {
+            Ok(request) => {
+                match dispatch_request(
+                    request,
+                    conn_id,
+                    &services,
+                    &mut shutdown_rx,
+                    &disconnect_rx,
+                    clock,
+                )
+                .await
+                {
+                    DispatchOutcome::Reply(resp) => resp,
+                    DispatchOutcome::Disconnected => {
+                        // Peer disconnected while request was waiting -> exit immediately so
+                        // `_slot_guard` drops and releases ALL held slots for this connection!
+                        break;
+                    }
                 }
-                continue;
             }
+            Err(err) => error_response(&err),
         };
 
-        let response =
-            match dispatch_request(req, conn_id, &services, &mut shutdown_rx, &disconnect_rx).await
-            {
-                DispatchOutcome::Reply(resp) => resp,
-                DispatchOutcome::Disconnected => {
-                    // Peer disconnected while request was waiting -> exit immediately so
-                    // `_slot_guard` drops and releases ALL held slots for this connection!
-                    break;
-                }
-            };
-
-        #[expect(
-            clippy::expect_used,
-            reason = "the fallback holds only an error code and a short encoding error, far below MAX_IPC_FRAME"
-        )]
-        let encoded = match encode_json_frame(&response) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let fallback = DaemonResponse::Error {
-                    code: err.code(),
-                    message: err.to_string(),
-                };
-                encode_json_frame(&fallback).expect("small error frame always encodes")
-            }
-        };
-
-        if write_ipc_frame(&mut write_half, &encoded).await.is_err() {
-            // Peer disconnected before receiving response -> guard releases any granted slot!
+        if write_ipc_frame(&mut write_half, &encode_response(&response))
+            .await
+            .is_err()
+        {
+            // Peer disconnected or stopped reading before it had the response -> guard releases any granted slot!
             break;
         }
     }
@@ -354,8 +376,9 @@ async fn dispatch_request(
     services: &DaemonServices,
     shutdown_rx: &mut watch::Receiver<bool>,
     disconnect_rx: &watch::Receiver<bool>,
+    clock: SteadyClock,
 ) -> DispatchOutcome {
-    let now = now_unix_ms();
+    let now = clock.now_unix_ms();
     let res: Result<DaemonResponse, DaemonError> = match req {
         DaemonRequest::Ping => Ok(DaemonResponse::Pong {
             daemon_pid: std::process::id(),
@@ -432,7 +455,7 @@ async fn dispatch_request(
         } => {
             tokio::select! {
                 biased;
-                () = wait_for_watch_true(shutdown_rx) => {
+                () = wait_until_true(shutdown_rx) => {
                     Err(DaemonError::Io("daemon shutting down".to_owned()))
                 }
                 grant = services.slots.acquire_slot_cancellable(
@@ -457,7 +480,10 @@ async fn dispatch_request(
             .await
             .map(|etag| DaemonResponse::AuthUpdated { etag }),
         DaemonRequest::AuthSnapshot { if_none_match_etag } => {
-            let snap = services.auth_broker.snapshot(if_none_match_etag, now).await;
+            let snap = services
+                .auth_broker
+                .snapshot(if_none_match_etag, now_unix_ms())
+                .await;
             Ok(DaemonResponse::AuthSnapshot(snap))
         }
         DaemonRequest::AuthBlockAccount {
@@ -466,12 +492,12 @@ async fn dispatch_request(
             reason,
         } => services
             .auth_broker
-            .block_account(&credential_id, cooldown_ms, reason, now)
+            .block_account(&credential_id, cooldown_ms, reason, now_unix_ms())
             .await
             .map(|etag| DaemonResponse::AuthUpdated { etag }),
         DaemonRequest::AuthRequestRefresh { credential_id } => services
             .auth_broker
-            .request_refresh(&credential_id, now)
+            .request_refresh(&credential_id, now_unix_ms())
             .await
             .map(DaemonResponse::AuthRefreshed),
     };
@@ -479,19 +505,77 @@ async fn dispatch_request(
     match res {
         Ok(resp) => DispatchOutcome::Reply(resp),
         Err(DaemonError::Disconnected) => DispatchOutcome::Disconnected,
-        Err(err) => DispatchOutcome::Reply(DaemonResponse::Error {
-            code: err.code(),
-            message: err.to_string(),
-        }),
+        Err(err) => DispatchOutcome::Reply(error_response(&err)),
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "milliseconds since the Unix epoch fit in u64 for over 500 million years"
-)]
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+        .map_or(0, whole_millis)
+}
+
+/// Milliseconds fit in a `u64` for over 500 million years.
+fn whole_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::auth_broker::{AuthSnapshotResponse, StoredCredentialInput};
+
+    /// Clients compare the end of a token and of a cooldown with these times.
+    #[tokio::test]
+    async fn credentials_follow_the_system_clock_after_the_computer_slept() {
+        const SLEPT_MS: u64 = 8 * 60 * 60 * 1000;
+        const COOLDOWN_MS: u64 = 60_000;
+
+        let services = DaemonServices::for_user();
+        services
+            .auth_broker
+            .upsert_credential(StoredCredentialInput {
+                credential_id: "cred-1".to_owned(),
+                provider: "openai".to_owned(),
+                account_label: None,
+                access_token: None,
+                expires_at_unix_ms: None,
+                refresh_token: None,
+                client_secret: None,
+                dpop_private_key: None,
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+        let before = now_unix_ms();
+        let clock = SteadyClock {
+            started: Instant::now(),
+            started_unix_ms: before.saturating_sub(SLEPT_MS),
+        };
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+        let block = DaemonRequest::AuthBlockAccount {
+            credential_id: "cred-1".to_owned(),
+            cooldown_ms: COOLDOWN_MS,
+            reason: "rate limit".to_owned(),
+        };
+        dispatch_request(block, 1, &services, &mut shutdown_rx, &disconnect_rx, clock).await;
+        let read = DaemonRequest::AuthSnapshot {
+            if_none_match_etag: None,
+        };
+        let answer =
+            dispatch_request(read, 1, &services, &mut shutdown_rx, &disconnect_rx, clock).await;
+
+        let DispatchOutcome::Reply(DaemonResponse::AuthSnapshot(AuthSnapshotResponse::Snapshot(
+            snapshot,
+        ))) = answer
+        else {
+            panic!("a snapshot without an ETag is complete");
+        };
+        assert!(snapshot.server_now_ms >= before);
+        let blocked_until = snapshot.credentials[0].blocked_until_unix_ms;
+        assert!(blocked_until.is_some_and(|until| until >= before + COOLDOWN_MS));
+    }
 }

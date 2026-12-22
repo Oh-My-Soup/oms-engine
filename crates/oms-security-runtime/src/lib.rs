@@ -14,6 +14,7 @@
 //!   links.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
 
 pub mod account_tag;
 pub mod credential_bounds;
@@ -27,6 +28,7 @@ pub use credential_bounds::CredentialBounds;
 pub use epochs::{LiveEpochFence, LiveEpochs};
 pub use fs_broker::{
     BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES,
+    DEFAULT_MAX_WRITE_BYTES,
 };
 pub use http_broker::{
     BrokerSecretEntry, DEFAULT_CREDENTIAL_HEADER, DEFAULT_MAX_REDIRECTS,

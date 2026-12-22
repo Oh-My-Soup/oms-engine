@@ -143,9 +143,7 @@ pub(super) fn project_v3_session(
         match &entry.payload {
             V3EntryPayload::ModelChange { model, role } => {
                 let role_norm = role.as_deref().unwrap_or("default");
-                if !matches!(role_norm, "fallback" | "prewalk" | "temporary")
-                    && role_norm == "default"
-                {
+                if role_norm == "default" {
                     active_model = Some(model.clone());
                     has_explicit_default_model = true;
                 } else if active_model.is_none() {

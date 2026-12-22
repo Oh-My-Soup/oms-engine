@@ -1,7 +1,7 @@
 //! Results of a verified TUF sync.
 
 use oms_contracts::ContentDigest;
-use oms_store_kernel::{ActivatedTarget, ArchiveBudget, StoreKernelError};
+use oms_store_kernel::StoreKernelError;
 
 use super::{
     roles::{TufRootRole, TufSnapshotRole, TufTargetsRole, TufTimestampRole},
@@ -9,9 +9,9 @@ use super::{
 };
 use crate::{error::StoreError, trust::SignedTargetEntry};
 
-/// Verified TUF repository catalog returned by [`TufRemoteClient::sync_verified_targets`].
+/// Verified TUF repository catalog returned by [`TufRemoteClient::sync_verified_targets_at`].
 ///
-/// [`TufRemoteClient::sync_verified_targets`]: super::TufRemoteClient::sync_verified_targets
+/// [`TufRemoteClient::sync_verified_targets_at`]: super::TufRemoteClient::sync_verified_targets_at
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedTufCatalog {
     pub current_root: SignedTufRole<TufRootRole>,
@@ -128,15 +128,9 @@ impl VerifiedTufCatalog {
     }
 }
 
-/// Authenticated target descriptor, verified `.tar.gz` bytes, and Verus-verified
-/// [`ActivatedTarget`] receipt returned by [`TufRemoteClient::fetch_and_verify_target`].
-///
-/// [`TufRemoteClient::fetch_and_verify_target`]: super::TufRemoteClient::fetch_and_verify_target
-#[derive(Debug, Clone)]
-pub struct VerifiedTufTargetArtifact {
-    pub target: SignedTargetEntry,
-    pub archive_bytes: Vec<u8>,
-    pub activated_receipt: ActivatedTarget,
-    pub archive_budget: ArchiveBudget,
-    pub current_root_version: u64,
+/// Authenticated target descriptor and its verified `.tar.gz` bytes.
+#[derive(Debug)]
+pub(crate) struct VerifiedTufTargetArtifact {
+    pub(crate) target: SignedTargetEntry,
+    pub(crate) archive_bytes: Vec<u8>,
 }

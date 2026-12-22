@@ -36,8 +36,8 @@ All 1,329 items verify with 0 errors. `scripts/verify-kernels.sh` checks them an
 `scripts/verify-kernels.sh` checks these rules in the source of each kernel:
 
 - The crate root has `#![forbid(unsafe_code)]`, and there are no `unsafe` blocks.
-- There is no `assume(...)` or `admit()`.
-- There is no `#[verifier::external_body]`, `#[verifier::external]`, `external_fn_specification` or `external_type_specification`.
+- There is no `assume(...)`, `admit()`, `axiom` or `assume_specification`.
+- There is no `#[verifier::external]` or `#[verus_verify(external)]`, and none of the `external_*` attributes: `external_body`, `external_fn_specification`, `external_type_specification` and `external_trait_specification`.
 - There is no `cfg(not(verus_only))`.
 
 Production builds (`cargo build`, `cargo test`) and verified builds (`cargo-verus verify`) run the same reducer code. `#[cfg(verus_only)]` is allowed only for ghost trait specifications, ghost spec re-exports and imports of ghost items.
@@ -411,6 +411,8 @@ These mappings lose information:
 | Provider call ID | Leading and trailing whitespace. An empty ID becomes `None` | IDs that differ only there are the same |
 | `CapabilitySpec` to `CapabilitySet` | Limits that have no kernel field: file constraints and write size, network protocol and redirects, secret operation, `delegatable` and `max_depth` | The brokers and grant checks enforce them |
 | A capability without a scope, such as `SessionRead` for any session or `ProcessSpawn` without programs | It maps to `ResourceScope::Empty`, which every scope contains | Admission checks only the permission flag. Limits on the resource are enforced elsewhere |
+| `ProcessSpawn` with several programs | The whole list becomes one hash | For admission, a grant for several programs covers only the same list. The grant check in `oms-store` compares the programs one by one |
+| `ProcessSpawn` with `allow_network` | It sets the network flag, without an origin | The sandbox of the process decides which connections are possible |
 | Error code and message to `ErrorPayload` | The text. The kernel keeps its lengths and a digest | The digest identifies the text. An empty code or message is replaced or rejected before it reaches the kernel |
 
 What a collision of 64-bit values would do:
@@ -420,6 +422,8 @@ What a collision of 64-bit values would do:
 - Two provider call IDs with the same value make `propose_batch` reject the batch. Nothing runs.
 
 SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assumed to give different bytes for different arguments.
+
+`validate_json_schema` checks the arguments of a call before the kernel sees it. It knows only these keywords: `type` with one name, `enum`, `minLength`, `maxLength`, `minimum`, `maximum`, `required`, `properties`, `additionalProperties: false` and `items`. A tool must check everything else in its schema, such as `pattern`, `oneOf` or `$ref`, itself.
 
 ### Native process confinement
 
@@ -431,13 +435,13 @@ SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assu
 - The same filter denies changes of modes, owners, timestamps and extended attributes to a process without writable paths. A process with writable paths, such as a sandboxed shell command, can change them on every file that the user owns, because Landlock has no right for this.
 - A filter on `arg0` of `prctl` that blocks `PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE` and `PR_SET_PTRACER`.
 - A filter on `arg0` of `prlimit64` that allows only pid 0, the calling process. A module cannot read or change the resource limits of another process.
-- Process groups. `ConfinedChild` tracks `pgid_killed` separately from reaping the leader, so `kill_tree(-pgid)` and `Drop` also end orphaned grandchildren.
+- Process groups. `ConfinedChild` kills the whole group once, also if the leader was already reaped, so `kill_tree` and `Drop` also end orphaned grandchildren.
 - File access relative to an open folder, one path component at a time and without following links: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux, `openat(O_NOFOLLOW)` on macOS, `NtCreateFile` relative to the parent handle on Windows.
 
 `ToolHost` in `oms-runtime` supervises each module process:
 
 - A supervisor task kills the process group when the RPC connection closes for any reason, including a missed deadline or a bad frame. It also checks the grant of the module every second and kills the module when the grant was revoked, expired or was narrowed.
-- A stopped module is never used again. Its tools leave the tool list, and loading it again starts a new process.
+- A stopped module is never used again. Its tools leave the tool list, and loading it again starts a new process. A running process is used again only for the same sandbox and the same arguments.
 - Each process gets a new `ConnectionEpoch`, taken from the clock and always increasing within one host process.
 - The error output of a module is read all the time. The last 4 KiB are kept and added, after redaction, to the result of a call that lost its module.
 
@@ -448,8 +452,10 @@ SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assu
 - These parts of Wasmtime `51.0` are assumed correct: Cranelift code generation, linear memory sandboxing, fuel accounting, `StoreLimits` and epoch interruption.
 - Guests use the WIT world `oms:plugin@0.1.0/tool-plugin` in a new `wasmtime::Store` for each call (`B5`).
 - Guests get no ambient WASI p2 authority: no preopened directories, environment, arguments, network or sockets, and clocks fixed at zero.
+- A thread of its own advances the epoch. A guest that never yields is therefore interrupted even while all threads of the async runtime are busy.
 - `WasmComponentHost` and `RpcToolClient` require an `AuthorizationBinding` owned by the host. A missing binding fails, and epochs sent by the guest are not trusted.
 - Both check `granted_capabilities` before calling `ConfinedFsCapBroker`: `root_handle`, `subpath`, `allow_subdirectories`, `allowed_extensions` and `max_read_bytes`.
+- `ConfinedFsCapBroker` checks the epochs and the root on the thread that does the file operation, directly before it. A revocation therefore also stops an operation that still waits for a thread.
 - The capabilities of a call come from the tool descriptor, limited by the grant in `grants.sqlite`. A tool that asks for more than the grant stops the load. A module started without a grant gets no capability.
 - Every host callback of a module with a grant reads the grant and both epochs from `grants.sqlite` again.
 - Both replace `StaleEpoch` details with `"stale authorization epoch"`, so a guest cannot learn the live epochs.
@@ -466,7 +472,7 @@ TUF stores:
 - Expiry is checked against the system clock, which is trusted to be roughly right. A clock that runs slow accepts expired metadata, and one that runs fast refuses valid metadata. For each repository, `trusted_time_unix_secs` holds the latest time at which a chain was accepted, and no earlier time is used after that. Setting the clock back therefore does not make expired metadata valid again. On the first contact with a repository there is no such time.
 - Only the newest root must not be expired. The pinned `1.root.json` and the roots after it are walked without an expiry check, but each step still needs the signatures of the old and the new root.
 - That database uses SQLite WAL and mode `0o600`, and sits outside project directories.
-- `TufRemoteClient` follows no redirects (`reqwest::redirect::Policy::none()`, `RedirectPolicy::DenyAll`), limits response size and rejects remote URLs that are not TUF (`R20`).
+- `TufRemoteClient` follows no redirects (`reqwest::redirect::Policy::none()`, `RedirectPolicy::DenyAll`), limits response size and rejects remote URLs that are not TUF (`R20`). Metadata must arrive within 15 seconds and an archive within 15 minutes. A download also ends when nothing arrives for 15 seconds.
 - `validate_archive_with_kernel` first runs `oms_platform_fs_safe::inspect_tar_gz_entries_bounded`, which limits the gzip stream and caps PAX headers at 64 KiB. It then applies `oms_store_kernel::ArchiveBudget`.
 - `inspect_tar_gz_entries_bounded` also rejects Windows device names such as `CON` and `NUL`. This check is outside the verified kernel.
 
@@ -475,6 +481,7 @@ Installs (`oms-store::installer`):
 - The capabilities that a module's tools report must be covered by the grant, or by the signed manifest if there is no grant yet. A tool that states no byte limit gets the limit of the grant. `workspace-root` in a signed manifest and `workspace` in the host are the same root.
 - A module whose manifest needs other schema, interface or protocol versions is refused at install and when it is loaded.
 - A WebAssembly component is compiled and asked for its tools before it is published. It may be published for `wasm32-wasip2`.
+- `manifests/` holds a receipt for each store that delivered an archive. The files of a generation must match the receipt for the store of the active module.
 - `active/` decides which generation runs. If the process stops between the update of the pointer and of `oms.lock`, the copy in `pending/` proves it and the next check completes the lockfile. Any other mismatch is reported as tampering.
 - Every install first removes staging directories that crashed installs left behind. `flock` locks keep it away from running installs, so the data directory must be on a filesystem that supports them.
 
@@ -493,9 +500,9 @@ OCI v1.1 registries (`oms-store::oci`):
 
 Legacy marketplace plugins (`oms-store::marketplace`):
 
-- `import_legacy_marketplace_plugin` and `import_all_from_marketplace_registry` read `.claude-plugin`, `.cursor-plugin`, `.codex-plugin`, `.omp-plugin` and `.gemini-extension` bundles.
-- The result is a data-only `QuarantinedMarketplacePackage` with `required_capabilities = []`.
-- Dangerous environment overrides are blocked, including `LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONPATH`, `HTTP_PROXY` and `SSL_CERT_FILE`. So are bare `".."` path segments.
+- `import_legacy_marketplace_plugin` reads a folder with `oms-plugin.json`, `.oms-plugin/plugin.json`, `.claude-plugin/plugin.json` or a `package.json` with an `oms` object, or the index of a marketplace (`registry.json` or `marketplace.json`).
+- The result is a data-only `QuarantinedMarketplacePackage`. Its `required_capabilities` are empty, except for one `ProcessSpawn` or `NetworkConnect` for each MCP server that the plugin declares.
+- Dangerous environment overrides are blocked, including `LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONPATH`, `HTTP_PROXY` and `SSL_CERT_FILE`. So are `..` segments in a path, also inside an argument such as `--mount=src=../x`.
 - `NetworkConnect.origin` is normalized to `scheme://host:port`.
 - A declared MCP server starts only after a `HostGrantStore` grant for that context. `subpath_covers` respects `allow_subdirectories`.
 
@@ -506,10 +513,10 @@ Legacy marketplace plugins (`oms-store::marketplace`):
 - It listens only on a per-user Unix socket with mode `0o600`, in a `0o700` directory that is not a symlink.
 - It checks `file_type().is_socket()` with `symlink_metadata` before removing a stale socket.
 - It authenticates each connection with Linux `SO_PEERCRED` (`peer_cred().uid() == current_uid`), without `unsafe` code.
-- It checks the frame limit `MAX_IPC_FRAME = 1 MiB` before allocating.
-- `SessionLeaseService` issues machine-wide `LeaseEpoch` values that only increase, and blocks changes while a move is `MoveState::Frozen`.
+- It checks the frame limit `MAX_IPC_FRAME = 1 MiB` before allocating. It disconnects a peer that needs more than 10 seconds for the rest of a frame, or to read an answer.
+- `SessionLeaseService` issues machine-wide `LeaseEpoch` values that only increase, and blocks changes while a move is `MoveState::Frozen`. `oms daemon serve` starts them at the current time in milliseconds, so they are also higher than those of an earlier daemon, unless the clock was set back in between.
 - `ProviderSlotBroker` releases slots when a client disconnects, through connection guards.
-- `AuthBrokerService` uses `redact_for_wire` and a redacted `fmt::Debug`, so `refresh_token`, `client_secret` and `dpop_private_key` never reach the socket or debug logs.
+- `AuthBrokerService` uses `redact_for_wire` and a redacted `fmt::Debug`, so `refresh_token`, `client_secret` and `dpop_private_key` never reach the socket or debug logs. `oms daemon serve` cannot refresh a credential. It returns an error and keeps the stored token.
 
 ### Session storage
 
@@ -527,6 +534,7 @@ Legacy marketplace plugins (`oms-store::marketplace`):
 - It refuses to put a credential in these headers: `host`, `cookie`, `content-length`, `transfer-encoding`, `connection`, `upgrade` and `te`.
 - Callers cannot set `host`, `transfer-encoding` or `content-length`. When a secret is used, they also cannot set `authorization`, `proxy-authorization`, `x-api-key`, `cookie` or the credential header.
 - It looks the secret up again on every redirect hop. The method that a redirect leads to must be allowed too.
+- If a redirect leaves the origin, it drops the credential headers that the caller has set itself.
 - It raises `capability_epoch` when a secret is revoked or its scope, methods, redirects or lifetime are narrowed.
 
 All 9 model provider repos default to `RedirectPolicy::DenyAll`. They also accept `SameOriginOnly` and refuse `AllowListedOrigins`. The providers are OpenAI (Responses and Chat Completions), Anthropic Messages, Google Gemini, Amazon Bedrock, Ollama, Azure OpenAI, Google Vertex AI, OpenRouter and xAI Grok.
@@ -544,11 +552,11 @@ All 9 model provider repos default to `RedirectPolicy::DenyAll`. They also accep
 The terminal UI is `oms-frontend-tui`, started by `oms-cli` with `oms` or `oms tui`:
 
 - `InteractiveTuiSession` talks to `SessionCoordinator`. `TerminalGuard` restores raw mode and the alternate screen on exit or panic.
-- Paths are normalized before the `is_restricted_target` check.
+- Paths are normalized before `RestrictedPaths` compares them with the restricted folders.
 - `details_json`, `ToolOutcome`, `ToolProgress` and `provider_turn_error` are redacted recursively.
 - Shutdown uses a `watch` channel. It cancels a running turn, which records its outcome in the journal, and stops confined tools.
 - Approvals use the separate `TrustedTuiApprovalChannel`, which needs a `TrustedInputToken` (`R16`).
-- Running `oms` from `$HOME` never registers `$HOME` as an unrestricted `BrokeredRoot`. Tools therefore cannot reach `grants.sqlite` or `~/.oms/agent/models.yml`. `oms run` refuses a `--workspace` that is `$HOME` or contains it.
+- Running `oms` from `$HOME` never registers `$HOME` as an unrestricted `BrokeredRoot`. Tools therefore cannot reach `grants.sqlite` or `~/.oms/agent/models.yml`. `oms run` refuses a `--workspace` that is `$HOME` or contains it. `oms tui` and `oms-next` refuse one that contains it.
 - Local secrets are written to a new `0o600` temporary file (`O_CREAT | O_EXCL`), then moved into place with `rename`.
 
 `oms-frontend-acp` and `oms-tool-mcp-bridge` narrow authority with `oms_kernel::delegate_capabilities` (`G_bridge ⊆ G_session`). `AcpPermissionGate` fails closed.
@@ -559,7 +567,8 @@ The terminal UI is `oms-frontend-tui`, started by `oms-cli` with `oms` or `oms t
 
 - `compute_crate_tcb_digest` computes a binary Merkle SHA-256 over all regular files under `crate_dir`, except `target/` and `.git/` next to `Cargo.toml` and any `.DS_Store`. The tree has the RFC 6962 shape and its own hash prefixes.
 - The audit scans `.rs` and `.inc` files, `[lib]` and `[[bin]]` targets, build scripts, and the files that `include!(...)` and `#[path = ...]` name for `unsafe`. A `path` inside `cfg_attr` counts too.
-- It rejects symlinks, directives that use `..` or absolute paths to leave the crate, and untrusted store archives.
+- It rejects symlinks, special files such as pipes, directives that use `..` or absolute paths to leave the crate, and untrusted store archives.
+- It takes two names of files or directories for the same if the file system of the build could: without case, in another Unicode spelling, or on Windows as a short name.
 - It also rejects a directive whose path is not one plain string literal, such as `include!(concat!(...))`, a directive that names no audited file, and source it cannot split into tokens. Crates that include generated code from `OUT_DIR` are therefore refused.
 - `#![forbid(unsafe_code)]` counts only among the attributes at the start of the crate root.
 - The audit does not expand macros. It refuses a crate with macro variables if a macro of that crate writes the word `include` or `path`, or receives it in a call. The word `target` is refused there too if a source file next to `Cargo.toml` loads other files. The input side of a rule and variables that the rule declares, such as `$path`, do not count.
@@ -581,6 +590,7 @@ The tools are `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`, and `board
 - A `ConfinedComponent` build would run in Wasmtime 51 without ambient WASI authority.
 - Loaded tools need a `HostGrantStore` grant for the context, and the 10-field `ApprovalBinding` check.
 - `oms-next` can also compile these tools in. It then registers them with `register_static`, so they run inside the host process as `TrustedStatic` and belong to its trusted code.
+- A module with a tool that has the name of a built-in tool is refused as a whole. The built-in tool stays.
 
 ## Runtime obligations
 

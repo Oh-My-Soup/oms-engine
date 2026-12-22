@@ -12,7 +12,7 @@ use super::{
     bundle::SnapshotVersion,
     coordinator::TwoPhaseMoveCoordinator,
     error::SessionMoveError,
-    kernel_view::ensure_machine_inv,
+    kernel_view::{ensure_lease_epoch, ensure_machine_inv},
     node_state::{NodeRole, inspect_node_session_state, load_node_move_meta_conn},
     snapshot::{compute_session_snapshot_from_conn, has_outdated_snapshot_digest},
 };
@@ -165,7 +165,7 @@ pub fn commit_dest_move_in(
                 )
             })?;
         ensure_machine_inv(&machine)?;
-        assert_eq!(idemp_epoch.as_u64(), obs_epoch);
+        ensure_lease_epoch(session_id, obs_epoch, idemp_epoch)?;
 
         let mut current_header: SessionHeader = serde_json::from_str(&header_json)
             .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
@@ -196,7 +196,7 @@ pub fn commit_dest_move_in(
     {
         return Err(SessionMoveError::DigestMismatch {
             context: format!("commit_dest verification for session {session_id}"),
-            expected: coord_rec.snapshot_digest_hex.clone(),
+            expected: coord_rec.snapshot_digest_hex,
             actual: hex::encode(staged_digest.as_bytes()),
         });
     }

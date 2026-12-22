@@ -1,24 +1,21 @@
 //! SQLite store for the last accepted role versions and cached artifacts (`tuf_state.sqlite`).
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use oms_contracts::{ArtifactDigest, StoreTrustRootId};
-use oms_platform_fs_safe::names::is_git_dir_name;
-use oms_platform_user::{canonicalize, private};
 use oms_store_kernel::{
     Digest256, SnapshotMeta, StoreKernelError, TargetsMeta, TimestampMeta, TufVerifierState,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{bootstrap::TufBootstrapRoot, roles::TufRootRole, signed_role::SignedTufRole};
-use crate::{
-    durable_files::{check_trusted, ensure_trusted_dir},
-    error::StoreError,
-};
+use crate::{error::StoreError, private_database};
+
+/// What this database is called in errors.
+const SUBJECT: &str = "TUF state store";
 
 /// Snapshot of persisted TUF trust state, monotonic high-water marks, and offline metadata cache
 /// for a single `store_trust_root_id` inside [`TufStateStore`].
@@ -61,48 +58,9 @@ impl TufStateStore {
     /// Open or initialize `tuf_state.sqlite` in SQLite WAL mode (`0o600` file in `0o700` dir).
     pub fn open(db_path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let db_path = db_path.into();
-        if db_path.as_os_str().is_empty() {
-            return Err(StoreError::GrantStorePathUnsafe(
-                "TUF state db_path must not be empty".to_owned(),
-            ));
-        }
-
-        for comp in db_path.components() {
-            if comp.as_os_str().to_str().is_some_and(is_git_dir_name) {
-                return Err(StoreError::GrantStorePathUnsafe(format!(
-                    "refusing TUF state store inside .git directory: '{}'",
-                    db_path.display()
-                )));
-            }
-        }
-
-        if let Ok(meta) = fs::symlink_metadata(&db_path) {
-            if meta.file_type().is_symlink() {
-                return Err(StoreError::GrantStorePathUnsafe(format!(
-                    "refusing symlink TUF state database '{}'",
-                    db_path.display()
-                )));
-            }
-            check_trusted(&db_path)?;
-        }
-
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_trusted_dir(parent)?;
-            }
-        }
-
-        let mut conn = Connection::open(&db_path)?;
+        let mut conn = private_database::open(&db_path, SUBJECT)?;
         conn.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA fullfsync = ON;
-            PRAGMA checkpoint_fullfsync = ON;
-            PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
-            PRAGMA secure_delete = ON;
-
             CREATE TABLE IF NOT EXISTS tuf_repository_state (
                 store_trust_root_id TEXT PRIMARY KEY NOT NULL,
                 bootstrap_root_json TEXT NOT NULL,
@@ -129,33 +87,15 @@ impl TufStateStore {
         )?;
         add_trusted_time_column(&mut conn)?;
 
-        private::restrict_existing(&db_path).map_err(|error| {
-            StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), error)
-        })?;
-
         Ok(Self {
             db_path,
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    /// Path to `tuf_state.sqlite`.
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
-    }
-
     /// Verify that `tuf_state.sqlite` resides strictly outside `project_root`.
     pub fn assert_outside_project(&self, project_root: &Path) -> Result<(), StoreError> {
-        let db_canon = canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
-        let proj_canon = canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-        if db_canon.starts_with(&proj_canon) {
-            return Err(StoreError::GrantStorePathUnsafe(format!(
-                "TUF state store '{}' must not reside inside project directory '{}'",
-                db_canon.display(),
-                proj_canon.display()
-            )));
-        }
-        Ok(())
+        private_database::ensure_outside_project(&self.db_path, project_root, SUBJECT)
     }
 
     /// Ensure `bootstrap` is durably recorded for `bootstrap.trust_root_id`.
@@ -166,32 +106,44 @@ impl TufStateStore {
     /// - On subsequent runs (including after restarts and `1.root -> N.root` rotations),
     ///   verifies that the configured `bootstrap` matches the originally bootstrapped root
     ///   while strictly preserving the rotated `current_root` and monotonic high-water marks.
-    pub fn ensure_bootstrapped(
+    pub(super) fn ensure_bootstrapped(
         &self,
         bootstrap: &TufBootstrapRoot,
         now_unix_secs: u64,
     ) -> Result<PersistedTufRepoState, StoreError> {
-        if let Some(existing) = self.load_state(&bootstrap.trust_root_id)? {
-            bootstrap.validate_structure_and_quorum()?;
-            let existing_canon = existing.bootstrap_root.canonical_signed_bytes()?;
-            let incoming_canon = bootstrap.signed_root.canonical_signed_bytes()?;
-            if existing_canon != incoming_canon {
-                return Err(StoreError::InvalidTrustRoot(format!(
-                    "configured bootstrap root for '{}' disagrees with persisted out-of-band bootstrap root",
-                    bootstrap.trust_root_id
-                )));
-            }
-            return Ok(existing);
+        bootstrap.validate_structure_and_quorum()?;
+        let existing = if let Some(existing) = self.load_state(&bootstrap.trust_root_id)? {
+            existing
+        } else {
+            self.insert_first_state(bootstrap, now_unix_secs)?;
+            self.load_state(&bootstrap.trust_root_id)?.ok_or_else(|| {
+                StoreError::TufMetadataInvalid("persisted TUF bootstrap state missing".to_owned())
+            })?
+        };
+        let existing_canon = existing.bootstrap_root.canonical_signed_bytes()?;
+        let incoming_canon = bootstrap.signed_root.canonical_signed_bytes()?;
+        if existing_canon != incoming_canon {
+            return Err(StoreError::InvalidTrustRoot(format!(
+                "configured bootstrap root for '{}' disagrees with persisted out-of-band bootstrap root",
+                bootstrap.trust_root_id
+            )));
         }
+        Ok(existing)
+    }
 
+    /// Record `bootstrap` with empty high-water marks. Does nothing if another process did so
+    /// since the caller looked.
+    fn insert_first_state(
+        &self,
+        bootstrap: &TufBootstrapRoot,
+        now_unix_secs: u64,
+    ) -> Result<(), StoreError> {
         let initial_verifier = bootstrap.validate_at(0)?;
-        let root_json = String::from_utf8(bootstrap.signed_root.to_pretty_json_bytes()?)
-            .map_err(|error| StoreError::TufMetadataInvalid(format!("UTF-8 error: {error}")))?;
+        let root_json = root_to_json(&bootstrap.signed_root)?;
         let hw_root = u64_to_sql_i64(initial_verifier.high_water_root())?;
         let updated_i64 = u64_to_sql_i64(now_unix_secs)?;
 
-        let conn = self.lock_conn();
-        conn.execute(
+        self.lock_conn().execute(
             "
             INSERT INTO tuf_repository_state (
                 store_trust_root_id,
@@ -206,6 +158,7 @@ impl TufStateStore {
                 cached_targets_json,
                 updated_at_unix_secs
             ) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, NULL, NULL, NULL, ?5)
+            ON CONFLICT DO NOTHING
             ",
             params![
                 bootstrap.trust_root_id.as_str(),
@@ -215,11 +168,7 @@ impl TufStateStore {
                 updated_i64,
             ],
         )?;
-        drop(conn);
-
-        self.load_state(&bootstrap.trust_root_id)?.ok_or_else(|| {
-            StoreError::TufMetadataInvalid("persisted TUF bootstrap state missing".to_owned())
-        })
+        Ok(())
     }
 
     /// Load the persisted TUF repository state for `trust_root_id`, if bootstrapped.
@@ -308,7 +257,7 @@ impl TufStateStore {
     /// persisted `current_root` and monotonic high-water marks `(high_water_root,
     /// high_water_timestamp, high_water_snapshot, high_water_targets)` so rollback across
     /// process restarts is impossible.
-    pub fn reconstruct_verifier_state(
+    pub(super) fn reconstruct_verifier_state(
         &self,
         trust_root_id: &StoreTrustRootId,
     ) -> Result<(TufVerifierState, SignedTufRole<TufRootRole>), StoreError> {
@@ -388,25 +337,37 @@ impl TufStateStore {
 
     /// Durably record an accepted `N -> N+1` TUF root rotation verified by
     /// `TufVerifierState::apply_root_rotation`.
-    pub fn persist_rotated_root(
+    ///
+    /// Another process may walk the same rotations at the same time. A root that it recorded
+    /// already is accepted, but never another root of the same version.
+    pub(super) fn persist_rotated_root(
         &self,
         trust_root_id: &StoreTrustRootId,
         new_root: &SignedTufRole<TufRootRole>,
         now_unix_secs: u64,
     ) -> Result<(), StoreError> {
-        let new_root_json = String::from_utf8(new_root.to_pretty_json_bytes()?)
-            .map_err(|error| StoreError::TufMetadataInvalid(format!("UTF-8 error: {error}")))?;
+        let new_root_json = root_to_json(new_root)?;
         let new_version = new_root.signed.version;
 
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        let cur_hw_root_i64: i64 = tx.query_row(
-            "SELECT high_water_root FROM tuf_repository_state WHERE store_trust_root_id = ?1",
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (recorded_version, recorded_json): (i64, String) = tx.query_row(
+            "SELECT high_water_root, current_root_json FROM tuf_repository_state
+              WHERE store_trust_root_id = ?1",
             params![trust_root_id.as_str()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let cur_hw_root = sql_i64_to_u64(cur_hw_root_i64)?;
-        if new_version <= cur_hw_root {
+        let recorded_version = sql_i64_to_u64(recorded_version)?;
+        if new_version < recorded_version {
+            // The caller goes on to newer roots. If it does not reach the recorded version,
+            // `persist_verified_metadata` refuses its chain.
+            return Ok(());
+        }
+        if new_version == recorded_version {
+            let recorded: SignedTufRole<TufRootRole> = serde_json::from_str(&recorded_json)?;
+            if recorded.signed == new_root.signed {
+                return Ok(());
+            }
             return Err(StoreError::StoreKernel(
                 StoreKernelError::RootVersionMismatch,
             ));
@@ -433,7 +394,7 @@ impl TufStateStore {
 
     /// Atomically persist monotonic high-water marks and exact verified raw JSON documents
     /// (`timestamp.json`, `snapshot.json`, `targets.json`) after full TUF verification succeeds.
-    pub fn persist_verified_metadata(
+    pub(super) fn persist_verified_metadata(
         &self,
         trust_root_id: &StoreTrustRootId,
         verifier: &TufVerifierState,
@@ -443,7 +404,7 @@ impl TufStateStore {
         now_unix_secs: u64,
     ) -> Result<(), StoreError> {
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let (cur_root, cur_ts, cur_snap, cur_targets): (i64, i64, i64, i64) = tx.query_row(
             "
@@ -528,7 +489,7 @@ impl TufStateStore {
 
     /// Cache a digest-verified `.tar.gz` artifact inside `tuf_state.sqlite` so explicit
     /// `offline: true` mode can install & re-verify digests with zero network access.
-    pub fn cache_verified_artifact(
+    pub(super) fn cache_verified_artifact(
         &self,
         trust_root_id: &StoreTrustRootId,
         artifact_digest: &ArtifactDigest,
@@ -562,7 +523,7 @@ impl TufStateStore {
     }
 
     /// Load a cached `.tar.gz` artifact for `(trust_root_id, artifact_digest)` during offline mode.
-    pub fn load_cached_artifact(
+    pub(super) fn load_cached_artifact(
         &self,
         trust_root_id: &StoreTrustRootId,
         artifact_digest: &ArtifactDigest,
@@ -617,6 +578,11 @@ fn add_trusted_time_column(conn: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn root_to_json(root: &SignedTufRole<TufRootRole>) -> Result<String, StoreError> {
+    String::from_utf8(root.to_pretty_json_bytes()?)
+        .map_err(|error| StoreError::TufMetadataInvalid(format!("UTF-8 error: {error}")))
+}
+
 fn u64_to_sql_i64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| {
         StoreError::TufMetadataInvalid(format!("integer {value} exceeds SQLite i64 range"))
@@ -631,9 +597,63 @@ fn sql_i64_to_u64(value: i64) -> Result<u64, StoreError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use tempfile::TempDir;
 
     use super::*;
+    use crate::tuf::TufSigningKey;
+
+    fn signed_root(key: &TufSigningKey, version: u64, expires_at: u64) -> TufBootstrapRoot {
+        let trust_root_id = StoreTrustRootId::new("root").unwrap();
+        let root = TufRootRole::new(
+            trust_root_id.clone(),
+            version,
+            1,
+            expires_at,
+            BTreeMap::from([key.public_key_entry()]),
+        );
+        TufBootstrapRoot {
+            trust_root_id,
+            signed_root: SignedTufRole::sign(root, &[key]).unwrap(),
+        }
+    }
+
+    #[test]
+    fn two_processes_can_record_the_same_roots() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("tuf_state.sqlite");
+        let one = TufStateStore::open(&db_path).unwrap();
+        let other = TufStateStore::open(&db_path).unwrap();
+        let key = TufSigningKey::generate(1);
+
+        // Both saw an empty store.
+        let first = signed_root(&key, 1, 100);
+        one.insert_first_state(&first, 10).unwrap();
+        other.insert_first_state(&first, 10).unwrap();
+        other.ensure_bootstrapped(&first, 10).unwrap();
+
+        // Both walk to the third root, one after the other.
+        let id = &first.trust_root_id;
+        let second = signed_root(&key, 2, 200).signed_root;
+        let third = signed_root(&key, 3, 300).signed_root;
+        for store in [&one, &other] {
+            store.persist_rotated_root(id, &second, 10).unwrap();
+            store.persist_rotated_root(id, &third, 10).unwrap();
+        }
+        let state = one.load_state(id).unwrap().unwrap();
+        assert_eq!(state.high_water_root, 3);
+        assert_eq!(state.current_root, third);
+
+        // A different third root is refused.
+        let forged = signed_root(&key, 3, 999).signed_root;
+        assert!(matches!(
+            other.persist_rotated_root(id, &forged, 10),
+            Err(StoreError::StoreKernel(
+                StoreKernelError::RootVersionMismatch
+            ))
+        ));
+    }
 
     #[test]
     fn a_database_without_the_trusted_time_is_migrated() {

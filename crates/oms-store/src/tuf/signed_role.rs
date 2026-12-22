@@ -11,7 +11,7 @@ use crate::{
 
 /// Serialize any TUF `signed` payload into deterministic canonical JSON bytes
 /// (compact UTF-8 with lexicographically sorted object keys via `serde_json::Value`).
-pub fn canonical_tuf_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+pub(crate) fn canonical_tuf_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     let json_val = serde_json::to_value(value)?;
     Ok(serde_json::to_vec(&json_val)?)
 }
@@ -100,7 +100,7 @@ impl<T: Serialize> SignedTufRole<T> {
 
     /// Append additional Ed25519 signatures (e.g. old-root + new-root quorums during
     /// `N -> N+1` root key rotation), deduplicating by `key_id` and sorting deterministically.
-    pub fn add_signatures(&mut self, signers: &[&TufSigningKey]) -> Result<(), StoreError> {
+    fn add_signatures(&mut self, signers: &[&TufSigningKey]) -> Result<(), StoreError> {
         let canonical = self.canonical_signed_bytes()?;
         let mut existing_ids: HashSet<u64> = self.signatures.iter().map(|sig| sig.key_id).collect();
         for signer in signers {
@@ -116,7 +116,7 @@ impl<T: Serialize> SignedTufRole<T> {
     }
 
     /// Canonical UTF-8 JSON bytes covered by every Ed25519 signature.
-    pub fn canonical_signed_bytes(&self) -> Result<Vec<u8>, StoreError> {
+    pub(super) fn canonical_signed_bytes(&self) -> Result<Vec<u8>, StoreError> {
         canonical_tuf_json_bytes(&self.signed)
     }
 
@@ -130,6 +130,9 @@ impl<T: Serialize> SignedTufRole<T> {
     /// Count distinct authorized Ed25519 signatures over `self.canonical_signed_bytes()`,
     /// deduplicating by both `key_id` and Ed25519 public key so duplicate signatures can
     /// NEVER inflate `valid_sigs` fed into `oms_store_kernel::TufVerifierState`.
+    ///
+    /// Only the first signature of each key is checked. Each check hashes the whole document, and
+    /// whoever serves it could add any number of invalid signatures.
     pub fn count_valid_signatures(
         &self,
         authorized_keys: &BTreeMap<u64, String>,
@@ -144,11 +147,10 @@ impl<T: Serialize> SignedTufRole<T> {
                 continue;
             };
             let norm_pub = pubkey_hex.trim().to_ascii_lowercase();
-            if seen_key_ids.contains(&sig.key_id) || seen_pubkeys.contains(&norm_pub) {
+            if !seen_key_ids.insert(sig.key_id) || seen_pubkeys.contains(&norm_pub) {
                 continue;
             }
             if verify_ed25519_signature(&norm_pub, &canonical, &sig.sig_hex).is_ok() {
-                seen_key_ids.insert(sig.key_id);
                 seen_pubkeys.insert(norm_pub);
                 valid_count = valid_count.saturating_add(1);
             }
@@ -165,4 +167,31 @@ pub(super) fn parse_tuf_json<T: DeserializeOwned>(
     serde_json::from_slice(bytes).map_err(|error| {
         StoreError::TufMetadataInvalid(format!("failed to parse TUF metadata '{label}': {error}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_signature_of_each_key_is_checked() {
+        let keys = [1, 2].map(TufSigningKey::generate);
+        let authorized = keys.iter().map(TufSigningKey::public_key_entry).collect();
+        let mut role = SignedTufRole::sign("content", &[&keys[0], &keys[1]]).unwrap();
+        assert_eq!(role.count_valid_signatures(&authorized).unwrap(), 2);
+
+        // Repeating a signature does not add a signer.
+        role.signatures.push(role.signatures[0].clone());
+        assert_eq!(role.count_valid_signatures(&authorized).unwrap(), 2);
+
+        // An invalid signature uses up the one check of its key.
+        role.signatures.insert(
+            0,
+            TufSignature {
+                key_id: 1,
+                sig_hex: "00".repeat(64),
+            },
+        );
+        assert_eq!(role.count_valid_signatures(&authorized).unwrap(), 1);
+    }
 }

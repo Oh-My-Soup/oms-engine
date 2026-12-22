@@ -565,9 +565,11 @@ impl LocalMemorySystem {
             params![skey, scope_json, deleted_at_i64],
         )
         .map_err(sqlite_err)?;
+        // The clock can have been set back since the last deletion, which must stay in force.
         tx.execute(
             "INSERT INTO scope_erasures (scope_key, erased_at) VALUES (?1, ?2)
-             ON CONFLICT(scope_key) DO UPDATE SET erased_at = excluded.erased_at",
+             ON CONFLICT(scope_key) DO UPDATE
+                 SET erased_at = MAX(scope_erasures.erased_at, excluded.erased_at)",
             params![skey, deleted_at_i64],
         )
         .map_err(sqlite_err)?;
@@ -669,7 +671,7 @@ fn region_from_db(raw: &str) -> Result<PromptRegion, SdkError> {
 
 fn u64_to_i64(value: u64, field: &str) -> Result<i64, SdkError> {
     i64::try_from(value)
-        .map_err(|_| SdkError::InvalidArgument(format!("`{field}` exceeds i64::MAX")))
+        .map_err(|_| SdkError::InvalidArgument(format!("`{field}` value {value} exceeds i64::MAX")))
 }
 
 fn i64_to_u64(value: i64, field: &str) -> Result<u64, SdkError> {

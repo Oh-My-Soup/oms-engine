@@ -1,16 +1,15 @@
 //! A running tool process under OS confinement.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use oms_confinement::{AppliedConfinement, ConfinedChild};
 use oms_contracts::{
-    ApprovalSeverity, AuthorizationDomain, ConnectionEpoch, EngineEvent, ModuleIdentity,
-    ModuleInstanceId, ToolDescriptor, ToolInvocation, ToolOutput,
+    ApprovalSeverity, AuthorizationDomain, ConnectionEpoch, ModuleIdentity, ModuleInstanceId,
+    ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{CancelSignal, RpcToolClient, SdkError, ToolStreamEvent};
-use oms_security_runtime::StreamingLiteralRedactor;
 use oms_wire::WireError;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::Mutex;
 
 use super::{
     late_reply::{LateReplySender, OpenCall},
@@ -20,6 +19,9 @@ use super::{
 };
 use crate::error::RuntimeError;
 
+/// Longest wait for the end of the error output of a module that has stopped.
+const STDERR_END_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Why a call of a tool returned no output, and whether the tool can have started.
 #[derive(Debug)]
 pub(crate) enum CallError {
@@ -27,14 +29,6 @@ pub(crate) enum CallError {
     NotSent(SdkError),
     /// The tool had the invocation, or could have had it.
     Sent(SdkError),
-}
-
-impl CallError {
-    fn into_sdk_error(self) -> SdkError {
-        match self {
-            Self::NotSent(error) | Self::Sent(error) => error,
-        }
-    }
 }
 
 /// Running OS-confined Protobuf RPC tool subprocess tagged with its [`AuthorizationDomain`].
@@ -96,13 +90,6 @@ impl ConfinedRpcToolHandle {
         &self.authorization_domain
     }
 
-    /// Returns `true` iff this process belongs strictly to `domain`.
-    ///
-    /// Prevents reusing an untrusted process across incompatible authorization domains.
-    pub fn matches_domain(&self, domain: &AuthorizationDomain) -> bool {
-        &self.authorization_domain == domain
-    }
-
     /// Verified OS confinement metadata applied to the running child.
     pub fn applied_confinement(&self) -> &AppliedConfinement {
         &self.applied_confinement
@@ -121,11 +108,6 @@ impl ConfinedRpcToolHandle {
     /// Severity of what the sandbox lets the process do without asking the host.
     pub(crate) fn sandbox_severity(&self) -> ApprovalSeverity {
         self.sandbox_severity
-    }
-
-    /// Underlying multiplexed Protobuf RPC client.
-    pub fn rpc_client(&self) -> &Arc<RpcToolClient> {
-        &self.client
     }
 
     /// Non-blocking check whether the confined subprocess is still alive.
@@ -160,55 +142,13 @@ impl ConfinedRpcToolHandle {
         self.stderr.text()
     }
 
-    /// Invoke a tool over the confined RPC connection and await its terminal [`ToolOutput`].
-    pub async fn invoke_tool(&self, invocation: ToolInvocation) -> Result<ToolOutput, SdkError> {
-        self.client.invoke_tool(invocation).await
-    }
-
-    /// Invoke a tool over the confined RPC connection, forwarding streaming
-    /// [`ToolStreamEvent::Progress`] updates onto `event_tx` as [`EngineEvent::ToolProgress`].
-    pub async fn invoke_tool_with_events(
-        &self,
-        invocation: ToolInvocation,
-        event_tx: Option<&broadcast::Sender<EngineEvent>>,
-    ) -> Result<ToolOutput, SdkError> {
-        self.invoke_tool_with_events_redacted(invocation, event_tx, None)
-            .await
-    }
-
-    /// Invoke a tool over the confined RPC connection, forwarding streaming
-    /// [`ToolStreamEvent::Progress`] updates (redacted through `redactor` when supplied)
-    /// onto `event_tx` as [`EngineEvent::ToolProgress`].
-    pub async fn invoke_tool_with_events_redacted(
-        &self,
-        invocation: ToolInvocation,
-        event_tx: Option<&broadcast::Sender<EngineEvent>>,
-        redactor: Option<&StreamingLiteralRedactor>,
-    ) -> Result<ToolOutput, SdkError> {
-        self.invoke_tool_with_events_redacted_cancellable(
-            invocation,
-            event_tx,
-            redactor,
-            CancelSignal::never(),
-        )
-        .await
-    }
-
-    /// Cooperative-cancellable variant of [`Self::invoke_tool_with_events_redacted`] that
-    /// propagates [`CancelSignal`] into RPC priority cancellation (`stream.cancel(...)`) and
-    /// preserves [`SdkError::Cancelled`] (`H17`, `M20`).
-    pub async fn invoke_tool_with_events_redacted_cancellable(
-        &self,
-        invocation: ToolInvocation,
-        event_tx: Option<&broadcast::Sender<EngineEvent>>,
-        redactor: Option<&StreamingLiteralRedactor>,
-        cancel: CancelSignal,
-    ) -> Result<ToolOutput, SdkError> {
-        let logical_call_id = invocation.logical_call_id;
-        let progress = ProgressPublisher::new(event_tx.cloned(), redactor.cloned());
-        let result = self.run_call(invocation, &progress, cancel, None).await;
-        progress.finish(logical_call_id);
-        result.map_err(CallError::into_sdk_error)
+    /// Like [`Self::stderr_tail`], but if the module has stopped, first wait until its last words
+    /// are read. They arrive on another pipe than the end of the connection.
+    pub(crate) async fn last_stderr(&self) -> String {
+        if self.client.endpoint().is_closed() {
+            self.stderr.wait_for_end(STDERR_END_TIMEOUT).await;
+        }
+        self.stderr.text()
     }
 
     /// Run one call to its terminal outcome and report its progress to `progress`. If the returned
@@ -218,7 +158,7 @@ impl ConfinedRpcToolHandle {
         invocation: ToolInvocation,
         progress: &ProgressPublisher,
         mut cancel: CancelSignal,
-        late_replies: Option<LateReplySender>,
+        late_replies: LateReplySender,
     ) -> Result<ToolOutput, CallError> {
         let logical_call_id = invocation.logical_call_id;
         if cancel.is_cancelled() {

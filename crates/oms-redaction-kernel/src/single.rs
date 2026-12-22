@@ -449,7 +449,7 @@ fn scan_eof_buf(pat: &[u8], rep: &[u8], buf: &[u8]) -> (out: Vec<u8>)
     out
 }
 
-/// Verified executable whole-input literal redactor matching [`spec_redact_whole`] byte-for-byte.
+/// Verified executable whole-input literal redactor matching `spec_redact_whole` byte-for-byte.
 pub fn redact_whole_exec(
     pattern: &[u8],
     replacement: &[u8],
@@ -482,9 +482,9 @@ pub struct VerifiedLiteralRedactor {
     replacement: Vec<u8>,
     max_pattern_len: usize,
     tail: Vec<u8>,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the proofs read this field")]
     fed_ghost: Ghost<Seq<u8>>,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the proofs read this field")]
     emitted_ghost: Ghost<Seq<u8>>,
 }
 

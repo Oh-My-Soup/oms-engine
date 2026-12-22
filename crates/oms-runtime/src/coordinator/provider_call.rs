@@ -143,7 +143,7 @@ impl SessionCoordinator {
     ///
     /// Its outcome stays unknown. An error is no proof that the request was not sent, because a
     /// provider can fail after a redirect or a retry. Contributions count as delivered only if
-    /// the provider acknowledged the request before it failed (`H11`).
+    /// the provider acknowledged the request before it failed.
     pub(super) async fn record_provider_failure(
         &mut self,
         mut call: ProviderCall<'_>,
@@ -205,7 +205,7 @@ impl SessionCoordinator {
     }
 
     /// `Dispatched -> Completed`: store the redacted response and the acknowledgement of the
-    /// contributions, before a tool runs and before the exchange is adopted (`C2`). Recovery can
+    /// contributions, before a tool runs and before the exchange is adopted. Recovery can
     /// rebuild the exchange from this entry.
     ///
     /// The commit also reserves the IDs that the tool batch hands out, so that they are not used
@@ -256,8 +256,8 @@ impl SessionCoordinator {
     /// The counters after a batch of `calls` tool calls has taken its IDs.
     fn id_counters_after_batch(&self, calls: usize) -> Result<SessionIdCounters, RuntimeError> {
         let mut counters = self.current_id_counters();
-        let calls =
-            u64::try_from(calls).map_err(|_| RuntimeError::Kernel(KernelError::IdExhausted))?;
+        let calls = u64::try_from(calls)
+            .map_err(|_too_large| RuntimeError::Kernel(KernelError::IdExhausted))?;
         for (counter, taken) in [
             (&mut counters.next_batch_id, 1),
             (&mut counters.next_effect_id, calls),

@@ -207,10 +207,12 @@ impl RetentionDelivery {
                 store
                     .load_blob_scoped(&payload_ref, &session_scope)
                     .or_else(|error| {
+                        // Older builds stored payloads in other scopes. If they do not have it
+                        // either, the error of the right scope is the one to report.
                         store
                             .load_blob_scoped(&payload_ref, &context_scope)
                             .or_else(|_| store.load_blob_scoped(&payload_ref, UNSCOPED_BLOB_SCOPE))
-                            .map_err(|_| error)
+                            .map_err(|_older_scope| error)
                     })
             })
             .await?;
@@ -220,7 +222,7 @@ impl RetentionDelivery {
             self.memory.retain_exchange(record, &payload, scope),
         )
         .await
-        .map_err(|_| {
+        .map_err(|_elapsed| {
             SdkError::TimedOut(format!(
                 "no answer within {} seconds",
                 RETAIN_TIMEOUT.as_secs()
@@ -285,7 +287,7 @@ impl SessionCoordinator {
     /// how many were acknowledged. Turns do not need this, because a background task delivers
     /// their records. A program calls it, with a time limit, before it exits.
     ///
-    /// Records are routed by `record.module_id == memory.module_identity().module_id` (`H14`).
+    /// Records are routed by `record.module_id == memory.module_identity().module_id`.
     /// Records addressed to another memory backend are left pending (NEVER acknowledged with
     /// the wrong backend) and emit `EngineEvent::Warning { code: "RETENTION_BACKEND_UNAVAILABLE", .. }`.
     /// Records that the backend did not store stay pending too, and emit

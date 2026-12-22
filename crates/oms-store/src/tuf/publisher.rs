@@ -1,15 +1,12 @@
 //! Writes a signed TUF repository (`N.root.json`, `timestamp.json`, `snapshot.json`, `targets.json`).
 
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::PathBuf};
 
 use oms_contracts::{ContentDigest, RelativeResourcePath, StoreTrustRootId};
 
 use super::{
     roles::{TufRootRole, TufSnapshotRole, TufTargetsRole, TufTimestampRole},
-    signed_role::{SignedTufRole, TufRoleKind, TufSigningKey},
+    signed_role::{SignedTufRole, TufSigningKey},
 };
 use crate::{
     durable_files::{atomic_write_file, ensure_private_dir},
@@ -50,16 +47,6 @@ impl TufRepositoryPublisher {
         })
     }
 
-    /// Root directory of the published TUF repository.
-    pub fn repo_dir(&self) -> &Path {
-        &self.repo_dir
-    }
-
-    /// Trust root identifier bound into all published role metadata.
-    pub fn trust_root_id(&self) -> &StoreTrustRootId {
-        &self.trust_root_id
-    }
-
     /// Build, threshold-sign, and atomically write `1.root.json` (and `root.json`).
     pub fn publish_initial_root(
         &self,
@@ -68,14 +55,7 @@ impl TufRepositoryPublisher {
         signers: &[&TufSigningKey],
         expires_at_unix_secs: u64,
     ) -> Result<SignedTufRole<TufRootRole>, StoreError> {
-        self.publish_root_version(
-            1,
-            threshold,
-            keys,
-            BTreeMap::new(),
-            signers,
-            expires_at_unix_secs,
-        )
+        self.publish_root_version(1, threshold, keys, signers, expires_at_unix_secs)
     }
 
     /// Build, threshold-sign (with both old-root and new-root quorums in `signers`), and
@@ -92,19 +72,17 @@ impl TufRepositoryPublisher {
             version,
             threshold,
             new_keys,
-            BTreeMap::new(),
             old_and_new_signers,
             expires_at_unix_secs,
         )
     }
 
-    /// Build, threshold-sign, and write `{version}.root.json` with optional per-role key maps.
-    pub fn publish_root_version(
+    /// Build, threshold-sign, and write `{version}.root.json`.
+    fn publish_root_version(
         &self,
         version: u64,
         threshold: u64,
         keys: BTreeMap<u64, String>,
-        role_keys: BTreeMap<TufRoleKind, Vec<u64>>,
         signers: &[&TufSigningKey],
         expires_at_unix_secs: u64,
     ) -> Result<SignedTufRole<TufRootRole>, StoreError> {
@@ -114,8 +92,7 @@ impl TufRepositoryPublisher {
             threshold,
             expires_at_unix_secs,
             keys,
-        )
-        .with_role_keys(role_keys);
+        );
         root_role.validate()?;
 
         let signed = SignedTufRole::sign(root_role, signers)?;

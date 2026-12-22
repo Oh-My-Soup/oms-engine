@@ -86,7 +86,7 @@ pub enum RuntimeError {
     #[error("maximum turn steps ({max_steps}) exceeded without terminal assistant response")]
     MaxTurnsExceeded { max_steps: usize },
 
-    /// Turn execution was cooperatively cancelled via [`oms_sdk::CancelSignal`] (`H17`).
+    /// Turn execution was cooperatively cancelled via [`oms_sdk::CancelSignal`].
     #[error("turn cancelled")]
     Cancelled,
 

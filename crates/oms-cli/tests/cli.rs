@@ -15,7 +15,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread::{self, JoinHandle},
 };
@@ -141,6 +141,10 @@ fn serve_one_completion(deltas: &[Value]) -> (String, JoinHandle<()>) {
 
 /// Run one turn in which the model sends `deltas`.
 fn run_turn(deltas: &[Value], json_output: bool) -> Output {
+    run_turn_with_stderr(deltas, json_output, Stdio::piped())
+}
+
+fn run_turn_with_stderr(deltas: &[Value], json_output: bool, stderr: Stdio) -> Output {
     let dir = TempDir::new();
     let home = dir.path("home");
     let workspace = home.join("project");
@@ -188,7 +192,11 @@ fn run_turn(deltas: &[Value], json_output: bool) -> Output {
     if json_output {
         args.push(OsStr::new("--json"));
     }
-    let output = oms(&home, args);
+    let output = oms_command(&home)
+        .args(args)
+        .stderr(stderr)
+        .output()
+        .expect("run oms");
     assert_success(&output);
     server.join().unwrap();
     output
@@ -302,6 +310,22 @@ fn run_prints_the_text_of_a_control_sequence_that_never_ends() {
     );
 }
 
+/// As with `oms run ... 2>&1 | head`, where nobody reads the end of the output.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_finished_turn_is_a_success_if_its_summary_cannot_be_written() {
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let deltas = [
+        json!({ "role": "assistant", "reasoning_content": "thought" }),
+        json!({ "content": "done" }),
+    ];
+    let output = run_turn_with_stderr(&deltas, false, full.into());
+    assert_eq!(output.stdout, b"done\n");
+}
+
 #[test]
 fn run_refuses_a_workspace_that_exposes_the_home_directory() {
     let dir = TempDir::new();
@@ -328,6 +352,96 @@ fn run_refuses_a_workspace_that_exposes_the_home_directory() {
         assert!(stderr.contains("home directory"), "{stderr}");
         assert!(!data_dir.exists(), "nothing may be opened before the check");
     }
+}
+
+#[test]
+fn tui_refuses_a_directory_that_contains_the_home_directory() {
+    let dir = TempDir::new();
+    let outside = TempDir::new();
+    let home = dir.path("home");
+    fs::create_dir_all(&home).unwrap();
+    let output = oms(
+        &home,
+        [
+            OsStr::new("tui"),
+            OsStr::new("--offline"),
+            OsStr::new("--workspace"),
+            dir.0.as_os_str(),
+            OsStr::new("--data-dir"),
+            outside.path("data").as_os_str(),
+        ],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("contains the home directory"), "{stderr}");
+}
+
+// ============================================================================
+// `oms build`
+// ============================================================================
+
+/// A crate from a stranger, whose name and file names try to control the terminal.
+fn write_hostile_crate(dir: &Path, manifest_end: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!("[package]\nname = \"a\\u001B]52;c;eA==\\u0007b\\u009B2Jc\"\n{manifest_end}"),
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.rs"), "").unwrap();
+}
+
+fn compute_tcb_digest(dir: &TempDir, json_output: bool) -> Command {
+    let mut command = oms_command(&dir.0);
+    if json_output {
+        command.arg("--json");
+    }
+    command
+        .args(["build", "compute-tcb-digest", "--crate-dir"])
+        .arg(&dir.0);
+    command
+}
+
+#[test]
+fn text_of_an_audited_crate_does_not_control_the_terminal() {
+    let dir = TempDir::new();
+    write_hostile_crate(&dir.0, "");
+    let accepted = compute_tcb_digest(&dir, false).output().unwrap();
+    assert_success(&accepted);
+    let stdout = String::from_utf8(accepted.stdout).unwrap();
+    assert!(stdout.contains("ab2Jc@"), "{stdout:?}");
+
+    write_hostile_crate(&dir.0, "[lib]\npath = \"missing.rs\"\n");
+    for json_output in [false, true] {
+        let refused = compute_tcb_digest(&dir, json_output).output().unwrap();
+        assert!(!refused.status.success());
+        let stderr = String::from_utf8(refused.stderr).unwrap();
+        assert!(stderr.contains("missing.rs"), "{stderr:?}");
+        for output in [&stdout, &stderr] {
+            assert!(
+                !output.contains(['\x1b', '\x07', '\u{009B}']),
+                "control character in {output:?}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_is_an_error_and_not_a_panic() {
+    let dir = TempDir::new();
+    write_hostile_crate(&dir.0, "");
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let output = compute_tcb_digest(&dir, true)
+        .stdout(full)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("failed to write to stdout"), "{stderr}");
 }
 
 // ============================================================================
@@ -483,6 +597,10 @@ fn store_revoke_ends_a_grant_of_the_other_program() {
 }
 
 fn publish_tuf(dir: &TempDir, module_id: &str, key_in: Option<&Path>) -> Output {
+    oms(&dir.0, publish_tuf_args(dir, module_id, key_in))
+}
+
+fn publish_tuf_args(dir: &TempDir, module_id: &str, key_in: Option<&Path>) -> Vec<OsString> {
     let (manifest, binary) = write_module(dir, module_id);
     let mut args: Vec<OsString> = vec![
         "--json".into(),
@@ -507,7 +625,38 @@ fn publish_tuf(dir: &TempDir, module_id: &str, key_in: Option<&Path>) -> Output 
         args.push("--key-in".into());
         args.push(key_path.into());
     }
-    oms(&dir.0, args)
+    args
+}
+
+/// Without `--key-in` a new key replaces the file at `--key-out`. A publication that fails must
+/// leave the only key of the repository there.
+#[test]
+fn a_failed_publish_tuf_keeps_the_key() {
+    let dir = TempDir::new();
+    assert_success(&publish_tuf(&dir, "oms/first", None));
+    let key = fs::read(dir.path("tuf.key")).unwrap();
+
+    let mut args = publish_tuf_args(&dir, "oms/second", None);
+    args.extend(["--metadata-version".into(), "0".into()]);
+    let refused = oms(&dir.0, args);
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(dir.path("tuf.key")).unwrap(), key);
+
+    // This module cannot be packed, because its program would be inside a file.
+    let args = publish_tuf_args(&dir, "oms/second", None);
+    let manifest_path = dir.path("oms-second.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(
+        &manifest_path,
+        manifest.replace("bin/tool", "oms-module.toml/tool"),
+    )
+    .unwrap();
+    let refused = oms(&dir.0, args);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("failed to package"), "{stderr}");
+    assert_eq!(fs::read(dir.path("tuf.key")).unwrap(), key);
+
+    assert_success(&publish_tuf(&dir, "oms/second", Some(&dir.path("tuf.key"))));
 }
 
 #[test]

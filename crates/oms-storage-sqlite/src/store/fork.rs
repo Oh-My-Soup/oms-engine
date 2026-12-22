@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// Parent fork lineage metadata recorded on a session created via
-/// [`SqliteSessionStore::fork_session`] (Astra `H22`).
+/// [`SqliteSessionStore::fork_session`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionForkLineage {
     pub parent_session_id: SessionId,
@@ -39,13 +39,13 @@ pub struct SessionForkLineage {
 
 impl SqliteSessionStore {
     /// Fork an existing session/branch into a brand-new independent `new_session_id` inside a
-    /// single `BEGIN IMMEDIATE` transaction (Astra `H22`).
+    /// single `BEGIN IMMEDIATE` transaction.
     ///
     /// Copies canonical messages from `(parent_session_id, from_branch_id)` in order into
     /// `(new_session_id, BranchId::initial())`, authorizes all referenced scoped blobs for the
     /// child session, and copies `CanonicallyAdopted` injection receipts with fresh child-scoped
-    /// `injection_id`s so `H10` PK collisions are impossible. Replay attachments of the branch are
-    /// copied with their payloads.
+    /// `injection_id`s so primary key collisions are impossible. Replay attachments of the branch
+    /// are copied with their payloads.
     pub fn fork_session(
         &self,
         parent_session_id: SessionId,
@@ -406,7 +406,7 @@ impl SqliteSessionStore {
         Ok(child_header)
     }
 
-    /// Read the optional parent fork lineage metadata for `session_id` (Astra `H22`).
+    /// Read the optional parent fork lineage metadata for `session_id`.
     pub fn load_session_fork_lineage(
         &self,
         session_id: SessionId,

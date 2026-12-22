@@ -348,7 +348,7 @@ fn read_authoritative_session_state_conn(
             )));
         }
     }
-    // Confirm every non-deleted retention outbox record's payload blob is present & verified (Astra `H13`).
+    // Confirm every non-deleted retention outbox record's payload blob is present & verified.
     for ret in &retention_outbox {
         if ret.status != RetentionStatus::Deleted
             && !exported_set.contains(ret.payload_ref.as_str())

@@ -1,6 +1,6 @@
 //! Digest conversion and path and archive checks through `oms-store-kernel`.
 
-use oms_contracts::{ArtifactDigest, ContentDigest};
+use oms_contracts::ArtifactDigest;
 use oms_platform_fs_safe::{ExtractLimits, inspect_tar_gz_entries_bounded};
 use oms_store_kernel::{
     ArchiveBudget, Digest256, StoreKernelError, component_norm_id, normalized_path_hash,
@@ -12,25 +12,8 @@ use crate::error::StoreError;
 
 /// Convert an [`ArtifactDigest`] (64-char lowercase hex SHA-256) into a Verus-verified
 /// [`oms_store_kernel::Digest256`].
-pub fn artifact_digest_to_kernel(digest: &ArtifactDigest) -> Result<Digest256, StoreError> {
-    hex_sha256_to_kernel_digest(digest.as_hex())
-}
-
-/// Convert a [`ContentDigest`] (64-char lowercase hex SHA-256) into a Verus-verified
-/// [`oms_store_kernel::Digest256`].
-pub fn content_digest_to_kernel(digest: &ContentDigest) -> Result<Digest256, StoreError> {
-    hex_sha256_to_kernel_digest(digest.as_hex())
-}
-
-/// Hash arbitrary raw bytes with SHA-256 into a [`oms_store_kernel::Digest256`].
-pub fn sha256_bytes_to_kernel_digest(bytes: &[u8]) -> Digest256 {
-    let raw = Sha256::digest(bytes);
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&raw);
-    Digest256::from_bytes(&arr)
-}
-
-fn hex_sha256_to_kernel_digest(hex_str: &str) -> Result<Digest256, StoreError> {
+pub(crate) fn artifact_digest_to_kernel(digest: &ArtifactDigest) -> Result<Digest256, StoreError> {
+    let hex_str = digest.as_hex();
     let decoded = hex::decode(hex_str).map_err(|error| {
         StoreError::TufMetadataInvalid(format!("invalid SHA-256 hex '{hex_str}': {error}"))
     })?;
@@ -43,8 +26,13 @@ fn hex_sha256_to_kernel_digest(hex_str: &str) -> Result<Digest256, StoreError> {
     Ok(Digest256::from_bytes(&arr))
 }
 
+/// Hash arbitrary raw bytes with SHA-256 into a [`oms_store_kernel::Digest256`].
+pub(crate) fn sha256_bytes_to_kernel_digest(bytes: &[u8]) -> Digest256 {
+    Digest256::from_bytes(&Sha256::digest(bytes).into())
+}
+
 /// Validate a relative path string through `oms_store_kernel::validate_relative_components`.
-pub fn validate_relative_path_with_kernel(
+pub(crate) fn validate_relative_path_with_kernel(
     rel_path: &str,
     extra_reserved_names: &[String],
 ) -> Result<Vec<Vec<u8>>, StoreError> {
@@ -70,10 +58,10 @@ pub fn validate_relative_path_with_kernel(
 /// decompressed stream ceiling) and the Verus-verified
 /// `oms_store_kernel::validate_relative_components`, `normalized_path_hash`, and
 /// [`oms_store_kernel::ArchiveBudget`] BEFORE filesystem extraction.
-pub fn validate_archive_with_kernel(
+pub(crate) fn validate_archive_with_kernel(
     archive_bytes: &[u8],
     limits: &ExtractLimits,
-) -> Result<ArchiveBudget, StoreError> {
+) -> Result<(), StoreError> {
     let reserved_ids: Vec<u64> = limits
         .extra_reserved_names
         .iter()
@@ -114,5 +102,5 @@ pub fn validate_archive_with_kernel(
         budget.admit_entry(&comps, &reserved_ids, entry.size_bytes, norm_hash)?;
     }
 
-    Ok(budget)
+    Ok(())
 }

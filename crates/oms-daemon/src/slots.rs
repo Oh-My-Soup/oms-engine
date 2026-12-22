@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub fn format_lane_key(provider: &str, credential_material: &[u8]) -> Result<Str
 }
 
 /// Validate that `lane_key` strictly matches `shared:<provider>:<64-hex-sha256>`.
-pub fn validate_lane_key(lane_key: &str) -> Result<(), DaemonError> {
+fn validate_lane_key(lane_key: &str) -> Result<(), DaemonError> {
     let mut parts = lane_key.split(':');
     let Some(prefix) = parts.next() else {
         return Err(DaemonError::InvalidLaneKey(lane_key.to_owned()));
@@ -124,6 +124,11 @@ impl ProviderSlotBroker {
         }
     }
 
+    /// Every change below leaves complete records behind before it calls code that could panic.
+    fn lock(&self) -> MutexGuard<'_, BrokerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn enqueue_acquire_with_id(
         &self,
         lane_key: &str,
@@ -138,12 +143,11 @@ impl ProviderSlotBroker {
         }
 
         let (tx, rx) = oneshot::channel();
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| DaemonError::Internal("slot broker mutex poisoned".to_owned()))?;
+        let mut guard = self.lock();
         let waiter_id = guard.next_waiter_id;
-        guard.next_waiter_id = guard.next_waiter_id.saturating_add(1);
+        guard.next_waiter_id = waiter_id
+            .checked_add(1)
+            .ok_or_else(|| DaemonError::Internal("slot waiter IDs are used up".to_owned()))?;
         let lane = guard.lanes.entry(lane_key.to_owned()).or_default();
         lane.waiters.push_back(SlotWaiter {
             waiter_id,
@@ -155,24 +159,31 @@ impl ProviderSlotBroker {
         Ok((waiter_id, rx))
     }
 
-    /// Remove a specific queued waiter from `lane_key` immediately (used on disconnect
-    /// or future cancellation) and dispatch any waiters that may now be eligible.
-    fn cancel_waiter(&self, lane_key: &str, waiter_id: u64) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let removed = if let Some(lane) = guard.lanes.get_mut(lane_key) {
-            let before = lane.waiters.len();
+    /// Remove a queued waiter, and dispatch any waiters that may now be eligible.
+    fn cancel_waiter(&self, lane_key: &str, waiter_id: u64) {
+        let mut guard = self.lock();
+        if let Some(lane) = guard.lanes.get_mut(lane_key) {
             lane.waiters.retain(|w| w.waiter_id != waiter_id);
-            lane.waiters.len() != before
-        } else {
-            false
-        };
-        if removed {
             dispatch_lane_waiters(&mut guard, lane_key);
         }
-        removed
+    }
+
+    /// Queue for a slot. Dropping the result gives up the place in the queue or the slot.
+    fn enqueue_pending<'a>(
+        &'a self,
+        lane_key: &'a str,
+        conn_id: u64,
+        max_concurrency: usize,
+    ) -> Result<PendingSlot<'a>, DaemonError> {
+        let (waiter_id, rx) = self.enqueue_acquire_with_id(lane_key, conn_id, max_concurrency)?;
+        Ok(PendingSlot {
+            broker: self,
+            lane_key,
+            conn_id,
+            waiter_id,
+            rx,
+            answered: false,
+        })
     }
 
     /// Enqueue a slot acquisition for `conn_id` on `lane_key` with caller limit `max_concurrency`.
@@ -196,9 +207,9 @@ impl ProviderSlotBroker {
         conn_id: u64,
         max_concurrency: usize,
     ) -> Result<SlotGrant, DaemonError> {
-        let rx = self.enqueue_acquire(lane_key, conn_id, max_concurrency)?;
-        rx.await
-            .map_err(|_| DaemonError::Io("slot waiter channel closed".to_owned()))?
+        self.enqueue_pending(lane_key, conn_id, max_concurrency)?
+            .granted()
+            .await
     }
 
     /// Acquire a concurrency slot on `lane_key` for `conn_id`, cancelling immediately if
@@ -219,60 +230,17 @@ impl ProviderSlotBroker {
             return Err(DaemonError::Disconnected);
         }
 
-        let (waiter_id, mut rx) =
-            self.enqueue_acquire_with_id(lane_key, conn_id, max_concurrency)?;
-
-        let mut cleanup = WaiterCleanupGuard {
-            broker: self,
-            lane_key,
-            waiter_id,
-            armed: true,
-        };
-
-        let result = tokio::select! {
+        let mut pending = self.enqueue_pending(lane_key, conn_id, max_concurrency)?;
+        tokio::select! {
             biased;
-            () = wait_for_disconnect(&mut disconnect_rx) => {
-                self.cancel_waiter(lane_key, waiter_id);
-                cleanup.armed = false;
-                // Reclaim a lease if a grant raced concurrently right as disconnect fired.
-                if let Ok(Ok(grant)) = rx.try_recv() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "the caller gets Disconnected either way, and release_connection reclaims any lease left on this connection"
-                    )]
-                    let _ = self.release(grant.lease_id, conn_id);
-                }
-                Err(DaemonError::Disconnected)
-            }
-            grant = &mut rx => {
-                cleanup.armed = false;
-                match grant {
-                    Ok(Ok(granted)) => {
-                        if *disconnect_rx.borrow() {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "the caller gets Disconnected either way, and release_connection reclaims any lease left on this connection"
-                            )]
-                            let _ = self.release(granted.lease_id, conn_id);
-                            return Err(DaemonError::Disconnected);
-                        }
-                        Ok(granted)
-                    }
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => Err(DaemonError::Io("slot waiter channel closed".to_owned())),
-                }
-            }
-        };
-
-        result
+            () = wait_until_true(&mut disconnect_rx) => Err(DaemonError::Disconnected),
+            granted = pending.granted() => granted,
+        }
     }
 
     /// Explicitly release a granted slot lease owned by `conn_id`, waking eligible waiters.
     pub fn release(&self, lease_id: u64, conn_id: u64) -> Result<(), DaemonError> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| DaemonError::Internal("slot broker mutex poisoned".to_owned()))?;
+        let mut guard = self.lock();
         let Some(lane_key) = guard.lease_to_lane.get(&lease_id).cloned() else {
             return Err(DaemonError::SlotNotFound(lease_id));
         };
@@ -299,10 +267,7 @@ impl ProviderSlotBroker {
     ///
     /// Returns the number of active slot leases reclaimed.
     pub fn release_connection(&self, conn_id: u64) -> usize {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.lock();
         let mut affected_lanes = Vec::new();
         let mut reclaimed_leases = Vec::new();
 
@@ -336,10 +301,7 @@ impl ProviderSlotBroker {
     /// Inspect current active count and queued waiter count for a lane.
     pub fn lane_status(&self, lane_key: &str) -> Result<SlotLaneSnapshot, DaemonError> {
         validate_lane_key(lane_key)?;
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| DaemonError::Internal("slot broker mutex poisoned".to_owned()))?;
+        let guard = self.lock();
         let (active_count, queued_waiters) = guard
             .lanes
             .get(lane_key)
@@ -379,7 +341,17 @@ fn dispatch_lane_waiters(state: &mut BrokerState, lane_key: &str) {
         };
 
         let lease_id = state.next_lease_id;
-        state.next_lease_id = state.next_lease_id.saturating_add(1);
+        let Some(next_lease_id) = lease_id.checked_add(1) else {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a waiter that is gone does not need the error"
+            )]
+            let _ = waiter.tx.send(Err(DaemonError::Internal(
+                "slot lease IDs are used up".to_owned(),
+            )));
+            continue;
+        };
+        state.next_lease_id = next_lease_id;
 
         let Some(active_count) = state.lanes.get_mut(lane_key).map(|lane| {
             lane.active.insert(lease_id, waiter.conn_id);
@@ -402,24 +374,60 @@ fn dispatch_lane_waiters(state: &mut BrokerState, lane_key: &str) {
             state.lease_to_lane.remove(&lease_id);
         }
     }
+
+    // A new credential is a new lane, so a daemon that keeps empty lanes grows with every token
+    // that a client has ever used.
+    if state
+        .lanes
+        .get(lane_key)
+        .is_some_and(|lane| lane.active.is_empty() && lane.waiters.is_empty())
+    {
+        state.lanes.remove(lane_key);
+    }
 }
 
-struct WaiterCleanupGuard<'a> {
+/// A place in the queue of a lane.
+struct PendingSlot<'a> {
     broker: &'a ProviderSlotBroker,
     lane_key: &'a str,
+    conn_id: u64,
     waiter_id: u64,
-    armed: bool,
+    rx: oneshot::Receiver<Result<SlotGrant, DaemonError>>,
+    /// The caller of [`Self::granted`] has the answer.
+    answered: bool,
 }
 
-impl Drop for WaiterCleanupGuard<'_> {
+impl PendingSlot<'_> {
+    async fn granted(&mut self) -> Result<SlotGrant, DaemonError> {
+        let answer = (&mut self.rx).await;
+        self.answered = true;
+        answer.unwrap_or_else(|closed| {
+            Err(DaemonError::Io(format!(
+                "slot waiter channel closed: {closed}"
+            )))
+        })
+    }
+}
+
+impl Drop for PendingSlot<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.broker.cancel_waiter(self.lane_key, self.waiter_id);
+        if self.answered {
+            return;
+        }
+        self.broker.cancel_waiter(self.lane_key, self.waiter_id);
+        // The slot can have been granted without anybody seeing it.
+        if let Ok(Ok(grant)) = self.rx.try_recv() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "fails only if release_connection has already taken the slot back"
+            )]
+            let _ = self.broker.release(grant.lease_id, self.conn_id);
         }
     }
 }
 
-async fn wait_for_disconnect(rx: &mut watch::Receiver<bool>) {
+/// Wait until the value is `true` or its sender is gone.
+pub(crate) async fn wait_until_true(rx: &mut watch::Receiver<bool>) {
     loop {
         if *rx.borrow_and_update() {
             return;
@@ -427,5 +435,54 @@ async fn wait_for_disconnect(rx: &mut watch::Receiver<bool>) {
         if rx.changed().await.is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_slot_that_nobody_received_is_given_back() {
+        let broker = ProviderSlotBroker::new();
+        let lane = format_lane_key("openai", b"key").unwrap();
+        let first = broker.acquire(&lane, 1, 1).await.unwrap();
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+        {
+            let mut waiting = pin!(broker.acquire_slot_cancellable(&lane, 2, 1, disconnect_rx));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(waiting.as_mut().poll(&mut context).is_pending());
+            // The slot passes to connection 2, which stops waiting before it sees that.
+            broker.release(first.lease_id, 1).unwrap();
+            assert_eq!(broker.lane_status(&lane).unwrap().active_count, 1);
+        }
+        assert_eq!(broker.lane_status(&lane).unwrap().active_count, 0);
+    }
+
+    #[tokio::test]
+    async fn lanes_without_users_are_forgotten() {
+        let broker = ProviderSlotBroker::new();
+        let released = format_lane_key("openai", b"one").unwrap();
+        let disconnected = format_lane_key("openai", b"two").unwrap();
+        let grant = broker.acquire(&released, 1, 1).await.unwrap();
+        broker.acquire(&disconnected, 1, 1).await.unwrap();
+        broker.release(grant.lease_id, 1).unwrap();
+        assert_eq!(broker.release_connection(1), 1);
+        assert!(broker.lock().lanes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lease_ids_are_never_used_twice() {
+        let broker = ProviderSlotBroker::new();
+        let lane = format_lane_key("openai", b"key").unwrap();
+        broker.lock().next_lease_id = u64::MAX;
+        let refused = broker.acquire(&lane, 1, 2).await;
+        assert!(matches!(refused, Err(DaemonError::Internal(_))));
     }
 }

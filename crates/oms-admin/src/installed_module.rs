@@ -1,11 +1,11 @@
 //! Output of the install commands.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::path::PathBuf;
 
 use oms_store::InstalledModule;
 use serde::Serialize;
+
+use crate::{AdminResult, json_output::print_line};
 
 #[derive(Debug, Serialize)]
 pub(crate) struct InstallOutput {
@@ -44,16 +44,29 @@ impl From<InstalledModule> for InstallOutput {
 
 impl InstallOutput {
     /// Print the lines below the heading.
-    pub(crate) fn print_details(&self) {
-        println!("  module           : {}@{}", self.module_id, self.version);
-        println!("  trust_root       : {}", self.trust_root_id);
-        println!("  artifact_sha256  : {}", self.artifact_digest);
-        println!("  activated        : {}", self.activated);
-        println!("  generation_dir   : {}", self.generation_dir.display());
-        println!("  entrypoint       : {}", self.entrypoint_path.display());
-        println!(
+    pub(crate) fn print_details(&self) -> AdminResult<()> {
+        print_line(format_args!(
+            "  module           : {}@{}",
+            self.module_id, self.version
+        ))?;
+        print_line(format_args!("  trust_root       : {}", self.trust_root_id))?;
+        print_line(format_args!(
+            "  artifact_sha256  : {}",
+            self.artifact_digest
+        ))?;
+        print_line(format_args!("  activated        : {}", self.activated))?;
+        print_line(format_args!(
+            "  generation_dir   : {}",
+            self.generation_dir.display()
+        ))?;
+        print_line(format_args!(
+            "  entrypoint       : {}",
+            self.entrypoint_path.display()
+        ))?;
+        print_line(format_args!(
             "  discovered_tools : [{}]",
             self.discovered_tools.join(", ")
-        );
+        ))?;
+        Ok(())
     }
 }

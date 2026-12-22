@@ -61,17 +61,19 @@ impl SessionCoordinator {
     /// and replay payloads in SQLite under the session fence, deletes from the memory backend,
     /// drops the continuation and the replay attachments, and bumps the prompt cache epoch
     /// (RFC-0001 §4.4 Slot 2). Returns the IDs of the erased receipts.
+    ///
+    /// On an error, or if the returned future is dropped, call it again. Until it succeeds, this
+    /// session can still use memory of the scope.
     pub async fn erase_memory_scope(
         &mut self,
         scope: &ExecutionContextScope,
     ) -> Result<Vec<String>, RuntimeError> {
+        self.reconcile_interrupted_run().await?;
         let pass_lock = self.retention.pass_lock();
         let _no_delivery = pass_lock.lock().await;
 
-        let erasure = erase_stored_memory(&self.store, scope, Some(self.storage_fence())).await?;
-        if let Some(revision) = erasure.revision {
-            self.observed_rev = revision;
-        }
+        // Everything in this process that can quote the memory goes first, because the storage
+        // also finishes if nobody waits for its answer.
         if !self.revoked_scopes.contains(scope) {
             self.revoked_scopes.push(scope.clone());
         }
@@ -84,8 +86,14 @@ impl SessionCoordinator {
             .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
         self.planner = PromptPlanner::new(cfg);
 
-        // Best effort: the erasure itself is committed.
-        if let Ok(erase_journal) = self.make_journal_entry(
+        // Set while an answer of the storage is missing, so that the next run catches up with it.
+        self.needs_reconciliation = true;
+        let erasure = erase_stored_memory(&self.store, scope, Some(self.storage_fence())).await?;
+        if let Some(revision) = erasure.revision {
+            self.observed_rev = revision;
+        }
+
+        let erase_journal = self.make_journal_entry(
             self.next_turn_id,
             None,
             None,
@@ -94,20 +102,21 @@ impl SessionCoordinator {
                 "kind": "memory_scope_erased",
                 "erased_count": erasure.erased_receipts.len(),
             }),
-        ) {
-            let commit = GroupedExchangeCommit {
-                fence: self.storage_fence(),
-                terminal_journal_entries: vec![erase_journal],
-                canonical_messages: Vec::new(),
-                adopted_injection_ids: Vec::new(),
-                retention_records: Vec::new(),
-                continuation_update: Some(None),
-                id_counters: Some(self.current_id_counters()),
-                replay_attachments: Vec::new(),
-            };
-            if let Ok(new_rev) = self.commit_grouped_exchange_atomic_async(commit).await {
-                self.observed_rev = new_rev;
-            }
+        )?;
+        let commit = GroupedExchangeCommit {
+            fence: self.storage_fence(),
+            terminal_journal_entries: vec![erase_journal],
+            canonical_messages: Vec::new(),
+            adopted_injection_ids: Vec::new(),
+            retention_records: Vec::new(),
+            continuation_update: Some(None),
+            id_counters: Some(self.current_id_counters()),
+            replay_attachments: Vec::new(),
+        };
+        // Best effort: the erasure itself is committed.
+        if let Ok(new_rev) = self.commit_grouped_exchange_atomic_async(commit).await {
+            self.observed_rev = new_rev;
+            self.needs_reconciliation = false;
         }
 
         if let Some(memory) = &self.memory {

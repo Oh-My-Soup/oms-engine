@@ -14,7 +14,7 @@ use crate::{
     clock::now_unix_secs,
     durable_files::{atomic_write_file, ensure_trusted_dir},
     error::StoreError,
-    grants::tools_exceeding_capabilities,
+    grants::{GrantCheck, tools_exceeding_capabilities},
     lockfile::{LockedModuleEntry, ProjectLockfile},
 };
 
@@ -24,6 +24,9 @@ impl StoreManager {
     /// context-bound grant in [`HostGrantStore`], updating BOTH the active pointer and the
     /// active context lockfile consistently.
     ///
+    /// If the archive was installed from several stores, the module of a store with a grant in
+    /// `context` is activated.
+    ///
     /// [`HostGrantStore`]: crate::grants::HostGrantStore
     pub fn activate_installed(
         &self,
@@ -31,8 +34,7 @@ impl StoreManager {
         context: &ExecutionContextScope,
         policy_epoch: PolicyEpoch,
     ) -> Result<InstalledModule, StoreError> {
-        let receipt_path = self.receipt_path(artifact_digest);
-        let receipt: GenerationReceipt = load_json_no_symlink(&receipt_path)?;
+        let receipt = self.receipt_to_activate(artifact_digest, context, policy_epoch)?;
         let generation_dir = self.generation_dir(artifact_digest);
 
         if receipt.identity != receipt.target.module_identity() {
@@ -54,12 +56,7 @@ impl StoreManager {
             policy_epoch,
         )?;
         tools_exceeding_capabilities(&receipt.discovered_tools, &grant.capabilities)?;
-        let grant_check = self.grant_store.is_authorized(
-            &receipt.identity,
-            context,
-            &receipt.target.requested_capabilities,
-            policy_epoch,
-        )?;
+        let grant_check = GrantCheck::Authorized { grant };
 
         self.activate_generation_in_context(&receipt, context, policy_epoch)?;
 
@@ -74,6 +71,30 @@ impl StoreManager {
             requested_capabilities: receipt.target.requested_capabilities,
             discovered_tools: receipt.discovered_tools,
         })
+    }
+
+    /// Choose the receipt whose module has a grant in `context`, or the first one if none has.
+    fn receipt_to_activate(
+        &self,
+        artifact_digest: &ArtifactDigest,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+    ) -> Result<GenerationReceipt, StoreError> {
+        let mut receipts = self.receipts_of_artifact(artifact_digest)?;
+        let mut chosen = 0;
+        for (index, receipt) in receipts.iter().enumerate() {
+            let grant_check = self.grant_store.is_authorized(
+                &receipt.identity,
+                context,
+                &receipt.target.requested_capabilities,
+                policy_epoch,
+            )?;
+            if grant_check.is_authorized() {
+                chosen = index;
+                break;
+            }
+        }
+        Ok(receipts.swap_remove(chosen))
     }
 
     /// Consistently update BOTH the active module pointer and the active context's
@@ -177,7 +198,12 @@ impl StoreManager {
         }
         let pending: ActiveModulePointer = load_json_no_symlink(&pending_path)?;
         let active = self.active_module(module_id, context)?;
-        if pending == active && active.identity == receipt.identity {
+        if pending == active {
+            if active.identity != receipt.identity {
+                // The caller verifies the generation that was active before. Whoever verifies the
+                // new one still needs the proof.
+                return Ok(());
+            }
             let lockfile_path = self.lockfile_path_for_context(context);
             let mut lockfile = ProjectLockfile::load_or_new(&lockfile_path)?;
             lockfile.upsert_entry(LockedModuleEntry::from_signed_target(&receipt.target));

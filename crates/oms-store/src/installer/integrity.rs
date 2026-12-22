@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use super::{
     layout::StoreManager,
     publication::check_host_versions,
-    records::{GenerationReceipt, LockfileAuditEntry, VerifyReport},
+    records::{ActiveModulePointer, GenerationReceipt, LockfileAuditEntry, VerifyReport},
 };
 use crate::{error::StoreError, lockfile::ProjectLockfile};
 
@@ -48,7 +48,20 @@ impl StoreManager {
         context: &ExecutionContextScope,
         policy_epoch: PolicyEpoch,
     ) -> Result<VerifyReport, StoreError> {
-        let pointer = self.active_module(module_id, context)?;
+        verify_current(
+            || self.active_module(module_id, context),
+            |pointer| self.verify_pointer(pointer, module_id, context, policy_epoch),
+        )
+    }
+
+    /// Verify the generation that `pointer` names, and that `oms.lock` agrees with it.
+    fn verify_pointer(
+        &self,
+        pointer: &ActiveModulePointer,
+        module_id: &str,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+    ) -> Result<VerifyReport, StoreError> {
         if pointer.identity.module_id.as_str() != module_id {
             return Err(StoreError::TamperDetected {
                 module_id: module_id.to_owned(),
@@ -59,25 +72,7 @@ impl StoreManager {
             });
         }
 
-        let receipt_path = self.receipt_path(&pointer.identity.artifact_digest);
-        if !receipt_path.exists() {
-            return Err(StoreError::TamperDetected {
-                module_id: module_id.to_owned(),
-                reason: format!(
-                    "missing host generation receipt '{}'",
-                    receipt_path.display()
-                ),
-            });
-        }
-        let receipt: GenerationReceipt = load_json_no_symlink(&receipt_path)?;
-
-        if receipt.identity != pointer.identity {
-            return Err(StoreError::TamperDetected {
-                module_id: module_id.to_owned(),
-                reason: "active pointer cryptographic identity disagrees with generation receipt"
-                    .to_owned(),
-            });
-        }
+        let receipt = self.load_receipt(&pointer.identity)?;
         if receipt.target.manifest_sha256 != pointer.manifest_sha256 {
             return Err(StoreError::DigestMismatch {
                 subject: format!("manifest digest in active pointer for '{module_id}'"),
@@ -136,17 +131,16 @@ impl StoreManager {
             policy_epoch,
         )?;
 
-        let entrypoint_path = self.entrypoint_path(&pointer);
         Ok(VerifyReport {
-            identity: pointer.identity,
+            identity: pointer.identity.clone(),
             trust_class: pointer.trust_class,
             generation_dir,
-            entrypoint_path,
+            entrypoint_path: self.entrypoint_path(pointer),
             verified_file_count,
-            manifest_sha256: pointer.manifest_sha256,
+            manifest_sha256: pointer.manifest_sha256.clone(),
             lockfile_verified,
             grant_check,
-            discovered_tools: pointer.discovered_tools,
+            discovered_tools: pointer.discovered_tools.clone(),
         })
     }
 
@@ -163,9 +157,11 @@ impl StoreManager {
         for entry in &lockfile.modules {
             let identity = entry.module_identity();
             let installed_generation_present = self.generation_dir(&entry.artifact_digest).exists();
-            let activated_in_context = self
-                .active_module(entry.module_id.as_str(), context)
-                .is_ok_and(|ptr| ptr.identity == identity);
+            let activated_in_context = match self.active_module(entry.module_id.as_str(), context) {
+                Ok(pointer) => pointer.identity == identity,
+                Err(StoreError::ModuleNotInstalled { .. }) => false,
+                Err(error) => return Err(error),
+            };
             let grant_check = self.grant_store.is_authorized(
                 &identity,
                 context,
@@ -180,6 +176,27 @@ impl StoreManager {
             });
         }
         Ok(results)
+    }
+}
+
+/// Run `check` on the pointer that `current` returns, and again if it failed while another process
+/// activated a different generation. The pointer and `oms.lock` are then from different
+/// activations, which looks like tampering but is none.
+fn verify_current<P: PartialEq, T>(
+    current: impl Fn() -> Result<P, StoreError>,
+    check: impl Fn(&P) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    let mut pointer = current()?;
+    loop {
+        let failure = match check(&pointer) {
+            Ok(report) => return Ok(report),
+            Err(error) => error,
+        };
+        let newer = current()?;
+        if newer == pointer {
+            return Err(failure);
+        }
+        pointer = newer;
     }
 }
 
@@ -346,8 +363,108 @@ pub(super) fn load_json_no_symlink<T: for<'de> Deserialize<'de>>(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
+    use oms_contracts::ExecutionContextScope;
+
+    use super::{super::test_installs::TestInstalls, *};
+
+    const CONTEXT: ExecutionContextScope = ExecutionContextScope::UserGlobal;
+    const MODULE_ID: &str = TestInstalls::MODULE_ID;
+
+    #[tokio::test]
+    async fn an_upgrade_during_the_check_is_not_tampering() {
+        let installs = TestInstalls::new();
+        let manager = &installs.manager;
+        let first = installs.install("store", "0.1.0").await;
+        let second = installs.stage("store", "0.2.0").await;
+
+        let epoch = PolicyEpoch::initial();
+        let checks = Cell::new(0);
+        let report = verify_current(
+            || manager.active_module(MODULE_ID, &CONTEXT),
+            |pointer| {
+                if checks.replace(checks.get() + 1) == 0 {
+                    assert_eq!(pointer.identity, first.identity);
+                    installs.activate(&second);
+                }
+                manager.verify_pointer(pointer, MODULE_ID, &CONTEXT, epoch)
+            },
+        )
+        .unwrap();
+        assert_eq!(report.identity, second.identity);
+        assert_eq!(checks.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn checking_the_previous_version_keeps_the_trace_of_an_interrupted_activation() {
+        let installs = TestInstalls::new();
+        let manager = &installs.manager;
+        let first = installs.install("store", "0.1.0").await;
+        let first_receipt = manager.load_receipt(&first.identity).unwrap();
+        let lockfile_path = manager.lockfile_path_for_context(&CONTEXT);
+        let old_lockfile = fs::read(&lockfile_path).unwrap();
+        let second = installs.install("store", "0.2.0").await;
+
+        // The second activation stopped before it wrote the lockfile.
+        fs::copy(
+            manager.active_pointer_path(MODULE_ID, &CONTEXT),
+            manager.pending_pointer_path(MODULE_ID, &CONTEXT),
+        )
+        .unwrap();
+        fs::write(&lockfile_path, &old_lockfile).unwrap();
+
+        // This check began before the second activation.
+        manager
+            .finish_interrupted_activation(&first_receipt, &CONTEXT)
+            .unwrap();
+        let report = manager.verify_installed(MODULE_ID, &CONTEXT).unwrap();
+        assert_eq!(report.identity, second.identity);
+        assert!(report.lockfile_verified);
+    }
+
+    #[tokio::test]
+    async fn one_archive_can_be_installed_from_two_stores() {
+        let installs = TestInstalls::new();
+        let manager = &installs.manager;
+        let other_context = ExecutionContextScope::Profile {
+            profile_id: "other".to_owned(),
+        };
+
+        let local = installs.install("local", "0.1.0").await;
+        let official = installs.install("official", "0.1.0").await;
+        assert_eq!(
+            local.identity.artifact_digest,
+            official.identity.artifact_digest
+        );
+        assert_ne!(local.identity, official.identity);
+        let report = manager.verify_installed(MODULE_ID, &CONTEXT).unwrap();
+        assert_eq!(report.identity, official.identity);
+
+        // Each context can use the module of either store, also without a new download.
+        for installed in [&local, &official] {
+            installs.grant(&installed.identity, &other_context);
+            manager
+                .activate_installed(
+                    &installed.identity.artifact_digest,
+                    &other_context,
+                    PolicyEpoch::initial(),
+                )
+                .unwrap();
+            let report = manager.verify_installed(MODULE_ID, &other_context).unwrap();
+            assert_eq!(report.identity, installed.identity);
+            manager
+                .grant_store
+                .revoke(&installed.identity, &other_context)
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod alternate_stream_tests {
     use tempfile::TempDir;
 
     use super::*;

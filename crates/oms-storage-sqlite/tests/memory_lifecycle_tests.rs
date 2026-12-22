@@ -648,3 +648,31 @@ async fn a_fork_takes_over_the_latest_compaction_epoch() {
     assert_eq!(journal[0].session_id, child);
     assert_eq!(journal[0].payload_json["epoch_entry_id"], 2);
 }
+
+/// Mode instructions of middleware stay. A note is memory, whatever its name contains.
+#[test]
+fn a_note_named_like_a_mode_instruction_is_erased() {
+    const NOTE: &str = "02:2147483647:oms-memory-local:note:a:mode-gate-b";
+    const INSTRUCTION: &str = "00:2147483647:oms/middleware-core/mode-gate:mode-gate-plan";
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let scope = project("a");
+    let session_id = create_session(&store, 1, &scope);
+    let revision = store_receipt(&store, &fence(session_id, 0), NOTE, b"a memory", &scope);
+    store_receipt(
+        &store,
+        &fence(session_id, revision),
+        INSTRUCTION,
+        b"plan only",
+        &scope,
+    );
+
+    let erasure = store.erase_memory_scope(&scope, None).unwrap();
+
+    assert_eq!(erasure.erased_receipts, [NOTE]);
+    assert!(store.load_receipt_content(NOTE, session_id).is_err());
+    assert_eq!(
+        store.load_receipt_content(INSTRUCTION, session_id).unwrap(),
+        b"plan only"
+    );
+}

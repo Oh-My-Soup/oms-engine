@@ -1,12 +1,11 @@
 //! Summary of the modules that are active in a context.
 
-use std::{fs, path::PathBuf};
-
 use oms_contracts::ExecutionContextScope;
+use oms_platform_user::TEMP_FILE_PREFIX;
 
 use super::{
     integrity::load_json_no_symlink,
-    layout::StoreManager,
+    layout::{StoreManager, dir_entries},
     records::{ActiveModulePointer, ProfileModuleEntry, ProfileSummary},
 };
 use crate::{error::StoreError, grants::execution_context_key};
@@ -25,19 +24,14 @@ impl StoreManager {
 
         let mut active_modules = Vec::new();
         if active_dir.exists() {
-            let mut entries: Vec<PathBuf> = fs::read_dir(&active_dir)
-                .map_err(|error| {
-                    StoreError::io(format!("read_dir '{}'", active_dir.display()), error)
-                })?
-                .filter_map(|res| res.ok().map(|entry| entry.path()))
-                .filter(|path| {
-                    path.extension().is_some_and(|ext| ext == "json")
-                        && path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| !n.starts_with(".tmp-"))
-                })
-                .collect();
+            let mut entries = dir_entries(&active_dir)?;
+            entries.retain(|path| {
+                path.extension().is_some_and(|ext| ext == "json")
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| !name.starts_with(TEMP_FILE_PREFIX))
+            });
             entries.sort();
 
             for path in entries {

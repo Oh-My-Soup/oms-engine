@@ -14,13 +14,13 @@ use sha2::{Digest, Sha256};
 
 use super::error::SessionMoveError;
 use crate::{
-    schema::{UNSCOPED_BLOB_SCOPE, verify_digest_and_blob_ref},
+    schema::{UNSCOPED_BLOB_SCOPE, blob_ref_for_digest},
     store::{SessionIdCounters, StoredReplayAttachment},
     transcript_arena::TranscriptArenaRow,
 };
 
 /// Domain separation prefix for 256-bit canonical session move snapshot digests.
-pub const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
+const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
 
 /// Domain prefixes of digests that older builds may have left in a database.
 const SNAPSHOT_DOMAIN_V1: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
@@ -201,22 +201,15 @@ pub(super) fn verify_bundle_blob_integrity(
         }
     }
 
-    let actual_hex = hex::encode(Sha256::digest(&blob.bytes));
-    if actual_hex != blob.sha256_hex {
+    let digest = ContentDigest::sha256_of(&blob.bytes);
+    if digest.as_hex() != blob.sha256_hex {
         return Err(SessionMoveError::DigestMismatch {
             context: format!("bundle blob `{}` bytes", blob.blob_ref),
             expected: blob.sha256_hex.clone(),
-            actual: actual_hex,
+            actual: digest.as_hex().to_owned(),
         });
     }
-    let digest = ContentDigest::from_hex(&blob.sha256_hex).map_err(|_| {
-        SessionMoveError::DigestMismatch {
-            context: format!("bundle blob `{}` hex format", blob.blob_ref),
-            expected: "64 lowercase hex chars".to_owned(),
-            actual: blob.sha256_hex.clone(),
-        }
-    })?;
-    let (canonical_ref, _) = verify_digest_and_blob_ref(&digest, &blob.bytes)?;
+    let canonical_ref = blob_ref_for_digest(&digest)?;
     if canonical_ref != blob.blob_ref {
         return Err(SessionMoveError::DigestMismatch {
             context: format!("bundle blob_ref `{}`", blob.blob_ref),
@@ -245,12 +238,12 @@ pub(super) fn decode_digest_hex_32(hex_str: &str) -> Result<[u8; 32], SessionMov
     let raw = hex::decode(hex_str).map_err(|error| {
         SessionMoveError::InvalidBundle(format!("invalid 64-char SHA-256 hex `{hex_str}`: {error}"))
     })?;
-    let arr: [u8; 32] = raw.try_into().map_err(|_| {
+    raw.try_into().map_err(|raw: Vec<u8>| {
         SessionMoveError::InvalidBundle(format!(
-            "invalid SHA-256 digest length in `{hex_str}`: expected 32 bytes"
+            "invalid SHA-256 digest length in `{hex_str}`: expected 32 bytes, found {}",
+            raw.len()
         ))
-    })?;
-    Ok(arr)
+    })
 }
 
 /// Compute a deterministic, domain-separated 256-bit SHA-256 digest over the complete logical

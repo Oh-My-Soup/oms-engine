@@ -2,9 +2,10 @@
 
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, AuthorizationBinding, EffectLifecycleState, EngineEvent,
-    MiddlewareProposal, ToolCallSpec, ToolInvocation, TurnId,
+    MiddlewareProposal, ToolCallSpec, ToolInvocation, ToolOutcome, TurnId,
 };
 use oms_kernel::{ApprovalBinding, ApprovalChannel, DenyReason, KernelError, PolicyDecision};
+use oms_sdk::CancelSignal;
 use serde_json::Value;
 
 use super::{AuthorizedCall, ToolBatch, prepare::PreparedCall, record::Refusal};
@@ -16,8 +17,8 @@ use crate::{
     },
     error::RuntimeError,
     kernel_bridge::{
-        approval_context_from_binding, canonical_op_content_digest, to_kernel_logical_call_id,
-        to_kernel_scheduling_class, validate_json_schema,
+        approval_context_from_binding, canonical_op_content_digest, canonical_op_digest,
+        to_kernel_logical_call_id, to_kernel_scheduling_class, validate_json_schema,
     },
     tool_host::RegisteredTool,
 };
@@ -31,27 +32,29 @@ enum ApprovalRound {
 }
 
 impl SessionCoordinator {
-    /// `Prepared -> Authorized | Denied`. An authorized call is queued in the verified
-    /// `FrontierScheduler`.
+    /// `Prepared -> Authorized | Denied | Cancelled`. An authorized call is queued in the verified
+    /// `FrontierScheduler`. A cancellation of the turn withdraws an open approval prompt.
     pub(super) async fn authorize_call(
         &mut self,
         batch: &mut ToolBatch,
         slot_idx: usize,
         prepared: PreparedCall,
+        mut cancel: CancelSignal,
     ) -> Result<(), RuntimeError> {
         let mut invalidations = 0;
-        let decision = self
-            .decide_call(
-                batch.turn_id,
-                &batch.slot(slot_idx)?.spec,
-                prepared,
-                &mut invalidations,
-            )
-            .await;
+        let spec = &batch.slot(slot_idx)?.spec;
+        let decision = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            decision = self.decide_call(batch.turn_id, spec, prepared, &mut invalidations) => {
+                Some(decision)
+            }
+        };
         batch.approval_invalidations += invalidations;
         let (authorized, arguments) = match decision {
-            Ok(decided) => decided,
-            Err(refusal) => return self.refuse_prepared(batch, slot_idx, refusal).await,
+            Some(Ok(decided)) => decided,
+            Some(Err(refusal)) => return self.refuse_prepared(batch, slot_idx, refusal).await,
+            None => return self.cancel_prepared(batch, slot_idx).await,
         };
 
         batch.kernel.authorize_call(slot_idx)?;
@@ -74,6 +77,34 @@ impl SessionCoordinator {
             .enqueue(to_kernel_logical_call_id(logical_call_id), scheduling_class)?;
         batch.queue.push(slot_idx);
         Ok(())
+    }
+
+    /// `Proposed -> Cancelled`, for a call that nobody looked at before the turn was cancelled.
+    pub(super) async fn cancel_proposed(
+        &mut self,
+        batch: &mut ToolBatch,
+        slot_idx: usize,
+    ) -> Result<(), RuntimeError> {
+        let spec = &batch.slot(slot_idx)?.spec;
+        let op_digest = canonical_op_digest(&spec.tool_name, &spec.arguments_json);
+        batch.kernel.prepare_call(slot_idx, op_digest)?;
+        self.cancel_prepared(batch, slot_idx).await
+    }
+
+    /// `Prepared -> Cancelled`. The kernel reaches that state only through `Authorized`. The call
+    /// is not queued in between, so it cannot run.
+    async fn cancel_prepared(
+        &mut self,
+        batch: &mut ToolBatch,
+        slot_idx: usize,
+    ) -> Result<(), RuntimeError> {
+        batch.kernel.authorize_call(slot_idx)?;
+        batch.kernel.cancel_before_commit_call(slot_idx)?;
+        let outcome = ToolOutcome::Cancelled {
+            reason: "turn cancelled before this call was approved".to_owned(),
+            non_execution_proven: true,
+        };
+        self.end_call_that_never_ran(batch, slot_idx, outcome).await
     }
 
     /// Decide a call and return what it was approved for with its final arguments.

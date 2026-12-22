@@ -116,16 +116,14 @@ pub(crate) fn sync_tree(root: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Mark all files and subdirectories beneath `root` read-only (on Unix `0o500` exec files &
-/// subdirs, `0o400` non-exec files; on Windows the read-only attribute of files). When `include_root` is `false`, `root` itself stays writable (`0o700`)
-/// so Linux `rename(2)` across parent directories (`staging/` -> `generations/`) can update `..`,
-/// after which the caller sets `0o500` on the published generation directory.
-pub(crate) fn make_tree_readonly(root: &Path, include_root: bool) -> Result<(), StoreError> {
+/// Mark the files and subdirectories beneath `root` read-only (on Unix `0o500` exec files &
+/// subdirs, `0o400` non-exec files; on Windows the read-only attribute of files). `root` itself
+/// keeps its mode, so that it can still be renamed. The caller protects it afterwards.
+pub(crate) fn make_children_readonly(root: &Path) -> Result<(), StoreError> {
     let mut stack = vec![root.to_path_buf()];
-    let mut dirs_postorder: Vec<PathBuf> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
 
     while let Some(dir) = stack.pop() {
-        dirs_postorder.push(dir.clone());
         let entries = fs::read_dir(&dir)
             .map_err(|error| StoreError::io(format!("read_dir '{}'", dir.display()), error))?;
         for entry in entries {
@@ -145,6 +143,7 @@ pub(crate) fn make_tree_readonly(root: &Path, include_root: bool) -> Result<(), 
                 });
             }
             if meta.is_dir() {
+                subdirs.push(path.clone());
                 stack.push(path);
             } else if meta.is_file() {
                 system::make_file_readonly(&path, &meta).map_err(|error| {
@@ -154,10 +153,7 @@ pub(crate) fn make_tree_readonly(root: &Path, include_root: bool) -> Result<(), 
         }
     }
 
-    for dir in dirs_postorder.into_iter().rev() {
-        if !include_root && dir == root {
-            continue;
-        }
+    for dir in subdirs.into_iter().rev() {
         make_dir_readonly(&dir).map_err(|error| {
             StoreError::io(format!("chmod dir 0o500 '{}'", dir.display()), error)
         })?;
@@ -214,7 +210,7 @@ mod tests {
     #[test]
     fn a_refused_directory_is_trusted_after_the_suggested_repair() {
         let root = TempDir::new().unwrap();
-        let dir = root.path().join("data");
+        let dir = root.path().join("user's data");
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
 

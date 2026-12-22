@@ -1,7 +1,8 @@
 //! Ed25519 keys and signatures.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 use crate::error::StoreError;
 
@@ -22,7 +23,7 @@ impl std::fmt::Debug for StoreKeypair {
 impl StoreKeypair {
     /// Generate a fresh Ed25519 keypair from OS CSPRNG.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         Self { signing_key }
     }
 
@@ -53,14 +54,14 @@ impl StoreKeypair {
     }
 
     /// Sign `message` with Ed25519 and return the 128-character lowercase hex signature.
-    pub fn sign_bytes(&self, message: &[u8]) -> String {
+    pub(crate) fn sign_bytes(&self, message: &[u8]) -> String {
         let sig = self.signing_key.sign(message);
         hex::encode(sig.to_bytes())
     }
 }
 
 /// Decode a 64-char hex Ed25519 verifying key.
-pub fn decode_verifying_key(public_key_hex: &str) -> Result<VerifyingKey, StoreError> {
+pub(crate) fn decode_verifying_key(public_key_hex: &str) -> Result<VerifyingKey, StoreError> {
     let raw = hex::decode(public_key_hex.trim()).map_err(|error| {
         StoreError::InvalidTrustRoot(format!("invalid Ed25519 public key hex: {error}"))
     })?;
@@ -76,7 +77,7 @@ pub fn decode_verifying_key(public_key_hex: &str) -> Result<VerifyingKey, StoreE
 }
 
 /// Verify an Ed25519 detached signature (hex-encoded) over `message` against `public_key_hex`.
-pub fn verify_ed25519_signature(
+pub(crate) fn verify_ed25519_signature(
     public_key_hex: &str,
     message: &[u8],
     signature_hex: &str,

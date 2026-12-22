@@ -1,9 +1,7 @@
 //! `oms run`: one durable turn without the terminal UI.
 
 use std::{
-    fs,
-    io::Write,
-    path::Path,
+    io::{stderr, stdout},
     pin::pin,
     sync::{Arc, Mutex},
 };
@@ -11,49 +9,40 @@ use std::{
 use oms_admin::{
     context_scope::parse_context_scope,
     json_output::print_json,
-    terminal_text::{TerminalTextFilter, clean_terminal_text, escape_json_controls},
+    terminal_text::{clean_terminal_text, escape_json_controls},
 };
-use oms_contracts::{
-    AuthorizationDomain, BranchId, CapabilitySpec, CredentialScope, EngineEvent, LeaseEpoch,
-    ProviderAccountAffinity, RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId,
-};
+use oms_contracts::{AuthorizationDomain, BranchId, LeaseEpoch, ResourceHandleId, SessionId};
 use oms_memory_local::LocalMemorySystem;
 use oms_model_catalog::{
     default_oms_agent_dir, load_default_oms_live_model, load_live_model_from_agent_dir,
 };
 use oms_platform_user::{home_dir, private::create_dir_all};
-use oms_provider_openai::{
-    AnyOpenAiProvider, ChatCompletionsCompat, DEFAULT_OPENAI_RESPONSES_ENDPOINT, OpenAiApiKind,
-    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, PROVIDER_MODULE_ID, ThinkingCallback,
-    resolve_chat_completions_endpoint,
-};
+use oms_provider_openai::ThinkingCallback;
 use oms_runtime::{
     AutoApproveTrustedChannel, DenyAllApprovalChannel, RuntimeError, SessionCoordinator,
-    SessionCoordinatorConfig, SqliteContributionResolver, SqliteReplayPayloadStore, ToolHost,
-    ToolRegistry, TurnSummary, WasmComponentConfig, readonly_workspace_authority_layers,
+    SessionCoordinatorConfig, ToolHost, ToolRegistry, TurnSummary, WasmComponentConfig,
+    readonly_workspace_authority_layers,
 };
-use oms_sdk::{
-    CancelSignal, ContributionResolver, EpochProvider, Provider, SdkError, SessionStore,
-};
-use oms_security_runtime::{
-    BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor, account_tag, canonical_origin,
-};
+use oms_sdk::{CancelSignal, SdkError};
+use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs};
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{HostGrantStore, StoreManager, execution_context_key, project_context_scope};
 use serde::Serialize;
-use url::Url;
 
 use crate::{
-    CliResult, RunArgs,
+    CliResult,
+    cli_args::RunArgs,
+    env_key_provider::{RunProvider, build_env_key_provider},
+    event_printer::{print_events, show},
     interrupt::wait_for_interrupt,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
         provider_capabilities,
     },
-    redaction::{build_cli_api_key_redactor, scrub_text_with_optional_redactor},
+    redaction::scrub_text_with_optional_redactor,
     retention_flush::{flush_retention, record_late_answers},
+    session_choice::next_unused_session_id,
+    workspace_policy::{is_inside, reject_workspace_with_home, workspace_instructions},
 };
 
 #[derive(Debug, Serialize)]
@@ -74,30 +63,6 @@ struct RunSummaryOutput {
     replayed_receipt_ids: Vec<String>,
     recovered_effects_count: usize,
     loaded_modules: Vec<String>,
-}
-
-/// Whether `path` is `dir` or below it, with symlinks resolved.
-pub(crate) fn is_inside(path: &Path, dir: &Path) -> bool {
-    let real_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let real_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    real_path.starts_with(real_dir)
-}
-
-/// Refuse a workspace that would let tools read the home directory, which holds provider keys.
-fn reject_workspace_with_home(workspace: &Path, home: Option<&Path>) -> CliResult<()> {
-    let Some(home) = home else {
-        return Ok(());
-    };
-    let workspace_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let home_canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-    if home_canon.starts_with(&workspace_canon) {
-        return Err(format!(
-            "--workspace `{}` is or contains the home directory `{}`, so tools could read OMS credentials; choose a project directory",
-            workspace.display(),
-            home.display()
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
@@ -180,23 +145,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         (None, true) => {
             return Err("--session-id is required when using --resume".to_owned());
         }
-        (None, false) => {
-            let mut candidate = 1u64;
-            loop {
-                let sid = SessionId::new(candidate);
-                let exists = session_store
-                    .load_header(sid)
-                    .await
-                    .map_err(|error| format!("failed checking session {candidate}: {error}"))?
-                    .is_some();
-                if !exists {
-                    break sid;
-                }
-                candidate = candidate
-                    .checked_add(1)
-                    .ok_or_else(|| "exhausted session IDs".to_owned())?;
-            }
-        }
+        (None, false) => next_unused_session_id(&session_store).await?,
     };
 
     // 4. Construct shared `LiveEpochFence` synchronized with `HostGrantStore`.
@@ -237,12 +186,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         }
     });
 
-    let (provider, provider_needs, effective_model, redactor): (
-        Arc<dyn Provider>,
-        Vec<CapabilitySpec>,
-        String,
-        Option<StreamingLiteralRedactor>,
-    ) = if args.oms_catalog {
+    let (provider, provider_needs, effective_model, redactor): RunProvider = if args.oms_catalog {
         let mut loaded = match &args.oms_agent_dir {
             Some(dir) => {
                 load_live_model_from_agent_dir(dir, args.model.as_deref(), Some(epochs.clone()))
@@ -265,11 +209,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
 
         apply_catalog_overrides(&mut loaded, args.endpoint.as_deref(), api_flag_override)?;
 
-        let ws_instructions = format!(
-            "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
-            ws_handle.as_str(),
-            ws_handle.as_str()
-        );
+        let ws_instructions = workspace_instructions(&ws_handle);
         let prov = build_any_openai_provider_from_loaded(
             &loaded,
             epochs.clone(),
@@ -282,149 +222,14 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
             provider_capabilities(&loaded.profile.endpoint_url, &loaded.profile.secret_handle)?;
         (prov, needs, loaded.profile.model_id, Some(loaded.redactor))
     } else {
-        let raw_endpoint = args
-            .endpoint
-            .as_deref()
-            .unwrap_or(DEFAULT_OPENAI_RESPONSES_ENDPOINT)
-            .trim();
-        let model_name = args
-            .model
-            .as_deref()
-            .unwrap_or("gpt-5-codex")
-            .trim()
-            .to_owned();
-
-        let api_kind = match api_flag_override {
-            Some(explicit) => explicit,
-            None => {
-                if raw_endpoint
-                    .trim_end_matches('/')
-                    .ends_with("/chat/completions")
-                {
-                    OpenAiApiKind::ChatCompletions
-                } else {
-                    OpenAiApiKind::Responses
-                }
-            }
-        };
-
-        let resolved_endpoint = match api_kind {
-            OpenAiApiKind::Responses => raw_endpoint.to_owned(),
-            OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(raw_endpoint),
-        };
-
-        let parsed_endpoint = Url::parse(&resolved_endpoint)
-            .map_err(|error| format!("invalid --endpoint URL `{resolved_endpoint}`: {error}"))?;
-        let endpoint_origin = canonical_origin(&parsed_endpoint)
-            .map_err(|error| format!("invalid --endpoint origin: {error}"))?;
-        let allowed_paths = if parsed_endpoint.path().starts_with('/') {
-            vec![parsed_endpoint.path().to_owned()]
-        } else {
-            Vec::new()
-        };
-
-        let api_key = std::env::var(&args.api_key_env).map_err(|_| {
-            format!(
-                "API key environment variable `{}` is not set",
-                args.api_key_env
-            )
-        })?;
-        if api_key.trim().is_empty() {
-            return Err(format!(
-                "API key environment variable `{}` must not be empty",
-                args.api_key_env
-            ));
-        }
-
-        let secret_handle = SecretHandleId::new("openai-api-key")
-            .map_err(|error| format!("invalid secret handle: {error}"))?;
-
-        let needs = provider_capabilities(&resolved_endpoint, &secret_handle)?;
-        // Another key is another account, whose signed provider state must not be mixed in.
-        let affinity = ProviderAccountAffinity::new(format!("oms-cli-{}", account_tag(&api_key)))
-            .map_err(|error| format!("invalid account affinity: {error}"))?;
-
-        let active_redactor = build_cli_api_key_redactor(&api_key)?;
-        let redactor = Some(active_redactor.clone());
-
-        let http_broker = ScopedHttpCredentialBroker::new(epochs.clone())
-            .map_err(|error| format!("failed to construct HTTP credential broker: {error}"))?
-            .with_redactor(active_redactor.clone());
-        http_broker
-            .register_secret(
-                BrokerSecretEntry::new(
-                    secret_handle.clone(),
-                    api_key,
-                    vec![endpoint_origin],
-                    allowed_paths,
-                )
-                .map_err(|error| {
-                    format!("failed to register provider secret on HTTP broker: {error}")
-                })?
-                .with_allowed_methods(["POST"])
-                .with_credential_scope(CredentialScope {
-                    provider_instance: PROVIDER_MODULE_ID.to_owned(),
-                    account: affinity.clone(),
-                }),
-            )
-            .map_err(|error| format!("failed to register secret entry: {error}"))?;
-        let http_broker = Arc::new(http_broker);
-
-        let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs.clone());
-        let contrib_resolver: Arc<dyn ContributionResolver> = Arc::new(
-            SqliteContributionResolver::new(session_store.clone(), session_id, redactor.clone()),
-        );
-        let replay_store = Arc::new(
-            SqliteReplayPayloadStore::new(session_store.clone(), session_id)
-                .with_redactor(active_redactor),
-        );
-
-        let any_provider = match api_kind {
-            OpenAiApiKind::Responses => {
-                let provider_cfg = OpenAiResponsesConfig::new(
-                    resolved_endpoint,
-                    model_name.clone(),
-                    affinity,
-                    secret_handle,
-                )
-                .with_redirect_policy(RedirectPolicy::DenyAll);
-                let responses_provider =
-                    OpenAiResponsesProvider::new(provider_cfg, Arc::clone(&http_broker) as _)
-                        .map_err(|error| {
-                            format!("failed to construct OpenAiResponsesProvider: {error}")
-                        })?
-                        .with_epoch_provider(epoch_provider)
-                        .with_contribution_resolver(contrib_resolver)
-                        .with_replay_store(replay_store);
-                AnyOpenAiProvider::Responses(responses_provider)
-            }
-            OpenAiApiKind::ChatCompletions => {
-                let provider_cfg = OpenAiChatCompletionsConfig::new(
-                    resolved_endpoint,
-                    model_name.clone(),
-                    affinity,
-                    secret_handle,
-                )
-                .with_compat(ChatCompletionsCompat::default())
-                .with_redirect_policy(RedirectPolicy::DenyAll);
-                let chat_provider =
-                    OpenAiChatCompletionsProvider::new(provider_cfg, Arc::clone(&http_broker) as _)
-                        .map_err(|error| {
-                            format!("failed to construct OpenAiChatCompletionsProvider: {error}")
-                        })?
-                        .with_epoch_provider(epoch_provider)
-                        .with_contribution_resolver(contrib_resolver)
-                        .with_replay_store(replay_store)
-                        .with_thinking_callback(thinking_cb);
-                AnyOpenAiProvider::ChatCompletions(chat_provider)
-            }
-        };
-        (
-            any_provider.into_arc_provider(),
-            needs,
-            model_name,
-            redactor,
-        )
+        build_env_key_provider(
+            &args,
+            api_flag_override,
+            &epochs,
+            &session_store,
+            session_id,
+            thinking_cb,
+        )?
     };
 
     // 7. Load any requested verified confined modules under real OS confinement (`ToolHost`).
@@ -477,11 +282,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         SessionCoordinatorConfig::new(engine_id, session_id, branch_id, &effective_model);
     coord_cfg.context_scope = context_scope.clone();
     coord_cfg.authorization_domain = auth_domain;
-    coord_cfg.system_instructions = format!(
-        "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
-        ws_handle.as_str(),
-        ws_handle.as_str()
-    );
+    coord_cfg.system_instructions = workspace_instructions(&ws_handle);
 
     let output_redactor = redactor.clone();
     let mut builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
@@ -534,104 +335,14 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     };
 
     // 9. Subscribe to `EngineEvent` stream and print streaming updates cleanly.
-    let mut event_rx = coordinator.subscribe_events();
+    let event_rx = coordinator.subscribe_events();
     let stream_human_stdout = !json_output;
-    let event_task = tokio::spawn(async move {
-        let mut saw_text_delta = false;
-        let mut text_filter = TerminalTextFilter::default();
-        let mut reasoning_filter = TerminalTextFilter::default();
-        loop {
-            match event_rx.recv().await {
-                Ok(EngineEvent::AssistantTextDelta { delta, .. }) => {
-                    if stream_human_stdout && !delta.is_empty() {
-                        print!("{}", text_filter.push(&delta));
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort flush of streamed progress output"
-                        )]
-                        let _ = std::io::stdout().flush();
-                        saw_text_delta = true;
-                    }
-                }
-                Ok(EngineEvent::AssistantReasoningDelta { delta, .. }) => {
-                    if stream_human_stdout && !delta.is_empty() {
-                        eprint!("{}", reasoning_filter.push(&delta));
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort flush of streamed progress output"
-                        )]
-                        let _ = std::io::stderr().flush();
-                    }
-                }
-                Ok(EngineEvent::ToolCallStatus {
-                    logical_call_id,
-                    tool_name,
-                    state,
-                    ..
-                }) => {
-                    // The message before a tool call is complete.
-                    print!("{}", text_filter.finish());
-                    eprint!("{}", reasoning_filter.finish());
-                    if stream_human_stdout {
-                        eprintln!(
-                            "[tool #{}: {} -> {:?}]",
-                            logical_call_id.as_u64(),
-                            clean_terminal_text(&tool_name),
-                            state
-                        );
-                    }
-                }
-                Ok(EngineEvent::ToolProgress(upd)) => {
-                    if stream_human_stdout {
-                        eprintln!(
-                            "[tool #{} progress] {}",
-                            upd.logical_call_id.as_u64(),
-                            clean_terminal_text(&upd.message)
-                        );
-                    }
-                }
-                Ok(EngineEvent::ToolCallFinished { result, .. }) => {
-                    if stream_human_stdout {
-                        eprintln!(
-                            "[tool #{} ({}) finished]",
-                            result.logical_call_id.as_u64(),
-                            clean_terminal_text(&result.tool_name)
-                        );
-                    }
-                }
-                Ok(EngineEvent::TurnFailed { code, message, .. }) => {
-                    print!("{}", text_filter.finish());
-                    eprint!("{}", reasoning_filter.finish());
-                    eprintln!(
-                        "[turn_failed:{}] {}",
-                        clean_terminal_text(&code),
-                        clean_terminal_text(&message)
-                    );
-                }
-                Ok(EngineEvent::Warning { code, message }) => {
-                    eprintln!(
-                        "[warning:{}] {}",
-                        clean_terminal_text(&code),
-                        clean_terminal_text(&message)
-                    );
-                }
-                Ok(EngineEvent::Error { code, message }) => {
-                    eprintln!(
-                        "[error:{}] {}",
-                        clean_terminal_text(&code),
-                        clean_terminal_text(&message)
-                    );
-                }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-        print!("{}", text_filter.finish());
-        eprint!("{}", reasoning_filter.finish());
-        if stream_human_stdout && saw_text_delta {
-            println!();
-        }
-    });
+    let event_task = tokio::spawn(print_events(
+        event_rx,
+        stream_human_stdout,
+        stdout(),
+        stderr(),
+    ));
 
     // 10. Execute turn & ALWAYS shut down confined tool processes cleanly.
     let turn_res = run_turn_until_interrupted(&mut coordinator, &args.prompt).await;
@@ -640,14 +351,11 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let shutdown_host_res = tool_host.shutdown_all().await;
     let retention_warning = flush_retention(&coordinator, output_redactor.as_ref()).await;
     drop(coordinator);
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "a printer task panic is already reported; the turn result takes priority"
-    )]
-    let _ = event_task.await;
+    // A panic of the printer has already printed its message.
+    let printed_everything = event_task.await.unwrap_or(false);
     if stream_human_stdout {
         for warning in evidence_warning.iter().chain(&retention_warning) {
-            eprintln!("warning: {warning}");
+            show(&mut stderr(), &format_args!("warning: {warning}\n"));
         }
     }
 
@@ -696,12 +404,28 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     if json_output {
         print_json(&out)?;
     } else {
+        if !printed_everything {
+            show(
+                &mut stderr(),
+                &"[warning:stream_reconciled] the answer above has gaps; complete answer:\n",
+            );
+            show(
+                &mut stdout(),
+                &format_args!("{}\n", clean_terminal_text(&out.final_text)),
+            );
+        }
         if let Some(ref thought) = out.thinking_summary {
-            eprintln!("[thinking] {}", clean_terminal_text(thought));
+            show(
+                &mut stderr(),
+                &format_args!("[thinking] {}\n", clean_terminal_text(thought)),
+            );
         }
         let summary_json = serde_json::to_string(&out)
             .map_err(|error| format!("failed to serialize summary JSON: {error}"))?;
-        eprintln!("{}", escape_json_controls(&summary_json));
+        show(
+            &mut stderr(),
+            &format_args!("{}\n", escape_json_controls(&summary_json)),
+        );
     }
 
     Ok(())
@@ -754,17 +478,5 @@ mod tests {
                 "{text:?}"
             );
         }
-    }
-
-    #[test]
-    fn run_workspace_may_be_inside_home_but_not_contain_it() {
-        let home = Path::new("/nonexistent/home/user");
-        assert!(reject_workspace_with_home(home, Some(home)).is_err());
-        assert!(reject_workspace_with_home(Path::new("/nonexistent/home"), Some(home)).is_err());
-        assert!(reject_workspace_with_home(&home.join("project"), Some(home)).is_ok());
-        assert!(
-            reject_workspace_with_home(Path::new("/nonexistent/home/user2"), Some(home)).is_ok()
-        );
-        assert!(reject_workspace_with_home(home, None).is_ok());
     }
 }

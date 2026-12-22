@@ -167,7 +167,7 @@ impl TcbOptInManifest {
     }
 
     /// Look up an exact approval entry for `(profile_name, module_id, crate_name)`.
-    pub fn find_approval(
+    fn find_approval(
         &self,
         profile_name: &str,
         module_id: &str,

@@ -233,7 +233,11 @@ fn make_tool_call_turn(resp_id: &str, calls: Vec<ToolCallSpec>) -> ProviderTurnR
         assistant_content,
         tool_calls: calls,
         finish_reason: ProviderFinishReason::ToolCalls,
-        usage: TokenUsage::default(),
+        usage: TokenUsage {
+            input_tokens: 7,
+            output_tokens: 2,
+            ..TokenUsage::default()
+        },
         replay_attachments: Vec::new(),
         continuation: None,
     }
@@ -373,6 +377,13 @@ async fn scenario_01_reverse_order_tool_completion_and_scheduler_barriers() {
         .run_turn("Run slow then fast concurrently")
         .await
         .expect("turn succeeds");
+
+    // The second request repeats the first one, so only its tokens are in the context.
+    assert_eq!(
+        (summary.usage.input_tokens, summary.usage.output_tokens),
+        (17, 7)
+    );
+    assert_eq!(summary.context_tokens, 15);
 
     // 1. Prove actual execution completed in REVERSE order (fast finished before slow)!
     assert_eq!(
@@ -702,14 +713,15 @@ async fn scenario_03_confined_plugin_crash_recovers_outcome_unknown() {
     let summary = coord.run_turn("trigger plugin crash").await.unwrap();
 
     assert_eq!(summary.tool_results.len(), 1);
-    assert!(
-        matches!(
-            summary.tool_results[0].outcome,
-            ToolOutcome::OutcomeUnknown { .. }
+    match &summary.tool_results[0].outcome {
+        ToolOutcome::OutcomeUnknown { reason, .. } => assert!(
+            reason.contains("the last words of the module"),
+            "the reason must have the error output of the module: {reason}"
         ),
-        "crashing plugin mid-invocation must produce OutcomeUnknown, got {:?}",
-        summary.tool_results[0].outcome
-    );
+        other => {
+            panic!("crashing plugin mid-invocation must produce OutcomeUnknown, got {other:?}")
+        }
+    }
 
     let mut finished_count = 0usize;
     while let Ok(ev) = ev_rx.try_recv() {
@@ -1824,8 +1836,8 @@ impl TrustedApprovalChannel for DenyWithReasonChannel {
 }
 
 #[tokio::test]
-async fn t1_h5_restricted_path_normalization_and_details_progress_error_redaction() {
-    let secret = "sk-t1-h5-SUPER-SECRET-TOKEN-9999";
+async fn restricted_path_normalization_and_details_progress_error_redaction() {
+    let secret = "sk-paths-SUPER-SECRET-TOKEN-9999";
 
     // 1. Restricted-path normalization under ApprovalMode::Yolo:
     //    `./secrets/key`, `secrets//key`, `secrets/./key`, and `../secrets` MUST all be
@@ -1884,7 +1896,7 @@ async fn t1_h5_restricted_path_normalization_and_details_progress_error_redactio
         ]));
 
         let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
-            "t1_h5",
+            "path_secret",
             secret.as_bytes().to_vec(),
             b"[REDACTED]".to_vec(),
         )])
@@ -1991,7 +2003,7 @@ async fn t1_h5_restricted_path_normalization_and_details_progress_error_redactio
         ]));
 
         let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
-            "t1_h5",
+            "path_secret",
             secret.as_bytes().to_vec(),
             b"[REDACTED]".to_vec(),
         )])
@@ -2655,13 +2667,8 @@ async fn approval_prompts_show_the_arguments_and_say_when_they_are_cut() {
     );
 }
 
-// ============================================================================
-// Wave 2-B Regression Tests: C1, C2, H7, H9, H10, H11, H12, H13, H14, H17,
-// H19, H27, H32, M7, M10, M11, M18, M19, M20, M22, L5
-// ============================================================================
-
 #[tokio::test]
-async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_retention_blobs() {
+async fn atomic_commits_keep_the_acknowledgement_adopt_exactly_and_retain_real_blobs() {
     use oms_contracts::{
         ConnectionEpoch, ContentDigest, Continuation, PromptRegion, RetentionStatus,
     };
@@ -2693,12 +2700,12 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
             let idx = self.step.fetch_add(1, Ordering::SeqCst);
             let _ = event_tx
                 .send(ProviderEvent::RequestAcknowledged {
-                    response_id: Some(format!("resp_h11_{idx}")),
+                    response_id: Some(format!("resp_ack_{idx}")),
                     acknowledged_at_unix_ms: self.ack_ts + (idx as u64),
                 })
                 .await;
             if idx == 0 {
-                // H11: Stream fails AFTER RequestAcknowledged was already observed!
+                // The stream fails after the acknowledgement was already observed.
                 return Err(SdkError::Internal(
                     "upstream SSE reset after ack".to_owned(),
                 ));
@@ -2706,7 +2713,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
             if idx == 1 {
                 // Turn 2 step 0: emit tool call + continuation.
                 let mut turn = make_tool_call_turn(
-                    "resp_h11_1",
+                    "resp_ack_1",
                     vec![ToolCallSpec {
                         logical_call_id: LogicalCallId::new(1),
                         provider_call_id: Some(ProviderCallId::new("call_c1").unwrap()),
@@ -2719,7 +2726,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
                 turn.continuation = Some(Continuation {
                     connection_epoch: ConnectionEpoch::initial(),
                     remote_conversation_id: None,
-                    previous_response_id: Some("resp_h11_1".to_owned()),
+                    previous_response_id: Some("resp_ack_1".to_owned()),
                     acknowledged_input: plan.messages.iter().map(|msg| msg.entry_id).collect(),
                     projection_digest: ContentDigest::sha256_of(b"c1-proj"),
                     delivered_injection_ids: None,
@@ -2727,11 +2734,11 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
                 });
                 return Ok(turn);
             }
-            let mut fin = make_text_turn("resp_h11_2", "Atomic grouped commit complete.");
+            let mut fin = make_text_turn("resp_ack_2", "Atomic grouped commit complete.");
             fin.continuation = Some(Continuation {
                 connection_epoch: ConnectionEpoch::initial(),
                 remote_conversation_id: None,
-                previous_response_id: Some("resp_h11_2".to_owned()),
+                previous_response_id: Some("resp_ack_2".to_owned()),
                 acknowledged_input: plan.messages.iter().map(|msg| msg.entry_id).collect(),
                 projection_digest: ContentDigest::sha256_of(b"c2-proj"),
                 delivered_injection_ids: None,
@@ -2753,7 +2760,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
         .add_note_with_options(
             &scope,
             "note-turn1",
-            "Frozen memory note for H11/H12 verification.",
+            "Frozen memory note.",
             PromptRegion::SessionStartMemory,
             10,
         )
@@ -2792,7 +2799,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
         .expect_err("Turn 1 must return provider error");
     assert!(err.to_string().contains("upstream SSE reset after ack"));
 
-    // H7: EngineEvent::TurnFailed must have been emitted!
+    // The failing turn is announced.
     let mut saw_turn_failed = false;
     while let Ok(ev) = ev_rx.try_recv() {
         if matches!(ev, EngineEvent::TurnFailed { ref message, .. } if message.contains("upstream SSE reset after ack"))
@@ -2800,10 +2807,10 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
             saw_turn_failed = true;
         }
     }
-    assert!(saw_turn_failed, "H7: failing turn must emit TurnFailed");
+    assert!(saw_turn_failed, "failing turn must emit TurnFailed");
 
-    // H11: Receipt from Turn 1 MUST be durably `Acknowledged` with exact `ack_ts`
-    // (NOT overwritten to `DeliveryUnknown` and NOT adopted yet!).
+    // The receipt of turn 1 is durably `Acknowledged` with the exact time of the provider. It is
+    // neither overwritten with `DeliveryUnknown` nor adopted yet.
     let journal_t1 = store.load_journal(sid).await.unwrap();
     let provider_eid_t1 = journal_t1
         .iter()
@@ -2818,20 +2825,16 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
     let receipts_t1 = store
         .load_receipts_for_effect(sid, provider_eid_t1)
         .unwrap();
-    assert_eq!(
-        receipts_t1.len(),
-        1,
-        "H12: receipt bound to provider_effect_id"
-    );
+    assert_eq!(receipts_t1.len(), 1, "receipt bound to provider_effect_id");
     assert_eq!(
         receipts_t1[0].delivery_state,
         DeliveryState::Acknowledged,
-        "H11: RequestAcknowledged must survive stream_turn Err!"
+        "RequestAcknowledged must survive an error of stream_turn"
     );
     assert_eq!(receipts_t1[0].delivered_at_unix_ms, Some(ack_ts));
     let turn1_receipt_id = receipts_t1[0].injection_id.clone();
 
-    // H12: Add a fresh TurnLocalRecall note for Turn 2 and run Turn 2 (tool call + final text).
+    // Turn 2 (tool call and final text) gets a new TurnLocalRecall note.
     memory
         .add_note_with_options(
             &scope,
@@ -2846,8 +2849,8 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
     assert_eq!(summary.final_text, "Atomic grouped commit complete.");
     assert_eq!(summary.tool_results.len(), 1);
 
-    // H12: Turn 1's unrelated `Acknowledged` receipt MUST NOT have been blanket-adopted by
-    // Turn 2's user message or Turn 2's assistant exchange!
+    // Turn 2 does not adopt the unrelated acknowledged receipt of turn 1, neither with its user
+    // message nor with its assistant exchange.
     let turn1_receipt_after = store
         .load_injection_receipt(&turn1_receipt_id)
         .unwrap()
@@ -2855,7 +2858,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
     assert_eq!(
         turn1_receipt_after.delivery_state,
         DeliveryState::Acknowledged,
-        "H12: unrelated Acknowledged receipt from failed Turn 1 must NOT be blanket-adopted by Turn 2!"
+        "the acknowledged receipt of the failed turn 1 must not be adopted by turn 2"
     );
 
     // Turn 2 adopts its own TurnLocalRecall receipt and the session memory of Turn 1, which it
@@ -2881,12 +2884,12 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
                         .iter()
                         .any(|attached| attached.injection_id == receipt.injection_id)
             }),
-            "H12: adopted receipt must be attached to canonical assistant_msg.injection_receipts"
+            "adopted receipt must be attached to canonical assistant_msg.injection_receipts"
         );
     }
 
-    // C1: Terminal tool journal entry must contain the full reconstructible `ToolOutcome` JSON,
-    // AND `provider_response_received` must contain the full `ProviderTurnResult` JSON!
+    // The terminal journal entry of the tool contains the full `ToolOutcome`, and
+    // `provider_response_received` the full `ProviderTurnResult`.
     let journal = store.load_journal(sid).await.unwrap();
     let tool_terminal = journal
         .iter()
@@ -2894,7 +2897,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
         .expect("tool_terminal journal entry present");
     let parsed_outcome: ToolOutcome =
         serde_json::from_value(tool_terminal.payload_json["outcome"].clone())
-            .expect("C1: tool_terminal journal must store reconstructible ToolOutcome JSON");
+            .expect("tool_terminal journal must store reconstructible ToolOutcome JSON");
     assert!(matches!(parsed_outcome, ToolOutcome::Completed { .. }));
 
     let prov_resp = journal
@@ -2902,24 +2905,24 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
         .find(|j| {
             j.payload_json.get("kind").and_then(Value::as_str) == Some("provider_response_received")
         })
-        .expect("C2: provider_response_received present for tool-call turn");
+        .expect("provider_response_received present for tool-call turn");
     let parsed_turn: ProviderTurnResult =
         serde_json::from_value(prov_resp.payload_json["turn_result"].clone())
-            .expect("C2: provider_response_received must store reconstructible ProviderTurnResult");
+            .expect("provider_response_received must store reconstructible ProviderTurnResult");
     assert_eq!(parsed_turn.tool_calls.len(), 1);
 
-    // C2: Continuation must be durably persisted in SQLite!
+    // The continuation is persisted.
     let persisted_cont = store
         .load_continuation(sid)
         .unwrap()
         .expect("persisted continuation");
     assert_eq!(
         persisted_cont.previous_response_id.as_deref(),
-        Some("resp_h11_2")
+        Some("resp_ack_2")
     );
 
-    // H13: Every RetentionRecord's `payload_ref` must resolve to real persisted canonical message
-    // bytes in the session's scoped blob store!
+    // The `payload_ref` of every retention record leads to the bytes of the canonical message in
+    // the blob scope of the session.
     coord.drain_pending_retention().await.unwrap();
     let all_retention = store.load_all_retention(sid).unwrap();
     assert_eq!(
@@ -2932,13 +2935,13 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
         assert_eq!(rec.status, RetentionStatus::BackendAcknowledged);
         let blob_bytes = store
             .load_blob_scoped(&rec.payload_ref, &sess_scope)
-            .expect("H13: retention payload_ref must point to real persisted scoped blob");
+            .expect("retention payload_ref must point to real persisted scoped blob");
         let parsed_msg: oms_contracts::CanonicalMessage =
             serde_json::from_slice(&blob_bytes).expect("blob must deserialize to CanonicalMessage");
         assert_eq!(parsed_msg.entry_id, rec.exchange_entry_id);
     }
 
-    // C2: Also prove `recover_session` adopts a pending completed `provider_response_received`!
+    // Nothing is left for `recover_session` to adopt.
     let pending_outcomes_after = store.load_pending_provider_outcomes(sid).unwrap();
     assert!(
         pending_outcomes_after.is_empty(),
@@ -2947,7 +2950,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
 }
 
 #[tokio::test]
-async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_ids() {
+async fn ids_increase_across_restarts_and_injection_ids_are_scoped_to_the_session() {
     use oms_contracts::TrajectoryEvent;
     use oms_sdk::TrajectoryObserver;
 
@@ -2968,12 +2971,12 @@ async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_i
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let db_path = tmp.path().join("h9_h10.sqlite3");
+    let db_path = tmp.path().join("ids.sqlite3");
     let store = SqliteSessionStore::open(&db_path).unwrap();
     let memory = Arc::new(LocalMemorySystem::open_in_memory().unwrap());
 
-    // H10: Two independent sessions share the SAME UserGlobal memory note and SQLite DB ->
-    // MUST get distinct session-scoped injection_ids and NEVER collide on PRIMARY KEY!
+    // Two sessions share a `UserGlobal` memory note and a database. Their injection IDs are
+    // scoped to the session, so they do not collide on the primary key.
     memory
         .add_note(
             &ExecutionContextScope::UserGlobal,
@@ -3005,12 +3008,12 @@ async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_i
             summary.frozen_receipts[0]
                 .injection_id
                 .starts_with(&format!("inj:s{sid_num}:b1:")),
-            "H10: expected session-scoped injection_id, got {}",
+            "expected session-scoped injection_id, got {}",
             summary.frozen_receipts[0].injection_id
         );
     }
 
-    // H9: Multi-restart strictly monotonic RunId, AttemptId, BatchId, and TrajectoryEvent IDs!
+    // Run, attempt, batch and trajectory event IDs increase strictly across restarts.
     let sid = SessionId::new(9203);
     let bid = BranchId::new(1);
     let traj_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
@@ -3087,7 +3090,7 @@ async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_i
     };
     assert!(
         run2_id > run1_id,
-        "H9: RunId must strictly increase after restart"
+        "RunId must strictly increase after restart"
     );
 
     let c_after_2 = store.load_session_id_counters(sid).unwrap();
@@ -3116,13 +3119,13 @@ async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_i
     for pair in ids.windows(2) {
         assert!(
             pair[0] < pair[1],
-            "H9: trajectory event IDs must strictly increase across restarts: {ids:?}"
+            "trajectory event IDs must strictly increase across restarts: {ids:?}"
         );
     }
 }
 
 #[tokio::test]
-async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending() {
+async fn retention_for_another_backend_stays_pending() {
     use oms_contracts::TargetTriple;
 
     // Failing wrapper for backend A so the retention record stays pending after Turn 1.
@@ -3184,7 +3187,7 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
     // 1. Run Turn 1 with backend A offline during drain -> pending record addressed to backend A!
     {
         let provider = Arc::new(ScriptedProvider::new(vec![make_text_turn(
-            "r_h14_1",
+            "r_backend_a",
             "hello backend A",
         )]));
         let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5");
@@ -3214,7 +3217,7 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
         let acked = coord_b.drain_pending_retention().await.unwrap();
         assert_eq!(
             acked, 0,
-            "H14: wrong backend must NOT acknowledge another backend's records"
+            "wrong backend must NOT acknowledge another backend's records"
         );
         assert_eq!(
             mem_b.retained_records(sid).unwrap(),
@@ -3228,10 +3231,7 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
                 saw_warn = true;
             }
         }
-        assert!(
-            saw_warn,
-            "H14: expected RETENTION_BACKEND_UNAVAILABLE warning"
-        );
+        assert!(saw_warn, "expected RETENTION_BACKEND_UNAVAILABLE warning");
         assert_eq!(store.load_pending_retention(sid).unwrap().len(), 2);
     }
 
@@ -3255,7 +3255,7 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
 }
 
 #[tokio::test]
-async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() {
+async fn reasoning_deltas_active_run_and_cooperative_cancel() {
     use oms_sdk::CancelSignal;
 
     struct ReasoningAndSlowProvider {
@@ -3326,7 +3326,7 @@ async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() 
         .await
         .unwrap();
 
-    // 1. M7: Verify AssistantReasoningDelta carries live (run_id, turn_id) and is redacted!
+    // 1. AssistantReasoningDelta carries the live (run_id, turn_id) and is redacted.
     let mut ev_rx = coord.subscribe_events();
     let summary = coord.run_turn("think carefully").await.unwrap();
     assert!(coord.active_run().is_none());
@@ -3342,21 +3342,15 @@ async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() 
         {
             assert_eq!(run_id, summary.run_id);
             assert_eq!(turn_id, summary.turn_id);
-            assert!(
-                !delta.contains(secret),
-                "M7: reasoning delta leaked secret!"
-            );
+            assert!(!delta.contains(secret), "reasoning delta leaked secret!");
             assert!(delta.contains("[REDACTED]"));
             saw_redacted_reasoning = true;
         }
     }
-    assert!(
-        saw_redacted_reasoning,
-        "M7: expected AssistantReasoningDelta"
-    );
+    assert!(saw_redacted_reasoning, "expected AssistantReasoningDelta");
 
-    // 2. H17 + H19: Cooperative cancel mid-provider-stream observes active_run_tracker,
-    //    emits TurnFailed { code: "CANCELLED" }, clears active_run, and keeps observed_rev exact!
+    // 2. A cancellation in the middle of the provider stream emits TurnFailed { code: "CANCELLED" },
+    //    clears the active run, and keeps observed_rev exact.
     let tracker = coord.active_run_tracker();
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let observed_active_during_run = Arc::new(Mutex::new(None));
@@ -3383,15 +3377,15 @@ async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() 
 
     assert!(
         matches!(cancel_err, RuntimeError::Cancelled),
-        "H17: expected RuntimeError::Cancelled, got {cancel_err:?}"
+        "expected RuntimeError::Cancelled, got {cancel_err:?}"
     );
     assert!(
         observed_active_during_run.lock().unwrap().is_some(),
-        "H19: active_run_tracker must expose live (run_id, turn_id) during turn"
+        "active_run_tracker must expose live (run_id, turn_id) during turn"
     );
     assert!(
         coord.active_run().is_none(),
-        "H19: active_run must be cleared after cancel"
+        "active_run must be cleared after cancel"
     );
 
     // Verify observed_rev matches SQLite header revision exactly (no dropped commit drift!).
@@ -3399,7 +3393,7 @@ async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() 
     assert_eq!(
         coord.observed_rev(),
         hdr.revision,
-        "H17: observed_rev must remain strictly consistent with SQLite header revision"
+        "observed_rev must remain strictly consistent with SQLite header revision"
     );
 
     // Verify TurnFailed { code: "CANCELLED" } was emitted!
@@ -3409,11 +3403,11 @@ async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() 
             saw_cancel_failed = true;
         }
     }
-    assert!(saw_cancel_failed, "H7/H17: expected TurnFailed(CANCELLED)");
+    assert!(saw_cancel_failed, "expected TurnFailed(CANCELLED)");
 }
 
 #[tokio::test]
-async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
+async fn compaction_and_non_persisted_side_question() {
     use oms_contracts::{ConnectionEpoch, ContentDigest, Continuation};
 
     let store = SqliteSessionStore::open_in_memory().unwrap();
@@ -3463,20 +3457,20 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
         .await
         .unwrap();
 
-    // Set a continuation to prove H27 invalidates it and H32 leaves it untouched!
+    // Compaction invalidates a continuation; a side question leaves it untouched.
     let dummy_cont = Continuation {
         connection_epoch: ConnectionEpoch::initial(),
         remote_conversation_id: None,
-        previous_response_id: Some("resp_prev_h27".to_owned()),
+        previous_response_id: Some("resp_prev".to_owned()),
         acknowledged_input: vec![1, 2],
-        projection_digest: ContentDigest::sha256_of(b"h27"),
+        projection_digest: ContentDigest::sha256_of(b"prev-proj"),
         delivered_injection_ids: None,
         expires_at_unix_ms: None,
     };
     coord.set_continuation(Some(dummy_cont.clone()));
 
-    // 1. H32: `/btw` side question MUST NOT change the transcript, the continuation or the
-    //    retention outbox, and MUST redact secrets! Its request is journaled as an effect.
+    // 1. A `/btw` side question changes neither the transcript, the continuation nor the
+    //    retention outbox, and redacts secrets. Its request is journaled as an effect.
     let transcript_len_before_btw = store.load_transcript(sid, bid).await.unwrap().len();
     let journal_len_before_btw = store.load_journal(sid).await.unwrap().len();
     let retention_len_before_btw = store.load_all_retention(sid).unwrap().len();
@@ -3485,10 +3479,7 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
         .run_side_question("Quick side question without mutating session?")
         .await
         .unwrap();
-    assert!(
-        !btw_answer.contains(secret),
-        "H32: side question leaked secret!"
-    );
+    assert!(!btw_answer.contains(secret), "side question leaked secret!");
     assert!(btw_answer.contains("[REDACTED]"));
 
     assert_eq!(
@@ -3526,14 +3517,14 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
     let plans_after_btw = provider.seen_plans();
     assert_eq!(plans_after_btw.last().unwrap().continuation, None);
 
-    // 2. H27: Coordinator-owned verified compaction!
+    // 2. Compaction by the coordinator.
     let limit_tokens = 350u64;
     let compact_res = coord.compact_session(limit_tokens).await.unwrap();
     assert!(compact_res.stage_applied > 0);
     assert!(compact_res.before_tokens > compact_res.after_tokens);
     assert!(
         5 * compact_res.after_tokens <= 4 * limit_tokens,
-        "H27: must satisfy 80% hysteresis budget: 5 * {} <= 4 * {}",
+        "must satisfy 80% hysteresis budget: 5 * {} <= 4 * {}",
         compact_res.after_tokens,
         limit_tokens
     );
@@ -3560,14 +3551,14 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
     let final_plan = provider.seen_plans().pop().unwrap();
     assert!(
         final_plan.messages.len() < coord.transcript().len(),
-        "H27: provider turn after compact_session must use compacted projection ({} < {})",
+        "provider turn after compact_session must use compacted projection ({} < {})",
         final_plan.messages.len(),
         coord.transcript().len()
     );
 }
 
 #[tokio::test]
-async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
+async fn live_mode_middleware_and_turn_local_recall() {
     use oms_contracts::{BlobRef, ContentDigest, PromptRegion, TargetTriple};
     use oms_runtime::InMemoryBlobLoader;
 
@@ -3672,11 +3663,11 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
         plan_blob_ref,
     });
 
-    // 1. Live session Turn 1 in PLAN mode + Turn 2 with fresh TurnLocalRecall (`M11`)!
+    // 1. Turn 1 of a live session in PLAN mode, then turn 2 with a new TurnLocalRecall note.
     {
         let provider = Arc::new(ScriptedProvider::new(vec![
-            make_text_turn("m10_t1", "Turn 1 in PLAN"),
-            make_text_turn("m10_t2", "Turn 2 with TurnLocalRecall"),
+            make_text_turn("mode_t1", "Turn 1 in PLAN"),
+            make_text_turn("mode_t2", "Turn 2 with TurnLocalRecall"),
         ]));
         let mut planner_cfg = oms_memory_local::PromptPlannerConfig::default();
         planner_cfg.trusted_system_modules.insert(mw_id.clone());
@@ -3692,7 +3683,7 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
 
         coord.run_turn("first turn in plan mode").await.unwrap();
 
-        // Add fresh TurnLocalRecall note before Turn 2 (M11)!
+        // The note arrives between the two turns.
         memory
             .add_note_with_options(
                 &scope,
@@ -3719,7 +3710,7 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
                 .rendered_contributions
                 .iter()
                 .any(|receipt| receipt.placement == PromptRegion::TurnLocalRecall),
-            "M11: live Turn 2 must include fresh TurnLocalRecall contributions"
+            "live Turn 2 must include fresh TurnLocalRecall contributions"
         );
         assert!(
             plans[1]
@@ -3729,12 +3720,12 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
         );
     }
 
-    // 2. M10: Switch mode `Plan -> Normal` and RECOVER session -> Turn 3 MUST NOT replay
-    //    obsolete `mode-gate-plan` instructions, while STILL replaying frozen SessionStartMemory!
+    // 2. The mode changes from plan to normal and the session is recovered. Turn 3 does not
+    //    replay the obsolete `mode-gate-plan` instructions, but does replay the session memory.
     in_plan_mode.store(false, Ordering::SeqCst);
     {
         let provider = Arc::new(ScriptedProvider::new(vec![make_text_turn(
-            "m10_t3",
+            "mode_t3",
             "Turn 3 in NORMAL",
         )]));
         let mut planner_cfg = oms_memory_local::PromptPlannerConfig::default();
@@ -3761,20 +3752,20 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
                 .rendered_contributions
                 .iter()
                 .any(|receipt| receipt.ordering_key.contains("mode-gate-plan")),
-            "M10: switching Plan -> Normal on recovered session must NOT replay obsolete PLAN receipt!"
+            "a recovered session in normal mode must not replay the obsolete PLAN receipt"
         );
         assert!(
             plans[0]
                 .rendered_contributions
                 .iter()
                 .any(|receipt| receipt.placement == PromptRegion::SessionStartMemory),
-            "M10: frozen SessionStartMemory must still replay cleanly"
+            "frozen SessionStartMemory must still replay cleanly"
         );
     }
 }
 
 #[tokio::test]
-async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
+async fn tool_timeout_is_an_unknown_outcome_and_rpc_cancel_is_preserved() {
     use oms_contracts::ConnectionEpoch;
     use oms_sdk::{CancelSignal, RpcToolClient, RpcToolServer, default_handshake_info};
     use oms_wire::{WireDeadlines, WireLimits};
@@ -3808,7 +3799,7 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
         }
     }
 
-    // 1. M19: Tool returning `SdkError::TimedOut` routes conservatively to `OutcomeUnknown`!
+    // 1. A tool that returns `SdkError::TimedOut` may have had an effect.
     struct TimeoutTool;
     #[async_trait]
     impl Tool for TimeoutTool {
@@ -3842,7 +3833,7 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
 
     let provider = Arc::new(ScriptedProvider::new(vec![
         make_tool_call_turn(
-            "m19_1",
+            "timeout_1",
             vec![ToolCallSpec {
                 logical_call_id: LogicalCallId::new(1),
                 provider_call_id: Some(ProviderCallId::new("c_timeout").unwrap()),
@@ -3852,7 +3843,7 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
                 arguments_json: json!({}),
             }],
         ),
-        make_text_turn("m19_2", "Timeout observed as OutcomeUnknown."),
+        make_text_turn("timeout_2", "Timeout observed as OutcomeUnknown."),
     ]));
 
     let mut coord = SessionCoordinator::builder(
@@ -3877,11 +3868,11 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
             summary.tool_results[0].outcome,
             ToolOutcome::OutcomeUnknown { .. }
         ),
-        "M19: SdkError::TimedOut must normalize conservatively to OutcomeUnknown, got {:?}",
+        "SdkError::TimedOut must normalize conservatively to OutcomeUnknown, got {:?}",
         summary.tool_results[0].outcome
     );
 
-    // 2. M20: In-flight RPC tool cancellation via `ToolInvocationStream::cancel` preserves `SdkError::Cancelled`!
+    // 2. Cancelling a running RPC call with `ToolInvocationStream::cancel` is acknowledged.
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let (client_read, client_write) = tokio::io::split(client_io);
     let (server_read, server_write) = tokio::io::split(server_io);
@@ -3961,25 +3952,24 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
     };
     assert!(
         matches!(outcome, Err(SdkError::Cancelled(_))),
-        "M20: RPC cancel must preserve SdkError::Cancelled, got {outcome:?}"
+        "RPC cancel must preserve SdkError::Cancelled, got {outcome:?}"
     );
     client.shutdown();
     server_task.abort();
 }
 
 #[tokio::test]
-async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store_any() {
+async fn pending_provider_outcome_is_recovered_and_any_store_module_loads() {
     use oms_contracts::{ContentDigest, JournalEntry, StorageFence, TurnId};
     use oms_runtime::{LoadedStoreModule, WasmComponentConfig};
 
-    // 1. C2: Simulate crash after `provider_response_received` (final text turn persisted
-    //    as Completed in execution_journal before canonical adoption) -> `recover_session`
-    //    detects it via `load_pending_provider_outcomes` and adopts the assistant message cleanly!
+    // 1. The process died after the final answer was journaled as completed and before it was
+    //    adopted. `recover_session` finds it with `load_pending_provider_outcomes` and adopts it.
     let store = SqliteSessionStore::open_in_memory().unwrap();
     let sid = SessionId::new(9801);
     let bid = BranchId::new(1);
     let provider = Arc::new(ScriptedProvider::new(vec![make_text_turn(
-        "r_after_c2",
+        "r_after_recovery",
         "Recovered cleanly after pending provider outcome.",
     )]));
 
@@ -3991,11 +3981,11 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
 
     // Manually append an unadopted `provider_response_received` journal entry (simulating crash
     // right between receiving provider completion and committing canonical transcript).
-    let turn_result = make_text_turn("resp_c2_unadopted", "Recovered text from journal!");
+    let turn_result = make_text_turn("resp_unadopted", "Recovered text from journal!");
     let payload = json!({
         "kind": "provider_response_received",
         "provider_effect_id": 1u64,
-        "response_id": "resp_c2_unadopted",
+        "response_id": "resp_unadopted",
         "finish_reason": ProviderFinishReason::Stop,
         "turn_result": &turn_result,
     });
@@ -4049,13 +4039,12 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
         "Recovered cleanly after pending provider outcome."
     );
 
-    // 2. M18: `ToolHost::load_active_from_store_any` seamlessly dispatches verified
-    //    `ConfinedNative` modules from `StoreManager`!
+    // 2. `ToolHost::load_active_from_store_any` also loads verified `ConfinedNative` modules.
     let tmp = tempfile::tempdir().unwrap();
-    let store_repo_dir = tmp.path().join("signed_store_m18");
-    let data_root = tmp.path().join("oms_data_m18");
-    let grant_db_path = tmp.path().join("host_grants_m18").join("grants.sqlite");
-    let project_dir = tmp.path().join("proj_m18");
+    let store_repo_dir = tmp.path().join("signed_store");
+    let data_root = tmp.path().join("oms_data");
+    let grant_db_path = tmp.path().join("host_grants").join("grants.sqlite");
+    let project_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&project_dir).unwrap();
 
     let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_oms-runtime-test-tool"));
@@ -4081,7 +4070,7 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
         transport: ModuleTransport::NativeRpcStdio,
         trust_class: TrustClass::ConfinedNative,
         entrypoint: Some(RelativeResourcePath::parse("bin/oms-runtime-test-tool").unwrap()),
-        description: "M18 ConfinedNative test tool".to_owned(),
+        description: "ConfinedNative test tool".to_owned(),
         interfaces: vec![InterfaceDeclaration {
             slot: ContractSlot::Tool,
             version_range: VersionReq::parse("^0.1.0").unwrap(),
@@ -4093,7 +4082,7 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
     };
 
     let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).unwrap();
-    let trust_root_id = StoreTrustRootId::new("local-m18-root").unwrap();
+    let trust_root_id = StoreTrustRootId::new("local-root").unwrap();
     let target =
         write_packaged_artifact_to_store(&store_repo_dir, &trust_root_id, &packaged).unwrap();
     let keypair = StoreKeypair::generate();
@@ -4136,7 +4125,7 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs));
     let mut tool_host = ToolHost::new();
     let mut registry = ToolRegistry::new();
-    let domain = AuthorizationDomain::new("domain-m18").unwrap();
+    let domain = AuthorizationDomain::new("domain-any").unwrap();
 
     let loaded = tool_host
         .load_active_from_store_any(
@@ -4150,7 +4139,7 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
             &mut registry,
         )
         .await
-        .expect("M18: load_active_from_store_any must dispatch ConfinedNative seamlessly");
+        .expect("load_active_from_store_any must load ConfinedNative modules");
 
     assert!(matches!(loaded, LoadedStoreModule::ConfinedNative(_)));
     assert!(registry.get("broker_read").is_some());

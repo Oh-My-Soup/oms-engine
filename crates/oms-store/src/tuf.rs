@@ -14,20 +14,16 @@ mod signed_role;
 mod state_store;
 
 pub use bootstrap::TufBootstrapRoot;
-pub use catalog::{VerifiedTufCatalog, VerifiedTufTargetArtifact};
-pub use client::{DEFAULT_TUF_MAX_ARCHIVE_BYTES, MAX_TUF_ROOT_ROTATIONS, TufRemoteClient};
-pub use kernel_checks::{
-    artifact_digest_to_kernel, content_digest_to_kernel, sha256_bytes_to_kernel_digest,
-    validate_archive_with_kernel, validate_relative_path_with_kernel,
+pub use catalog::VerifiedTufCatalog;
+pub use client::TufRemoteClient;
+pub(crate) use kernel_checks::{
+    artifact_digest_to_kernel, sha256_bytes_to_kernel_digest, validate_archive_with_kernel,
+    validate_relative_path_with_kernel,
 };
 pub use publisher::{PublishedTufMetadata, TufRepositoryPublisher};
-pub use remote_config::{
-    DEFAULT_TUF_MAX_METADATA_BYTES, DEFAULT_TUF_REQUEST_TIMEOUT_MS, TufRemoteStoreConfig,
-};
-pub use roles::{
-    TUF_SCHEMA_VERSION, TufRootRole, TufSnapshotRole, TufTargetsRole, TufTimestampRole,
-};
-pub use signed_role::{
-    SignedTufRole, TufRoleKind, TufSignature, TufSigningKey, canonical_tuf_json_bytes,
-};
+pub use remote_config::TufRemoteStoreConfig;
+pub(crate) use remote_config::{DEFAULT_TUF_MAX_METADATA_BYTES, DEFAULT_TUF_REQUEST_TIMEOUT_MS};
+pub use roles::{TufRootRole, TufSnapshotRole, TufTargetsRole, TufTimestampRole};
+pub(crate) use signed_role::canonical_tuf_json_bytes;
+pub use signed_role::{SignedTufRole, TufRoleKind, TufSignature, TufSigningKey};
 pub use state_store::{PersistedTufRepoState, TufStateStore};

@@ -27,14 +27,17 @@ mod layout;
 mod module_stderr;
 mod profile_summary;
 mod publication;
+mod receipts;
 mod records;
 mod sources;
 mod staging;
 mod store_locks;
+#[cfg(test)]
+mod test_installs;
 
 pub use layout::StoreManager;
 pub use records::{
-    ActiveModulePointer, GenerationReceipt, InstalledModule, LockfileAuditEntry,
-    ProfileModuleEntry, ProfileSummary, VerifyReport,
+    ActiveModulePointer, InstalledModule, LockfileAuditEntry, ProfileModuleEntry, ProfileSummary,
+    VerifyReport,
 };
-pub(crate) use staging::StagingGuard;
+pub(crate) use staging::{StagingGuard, unique_dir_name};

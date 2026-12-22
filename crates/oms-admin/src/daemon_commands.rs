@@ -1,14 +1,15 @@
 //! `daemon serve` and `daemon ping`: the coordination daemon of the current user.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
-use std::{io::Write, path::Path};
+use std::path::Path;
 
 use oms_daemon::{DaemonClient, DaemonServer, DaemonServices};
 use oms_platform_user::Termination;
 use serde::Serialize;
 
-use crate::{AdminResult, json_output::print_json};
+use crate::{
+    AdminResult,
+    json_output::{print_json, print_line},
+};
 
 #[derive(Debug, Serialize)]
 struct DaemonStatusOutput<'a> {
@@ -19,7 +20,7 @@ struct DaemonStatusOutput<'a> {
 
 /// Serve the daemon on `socket` until the user or the system ends the program.
 pub async fn serve(socket: &Path, json_output: bool) -> AdminResult<()> {
-    let server = DaemonServer::bind(socket, DaemonServices::new()).map_err(|error| {
+    let server = DaemonServer::bind(socket, DaemonServices::for_user()).map_err(|error| {
         format!(
             "failed to bind daemon socket `{}`: {error}",
             socket.display()
@@ -37,7 +38,7 @@ pub async fn serve(socket: &Path, json_output: bool) -> AdminResult<()> {
     if json_output {
         print_json(&ready)?;
     } else {
-        println!(
+        print_line(format_args!(
             "OMS coordination daemon listening on {} (pid={}, {})",
             ready.socket.display(),
             ready.daemon_pid,
@@ -46,14 +47,8 @@ pub async fn serve(socket: &Path, json_output: bool) -> AdminResult<()> {
             } else {
                 "only for you"
             }
-        );
+        ))?;
     }
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best-effort flush of the readiness line; the daemon serves either way"
-    )]
-    let _ = std::io::stdout().flush();
-
     termination.received().await;
     handle.shutdown().await;
     Ok(())
@@ -80,11 +75,11 @@ pub async fn ping(socket: &Path, json_output: bool) -> AdminResult<()> {
     if json_output {
         print_json(&out)?;
     } else {
-        println!(
+        print_line(format_args!(
             "pong (daemon_pid={}, socket={})",
             out.daemon_pid,
             out.socket.display()
-        );
+        ))?;
     }
     Ok(())
 }

@@ -73,19 +73,9 @@ impl TufBootstrapRoot {
         Self::from_signed_root(trust_root_id, signed_root, now_unix_secs)
     }
 
-    /// Load and self-verify an independently bootstrapped `1.root.json` from a local file
-    /// (rejecting symlinks).
-    pub fn from_path(
-        trust_root_id: StoreTrustRootId,
-        path: &Path,
-        now_unix_secs: u64,
-    ) -> Result<Self, StoreError> {
-        Self::from_json_bytes(trust_root_id, &read_root_file(path)?, now_unix_secs)
-    }
-
     /// Validate structural invariants and threshold signatures without checking wall-clock
     /// expiry (a newer root may have replaced this one).
-    pub fn validate_structure_and_quorum(&self) -> Result<(), StoreError> {
+    pub(super) fn validate_structure_and_quorum(&self) -> Result<(), StoreError> {
         if self.signed_root.signed.store_trust_root_id != self.trust_root_id {
             return Err(StoreError::InvalidTrustRoot(format!(
                 "bootstrap root trust_root_id '{}' does not match configured '{}'",
@@ -115,7 +105,7 @@ impl TufBootstrapRoot {
 
     /// Full initial bootstrap validation at `now_unix_secs`, including Verus-verified
     /// [`oms_store_kernel::TufVerifierState::bootstrap`] freshness check.
-    pub fn validate_at(&self, now_unix_secs: u64) -> Result<TufVerifierState, StoreError> {
+    pub(super) fn validate_at(&self, now_unix_secs: u64) -> Result<TufVerifierState, StoreError> {
         let kernel_root = self.signed_root.signed.to_kernel_root_meta();
         let state = TufVerifierState::bootstrap(kernel_root, now_unix_secs)?;
         self.validate_structure_and_quorum()?;

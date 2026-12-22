@@ -15,12 +15,10 @@ use super::{
     store_source::{TrustedStoreRoot, reject_remote_store_uri},
 };
 use crate::{
+    archive_limits::MAX_ARCHIVE_BYTES,
     durable_files::{atomic_write_file, ensure_private_dir},
     error::StoreError,
 };
-
-/// Maximum accepted `.tar.gz` artifact size when signing a local store (256 MiB).
-const MAX_LOCAL_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Write a [`PackagedModuleArtifact`] under `store_root_dir/artifacts/...` and construct
 /// the corresponding [`SignedTargetEntry`] ready for [`sign_local_store`].
@@ -63,16 +61,6 @@ pub fn write_packaged_artifact_to_store(
     })
 }
 
-/// Sign a canonical [`StoreIndex`] in memory, returning `(canonical_json_bytes, signature_hex)`.
-pub fn sign_store_index(
-    index: &StoreIndex,
-    keypair: &StoreKeypair,
-) -> Result<(Vec<u8>, String), StoreError> {
-    let canonical_bytes = index.canonical_json_bytes()?;
-    let sig_hex = keypair.sign_bytes(&canonical_bytes);
-    Ok((canonical_bytes, sig_hex))
-}
-
 /// Validate all target artifacts inside `store_root_dir`, write canonical `store-index.json`
 /// and detached Ed25519 `store-index.sig` atomically, and return the resulting
 /// `(TrustedStoreRoot, StoreIndex, signature_hex)`.
@@ -100,10 +88,10 @@ pub fn sign_local_store(
     let confined_store = ConfinedRoot::open(store_root_dir)?;
     for target in &index.targets {
         let read = confined_store
-            .read_file_bounded(target.archive_rel_path.as_str(), MAX_LOCAL_ARTIFACT_BYTES)?;
+            .read_file_bounded(target.archive_rel_path.as_str(), MAX_ARCHIVE_BYTES)?;
         if read.truncated {
             return Err(StoreError::InvalidStoreIndex(format!(
-                "artifact '{}' exceeds max local artifact size ({MAX_LOCAL_ARTIFACT_BYTES} bytes)",
+                "artifact '{}' exceeds max local artifact size ({MAX_ARCHIVE_BYTES} bytes)",
                 target.archive_rel_path
             )));
         }
@@ -117,7 +105,8 @@ pub fn sign_local_store(
         }
     }
 
-    let (canonical_bytes, sig_hex) = sign_store_index(&index, keypair)?;
+    let canonical_bytes = index.canonical_json_bytes()?;
+    let sig_hex = keypair.sign_bytes(&canonical_bytes);
 
     atomic_write_file(&store_root_dir.join(STORE_INDEX_FILENAME), &canonical_bytes)?;
     let sig_file_content = format!("{sig_hex}\n");

@@ -17,7 +17,7 @@ use crate::schema::now_unix_ms;
 /// Legacy `oh-my-soup` JSONL session version supported by [`SqliteSessionStore::import_jsonl_v3`].
 ///
 /// [`SqliteSessionStore::import_jsonl_v3`]: crate::SqliteSessionStore::import_jsonl_v3
-pub const JSONL_V3_SESSION_VERSION: u64 = 3;
+pub(super) const JSONL_V3_SESSION_VERSION: u64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ActiveLeafField {
@@ -625,13 +625,7 @@ fn parse_v3_user_like_content(
                         out.push(V3ContentPart::Text(text));
                     }
                     "image" => {
-                        let raw_data = required_non_empty_str(obj, "data", line_no)?;
-                        let media_type = optional_str_field(obj, "mimeType", line_no)?
-                            .or(optional_str_field(obj, "mediaType", line_no)?)
-                            .unwrap_or("application/octet-stream")
-                            .to_owned();
-                        let bytes = decode_base64_or_raw(raw_data);
-                        out.push(V3ContentPart::Image { media_type, bytes });
+                        out.push(parse_v3_image(obj, line_no)?);
                     }
                     _ => {
                         if let Some(text) = obj.get("text").and_then(Value::as_str) {
@@ -721,19 +715,31 @@ fn parse_v3_assistant_block(
                 arguments,
             }))
         }
-        "image" => {
-            let raw_data = required_non_empty_str(obj, "data", line_no)?;
-            let media_type = optional_str_field(obj, "mimeType", line_no)?
-                .or(optional_str_field(obj, "mediaType", line_no)?)
-                .unwrap_or("application/octet-stream")
-                .to_owned();
-            Ok(Some(V3ContentPart::Image {
-                media_type,
-                bytes: decode_base64_or_raw(raw_data),
-            }))
-        }
+        "image" => parse_v3_image(obj, line_no).map(Some),
         _ => Ok(None),
     }
+}
+
+/// `oh-my-soup` moves the data of images out of the session file and leaves a `blob:sha256:`
+/// reference to a store of its own. Such an image becomes a note, as in `oh-my-soup` when the blob
+/// is gone, because a provider would refuse the reference as image data.
+fn parse_v3_image(
+    obj: &serde_json::Map<String, Value>,
+    line_no: usize,
+) -> Result<V3ContentPart, JsonlMigrationError> {
+    let data = required_non_empty_str(obj, "data", line_no)?;
+    let media_type = optional_str_field(obj, "mimeType", line_no)?
+        .or(optional_str_field(obj, "mediaType", line_no)?)
+        .unwrap_or("application/octet-stream");
+    Ok(match decode_standard_base64(data) {
+        Some(bytes) => V3ContentPart::Image {
+            media_type: media_type.to_owned(),
+            bytes,
+        },
+        None => V3ContentPart::Text(format!(
+            "[image omitted: the session file does not contain the {media_type} data]"
+        )),
+    })
 }
 
 fn extract_provider_item_id(
@@ -821,11 +827,6 @@ fn detect_parent_cycles(
     }
 
     Ok(())
-}
-
-/// Decode standard Base64 payload bytes (falling back to raw UTF-8 bytes if not valid Base64).
-fn decode_base64_or_raw(input: &str) -> Vec<u8> {
-    decode_standard_base64(input).unwrap_or_else(|| input.as_bytes().to_vec())
 }
 
 fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {

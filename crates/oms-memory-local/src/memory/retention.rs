@@ -4,7 +4,7 @@ use oms_contracts::{
     ContentDigest, ExecutionContextScope, IdempotencyKey, RetentionRecord, SessionId,
 };
 use oms_sdk::SdkError;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{LocalMemorySystem, database::sqlite_err, now_unix_ms, scope_key, u64_to_i64};
 
@@ -99,7 +99,7 @@ impl LocalMemorySystem {
         let bid_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
         let entry_i64 = u64_to_i64(record.exchange_entry_id, "exchange_entry_id")?;
         let created_at_i64 = u64_to_i64(record.created_at_unix_ms, "created_at_unix_ms")?;
-        let retained_at_i64 = u64_to_i64(now_unix_ms(), "retained_at")?;
+        let now_i64 = u64_to_i64(now_unix_ms(), "retained_at")?;
         let record_json = serde_json::to_string(record).map_err(|error| {
             SdkError::Internal(format!("failed to serialize RetentionRecord: {error}"))
         })?;
@@ -141,6 +141,17 @@ impl LocalMemorySystem {
             _ => record.idempotency_key.as_str().to_owned(),
         };
 
+        // The size limit goes by this time. If the clock was set back, the new exchange must not
+        // count as the oldest one.
+        let newest: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(retained_at) FROM retained_exchanges WHERE scope_key = ?1",
+                params![skey],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        let retained_at_i64 = newest.map_or(now_i64, |newest| newest.max(now_i64));
+
         // Idempotent by IdempotencyKey: duplicate retention delivery is a no-op! A row without
         // content comes from an older build or was over the size limit.
         tx.execute(
@@ -164,24 +175,86 @@ impl LocalMemorySystem {
             ],
         )
         .map_err(sqlite_err)?;
-        tx.execute(
-            "UPDATE retained_exchanges SET payload = NULL
-             WHERE rowid IN (
-                 SELECT id FROM (
-                     SELECT rowid AS id,
-                            SUM(LENGTH(payload)) OVER (
-                                ORDER BY retained_at DESC, rowid DESC
-                            ) AS newer_bytes
-                     FROM retained_exchanges
-                     WHERE scope_key = ?1 AND payload IS NOT NULL
-                 )
-                 WHERE newer_bytes > ?2
-             )",
-            params![skey, MAX_RETAINED_BYTES_PER_SCOPE],
-        )
-        .map_err(sqlite_err)?;
+        remove_oldest_payloads(&tx, &skey, MAX_RETAINED_BYTES_PER_SCOPE)?;
 
         tx.commit().map_err(sqlite_err)?;
         Ok(())
+    }
+}
+
+/// Keep at most `max_bytes` of payload in a scope, those of the newest exchanges.
+fn remove_oldest_payloads(
+    tx: &Transaction<'_>,
+    scope_key: &str,
+    max_bytes: i64,
+) -> Result<(), SdkError> {
+    tx.execute(
+        "UPDATE retained_exchanges SET payload = NULL
+         WHERE rowid IN (
+             SELECT id FROM (
+                 SELECT rowid AS id,
+                        SUM(LENGTH(payload)) OVER (
+                            ORDER BY retained_at DESC, rowid DESC
+                        ) AS newer_bytes
+                 FROM retained_exchanges
+                 WHERE scope_key = ?1 AND payload IS NOT NULL
+             )
+             WHERE newer_bytes > ?2
+         )",
+        params![scope_key, max_bytes],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{BlobRef, BranchId, RetentionStatus};
+
+    use super::*;
+
+    #[test]
+    fn the_newest_exchange_stays_after_the_clock_was_set_back() {
+        let memory = LocalMemorySystem::open_in_memory().unwrap();
+        let scope = ExecutionContextScope::UserGlobal;
+        let retain = |entry_id: u64, payload: &[u8]| {
+            let digest = ContentDigest::sha256_of(payload);
+            let record = RetentionRecord {
+                idempotency_key: IdempotencyKey::new(format!("ret:{entry_id}")).unwrap(),
+                exchange_entry_id: entry_id,
+                module_id: memory.identity.module_id.clone(),
+                session_id: SessionId::new(1),
+                branch_id: BranchId::new(1),
+                status: RetentionStatus::RetentionRequested,
+                payload_ref: BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap(),
+                created_at_unix_ms: entry_id,
+                acknowledged_at_unix_ms: None,
+            };
+            memory
+                .retain_exchange_sync(&record, payload, &scope)
+                .unwrap();
+            record.idempotency_key
+        };
+        let older = retain(1, b"older");
+        memory
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE retained_exchanges SET retained_at = 4000000000000",
+                [],
+            )
+            .unwrap();
+        let newer = retain(2, b"newer");
+
+        let mut conn = memory.lock_conn().unwrap();
+        let tx = conn.transaction().unwrap();
+        remove_oldest_payloads(&tx, &scope_key(&scope), 5).unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+        assert_eq!(memory.retained_payload(&older).unwrap(), None);
+        assert_eq!(
+            memory.retained_payload(&newer).unwrap(),
+            Some(b"newer".to_vec())
+        );
     }
 }

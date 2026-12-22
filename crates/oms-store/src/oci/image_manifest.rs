@@ -10,34 +10,35 @@ use serde::{Deserialize, Serialize};
 use crate::error::StoreError;
 
 /// Canonical OCI Image Manifest v1 schema version (`2`).
-pub const OCI_MANIFEST_SCHEMA_VERSION: u32 = 2;
+pub(super) const OCI_MANIFEST_SCHEMA_VERSION: u32 = 2;
 
 /// Standard OCI Image Manifest v1 media type.
 pub const OCI_IMAGE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 
 /// OMS v2 dedicated OCI module manifest media type / artifactType.
-pub const OMS_MODULE_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oms.module.manifest.v1+json";
+pub(super) const OMS_MODULE_MANIFEST_MEDIA_TYPE: &str =
+    "application/vnd.oms.module.manifest.v1+json";
 
 /// OMS v2 dedicated OCI module config blob media type.
 pub const OMS_MODULE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oms.module.config.v1+json";
 
 /// Standard OCI v1.1 empty config descriptor media type.
-pub const OCI_EMPTY_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
+const OCI_EMPTY_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
 
 /// Standard OCI Image Config v1 media type.
-pub const OCI_IMAGE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
+const OCI_IMAGE_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 
 /// OMS v2 `.tar.gz` module layer media type inside an OCI manifest.
 pub const OMS_MODULE_LAYER_MEDIA_TYPE: &str = "application/vnd.oms.module.layer.v1.tar+gzip";
 
 /// Standard OMS OCI manifest annotation keys.
-pub const ANNOTATION_OMS_MODULE_ID: &str = "org.ohmysoup.oms.module.id";
+pub(super) const ANNOTATION_OMS_MODULE_ID: &str = "org.ohmysoup.oms.module.id";
 
-pub const ANNOTATION_OMS_MODULE_VERSION: &str = "org.ohmysoup.oms.module.version";
+pub(super) const ANNOTATION_OMS_MODULE_VERSION: &str = "org.ohmysoup.oms.module.version";
 
-pub const ANNOTATION_OMS_TARGET_TRIPLE: &str = "org.ohmysoup.oms.module.target_triple";
+pub(super) const ANNOTATION_OMS_TARGET_TRIPLE: &str = "org.ohmysoup.oms.module.target_triple";
 
-pub const ANNOTATION_OMS_MANIFEST_SHA256: &str = "org.ohmysoup.oms.module.manifest_sha256";
+pub(super) const ANNOTATION_OMS_MANIFEST_SHA256: &str = "org.ohmysoup.oms.module.manifest_sha256";
 
 /// Content-addressed descriptor inside an [`OciImageManifest`] (OCI Image Spec v1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +53,7 @@ pub struct OciDescriptor {
 
 impl OciDescriptor {
     /// Parse `self.digest` (`"sha256:<64-lowercase-hex>"`) into a [`ContentDigest`].
-    pub fn parse_content_digest(&self) -> Result<ContentDigest, StoreError> {
+    fn parse_content_digest(&self) -> Result<ContentDigest, StoreError> {
         let hex_part = self.digest.strip_prefix("sha256:").ok_or_else(|| {
             StoreError::OciManifestInvalid(format!(
                 "OCI descriptor digest '{}' must use 'sha256:<64-lowercase-hex>'",
@@ -68,7 +69,7 @@ impl OciDescriptor {
     }
 
     /// Parse `self.digest` (`"sha256:<64-lowercase-hex>"`) into an [`ArtifactDigest`].
-    pub fn parse_artifact_digest(&self) -> Result<ArtifactDigest, StoreError> {
+    pub(super) fn parse_artifact_digest(&self) -> Result<ArtifactDigest, StoreError> {
         let hex_part = self.digest.strip_prefix("sha256:").ok_or_else(|| {
             StoreError::OciManifestInvalid(format!(
                 "OCI layer descriptor digest '{}' must use 'sha256:<64-lowercase-hex>'",
@@ -106,7 +107,7 @@ pub struct OciImageManifest {
 impl OciImageManifest {
     /// Validate OCI manifest schema version, manifest & config media types, and locate the
     /// unique OMS `.tar.gz` module layer (`application/vnd.oms.module.layer.v1.tar+gzip`).
-    pub fn validate_and_locate_module_layer(&self) -> Result<&OciDescriptor, StoreError> {
+    pub(super) fn validate_and_locate_module_layer(&self) -> Result<&OciDescriptor, StoreError> {
         if self.schema_version != OCI_MANIFEST_SCHEMA_VERSION {
             return Err(StoreError::OciManifestInvalid(format!(
                 "unsupported OCI manifest schemaVersion {}, expected {}",

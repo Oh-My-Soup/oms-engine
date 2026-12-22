@@ -24,16 +24,11 @@ mod client;
 mod image_manifest;
 mod reference;
 
-pub use attestation::{
-    OCI_ATTESTATION_SCHEMA_VERSION, OciAttestationEnvelope, OciAuthAnchor, OciTrustRoot,
-};
+pub use attestation::{OciAttestationEnvelope, OciAuthAnchor, OciTrustRoot};
 pub use bundle::{OciModuleBundle, build_oci_module_bundle};
-pub use client::{OciStoreClient, VerifiedOciModuleArtifact};
+pub use client::OciStoreClient;
 pub use image_manifest::{
-    ANNOTATION_OMS_MANIFEST_SHA256, ANNOTATION_OMS_MODULE_ID, ANNOTATION_OMS_MODULE_VERSION,
-    ANNOTATION_OMS_TARGET_TRIPLE, OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_IMAGE_CONFIG_MEDIA_TYPE,
-    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_MANIFEST_SCHEMA_VERSION, OMS_MODULE_CONFIG_MEDIA_TYPE,
-    OMS_MODULE_LAYER_MEDIA_TYPE, OMS_MODULE_MANIFEST_MEDIA_TYPE, OciDescriptor, OciImageManifest,
-    OciModuleConfig,
+    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OMS_MODULE_CONFIG_MEDIA_TYPE, OMS_MODULE_LAYER_MEDIA_TYPE,
+    OciDescriptor, OciImageManifest, OciModuleConfig,
 };
-pub use reference::{OciArtifactRef, OciHttpScheme};
+pub use reference::OciArtifactRef;
