@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 use std::time::Duration;
+
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder};
 
 /// Zero-authority wall clock returning epoch zero (no host time leakage).

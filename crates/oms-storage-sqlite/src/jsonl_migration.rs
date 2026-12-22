@@ -14,26 +14,30 @@
 //!   (`model_usage`, `custom`, etc.), `reset_boundary`, latest readable `compaction` summary +
 //!   `firstKeptEntryId`, and 1:1 `toolCall <-> toolResult` canonical pairing (`parent_seq < seq`).
 
-use crate::schema::{
-    context_blob_scope, delivery_state_to_db, i64_to_u64, lifecycle_state_to_db, now_unix_ms,
-    retention_status_to_db, session_blob_scope, sha256_hex_from_blob_ref, sqlite_err, u64_to_i64,
-    verify_digest_and_blob_ref, MoveState, UNSCOPED_BLOB_SCOPE,
-};
-use crate::store::{persist_verified_blob_tx, verify_blob_persisted_tx, SqliteSessionStore};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
 use oms_contracts::{
     BlobRef, BranchId, CanonicalMessage, ContentBlock, ContentDigest, ContractError, DeliveryState,
     EffectLifecycleState, EngineId, ExecutionContextScope, ExecutionOwner, InjectionReceipt,
     JournalEntry, LeaseEpoch, LogicalCallId, MessageRole, ProviderCallId, ProviderItemId,
-    RetentionRecord, RetentionStatus, SessionHeader, SessionId, ToolCallSpec, ToolOutcome,
-    ToolOutput, ToolResultBlock, TurnId, SESSION_SCHEMA_VERSION,
+    RetentionRecord, RetentionStatus, SESSION_SCHEMA_VERSION, SessionHeader, SessionId,
+    ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_sdk::SdkError;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use thiserror::Error;
+
+use crate::{
+    schema::{
+        MoveState, UNSCOPED_BLOB_SCOPE, context_blob_scope, delivery_state_to_db, i64_to_u64,
+        lifecycle_state_to_db, now_unix_ms, retention_status_to_db, session_blob_scope,
+        sha256_hex_from_blob_ref, sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
+    },
+    store::{SqliteSessionStore, persist_verified_blob_tx, verify_blob_persisted_tx},
+};
 
 /// Legacy `oh-my-soup` JSONL session version supported by [`SqliteSessionStore::import_jsonl_v3`].
 pub const JSONL_V3_SESSION_VERSION: u64 = 3;
@@ -151,10 +155,7 @@ pub fn format_v3_title_slot(
         if let Some(src) = source {
             obj.insert("source".to_owned(), Value::String(src.to_owned()));
         }
-        obj.insert(
-            "updatedAt".to_owned(),
-            Value::String(updated_at.to_owned()),
-        );
+        obj.insert("updatedAt".to_owned(), Value::String(updated_at.to_owned()));
         obj.insert("pad".to_owned(), Value::String(pad.to_owned()));
         let mut s = serde_json::to_string(&Value::Object(obj)).unwrap_or_default();
         s.push('\n');
@@ -224,7 +225,9 @@ impl SqliteSessionStore {
             .optional()
             .map_err(sqlite_err)?;
         if exists.is_none() {
-            return Err(SdkError::NotFound(format!("session {session_id} not found")));
+            return Err(SdkError::NotFound(format!(
+                "session {session_id} not found"
+            )));
         }
 
         load_transcript_arena_conn(&conn, session_id_i64)
@@ -512,7 +515,8 @@ impl SqliteSessionStore {
         }
         for rec_line in &adopted_receipts {
             if !rec_line.erased {
-                candidate_blob_refs.insert(rec_line.receipt.rendered_content_ref.as_str().to_owned());
+                candidate_blob_refs
+                    .insert(rec_line.receipt.rendered_content_ref.as_str().to_owned());
             }
         }
         for row in &arena_rows {
@@ -741,7 +745,13 @@ impl SqliteSessionStore {
                         blob.blob_ref
                     )));
                 }
-                persist_verified_blob_tx(&tx, &blob.blob_ref, scope, &blob.bytes, &blob.sha256_hex)?;
+                persist_verified_blob_tx(
+                    &tx,
+                    &blob.blob_ref,
+                    scope,
+                    &blob.bytes,
+                    &blob.sha256_hex,
+                )?;
             }
             verify_blob_persisted_tx(&tx, &blob.blob_ref, &blob.sha256_hex)?;
         }
@@ -761,7 +771,8 @@ impl SqliteSessionStore {
             None => true,
         };
 
-        let mut seq_remap: HashMap<u64, i64> = HashMap::with_capacity(parsed.transcript_entries.len());
+        let mut seq_remap: HashMap<u64, i64> =
+            HashMap::with_capacity(parsed.transcript_entries.len());
         for row in &parsed.transcript_entries {
             let branch_i64 = u64_to_i64(row.branch_id.as_u64(), "branch_id")?;
             let entry_i64 = u64_to_i64(row.entry_id, "entry_id")?;
@@ -1183,7 +1194,8 @@ fn parse_and_validate_v3(jsonl_text: &str) -> Result<ParsedV3Document, JsonlMigr
     let header = parse_v3_session_header(&hdr_obj, hdr_line_no)?;
     cursor += 1;
 
-    let mut entries: Vec<V3Entry> = Vec::with_capacity(non_empty_lines.len().saturating_sub(cursor));
+    let mut entries: Vec<V3Entry> =
+        Vec::with_capacity(non_empty_lines.len().saturating_sub(cursor));
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
 
     for &(line_no, line_str) in &non_empty_lines[cursor..] {
@@ -1215,11 +1227,10 @@ fn parse_json_object(
     line_no: usize,
     raw: &str,
 ) -> Result<serde_json::Map<String, Value>, JsonlMigrationError> {
-    let val: Value =
-        serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
-            line: line_no,
-            reason: format!("malformed JSON: {e}"),
-        })?;
+    let val: Value = serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
+        line: line_no,
+        reason: format!("malformed JSON: {e}"),
+    })?;
     match val {
         Value::Object(map) => Ok(map),
         _ => Err(JsonlMigrationError::InvalidFormat {
@@ -1234,13 +1245,12 @@ fn required_non_empty_str<'a>(
     field: &str,
     line_no: usize,
 ) -> Result<&'a str, JsonlMigrationError> {
-    let s = obj
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| JsonlMigrationError::InvalidFormat {
+    let s = obj.get(field).and_then(Value::as_str).ok_or_else(|| {
+        JsonlMigrationError::InvalidFormat {
             line: line_no,
             reason: format!("missing or non-string required field `{field}`"),
-        })?;
+        }
+    })?;
     if s.is_empty() {
         return Err(JsonlMigrationError::InvalidFormat {
             line: line_no,
@@ -1277,13 +1287,12 @@ fn parse_v3_title_slot_object(
             });
         }
     }
-    let title = obj
-        .get("title")
-        .and_then(Value::as_str)
-        .ok_or_else(|| JsonlMigrationError::InvalidFormat {
+    let title = obj.get("title").and_then(Value::as_str).ok_or_else(|| {
+        JsonlMigrationError::InvalidFormat {
             line: line_no,
             reason: "title slot entry requires string field `title`".to_owned(),
-        })?;
+        }
+    })?;
     if let Some(src) = optional_str_field(obj, "source", line_no)? {
         if src != "auto" && src != "user" {
             return Err(JsonlMigrationError::InvalidFormat {
@@ -1347,8 +1356,8 @@ fn parse_v3_session_header(
     let parent_session = optional_str_field(obj, "parentSession", line_no)?
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let timestamp_unix_ms = parse_optional_timestamp_field(obj, "timestamp", line_no)?
-        .unwrap_or_else(now_unix_ms);
+    let timestamp_unix_ms =
+        parse_optional_timestamp_field(obj, "timestamp", line_no)?.unwrap_or_else(now_unix_ms);
 
     Ok(V3ParsedHeader {
         id,
@@ -1452,10 +1461,12 @@ fn parse_v3_entry(
                 .get("excludeFromContext")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let content_val = obj.get("content").ok_or_else(|| JsonlMigrationError::InvalidFormat {
-                line: line_no,
-                reason: "`custom_message` entry requires `content`".to_owned(),
-            })?;
+            let content_val =
+                obj.get("content")
+                    .ok_or_else(|| JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "`custom_message` entry requires `content`".to_owned(),
+                    })?;
             let parts = parse_v3_user_like_content(content_val, line_no)?;
             V3EntryPayload::CustomMessage {
                 parts,
@@ -1560,9 +1571,7 @@ fn parse_v3_message_payload(
             };
             let stop_reason =
                 optional_str_field(msg_obj, "stopReason", line_no)?.map(str::to_owned);
-            let superseded_retry = msg_obj
-                .get("retryRecovery")
-                .is_some_and(|v| !v.is_null());
+            let superseded_retry = msg_obj.get("retryRecovery").is_some_and(|v| !v.is_null());
             let empty_error_turn = parts.is_empty() && stop_reason.as_deref() == Some("error");
 
             Ok(V3MessagePayload::Standard {
@@ -1577,11 +1586,12 @@ fn parse_v3_message_payload(
         }
         "toolResult" => {
             let raw_call_id = required_non_empty_str(msg_obj, "toolCallId", line_no)?;
-            let provider_call_id =
-                ProviderCallId::new(raw_call_id).map_err(|e| JsonlMigrationError::InvalidFormat {
+            let provider_call_id = ProviderCallId::new(raw_call_id).map_err(|e| {
+                JsonlMigrationError::InvalidFormat {
                     line: line_no,
                     reason: format!("invalid `toolCallId` `{raw_call_id}`: {e}"),
-                })?;
+                }
+            })?;
             let provider_item_id = extract_provider_item_id(msg_obj, line_no)?;
             let tool_name = optional_str_field(msg_obj, "toolName", line_no)?
                 .filter(|s| !s.is_empty())
@@ -1662,10 +1672,12 @@ fn parse_v3_user_like_content(
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                let obj = item.as_object().ok_or_else(|| JsonlMigrationError::InvalidFormat {
-                    line: line_no,
-                    reason: "content block must be a JSON object".to_owned(),
-                })?;
+                let obj = item
+                    .as_object()
+                    .ok_or_else(|| JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "content block must be a JSON object".to_owned(),
+                    })?;
                 let btype = required_non_empty_str(obj, "type", line_no)?;
                 match btype {
                     "text" => {
@@ -1708,10 +1720,12 @@ fn parse_v3_assistant_block(
     val: &Value,
     line_no: usize,
 ) -> Result<Option<V3ContentPart>, JsonlMigrationError> {
-    let obj = val.as_object().ok_or_else(|| JsonlMigrationError::InvalidFormat {
-        line: line_no,
-        reason: "assistant content block must be a JSON object".to_owned(),
-    })?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| JsonlMigrationError::InvalidFormat {
+            line: line_no,
+            reason: "assistant content block must be a JSON object".to_owned(),
+        })?;
     let btype = required_non_empty_str(obj, "type", line_no)?;
     match btype {
         "text" => {
@@ -2154,10 +2168,8 @@ fn project_v3_session(
                 let ts_ms = timestamp_unix_ms.unwrap_or(entry.timestamp_unix_ms);
                 let mut blocks: Vec<ContentBlock> = Vec::with_capacity(parts.len());
                 let mut open_calls: Vec<OpenToolCall> = Vec::new();
-                let assistant_aborted = matches!(
-                    stop_reason.as_deref(),
-                    Some("aborted") | Some("cancelled")
-                );
+                let assistant_aborted =
+                    matches!(stop_reason.as_deref(), Some("aborted") | Some("cancelled"));
 
                 for part in parts {
                     match part {
@@ -2243,8 +2255,11 @@ fn project_v3_session(
                             }) => {
                                 let res_ts =
                                     res_ts_opt.unwrap_or(effective_entries[scan].timestamp_unix_ms);
-                                let out_blocks =
-                                    convert_tool_result_parts(res_parts, *is_error, &mut blobs_by_ref)?;
+                                let out_blocks = convert_tool_result_parts(
+                                    res_parts,
+                                    *is_error,
+                                    &mut blobs_by_ref,
+                                )?;
                                 let output = ToolOutput {
                                     content_blocks: out_blocks,
                                     details_json: details_json.clone(),
@@ -2723,12 +2738,11 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
 
         match rtype {
             V4_BLOB_TYPE => {
-                let b: V4BlobLine = serde_json::from_str(raw).map_err(|e| {
-                    JsonlMigrationError::InvalidFormat {
+                let b: V4BlobLine =
+                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!("invalid `{V4_BLOB_TYPE}` record: {e}"),
-                    }
-                })?;
+                    })?;
                 if b.scopes.is_empty() || b.scopes.iter().any(String::is_empty) {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
@@ -2737,12 +2751,11 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
                     }
                     .into());
                 }
-                let bytes = hex::decode(&b.bytes_hex).map_err(|e| {
-                    JsonlMigrationError::InvalidFormat {
+                let bytes =
+                    hex::decode(&b.bytes_hex).map_err(|e| JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!("invalid hex in `bytes_hex`: {e}"),
-                    }
-                })?;
+                    })?;
                 let expected_digest = ContentDigest::from_hex(&b.sha256_hex)?;
                 let (canonical_ref, computed_hex) =
                     verify_digest_and_blob_ref(&expected_digest, &bytes)?;
@@ -2766,12 +2779,11 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
             }
 
             V4_TRANSCRIPT_ENTRY_TYPE => {
-                let t: V4TranscriptEntryLine = serde_json::from_str(raw).map_err(|e| {
-                    JsonlMigrationError::InvalidFormat {
+                let t: V4TranscriptEntryLine =
+                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!("invalid `{V4_TRANSCRIPT_ENTRY_TYPE}` record: {e}"),
-                    }
-                })?;
+                    })?;
                 if t.seq == 0 || t.seq <= prev_seq {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
@@ -2812,8 +2824,9 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
                 {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
-                        reason: "transcript envelope `entry_id`/`parent_entry_id` mismatch `message`"
-                            .to_owned(),
+                        reason:
+                            "transcript envelope `entry_id`/`parent_entry_id` mismatch `message`"
+                                .to_owned(),
                     }
                     .into());
                 }
@@ -2841,12 +2854,11 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
             }
 
             V4_INJECTION_RECEIPT_TYPE => {
-                let r: V4InjectionReceiptLine = serde_json::from_str(raw).map_err(|e| {
-                    JsonlMigrationError::InvalidFormat {
+                let r: V4InjectionReceiptLine =
+                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!("invalid `{V4_INJECTION_RECEIPT_TYPE}` record: {e}"),
-                    }
-                })?;
+                    })?;
                 if r.branch_id.as_u64() == 0 {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
@@ -2866,10 +2878,7 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
                 if !seen_receipt_ids.insert(r.receipt.injection_id.clone()) {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
-                        reason: format!(
-                            "duplicate injection receipt `{}`",
-                            r.receipt.injection_id
-                        ),
+                        reason: format!("duplicate injection receipt `{}`", r.receipt.injection_id),
                     }
                     .into());
                 }
@@ -2877,12 +2886,11 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
             }
 
             V4_RETENTION_RECORD_TYPE => {
-                let ret: V4RetentionRecordLine = serde_json::from_str(raw).map_err(|e| {
-                    JsonlMigrationError::InvalidFormat {
+                let ret: V4RetentionRecordLine =
+                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!("invalid `{V4_RETENTION_RECORD_TYPE}` record: {e}"),
-                    }
-                })?;
+                    })?;
                 if ret.record.session_id != session_id {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
@@ -2919,12 +2927,11 @@ fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
             }
 
             V4_JOURNAL_ENTRY_TYPE => {
-                let j: V4JournalEntryLine = serde_json::from_str(raw).map_err(|e| {
-                    JsonlMigrationError::InvalidFormat {
+                let j: V4JournalEntryLine =
+                    serde_json::from_str(raw).map_err(|e| JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!("invalid `{V4_JOURNAL_ENTRY_TYPE}` record: {e}"),
-                    }
-                })?;
+                    })?;
                 if j.entry.session_id != session_id {
                     return Err(JsonlMigrationError::InvalidFormat {
                         line: line_no,
@@ -3155,12 +3162,12 @@ fn parse_optional_timestamp_field(
             if let Ok(raw_ms) = s.parse::<u64>() {
                 return Ok(Some(raw_ms));
             }
-            parse_iso8601_to_unix_ms(s)
-                .map(Some)
-                .ok_or_else(|| JsonlMigrationError::InvalidFormat {
+            parse_iso8601_to_unix_ms(s).map(Some).ok_or_else(|| {
+                JsonlMigrationError::InvalidFormat {
                     line: line_no,
                     reason: format!("invalid ISO-8601 timestamp `{s}` in `{field}`"),
-                })
+                }
+            })
         }
         Some(other) => Err(JsonlMigrationError::InvalidFormat {
             line: line_no,
@@ -3202,10 +3209,7 @@ fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
     let mut rest = s.get(19..)?;
     let mut millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let digit_len = after_dot
-            .bytes()
-            .take_while(u8::is_ascii_digit)
-            .count();
+        let digit_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
         if digit_len == 0 {
             return None;
         }
@@ -3243,8 +3247,7 @@ fn parse_iso8601_to_unix_ms(raw: &str) -> Option<u64> {
 
     let days = days_from_civil(year, month, day);
     let clamped_sec = second.min(59);
-    let day_seconds =
-        i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(clamped_sec);
+    let day_seconds = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(clamped_sec);
     let utc_seconds = days
         .checked_mul(86_400)?
         .checked_add(day_seconds)?
@@ -3271,10 +3274,7 @@ fn decode_base64_or_raw(input: &str) -> Vec<u8> {
 }
 
 fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
-    let filtered: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if filtered.is_empty() || filtered.len() % 4 != 0 {
         return None;
     }

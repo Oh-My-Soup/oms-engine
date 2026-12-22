@@ -2,8 +2,10 @@ use vstd::prelude::*;
 #[cfg(verus_only)]
 use vstd::std_specs::cmp::PartialEqSpecImpl;
 
-use crate::ids::{BranchId, Digest256, KernelError, LeaseEpoch, Revision, WriterId};
-use crate::invariants::KernelMachine;
+use crate::{
+    ids::{BranchId, Digest256, KernelError, LeaseEpoch, Revision, WriterId},
+    invariants::KernelMachine,
+};
 
 verus! {
 

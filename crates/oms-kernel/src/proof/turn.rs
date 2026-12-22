@@ -1,11 +1,13 @@
 use vstd::prelude::*;
 
-use crate::ids::{ContributionId, Digest256, EffectId, KernelError, LogicalCallId, ToolId};
-use crate::turn::{ContributionRecord, EffectCall, ExecutionOwner, NonExecutionProof};
 #[cfg(verus_only)]
 use crate::turn::{
     ContributionState, EffectState, ErrorPayload, TerminalOutcome, TurnBatch,
     effect_transition_allowed,
+};
+use crate::{
+    ids::{ContributionId, Digest256, EffectId, KernelError, LogicalCallId, ToolId},
+    turn::{ContributionRecord, EffectCall, ExecutionOwner, NonExecutionProof},
 };
 
 verus! {

@@ -10,27 +10,31 @@
 //!   `StoreManager::verify_installed_at_epoch`.
 //! - Clean shutdown + process-group `kill_tree()` cleanup on teardown or drop.
 
-use crate::error::RuntimeError;
-use oms_confinement::{spawn_confined, AppliedConfinement, ConfinedChild, ConfinementPolicy};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    sync::Arc,
+};
+
+use oms_confinement::{AppliedConfinement, ConfinedChild, ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     ArtifactDigest, AuthorizationDomain, CapabilitySpec, ConnectionEpoch, ContractSlot,
     EngineEvent, ExecutionContextScope, ModuleIdentity, ModuleInstanceId, ModuleTransport,
     PolicyEpoch, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
 use oms_sdk::{
-    default_handshake_info, CancelSignal, HostCapProxy, RpcToolClient, SdkError, Tool,
-    ToolStreamEvent,
+    CancelSignal, HostCapProxy, RpcToolClient, SdkError, Tool, ToolStreamEvent,
+    default_handshake_info,
 };
 use oms_security_runtime::{ConfinedFsCapBroker, StreamingLiteralRedactor};
-use oms_store::{execution_context_key, GrantCheck, StoreError, StoreManager};
+use oms_store::{GrantCheck, StoreError, StoreManager, execution_context_key};
 use oms_wasm_host::{
     WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError, WasmToolDescriptor,
 };
 use oms_wire::{CancelOutcome, WireDeadlines, WireLimits};
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{Mutex, broadcast};
+
+use crate::error::RuntimeError;
 
 /// Backing execution mechanism for a registered Slot 3 tool.
 #[derive(Clone)]
@@ -286,9 +290,8 @@ impl ToolRegistry {
     /// Register a trusted in-process Rust tool (`TrustClass::TrustedStatic`).
     pub fn register_static(&mut self, tool: Arc<dyn Tool>) -> Result<(), RuntimeError> {
         let descriptor = tool.descriptor();
-        let digest = ArtifactDigest::sha256_of(
-            format!("trusted-static:{}", descriptor.tool_id).as_bytes(),
-        );
+        let digest =
+            ArtifactDigest::sha256_of(format!("trusted-static:{}", descriptor.tool_id).as_bytes());
         self.register_static_with_digest(tool, digest)
     }
 
@@ -348,9 +351,8 @@ impl ToolRegistry {
     /// Register a Wasmtime Component Model tool (`TrustClass::ConfinedComponent`).
     pub fn register_wasm(&mut self, tool: Arc<WasmComponentTool>) -> Result<(), RuntimeError> {
         let descriptor = tool.descriptor();
-        let digest = ArtifactDigest::sha256_of(
-            format!("confined-wasm:{}", descriptor.tool_id).as_bytes(),
-        );
+        let digest =
+            ArtifactDigest::sha256_of(format!("confined-wasm:{}", descriptor.tool_id).as_bytes());
         self.register_wasm_with_digest(tool, digest)
     }
 
@@ -589,10 +591,7 @@ impl ToolHost {
                 return Err(RuntimeError::Store(StoreError::CrossContextGrantDenied {
                     module_id: report.identity.module_id.as_str().to_owned(),
                     requested_context: execution_context_key(&requested_context),
-                    granted_contexts: granted_contexts
-                        .iter()
-                        .map(execution_context_key)
-                        .collect(),
+                    granted_contexts: granted_contexts.iter().map(execution_context_key).collect(),
                 }));
             }
             GrantCheck::Denied { reason, .. } => {
@@ -824,10 +823,7 @@ impl ToolHost {
                 return Err(RuntimeError::Store(StoreError::CrossContextGrantDenied {
                     module_id: report.identity.module_id.as_str().to_owned(),
                     requested_context: execution_context_key(&requested_context),
-                    granted_contexts: granted_contexts
-                        .iter()
-                        .map(execution_context_key)
-                        .collect(),
+                    granted_contexts: granted_contexts.iter().map(execution_context_key).collect(),
                 }));
             }
             GrantCheck::Denied { reason, .. } => {
@@ -876,14 +872,14 @@ impl ToolHost {
                     tools: registered,
                 })
             }
-            (trust_class, transport) => Err(RuntimeError::Store(
-                StoreError::UnsupportedTrustClass {
+            (trust_class, transport) => {
+                Err(RuntimeError::Store(StoreError::UnsupportedTrustClass {
                     trust_class,
                     reason: format!(
                         "ToolHost::load_active_from_store_any cannot load {trust_class:?} with transport {transport:?}"
                     ),
-                },
-            )),
+                }))
+            }
         }
     }
 
@@ -929,8 +925,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::Mutex as StdMutex;
+
+    use super::*;
 
     #[tokio::test]
     async fn l5_shutdown_collects_first_error_and_cleans_up_all_remaining_handles() {

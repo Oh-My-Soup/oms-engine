@@ -1,6 +1,12 @@
 //! Integration & acceptance tests for `oms-memory-local`
 //! (RFC-0001 §4.4 Slot 2, R12, B1, Scenario 11).
 
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, BlobRef, BranchId, CanonicalMessage, ContentBlock,
     ContentDigest, DeliveryState, EffectId, EffectLifecycleState, EngineId, ExecutionContextScope,
@@ -15,9 +21,6 @@ use oms_memory_local::{
 use oms_sdk::{MemorySystem, SdkError, SessionStore};
 use oms_storage_sqlite::SqliteSessionStore;
 use semver::Version;
-use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -285,11 +288,17 @@ async fn scenario_11_frozen_receipt_replays_byte_identical_after_memory_mutation
                 "MUTATED COMPLETELY DIFFERENT CONTENT AFTER SESSION CLOSE!",
             )
             .expect("mutate architecture note");
-        assert!(memory
-            .delete_note(&scope, "coding_style")
-            .expect("delete coding_style note"));
+        assert!(
+            memory
+                .delete_note(&scope, "coding_style")
+                .expect("delete coding_style note")
+        );
         memory
-            .add_note(&scope, "brand_new_note", "This note did not exist in Turn 1!")
+            .add_note(
+                &scope,
+                "brand_new_note",
+                "This note did not exist in Turn 1!",
+            )
             .expect("add brand new note");
     }
 
@@ -434,9 +443,19 @@ fn deterministic_ordering_invariance_under_reversed_and_shuffled_inputs() {
 
     // Pick a budget that fits base + first 4 unique contributions, deterministically omitting c5!
     let full_plan = planner
-        .plan("sys", &[tool_a.clone(), tool_b.clone()], baseline_inputs.clone(), &[], 1_000_000, |r| {
-            blobs.get(r).cloned().ok_or_else(|| SdkError::NotFound(r.to_string()))
-        })
+        .plan(
+            "sys",
+            &[tool_a.clone(), tool_b.clone()],
+            baseline_inputs.clone(),
+            &[],
+            1_000_000,
+            |r| {
+                blobs
+                    .get(r)
+                    .cloned()
+                    .ok_or_else(|| SdkError::NotFound(r.to_string()))
+            },
+        )
         .expect("full plan");
     let tight_budget = full_plan.total_bytes - 10;
 
@@ -447,7 +466,12 @@ fn deterministic_ordering_invariance_under_reversed_and_shuffled_inputs() {
             baseline_inputs.clone(),
             &[],
             tight_budget,
-            |r| blobs.get(r).cloned().ok_or_else(|| SdkError::NotFound(r.to_string())),
+            |r| {
+                blobs
+                    .get(r)
+                    .cloned()
+                    .ok_or_else(|| SdkError::NotFound(r.to_string()))
+            },
         )
         .expect("forward plan");
 
@@ -460,20 +484,23 @@ fn deterministic_ordering_invariance_under_reversed_and_shuffled_inputs() {
             reversed,
             &[],
             tight_budget,
-            |r| blobs.get(r).cloned().ok_or_else(|| SdkError::NotFound(r.to_string())),
+            |r| {
+                blobs
+                    .get(r)
+                    .cloned()
+                    .ok_or_else(|| SdkError::NotFound(r.to_string()))
+            },
         )
         .expect("reversed plan");
 
     let shuffled = vec![c5, c1_dup, c3, c2, c4, c1];
     let plan_shuffled = planner
-        .plan(
-            "sys",
-            &[tool_b, tool_a],
-            shuffled,
-            &[],
-            tight_budget,
-            |r| blobs.get(r).cloned().ok_or_else(|| SdkError::NotFound(r.to_string())),
-        )
+        .plan("sys", &[tool_b, tool_a], shuffled, &[], tight_budget, |r| {
+            blobs
+                .get(r)
+                .cloned()
+                .ok_or_else(|| SdkError::NotFound(r.to_string()))
+        })
         .expect("shuffled plan");
 
     // Verify exact ordering: c1 -> c2 -> c3 -> c4 (and c5 deterministically omitted by budget).
@@ -492,7 +519,10 @@ fn deterministic_ordering_invariance_under_reversed_and_shuffled_inputs() {
         ]
     );
     assert_eq!(plan_forward.deduplicated_contributions, vec!["c-high"]);
-    assert_eq!(plan_forward.budget_omitted_contributions, vec!["c-recall-lo"]);
+    assert_eq!(
+        plan_forward.budget_omitted_contributions,
+        vec!["c-recall-lo"]
+    );
     assert!(plan_forward.total_bytes <= tight_budget);
 
     // Every single permutation produces bit-for-bit identical plans!
@@ -558,7 +588,12 @@ fn unauthorized_system_instructions_placement_downgraded_or_rejected() {
             vec![malicious_attempt.clone(), tool_def_attempt.clone()],
             &[],
             64 * 1024,
-            |r| blobs.get(r).cloned().ok_or_else(|| SdkError::NotFound(r.to_string())),
+            |r| {
+                blobs
+                    .get(r)
+                    .cloned()
+                    .ok_or_else(|| SdkError::NotFound(r.to_string()))
+            },
         )
         .expect("default downgrade plan");
 
@@ -595,11 +630,19 @@ fn unauthorized_system_instructions_placement_downgraded_or_rejected() {
             vec![malicious_attempt.clone()],
             &[],
             64 * 1024,
-            |r| blobs.get(r).cloned().ok_or_else(|| SdkError::NotFound(r.to_string())),
+            |r| {
+                blobs
+                    .get(r)
+                    .cloned()
+                    .ok_or_else(|| SdkError::NotFound(r.to_string()))
+            },
         )
         .expect("reject plan");
 
-    assert_eq!(rejected_plan.rejected_contributions, vec!["override-system"]);
+    assert_eq!(
+        rejected_plan.rejected_contributions,
+        vec!["override-system"]
+    );
     assert!(rejected_plan.frozen_receipts.is_empty());
     assert!(rejected_plan.contribution_segments().is_empty());
 
@@ -631,7 +674,12 @@ fn unauthorized_system_instructions_placement_downgraded_or_rejected() {
             vec![legit_trusted, confined_attempt],
             &[],
             64 * 1024,
-            |r| blobs.get(r).cloned().ok_or_else(|| SdkError::NotFound(r.to_string())),
+            |r| {
+                blobs
+                    .get(r)
+                    .cloned()
+                    .ok_or_else(|| SdkError::NotFound(r.to_string()))
+            },
         )
         .expect("mixed allowlist plan");
 
@@ -865,8 +913,12 @@ async fn local_memory_system_idempotent_retention_and_scope_isolation() {
         label: Some("repo-b".to_owned()),
     };
 
-    memory.add_note(&scope_a, "secret", "Only for Repo A").unwrap();
-    memory.add_note(&scope_b, "secret", "Only for Repo B").unwrap();
+    memory
+        .add_note(&scope_a, "secret", "Only for Repo A")
+        .unwrap();
+    memory
+        .add_note(&scope_b, "secret", "Only for Repo B")
+        .unwrap();
 
     let a_contribs = memory
         .retrieve_contributions(sid, bid, "", &scope_a)
@@ -874,7 +926,9 @@ async fn local_memory_system_idempotent_retention_and_scope_isolation() {
         .unwrap();
     assert_eq!(a_contribs.len(), 1);
     assert_eq!(
-        memory.load_contribution_bytes(&a_contribs[0].content_ref).unwrap(),
+        memory
+            .load_contribution_bytes(&a_contribs[0].content_ref)
+            .unwrap(),
         b"Only for Repo A"
     );
 
@@ -902,7 +956,10 @@ async fn local_memory_system_idempotent_retention_and_scope_isolation() {
         .retrieve_contributions(sid, bid, "borrowed slices", &scope_a)
         .await
         .unwrap();
-    let ids: Vec<&str> = rust_query.iter().map(|c| c.contribution_id.as_str()).collect();
+    let ids: Vec<&str> = rust_query
+        .iter()
+        .map(|c| c.contribution_id.as_str())
+        .collect();
     assert!(ids.contains(&"note:secret")); // SessionStartMemory always included
     assert!(ids.contains(&"note:rust_tips")); // matched query
     assert!(!ids.contains(&"note:python_tips")); // filtered out by query
@@ -925,8 +982,14 @@ async fn local_memory_system_idempotent_retention_and_scope_isolation() {
         acknowledged_at_unix_ms: None,
     };
 
-    memory.retain_exchange(rec.clone()).await.expect("first retain");
-    memory.retain_exchange(rec).await.expect("duplicate retain is idempotent no-op");
+    memory
+        .retain_exchange(rec.clone())
+        .await
+        .expect("first retain");
+    memory
+        .retain_exchange(rec)
+        .await
+        .expect("duplicate retain is idempotent no-op");
     assert!(memory.is_retained(&idem_key).unwrap());
     assert_eq!(memory.retained_records(sid).unwrap().len(), 1);
 
@@ -981,9 +1044,16 @@ async fn h10_scoped_injection_ids_prevent_cross_session_and_cross_branch_pk_coll
         .unwrap();
 
     let plan_s1_b1 = planner
-        .plan_for_session(sid1, bid1, "System", &[], contribs_1.clone(), &[], 64 * 1024, |r| {
-            memory.load_contribution_bytes(r)
-        })
+        .plan_for_session(
+            sid1,
+            bid1,
+            "System",
+            &[],
+            contribs_1.clone(),
+            &[],
+            64 * 1024,
+            |r| memory.load_contribution_bytes(r),
+        )
         .expect("plan session 1 branch 1");
     let plan_s1_b1_replay = planner
         .plan_for_session(sid1, bid1, "System", &[], contribs_1, &[], 64 * 1024, |r| {
@@ -996,9 +1066,16 @@ async fn h10_scoped_injection_ids_prevent_cross_session_and_cross_branch_pk_coll
         })
         .expect("plan session 2 branch 1");
     let plan_s1_b2 = planner
-        .plan_for_session(sid1, bid2, "System", &[], contribs_1_b2, &[], 64 * 1024, |r| {
-            memory.load_contribution_bytes(r)
-        })
+        .plan_for_session(
+            sid1,
+            bid2,
+            "System",
+            &[],
+            contribs_1_b2,
+            &[],
+            64 * 1024,
+            |r| memory.load_contribution_bytes(r),
+        )
         .expect("plan session 1 branch 2");
 
     let (r_s1_b1, bytes_1) = &plan_s1_b1.frozen_receipts[0];
@@ -1010,8 +1087,14 @@ async fn h10_scoped_injection_ids_prevent_cross_session_and_cross_branch_pk_coll
     assert_eq!(r_s1_b1.injection_id, r_s1_b1_again.injection_id);
 
     // Content digests remain purely content-addressed and identical across sessions/branches.
-    assert_eq!(r_s1_b1.rendered_content_digest, r_s2_b1.rendered_content_digest);
-    assert_eq!(r_s1_b1.rendered_content_digest, r_s1_b2.rendered_content_digest);
+    assert_eq!(
+        r_s1_b1.rendered_content_digest,
+        r_s2_b1.rendered_content_digest
+    );
+    assert_eq!(
+        r_s1_b1.rendered_content_digest,
+        r_s1_b2.rendered_content_digest
+    );
     assert_eq!(bytes_1, bytes_2);
     assert_eq!(bytes_1, bytes_1_b2);
 
@@ -1085,11 +1168,15 @@ async fn h10_scoped_injection_ids_prevent_cross_session_and_cross_branch_pk_coll
         .expect("store identical-content receipt for branch 2 without PK collision");
 
     assert_eq!(
-        store.load_receipt_content(&r_s1_b1.injection_id, sid1).unwrap(),
+        store
+            .load_receipt_content(&r_s1_b1.injection_id, sid1)
+            .unwrap(),
         *bytes_1
     );
     assert_eq!(
-        store.load_receipt_content(&r_s2_b1.injection_id, sid2).unwrap(),
+        store
+            .load_receipt_content(&r_s2_b1.injection_id, sid2)
+            .unwrap(),
         *bytes_2
     );
 }
@@ -1145,6 +1232,9 @@ async fn h14_local_memory_rejects_retention_record_for_different_module_id() {
         created_at_unix_ms: 1001,
         acknowledged_at_unix_ms: None,
     };
-    memory.retain_exchange(own_record).await.expect("own module_id accepted");
+    memory
+        .retain_exchange(own_record)
+        .await
+        .expect("own module_id accepted");
     assert!(memory.is_retained(&own_key).unwrap());
 }

@@ -1,15 +1,15 @@
 use vstd::prelude::*;
 
-use crate::protocol::{
-    Move2pcMachine, SourceNodeState, init_move, validate_fenced_write_on_node,
-};
 #[cfg(verus_only)]
 use crate::protocol::{CoordinatorDecision, fenced_write_admitted_spec};
-use crate::types::{
-    LeaseEpoch, MoveKernelError, MoveTxId, NodeId, PayloadDigest256, SessionRev, WriterId,
-};
 #[cfg(verus_only)]
 use crate::types::NodeMoveMode;
+use crate::{
+    protocol::{Move2pcMachine, SourceNodeState, init_move, validate_fenced_write_on_node},
+    types::{
+        LeaseEpoch, MoveKernelError, MoveTxId, NodeId, PayloadDigest256, SessionRev, WriterId,
+    },
+};
 
 verus! {
 

@@ -1,25 +1,30 @@
 //! Comprehensive integration and adversarial security test suite for `oms-security-runtime`
 //! covering RFC-0001 Scenarios 7, 10, 15 and requirements R7, R13, R19, B3, B5.
 
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::symlink,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use oms_contracts::{
     CapabilityEpoch, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy,
     RelativeResourcePath, ResourceHandleId, SecretHandleId,
 };
 use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
-use oms_sdk::{
-    HostCapProxy, HostFsListRequest, HostFsReadRequest, HttpCredentialBroker, SdkError,
-};
+use oms_sdk::{HostCapProxy, HostFsListRequest, HostFsReadRequest, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
-    canonical_origin, parse_canonical_origin, redact_whole, BrokerSecretEntry, BrokeredRoot,
-    ConfinedFsCapBroker, LiveEpochFence, LiveEpochs, ProtectedSecret, RedactorError,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor, DEFAULT_MAX_PATTERN_BYTES,
+    BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES,
+    LiveEpochFence, LiveEpochs, ProtectedSecret, RedactorError, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin, parse_canonical_origin, redact_whole,
 };
-use std::collections::BTreeMap;
-use std::os::unix::fs::symlink;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 // ============================================================================
 // Helpers
@@ -616,13 +621,15 @@ fn live_epoch_fence_is_monotonic_and_shared_across_clones() {
     let clone = fence.clone();
 
     assert_eq!(fence.current(), LiveEpochs::initial());
-    assert!(fence
-        .validate(
-            LeaseEpoch::new(1),
-            PolicyEpoch::new(1),
-            CapabilityEpoch::new(1)
-        )
-        .is_ok());
+    assert!(
+        fence
+            .validate(
+                LeaseEpoch::new(1),
+                PolicyEpoch::new(1),
+                CapabilityEpoch::new(1)
+            )
+            .is_ok()
+    );
 
     assert_eq!(fence.advance_lease(LeaseEpoch::new(4)), LeaseEpoch::new(4));
     // Attempted regression does not downgrade the live epoch.
@@ -660,13 +667,15 @@ fn live_epoch_fence_is_monotonic_and_shared_across_clones() {
         Err(SdkError::StaleEpoch(_))
     ));
 
-    assert!(clone
-        .validate(
-            LeaseEpoch::new(4),
-            PolicyEpoch::new(2),
-            CapabilityEpoch::new(3)
-        )
-        .is_ok());
+    assert!(
+        clone
+            .validate(
+                LeaseEpoch::new(4),
+                PolicyEpoch::new(2),
+                CapabilityEpoch::new(3)
+            )
+            .is_ok()
+    );
 }
 
 // ============================================================================
@@ -1158,8 +1167,8 @@ async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stal
     let fence = LiveEpochFence::initial();
     let broker = ConfinedFsCapBroker::new(fence.clone());
     let workspace_handle = ResourceHandleId::new("workspace_root").unwrap();
-    let brokered = BrokeredRoot::open(workspace_handle.clone(), root_path, 8, 3)
-        .expect("open confined root");
+    let brokered =
+        BrokeredRoot::open(workspace_handle.clone(), root_path, 8, 3).expect("open confined root");
     broker.register_root(brokered);
 
     let epochs = fence.current();
@@ -1359,18 +1368,20 @@ async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stal
 
     // Updated lease_epoch succeeds again.
     let updated = fence.current();
-    assert!(broker
-        .fs_read(HostFsReadRequest {
-            root_handle: workspace_handle.clone(),
-            relative_path: RelativeResourcePath::parse("hello.txt").unwrap(),
-            offset: 0,
-            max_bytes: 8,
-            lease_epoch: updated.lease_epoch,
-            policy_epoch: updated.policy_epoch,
-            capability_epoch: updated.capability_epoch,
-        })
-        .await
-        .is_ok());
+    assert!(
+        broker
+            .fs_read(HostFsReadRequest {
+                root_handle: workspace_handle.clone(),
+                relative_path: RelativeResourcePath::parse("hello.txt").unwrap(),
+                offset: 0,
+                max_bytes: 8,
+                lease_epoch: updated.lease_epoch,
+                policy_epoch: updated.policy_epoch,
+                capability_epoch: updated.capability_epoch,
+            })
+            .await
+            .is_ok()
+    );
 
     // 9. Revoked root handle fails closed immediately.
     assert!(broker.revoke_root(&workspace_handle));
@@ -1392,7 +1403,7 @@ async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stal
 
 #[tokio::test]
 async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mid_redirect_revocation()
-{
+ {
     // 1. Forbidden `credential_header` names (`host`, `cookie`, `content-length`,
     //    `transfer-encoding`, `connection`, `upgrade`, `te`) fail closed with 0 hits.
     let srv = MockHttpServer::start(|_req| MockHttpResponse::ok("ok")).await;

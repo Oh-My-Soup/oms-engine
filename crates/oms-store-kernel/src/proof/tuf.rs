@@ -1,11 +1,13 @@
 use vstd::prelude::*;
 
-use crate::tuf::{RootMeta, SnapshotMeta, TargetsMeta, TimestampMeta, TufVerifierState};
 #[cfg(verus_only)]
 use crate::tuf::ActivatedTarget;
-use crate::types::Digest256;
 #[cfg(verus_only)]
 use crate::types::StoreKernelError;
+use crate::{
+    tuf::{RootMeta, SnapshotMeta, TargetsMeta, TimestampMeta, TufVerifierState},
+    types::Digest256,
+};
 
 verus! {
 

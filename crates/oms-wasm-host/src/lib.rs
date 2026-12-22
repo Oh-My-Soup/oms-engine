@@ -26,24 +26,27 @@ mod limiter;
 mod tool_adapter;
 mod wasi_restricted;
 
-pub use crate::config::{
-    WasmComponentConfig, DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_MAX_EXECUTION_DURATION,
-    DEFAULT_MAX_FS_READ_BYTES, DEFAULT_MAX_FUEL, DEFAULT_MAX_HOST_CALLS, DEFAULT_MAX_INSTANCES,
-    DEFAULT_MAX_MEMORIES, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_TABLES,
-    DEFAULT_MAX_TABLE_ELEMENTS,
-};
-pub use crate::error::WasmHostError;
-pub use crate::host::{
-    WasmComponentHost, WasmInvocationContext, WasmToolDescriptor, WasmToolResponse,
-};
-pub use crate::tool_adapter::WasmComponentTool;
 pub use oms_wit::{OMS_WIT_PACKAGE, OMS_WIT_SOURCE, OMS_WIT_WORLD};
+
+pub use crate::{
+    config::{
+        DEFAULT_EPOCH_TICK_INTERVAL, DEFAULT_MAX_EXECUTION_DURATION, DEFAULT_MAX_FS_READ_BYTES,
+        DEFAULT_MAX_FUEL, DEFAULT_MAX_HOST_CALLS, DEFAULT_MAX_INSTANCES, DEFAULT_MAX_MEMORIES,
+        DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_TABLE_ELEMENTS,
+        DEFAULT_MAX_TABLES, WasmComponentConfig,
+    },
+    error::WasmHostError,
+    host::{WasmComponentHost, WasmInvocationContext, WasmToolDescriptor, WasmToolResponse},
+    tool_adapter::WasmComponentTool,
+};
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use oms_sdk::SdkError;
     use std::time::Duration;
+
+    use oms_sdk::SdkError;
+
+    use super::*;
 
     #[test]
     fn config_validation_rejects_zero_limits() {
@@ -76,9 +79,12 @@ mod tests {
 
     #[test]
     fn invalid_wasm_and_missing_file_fail_closed() {
-        let err = WasmComponentHost::from_bytes(b"not a valid wasm component", WasmComponentConfig::default())
-            .err()
-            .expect("invalid wasm bytes must fail compilation");
+        let err = WasmComponentHost::from_bytes(
+            b"not a valid wasm component",
+            WasmComponentConfig::default(),
+        )
+        .err()
+        .expect("invalid wasm bytes must fail compilation");
         assert!(matches!(err, WasmHostError::ComponentCompileFailed(_)));
 
         let io_err = WasmComponentHost::from_file(
@@ -109,7 +115,10 @@ mod tests {
             last_broker_error: Some(SdkError::CapabilityDenied("unknown root".to_owned())),
         };
         assert!(cap.is_capability_denied());
-        assert!(matches!(cap.into_sdk_error(), SdkError::CapabilityDenied(_)));
+        assert!(matches!(
+            cap.into_sdk_error(),
+            SdkError::CapabilityDenied(_)
+        ));
 
         assert!(matches!(
             WasmHostError::Cancelled.into_sdk_error(),

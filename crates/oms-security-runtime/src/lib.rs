@@ -22,11 +22,11 @@ pub use fs_broker::{
     BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES,
 };
 pub use http_broker::{
-    canonical_origin, parse_canonical_origin, BrokerSecretEntry, ScopedHttpCredentialBroker,
-    DEFAULT_CREDENTIAL_HEADER, DEFAULT_MAX_REDIRECTS, DEFAULT_MAX_RESPONSE_BYTES,
-    DEFAULT_TIMEOUT_MS,
+    BrokerSecretEntry, DEFAULT_CREDENTIAL_HEADER, DEFAULT_MAX_REDIRECTS,
+    DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_MS, ScopedHttpCredentialBroker, canonical_origin,
+    parse_canonical_origin,
 };
 pub use redactor::{
-    redact_whole, ProtectedSecret, RedactorError, StreamingLiteralRedactor,
-    DEFAULT_MAX_PATTERN_BYTES,
+    DEFAULT_MAX_PATTERN_BYTES, ProtectedSecret, RedactorError, StreamingLiteralRedactor,
+    redact_whole,
 };

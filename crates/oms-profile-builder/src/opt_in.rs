@@ -1,17 +1,19 @@
 //! Mandatory explicit operator TCB opt-in manifest (`TcbOptInManifest`, parsed from `tcb-opt-in.toml`)
 //! and fail-closed verification gate for `TrustedStatic` modules (RFC-0001 v5 §4.3, §7 Phase 3).
 
-use crate::error::ProfileBuildError;
-use crate::spec::{
-    validate_crate_name, validate_rust_constructor_expr, validate_slug_identifier,
-    ProfileModuleSpec, ProfileTransport,
-};
-use crate::tcb_audit::{audit_crate_tcb, expr_contains_unsafe, CrateTcbAudit};
+use std::{collections::BTreeSet, fs, path::Path};
+
 use oms_contracts::{ArtifactDigest, ModuleId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
+
+use crate::{
+    error::ProfileBuildError,
+    spec::{
+        ProfileModuleSpec, ProfileTransport, validate_crate_name, validate_rust_constructor_expr,
+        validate_slug_identifier,
+    },
+    tcb_audit::{CrateTcbAudit, audit_crate_tcb, expr_contains_unsafe},
+};
 
 /// Supported schema version for `tcb-opt-in.toml`.
 pub const TCB_OPT_IN_SCHEMA_VERSION: &str = "0.1.0";
@@ -173,10 +175,7 @@ impl TcbOptInManifest {
             return None;
         }
         self.approved_modules.iter().find(|e| {
-            e.profile_name
-                .as_deref()
-                .unwrap_or(&self.profile_name)
-                == profile_name
+            e.profile_name.as_deref().unwrap_or(&self.profile_name) == profile_name
                 && e.module_id == module_id
                 && e.crate_name == crate_name
         })

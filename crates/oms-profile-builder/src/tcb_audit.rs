@@ -1,28 +1,23 @@
 //! Deterministic Source-Tree Merkle SHA-256 Scanner and `build.rs` / Proc-Macro / `unsafe`
 //! TCB Auditor (RFC-0001 v5 §4.3, §5.2, §7 Phase 3).
 
-use crate::error::ProfileBuildError;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
 use oms_contracts::{ModuleManifest, ModuleTransport, RelativeResourcePath, TrustClass};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+
+use crate::error::ProfileBuildError;
 
 /// Store archive extensions that must NEVER be accepted as `TrustedStatic` source crates.
 const STORE_ARCHIVE_SUFFIXES: &[&str] = &[
-    ".tar.gz",
-    ".tgz",
-    ".tar.zst",
-    ".tar.xz",
-    ".tar.bz2",
-    ".tar",
-    ".zip",
-    ".crate",
-    ".wasm",
-    ".oms-pkg",
-    ".bundle",
+    ".tar.gz", ".tgz", ".tar.zst", ".tar.xz", ".tar.bz2", ".tar", ".zip", ".crate", ".wasm",
+    ".oms-pkg", ".bundle",
 ];
 
 /// Store metadata markers indicating an extracted untrusted store package generation.
@@ -80,11 +75,13 @@ pub fn compute_crate_tcb_digest(crate_dir: &Path) -> Result<String, ProfileBuild
 pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildError> {
     // 1. Reject store archive filenames immediately (before/regardless of extraction).
     if has_store_archive_suffix(crate_dir) {
-        return Err(ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
-            path: crate_dir.to_path_buf(),
-            reason: "store archive or binary package cannot claim TrustedStatic linkage"
-                .to_owned(),
-        });
+        return Err(
+            ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                path: crate_dir.to_path_buf(),
+                reason: "store archive or binary package cannot claim TrustedStatic linkage"
+                    .to_owned(),
+            },
+        );
     }
 
     // 2. Inspect crate_dir without following symlinks.
@@ -112,12 +109,14 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
             if meta.file_type().is_symlink() {
                 return Err(ProfileBuildError::SymlinkRejected { path: marker_path });
             }
-            return Err(ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
-                path: crate_dir.to_path_buf(),
-                reason: format!(
-                    "directory contains store package marker `{marker}` and cannot link statically"
-                ),
-            });
+            return Err(
+                ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                    path: crate_dir.to_path_buf(),
+                    reason: format!(
+                        "directory contains store package marker `{marker}` and cannot link statically"
+                    ),
+                },
+            );
         }
     }
 
@@ -131,18 +130,23 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
                 });
             }
             if !meta.is_file() {
-                return Err(ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
-                    path: crate_dir.to_path_buf(),
-                    reason: "`Cargo.toml` is not a regular file".to_owned(),
-                });
+                return Err(
+                    ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                        path: crate_dir.to_path_buf(),
+                        reason: "`Cargo.toml` is not a regular file".to_owned(),
+                    },
+                );
             }
             fs::read(&cargo_toml_path).map_err(|e| ProfileBuildError::io(&cargo_toml_path, e))?
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Err(ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
-                path: crate_dir.to_path_buf(),
-                reason: "directory lacks `Cargo.toml` and is not a Rust source crate".to_owned(),
-            });
+            return Err(
+                ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                    path: crate_dir.to_path_buf(),
+                    reason: "directory lacks `Cargo.toml` and is not a Rust source crate"
+                        .to_owned(),
+                },
+            );
         }
         Err(e) => return Err(ProfileBuildError::io(&cargo_toml_path, e)),
     };
@@ -167,13 +171,15 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
             if manifest.trust_class != TrustClass::TrustedStatic
                 || manifest.transport != ModuleTransport::StaticRust
             {
-                return Err(ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
-                    path: crate_dir.to_path_buf(),
-                    reason: format!(
-                        "`oms-module.toml` declares trust_class={:?}, transport={:?} (TrustedStatic + StaticRust required)",
-                        manifest.trust_class, manifest.transport
-                    ),
-                });
+                return Err(
+                    ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                        path: crate_dir.to_path_buf(),
+                        reason: format!(
+                            "`oms-module.toml` declares trust_class={:?}, transport={:?} (TrustedStatic + StaticRust required)",
+                            manifest.trust_class, manifest.transport
+                        ),
+                    },
+                );
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -188,15 +194,21 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         ))
     })?;
     let cargo_doc: toml::Value = toml::from_str(cargo_toml_str).map_err(|e| {
-        ProfileBuildError::TomlError(format!("failed to parse `{}`: {e}", cargo_toml_path.display()))
-    })?;
-
-    let package_tbl = cargo_doc.get("package").and_then(toml::Value::as_table).ok_or_else(|| {
-        ProfileBuildError::InvalidProfileSpec(format!(
-            "`{}` is missing a `[package]` section",
+        ProfileBuildError::TomlError(format!(
+            "failed to parse `{}`: {e}",
             cargo_toml_path.display()
         ))
     })?;
+
+    let package_tbl = cargo_doc
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| {
+            ProfileBuildError::InvalidProfileSpec(format!(
+                "`{}` is missing a `[package]` section",
+                cargo_toml_path.display()
+            ))
+        })?;
 
     let crate_name = package_tbl
         .get("name")
@@ -238,7 +250,9 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
     let explicit_target_paths = extract_manifest_target_paths(&cargo_doc, &crate_name)?;
 
     let has_any_rs = merkle_files.keys().any(|k| k.ends_with(".rs"))
-        || explicit_target_paths.iter().any(|p| merkle_files.contains_key(p));
+        || explicit_target_paths
+            .iter()
+            .any(|p| merkle_files.contains_key(p));
     if !has_any_rs {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
             "crate `{crate_name}` at `{}` contains no `.rs` source files",
@@ -302,9 +316,12 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         // and ensure every referenced in-crate file is also scanned for `unsafe` even if non-.rs.
         let referenced = extract_include_and_path_directives(src, &rel, &crate_name)?;
         for target_raw in referenced {
-            if let Some(resolved_rel) =
-                resolve_and_validate_directive_target(&rel, &target_raw, &merkle_files, &crate_name)?
-            {
+            if let Some(resolved_rel) = resolve_and_validate_directive_target(
+                &rel,
+                &target_raw,
+                &merkle_files,
+                &crate_name,
+            )? {
                 if scanned.insert(resolved_rel.clone()) {
                     scan_queue.push_back(resolved_rel);
                 }
@@ -529,13 +546,12 @@ fn read_validated_rel_file(
     let mut cur = crate_dir.to_path_buf();
     for seg in validated.segments() {
         cur.push(seg);
-        let meta = fs::symlink_metadata(&cur).map_err(|e| {
-            ProfileBuildError::UnapprovedBuildScript {
+        let meta =
+            fs::symlink_metadata(&cur).map_err(|e| ProfileBuildError::UnapprovedBuildScript {
                 module_id: crate_name.to_owned(),
                 crate_name: crate_name.to_owned(),
                 reason: format!("cannot stat build script path `{}`: {e}", cur.display()),
-            }
-        })?;
+            })?;
         if meta.file_type().is_symlink() {
             return Err(ProfileBuildError::SymlinkRejected { path: cur });
         }
@@ -743,9 +759,7 @@ fn extract_include_and_path_directives(
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if src[j..].starts_with("path")
-                && (j + 4 == len || !is_ident_continue(bytes[j + 4]))
-            {
+            if src[j..].starts_with("path") && (j + 4 == len || !is_ident_continue(bytes[j + 4])) {
                 j += 4;
                 while j < len && bytes[j].is_ascii_whitespace() {
                     j += 1;
@@ -871,7 +885,10 @@ fn resolve_and_validate_directive_target(
     let crate_rel_candidate = clean_segments.join("/");
 
     // Rust resolves `include!` and `#[path = ...]` relative to the declaring file's directory.
-    let parent_dir = Path::new(source_rel).parent().and_then(|p| p.to_str()).unwrap_or("");
+    let parent_dir = Path::new(source_rel)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("");
     let file_rel_candidate = if parent_dir.is_empty() {
         crate_rel_candidate.clone()
     } else {
@@ -1247,8 +1264,9 @@ fn contains_unsafe_keyword_token(stripped: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use tempfile::TempDir;
+
+    use super::*;
 
     #[test]
     fn lexer_ignores_comments_lifetimes_char_quotes_and_raw_strings() {
@@ -1309,7 +1327,10 @@ crate-type = ["proc-macro"]
 
         let audit = audit_crate_tcb(&root).expect("audit custom crate");
         assert!(audit.has_build_rs);
-        assert_eq!(audit.build_script_rel_path.as_deref(), Some("scripts/gen.rs"));
+        assert_eq!(
+            audit.build_script_rel_path.as_deref(),
+            Some("scripts/gen.rs")
+        );
         assert_eq!(
             audit.build_script_sha256.as_deref(),
             Some(sha256_hex(b"fn main() {}\n").as_str())

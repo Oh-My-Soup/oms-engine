@@ -5,30 +5,38 @@
 
 #![forbid(unsafe_code)]
 
-use crate::bindings::{self, oms::plugin::host_caps, ToolPlugin};
-use crate::config::WasmComponentConfig;
-use crate::error::WasmHostError;
-use crate::limiter::TrackedStoreLimits;
-use crate::tool_adapter::WasmComponentTool;
-use crate::wasi_restricted::build_restricted_wasi_ctx;
+use std::{
+    path::Path,
+    sync::Arc,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
-    CapabilityEpoch, CapabilitySpec, LeaseEpoch, PolicyEpoch, RelativeResourcePath,
-    ResourceHandleId, ToolInvocation, MAX_TOOLS_PER_MODULE,
+    CapabilityEpoch, CapabilitySpec, LeaseEpoch, MAX_TOOLS_PER_MODULE, PolicyEpoch,
+    RelativeResourcePath, ResourceHandleId, ToolInvocation,
 };
 use oms_sdk::{
     CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
     HostFsReadResponse, SdkError,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
-use wasmtime::{Config, Engine, Store, Trap, UpdateDeadline};
+use wasmtime::{
+    Config, Engine, Store, Trap, UpdateDeadline,
+    component::{Component, HasSelf, Linker, ResourceTable},
+};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+
+use crate::{
+    bindings::{self, ToolPlugin, oms::plugin::host_caps},
+    config::WasmComponentConfig,
+    error::WasmHostError,
+    limiter::TrackedStoreLimits,
+    tool_adapter::WasmComponentTool,
+    wasi_restricted::build_restricted_wasi_ctx,
+};
 
 /// Static tool descriptor returned by a component's exported `oms:plugin/tool.list-tools`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,8 +377,7 @@ impl host_caps::Host for HostState {
             &relative_path,
             req.max_bytes,
         ) {
-            let sdk_err =
-                SdkError::CapabilityDenied("capability denied by host grant".to_owned());
+            let sdk_err = SdkError::CapabilityDenied("capability denied by host grant".to_owned());
             let msg = sdk_err.to_string();
             self.last_broker_error = Some(sdk_err);
             return Ok(Err(msg));
@@ -512,7 +519,9 @@ impl WasmComponentHost {
 
         let mut linker: Linker<HostState> = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(|err| {
-            WasmHostError::ComponentCompileFailed(format!("failed to link restricted WASI p2: {err}"))
+            WasmHostError::ComponentCompileFailed(format!(
+                "failed to link restricted WASI p2: {err}"
+            ))
         })?;
         ToolPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(|err| {
             WasmHostError::ComponentCompileFailed(format!(
@@ -687,10 +696,13 @@ impl WasmComponentHost {
         let timeout = self.inner.config.max_execution_duration;
 
         let exec_fut = async {
-            let bindings =
-                ToolPlugin::instantiate_async(&mut store, &self.inner.component, &self.inner.linker)
-                    .await
-                    .map_err(|err| self.classify_wasmtime_error(&store, err, true))?;
+            let bindings = ToolPlugin::instantiate_async(
+                &mut store,
+                &self.inner.component,
+                &self.inner.linker,
+            )
+            .await
+            .map_err(|err| self.classify_wasmtime_error(&store, err, true))?;
 
             let wit_descs = bindings
                 .oms_plugin_tool()
@@ -752,10 +764,13 @@ impl WasmComponentHost {
         };
 
         let exec_fut = async {
-            let bindings =
-                ToolPlugin::instantiate_async(&mut store, &self.inner.component, &self.inner.linker)
-                    .await
-                    .map_err(|err| self.classify_wasmtime_error(&store, err, true))?;
+            let bindings = ToolPlugin::instantiate_async(
+                &mut store,
+                &self.inner.component,
+                &self.inner.linker,
+            )
+            .await
+            .map_err(|err| self.classify_wasmtime_error(&store, err, true))?;
 
             let guest_result = bindings
                 .oms_plugin_tool()

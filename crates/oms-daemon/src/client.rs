@@ -1,17 +1,21 @@
 //! Typed async Unix Domain Socket IPC client (`DaemonClient`) speaking length-prefixed JSON
 //! frames to [`crate::server::DaemonServer`].
 
-use crate::auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput};
-use crate::error::DaemonError;
-use crate::leases::{LeaseHolder, MoveState, SessionLeaseRecord};
-use crate::protocol::{
-    decode_json_frame, encode_json_frame, read_ipc_frame, write_ipc_frame, DaemonRequest,
-    DaemonResponse,
-};
-use crate::slots::{SlotGrant, SlotLaneSnapshot};
-use oms_contracts::{EngineId, LeaseEpoch, SessionId};
 use std::path::Path;
+
+use oms_contracts::{EngineId, LeaseEpoch, SessionId};
 use tokio::net::UnixStream;
+
+use crate::{
+    auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput},
+    error::DaemonError,
+    leases::{LeaseHolder, MoveState, SessionLeaseRecord},
+    protocol::{
+        DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
+        write_ipc_frame,
+    },
+    slots::{SlotGrant, SlotLaneSnapshot},
+};
 
 /// Typed async IPC client connected to a per-user `oms-daemon` Unix domain socket.
 pub struct DaemonClient {
@@ -197,7 +201,10 @@ impl DaemonClient {
         &mut self,
         session_id: SessionId,
     ) -> Result<Option<SessionLeaseRecord>, DaemonError> {
-        match self.call(&DaemonRequest::LeaseInspect { session_id }).await? {
+        match self
+            .call(&DaemonRequest::LeaseInspect { session_id })
+            .await?
+        {
             DaemonResponse::LeaseInspected { record } => Ok(record),
             DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
             other => Err(DaemonError::MalformedFrame(format!(
@@ -306,7 +313,9 @@ impl DaemonClient {
         &mut self,
         if_none_match_etag: Option<u64>,
     ) -> Result<AuthSnapshotResponse, DaemonError> {
-        let (_, resp) = self.auth_snapshot_with_wire_bytes(if_none_match_etag).await?;
+        let (_, resp) = self
+            .auth_snapshot_with_wire_bytes(if_none_match_etag)
+            .await?;
         Ok(resp)
     }
 

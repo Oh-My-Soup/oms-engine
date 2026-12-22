@@ -6,7 +6,6 @@
 //! TOCTOU-free `ApprovalBinding` revalidation, and contribution delivery states —
 //! execute the exact verified `oms-kernel` code via this thin deterministic bridge.
 
-use crate::error::RuntimeError;
 use oms_contracts::{
     ArtifactDigest, AuthorizationBinding, BatchId, BranchId, CapabilityEpoch, CapabilitySpec,
     ContentDigest, DeliveryState, EffectId, EffectLifecycleState, ExecutionOwner, LeaseEpoch,
@@ -19,6 +18,8 @@ use oms_kernel::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::error::RuntimeError;
 
 // ============================================================================
 // Deterministic Canonical Hashing & Digests
@@ -157,11 +158,7 @@ fn hash_domain_u64(domain: &[u8], parts: &[&[u8]]) -> u64 {
     let raw = u64::from_be_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ]);
-    if raw == 0 {
-        1
-    } else {
-        raw
-    }
+    if raw == 0 { 1 } else { raw }
 }
 
 /// Deterministic non-zero resource identifier bound into `ApprovalBinding` and `ResourceScope`.
@@ -372,7 +369,8 @@ pub fn capability_set_from_spec(spec: &CapabilitySpec) -> CapabilitySet {
         } => {
             flags.fs_read = true;
             let sub = subpath.as_ref().map_or("", |p| p.as_str());
-            resource_scope = ResourceScope::Single(canonical_resource_id(root_handle.as_str(), sub));
+            resource_scope =
+                ResourceScope::Single(canonical_resource_id(root_handle.as_str(), sub));
         }
         CapabilitySpec::FsWrite {
             root_handle,
@@ -381,7 +379,8 @@ pub fn capability_set_from_spec(spec: &CapabilitySpec) -> CapabilitySet {
         } => {
             flags.fs_write = true;
             let sub = subpath.as_ref().map_or("", |p| p.as_str());
-            resource_scope = ResourceScope::Single(canonical_resource_id(root_handle.as_str(), sub));
+            resource_scope =
+                ResourceScope::Single(canonical_resource_id(root_handle.as_str(), sub));
         }
         CapabilitySpec::ProcessSpawn {
             allowed_program_handles,
@@ -412,10 +411,7 @@ pub fn capability_set_from_spec(spec: &CapabilitySpec) -> CapabilitySet {
             ..
         } => {
             flags.secret_use = true;
-            secret_scope = ResourceScope::Single(canonical_resource_id(
-                secret_handle.as_str(),
-                "",
-            ));
+            secret_scope = ResourceScope::Single(canonical_resource_id(secret_handle.as_str(), ""));
             if !destination_origin.is_empty() {
                 resource_scope =
                     ResourceScope::Single(canonical_resource_id("origin", destination_origin));
@@ -590,10 +586,7 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Stri
             "string" => instance.is_string(),
             "boolean" => instance.is_boolean(),
             "null" => instance.is_null(),
-            "integer" => instance
-                .as_i64()
-                .is_some()
-                || instance.as_u64().is_some(),
+            "integer" => instance.as_i64().is_some() || instance.as_u64().is_some(),
             "number" => instance.is_number(),
             _ => true,
         };
@@ -614,12 +607,16 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Stri
         let char_len = s.chars().count();
         if let Some(min_len) = schema_obj.get("minLength").and_then(Value::as_u64) {
             if (char_len as u64) < min_len {
-                return Err(format!("string length {char_len} is less than minLength {min_len}"));
+                return Err(format!(
+                    "string length {char_len} is less than minLength {min_len}"
+                ));
             }
         }
         if let Some(max_len) = schema_obj.get("maxLength").and_then(Value::as_u64) {
             if (char_len as u64) > max_len {
-                return Err(format!("string length {char_len} exceeds maxLength {max_len}"));
+                return Err(format!(
+                    "string length {char_len} exceeds maxLength {max_len}"
+                ));
             }
         }
     }
@@ -674,8 +671,7 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Stri
     if let Some(arr) = instance.as_array() {
         if let Some(item_schema) = schema_obj.get("items") {
             for (idx, item) in arr.iter().enumerate() {
-                validate_json_schema(item_schema, item)
-                    .map_err(|e| format!("item[{idx}]: {e}"))?;
+                validate_json_schema(item_schema, item).map_err(|e| format!("item[{idx}]: {e}"))?;
             }
         }
     }
@@ -685,9 +681,10 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use oms_kernel::{ApprovalBinding, ApprovalChannel};
     use serde_json::json;
+
+    use super::*;
 
     #[test]
     fn canonical_op_digest_is_key_order_invariant_and_arg_sensitive() {
@@ -695,9 +692,18 @@ mod tests {
         let b = json!({ "a": { "x": "hello", "y": true }, "b": 2 });
         let c = json!({ "a": { "x": "world", "y": true }, "b": 2 });
 
-        assert_eq!(canonical_op_digest("read_file", &a), canonical_op_digest("read_file", &b));
-        assert_ne!(canonical_op_digest("read_file", &a), canonical_op_digest("read_file", &c));
-        assert_ne!(canonical_op_digest("read_file", &a), canonical_op_digest("list_dir", &a));
+        assert_eq!(
+            canonical_op_digest("read_file", &a),
+            canonical_op_digest("read_file", &b)
+        );
+        assert_ne!(
+            canonical_op_digest("read_file", &a),
+            canonical_op_digest("read_file", &c)
+        );
+        assert_ne!(
+            canonical_op_digest("read_file", &a),
+            canonical_op_digest("list_dir", &a)
+        );
     }
 
     #[test]

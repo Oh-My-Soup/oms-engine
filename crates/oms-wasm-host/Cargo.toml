@@ -2,6 +2,7 @@
 name = "oms-wasm-host"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100.1"
 license = "MIT"
 description = "WebAssembly component tool host for OMS"
 
@@ -14,18 +15,12 @@ async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = [
-    "macros",
-    "rt",
-    "rt-multi-thread",
-    "sync",
-    "time",
-] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 wasmtime = { version = "51", default-features = false, features = [
-    "runtime",
-    "cranelift",
-    "component-model",
     "async",
+    "component-model",
+    "cranelift",
+    "runtime",
     "std",
 ] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
@@ -33,3 +28,6 @@ wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }
 [dev-dependencies]
 oms-security-runtime = { path = "../oms-security-runtime" }
 tempfile = "3"
+
+[lints]
+workspace = true

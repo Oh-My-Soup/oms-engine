@@ -3,15 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, ConnectionEpoch, ContractSlot, MountMode, SchedulingClass, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{RpcToolServer, SdkError, Tool, ToolExecutionContext, default_handshake_info};
 use oms_wire::WireLimits;
 use serde_json::json;
-use std::sync::Arc;
 
 struct StoreEchoTool;
 

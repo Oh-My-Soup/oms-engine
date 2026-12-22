@@ -135,9 +135,9 @@ impl From<KernelError> for RuntimeError {
             KernelError::UntrustedApprovalChannel => Self::UntrustedApprovalChannel(
                 "approval must originate from TrustedApprovalUi".to_owned(),
             ),
-            KernelError::CapabilityDenied => Self::CapabilityDenied(
-                "requested capabilities exceed G_effective".to_owned(),
-            ),
+            KernelError::CapabilityDenied => {
+                Self::CapabilityDenied("requested capabilities exceed G_effective".to_owned())
+            }
             KernelError::DelegationDenied => Self::DelegationDenied,
             KernelError::AuthorityAmplification => Self::AuthorityAmplification,
             KernelError::StaleLeaseFence => {

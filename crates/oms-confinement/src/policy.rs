@@ -1,5 +1,4 @@
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::{path::PathBuf, process::Stdio};
 
 use serde::{Deserialize, Serialize};
 
@@ -174,10 +173,7 @@ pub struct ConfinementPolicy {
 impl ConfinementPolicy {
     /// Construct a minimal fail-closed confinement policy for `exec_path` bound to
     /// `authorization_domain_id`.
-    pub fn new(
-        exec_path: impl Into<PathBuf>,
-        authorization_domain_id: impl Into<String>,
-    ) -> Self {
+    pub fn new(exec_path: impl Into<PathBuf>, authorization_domain_id: impl Into<String>) -> Self {
         Self {
             exec_path: exec_path.into(),
             read_only_paths: Vec::new(),
@@ -297,9 +293,7 @@ impl ConfinementPolicy {
         if let Some(nofile) = self.rlimits.max_open_files {
             if nofile < MIN_OPEN_FILES {
                 return Err(ConfinementError::InvalidPolicy {
-                    reason: format!(
-                        "max_open_files ({nofile}) must be at least {MIN_OPEN_FILES}"
-                    ),
+                    reason: format!("max_open_files ({nofile}) must be at least {MIN_OPEN_FILES}"),
                 });
             }
         }

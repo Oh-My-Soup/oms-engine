@@ -3,14 +3,17 @@
 
 #![forbid(unsafe_code)]
 
-use crate::error::WasmHostError;
-use crate::host::{WasmComponentHost, WasmInvocationContext, WasmToolDescriptor};
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, SchedulingClass, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+
+use crate::{
+    error::WasmHostError,
+    host::{WasmComponentHost, WasmInvocationContext, WasmToolDescriptor},
+};
 
 /// [`oms_sdk::Tool`] implementation backed by a `ConfinedComponent` export hosted in
 /// [`WasmComponentHost`].
@@ -135,12 +138,9 @@ impl Tool for WasmComponentTool {
             SdkError::InvalidArgument(format!("failed to serialize tool arguments: {err}"))
         })?;
 
-        let wasm_ctx = WasmInvocationContext::from_tool_invocation(
-            &invocation,
-            ctx.host_caps,
-            ctx.cancel,
-        )
-        .map_err(WasmHostError::into_sdk_error)?;
+        let wasm_ctx =
+            WasmInvocationContext::from_tool_invocation(&invocation, ctx.host_caps, ctx.cancel)
+                .map_err(WasmHostError::into_sdk_error)?;
 
         let resp = self
             .host

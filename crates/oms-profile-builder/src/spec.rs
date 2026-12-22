@@ -1,12 +1,16 @@
 //! Declarative static profile specification (`ProfileSpec`, parsed from `oms-profile.toml`)
 //! across all OMS v2 modular slots (RFC-0001 v5 §4.3, §4.4, §7 Phase 3).
 
-use crate::error::ProfileBuildError;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
 use oms_contracts::{ArtifactDigest, ContractSlot, ModuleId, ModuleTransport, TrustClass};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+
+use crate::error::ProfileBuildError;
 
 /// Supported schema version for `oms-profile.toml`.
 pub const PROFILE_SCHEMA_VERSION: &str = "0.1.0";
@@ -254,8 +258,7 @@ impl ProfileSpec {
 
     /// Read, parse, and validate an `oms-profile.toml` file from disk (rejecting symlinks).
     pub fn from_toml_file(path: &Path) -> Result<Self, ProfileBuildError> {
-        let meta =
-            fs::symlink_metadata(path).map_err(|e| ProfileBuildError::io(path, e))?;
+        let meta = fs::symlink_metadata(path).map_err(|e| ProfileBuildError::io(path, e))?;
         if meta.file_type().is_symlink() {
             return Err(ProfileBuildError::SymlinkRejected {
                 path: path.to_path_buf(),
@@ -442,7 +445,9 @@ pub(crate) fn validate_slug_identifier(
             "`{field}` (`{value}`) must match `[a-z0-9_-]+`"
         )));
     }
-    if is_binary_name && (value.starts_with('-') || value.bytes().next().is_some_and(|b| b.is_ascii_digit())) {
+    if is_binary_name
+        && (value.starts_with('-') || value.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+    {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
             "`{field}` (`{value}`) must start with `[a-z_]` for Cargo package/binary compatibility"
         )));
@@ -484,12 +489,58 @@ pub(crate) fn validate_crate_name(name: &str) -> Result<(), ProfileBuildError> {
 pub(crate) fn validate_rust_constructor_expr(expr: &str) -> Result<(), ProfileBuildError> {
     const MAX_CONSTRUCTOR_EXPR_LEN: usize = 512;
     const FORBIDDEN_KEYWORDS: &[&str] = &[
-        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue",
-        "crate", "do", "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "if",
-        "impl", "in", "let", "loop", "macro", "macro_rules", "match", "mod", "move", "mut",
-        "override", "priv", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
-        "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual", "where",
-        "while", "yield",
+        "abstract",
+        "as",
+        "async",
+        "await",
+        "become",
+        "box",
+        "break",
+        "const",
+        "continue",
+        "crate",
+        "do",
+        "dyn",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "final",
+        "fn",
+        "for",
+        "if",
+        "impl",
+        "in",
+        "let",
+        "loop",
+        "macro",
+        "macro_rules",
+        "match",
+        "mod",
+        "move",
+        "mut",
+        "override",
+        "priv",
+        "pub",
+        "ref",
+        "return",
+        "self",
+        "Self",
+        "static",
+        "struct",
+        "super",
+        "trait",
+        "true",
+        "try",
+        "type",
+        "typeof",
+        "unsafe",
+        "unsized",
+        "use",
+        "virtual",
+        "where",
+        "while",
+        "yield",
     ];
 
     if expr.is_empty() || expr.len() > MAX_CONSTRUCTOR_EXPR_LEN {
@@ -550,7 +601,8 @@ binary_name = "oms-bin"
 engine_workspace_path = "/tmp/engine"
 contracts_workspace_path = "/tmp/contracts"
 "#;
-        let err = ProfileSpec::from_toml_str(bad_toml).expect_err("uppercase profile_name rejected");
+        let err =
+            ProfileSpec::from_toml_str(bad_toml).expect_err("uppercase profile_name rejected");
         assert!(matches!(err, ProfileBuildError::InvalidProfileSpec(_)));
 
         let pascal_toml = format!(
@@ -570,6 +622,9 @@ expected_tree_sha256 = "{}"
             "a".repeat(64)
         );
         let parsed = ProfileSpec::from_toml_str(&pascal_toml).expect("PascalCase transport alias");
-        assert_eq!(parsed.tools[0].transport, ProfileTransport::ConfinedComponent);
+        assert_eq!(
+            parsed.tools[0].transport,
+            ProfileTransport::ConfinedComponent
+        );
     }
 }

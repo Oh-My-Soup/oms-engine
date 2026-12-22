@@ -1,14 +1,18 @@
-use std::collections::HashMap;
-use std::fs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Once;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    fs,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::{Path, PathBuf},
+    sync::{
+        Once,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use oms_confinement::{
-    probe_confinement_support, spawn_confined, spawn_confined_with_stdio, ConfinementError,
-    ConfinementPolicy, ResourceLimits, StdioConfig,
+    ConfinementError, ConfinementPolicy, ResourceLimits, StdioConfig, probe_confinement_support,
+    spawn_confined, spawn_confined_with_stdio,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -48,9 +52,8 @@ impl Drop for TempDir {
 }
 
 async fn run_probe_output(policy: &ConfinementPolicy, args: &[&str]) -> (String, String) {
-    let mut child =
-        spawn_confined_with_stdio(policy, args, StdioConfig::NullStdinPipedOutputs)
-            .expect("spawn_confined_with_stdio must succeed");
+    let mut child = spawn_confined_with_stdio(policy, args, StdioConfig::NullStdinPipedOutputs)
+        .expect("spawn_confined_with_stdio must succeed");
 
     let mut stdout_str = String::new();
     let mut stderr_str = String::new();
@@ -81,8 +84,8 @@ async fn test_1_reading_authorized_file_succeeds() {
     let ok_file = allowed.path().join("ok.txt");
     fs::write(&ok_file, "hello-from-allowed").unwrap();
 
-    let policy = ConfinementPolicy::new(probe_bin(), "domain-test-1")
-        .with_read_only_path(allowed.path());
+    let policy =
+        ConfinementPolicy::new(probe_bin(), "domain-test-1").with_read_only_path(allowed.path());
 
     let (stdout, _stderr) = run_probe_output(&policy, &["read", ok_file.to_str().unwrap()]).await;
     assert_eq!(stdout, "OK:hello-from-allowed");
@@ -95,8 +98,8 @@ async fn test_2_reading_unauthorized_files_fails_with_eacces() {
     let secret_file = secret.path().join("secret.txt");
     fs::write(&secret_file, "top-secret-data").unwrap();
 
-    let policy = ConfinementPolicy::new(probe_bin(), "domain-test-2")
-        .with_read_only_path(allowed.path());
+    let policy =
+        ConfinementPolicy::new(probe_bin(), "domain-test-2").with_read_only_path(allowed.path());
 
     // Sibling temp file outside allowed_dir -> PermissionDenied (EACCES = 13)
     let (stdout_secret, _) =
@@ -137,8 +140,8 @@ async fn test_3_creating_or_writing_files_fails_with_eacces() {
         std::process::id()
     ));
 
-    let policy = ConfinementPolicy::new(probe_bin(), "domain-test-3")
-        .with_read_only_path(allowed.path());
+    let policy =
+        ConfinementPolicy::new(probe_bin(), "domain-test-3").with_read_only_path(allowed.path());
 
     // Creating a new file in read-only allowed_dir -> EACCES
     let (stdout_create, _) = run_probe_output(
@@ -164,18 +167,15 @@ async fn test_3_creating_or_writing_files_fails_with_eacces() {
     // Creating a file in /tmp -> EACCES
     let (stdout_tmp, _) =
         run_probe_output(&policy, &["write", new_in_tmp.to_str().unwrap(), "pwned"]).await;
-    assert_eq!(
-        stdout_tmp,
-        format!("ERR:PermissionDenied:{}", libc::EACCES)
-    );
+    assert_eq!(stdout_tmp, format!("ERR:PermissionDenied:{}", libc::EACCES));
     assert!(!new_in_tmp.exists());
 }
 
 #[tokio::test]
 async fn test_4_tcp_and_udp_sockets_fail_with_eperm_via_seccomp() {
     let allowed = TempDir::new("allowed-t4");
-    let policy = ConfinementPolicy::new(probe_bin(), "domain-test-4")
-        .with_read_only_path(allowed.path());
+    let policy =
+        ConfinementPolicy::new(probe_bin(), "domain-test-4").with_read_only_path(allowed.path());
     assert!(!policy.allow_network);
 
     let (stdout_tcp, _) = run_probe_output(&policy, &["tcp-connect", "127.0.0.1:80"]).await;
@@ -229,15 +229,18 @@ async fn test_5_no_new_privs_seccomp_env_and_fd_hygiene() {
     let leaked_candidate_fd = read_fd.as_raw_fd();
     // Explicitly confirm O_CLOEXEC is NOT set on leaked_candidate_fd in the parent.
     let flags = unsafe { libc::fcntl(leaked_candidate_fd, libc::F_GETFD) };
-    assert_eq!(flags & libc::FD_CLOEXEC, 0, "test FD must not have FD_CLOEXEC");
+    assert_eq!(
+        flags & libc::FD_CLOEXEC,
+        0,
+        "test FD must not have FD_CLOEXEC"
+    );
 
     let policy = ConfinementPolicy::new(probe_bin(), "domain-test-5")
         .with_read_only_path(allowed.path())
         .with_env("ALLOWED_TEST_VAR", "explicitly-permitted");
 
     let fd_str = leaked_candidate_fd.to_string();
-    let (stdout, _) =
-        run_probe_output(&policy, &["inspect-env-fd", secret_key, &fd_str]).await;
+    let (stdout, _) = run_probe_output(&policy, &["inspect-env-fd", secret_key, &fd_str]).await;
 
     // Keep parent FDs open until after the child completes.
     drop(read_fd);
@@ -373,8 +376,8 @@ async fn authorized_read_write_path_allows_scoped_writes_only() {
     let rw_file = rw_dir.path().join("output.txt");
     let denied_file = sibling_dir.path().join("escape.txt");
 
-    let policy = ConfinementPolicy::new(probe_bin(), "domain-rw")
-        .with_read_write_path(rw_dir.path());
+    let policy =
+        ConfinementPolicy::new(probe_bin(), "domain-rw").with_read_write_path(rw_dir.path());
 
     let (stdout_ok, _) =
         run_probe_output(&policy, &["write", rw_file.to_str().unwrap(), "authorized"]).await;
@@ -392,8 +395,8 @@ async fn authorized_read_write_path_allows_scoped_writes_only() {
 
 #[tokio::test]
 async fn kill_tree_terminates_process_group_and_is_idempotent() {
-    let policy = ConfinementPolicy::new(probe_bin(), "domain-kill-tree")
-        .with_allow_proc_self_status(false);
+    let policy =
+        ConfinementPolicy::new(probe_bin(), "domain-kill-tree").with_allow_proc_self_status(false);
 
     let mut child = spawn_confined(&policy, ["sleep-forever"]).expect("spawn sleep-forever");
     let expected_pid = child.id().expect("child pid") as i32;
@@ -406,10 +409,13 @@ async fn kill_tree_terminates_process_group_and_is_idempotent() {
 
     let mut stdout_reader = BufReader::new(child.take_stdout().expect("piped stdout"));
     let mut ready_line = String::new();
-    tokio::time::timeout(Duration::from_secs(5), stdout_reader.read_line(&mut ready_line))
-        .await
-        .expect("timed out waiting for READY")
-        .expect("read READY");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        stdout_reader.read_line(&mut ready_line),
+    )
+    .await
+    .expect("timed out waiting for READY")
+    .expect("read READY");
     assert_eq!(
         ready_line.trim(),
         format!("READY:{expected_pid}:{expected_pgid}")
@@ -458,8 +464,8 @@ async fn dangerous_kernel_syscalls_return_eperm_in_live_kernel() {
 #[tokio::test]
 async fn t1_c3_kill_tree_and_drop_kill_orphaned_grandchild_even_after_leader_wait() {
     let exe = fs::canonicalize(probe_bin()).expect("canonicalize probe_bin");
-    let policy = ConfinementPolicy::new(&exe, "domain-orphan-grandchild")
-        .with_allow_subprocess(true);
+    let policy =
+        ConfinementPolicy::new(&exe, "domain-orphan-grandchild").with_allow_subprocess(true);
 
     let mut child = spawn_confined(&policy, ["spawn-orphan-grandchild", exe.to_str().unwrap()])
         .expect("spawn child that leaves orphan grandchild");
@@ -537,10 +543,16 @@ async fn kill_tree_terminates_descendant_grandchild_in_process_group() {
         let err = std::io::Error::last_os_error();
         let mut child_err = String::new();
         if let Some(mut se) = child.take_stderr() {
-            let _ = tokio::time::timeout(Duration::from_millis(200), se.read_to_string(&mut child_err)).await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                se.read_to_string(&mut child_err),
+            )
+            .await;
         }
         let c_status = child.try_wait();
-        panic!("grandchild {grandchild_pid} kill(0)={kill0} err={err:?} child_pid={child_pid} child_try_wait={c_status:?} child_stderr={child_err:?}");
+        panic!(
+            "grandchild {grandchild_pid} kill(0)={kill0} err={err:?} child_pid={child_pid} child_try_wait={c_status:?} child_stderr={child_err:?}"
+        );
     }
 
     // kill_tree sends SIGKILL to -pgid, killing BOTH child and grandchild!
@@ -601,8 +613,8 @@ async fn dropping_confined_child_kills_process_group() {
 
 #[tokio::test]
 async fn allow_proc_self_status_false_denies_proc_self_status_inside_child() {
-    let policy = ConfinementPolicy::new(probe_bin(), "domain-no-proc")
-        .with_allow_proc_self_status(false);
+    let policy =
+        ConfinementPolicy::new(probe_bin(), "domain-no-proc").with_allow_proc_self_status(false);
 
     let (stdout, _) = run_probe_output(&policy, &["read", "/proc/self/status"]).await;
     assert_eq!(

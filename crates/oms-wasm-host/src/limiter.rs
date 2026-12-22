@@ -3,8 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::WasmComponentConfig;
 use wasmtime::{ResourceLimiter, StoreLimits, StoreLimitsBuilder};
+
+use crate::config::WasmComponentConfig;
 
 /// Recorded memory growth rejection observed by [`TrackedStoreLimits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

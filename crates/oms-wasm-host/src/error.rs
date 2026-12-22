@@ -3,8 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use oms_sdk::SdkError;
 use std::time::Duration;
+
+use oms_sdk::SdkError;
 use thiserror::Error;
 
 /// Unified error type returned by [`crate::WasmComponentHost`] and [`crate::WasmComponentTool`].

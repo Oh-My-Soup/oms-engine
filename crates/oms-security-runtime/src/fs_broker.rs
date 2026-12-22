@@ -9,7 +9,13 @@
 //! 3. Delegates directly to [`ConfinedRoot`] (`openat2` `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
 //!    RESOLVE_NO_MAGICLINKS`), clamping `max_bytes` and `max_entries` to broker limits.
 
-use crate::epochs::LiveEpochFence;
+use std::{
+    collections::HashMap,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    sync::{Arc, RwLock},
+};
+
 use async_trait::async_trait;
 use oms_contracts::ResourceHandleId;
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
@@ -17,10 +23,8 @@ use oms_sdk::{
     HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
     HostFsReadResponse, SdkError,
 };
-use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+
+use crate::epochs::LiveEpochFence;
 
 /// Default per-call read byte cap enforced by [`BrokeredRoot`].
 pub const DEFAULT_MAX_READ_BYTES: usize = 1024 * 1024;

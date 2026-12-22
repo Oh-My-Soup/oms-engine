@@ -16,12 +16,12 @@ pub use beads_dag::{
     bead_ready_spec, can_claim_bead_spec, is_dep_chain_spec, reaches_within_steps_spec,
     strict_dag_order_spec,
 };
+#[cfg(verus_only)]
+pub use clock::rollup_provenance_valid_spec;
 pub use clock::{
     AgentId, BoardKernelError, FileHash, RollupCitation, ScopeHash, SymbolHash, Watermark,
     WatermarkClock, validate_rollup_provenance,
 };
-#[cfg(verus_only)]
-pub use clock::rollup_provenance_valid_spec;
 pub use turf::{
     BoardGovernanceState, DibsLease, TurfScope, WriteGateDecision, scopes_overlap,
     theorem_1_halt_blocks_non_moderator_writes, theorem_2_dibs_turf_mutual_exclusion,

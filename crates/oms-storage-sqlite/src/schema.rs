@@ -1,5 +1,7 @@
 //! SQLite WAL schema initialization, pragmas, state conversions, and scope key helpers.
 
+use std::collections::HashSet;
+
 use oms_contracts::{
     BlobRef, ContentDigest, ContractError, DeliveryState, EffectLifecycleState,
     ExecutionContextScope, RetentionStatus, SessionId,
@@ -8,7 +10,6 @@ use oms_sdk::SdkError;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 
 /// Scope identifier used by unscoped `SessionStore::store_blob` / `load_blob`.
 ///
@@ -489,7 +490,10 @@ pub(crate) fn validate_delivery_transition(
             | (DeliveryState::Submitted, DeliveryState::Acknowledged)
             | (DeliveryState::Submitted, DeliveryState::NotDelivered)
             | (DeliveryState::Submitted, DeliveryState::DeliveryUnknown)
-            | (DeliveryState::Acknowledged, DeliveryState::CanonicallyAdopted)
+            | (
+                DeliveryState::Acknowledged,
+                DeliveryState::CanonicallyAdopted
+            )
     );
     if !legal {
         return Err(SdkError::Contract(ContractError::InvalidDeliveryState(
@@ -501,7 +505,9 @@ pub(crate) fn validate_delivery_transition(
 
 pub(crate) fn u64_to_i64(value: u64, field: &str) -> Result<i64, SdkError> {
     i64::try_from(value).map_err(|_| {
-        SdkError::InvalidArgument(format!("field `{field}` value {value} exceeds SQLite i64::MAX"))
+        SdkError::InvalidArgument(format!(
+            "field `{field}` value {value} exceeds SQLite i64::MAX"
+        ))
     })
 }
 

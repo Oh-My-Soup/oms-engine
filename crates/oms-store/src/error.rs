@@ -18,7 +18,9 @@ pub enum StoreError {
 
     /// Phase 1 Policy (R21, B5, Scenario 14): Untrusted lockfiles (`oms.lock`) are
     /// resolution-only and MUST NEVER carry capability grants or trust roots.
-    #[error("untrusted lockfile cannot grant authority or configure trust roots (forbidden field '{field}')")]
+    #[error(
+        "untrusted lockfile cannot grant authority or configure trust roots (forbidden field '{field}')"
+    )]
     UntrustedLockfileCannotGrantAuthority { field: String },
 
     /// Invalid trust root configuration (bad public key, missing/invalid local root, etc.).

@@ -1,21 +1,31 @@
 //! Per-user Unix Domain Socket (`0o600`) IPC server (`DaemonServer`, RFC-0001 Phase 2).
 
-use crate::auth_broker::AuthBrokerService;
-use crate::error::DaemonError;
-use crate::leases::SessionLeaseService;
-use crate::protocol::{
-    decode_json_frame, encode_json_frame, read_ipc_frame, write_ipc_frame, DaemonRequest,
-    DaemonResponse,
+use std::{
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
-use crate::slots::ProviderSlotBroker;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+
+use tokio::{
+    net::{UnixListener, UnixStream},
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+
+use crate::{
+    auth_broker::AuthBrokerService,
+    error::DaemonError,
+    leases::SessionLeaseService,
+    protocol::{
+        DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
+        write_ipc_frame,
+    },
+    slots::ProviderSlotBroker,
+};
 
 /// Shared bundle of all three coordination services hosted by [`DaemonServer`].
 #[derive(Clone)]
@@ -79,9 +89,8 @@ pub struct DaemonServer {
 }
 
 fn current_process_uid() -> Result<u32, DaemonError> {
-    let meta = std::fs::metadata("/proc/self").map_err(|e| {
-        DaemonError::Io(format!("failed to read /proc/self metadata for UID: {e}"))
-    })?;
+    let meta = std::fs::metadata("/proc/self")
+        .map_err(|e| DaemonError::Io(format!("failed to read /proc/self metadata for UID: {e}")))?;
     Ok(meta.uid())
 }
 
@@ -325,19 +334,17 @@ async fn handle_connection(
     let reader_task = tokio::spawn(async move {
         loop {
             match read_ipc_frame(&mut read_half).await {
-                Ok(Some(bytes)) => {
-                    match frame_tx.try_send(Ok(bytes)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            let _ = disconnect_tx.send(true);
-                            break;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            let _ = disconnect_tx.send(true);
-                            break;
-                        }
+                Ok(Some(bytes)) => match frame_tx.try_send(Ok(bytes)) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        let _ = disconnect_tx.send(true);
+                        break;
                     }
-                }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        let _ = disconnect_tx.send(true);
+                        break;
+                    }
+                },
                 Ok(None) => {
                     // Clean client EOF: immediately signal disconnect to cancel any blocked
                     // slot wait so `ConnectionSlotGuard` frees all held slots promptly!
@@ -396,22 +403,16 @@ async fn handle_connection(
             }
         };
 
-        let response = match dispatch_request(
-            req,
-            conn_id,
-            &services,
-            &mut shutdown_rx,
-            &disconnect_rx,
-        )
-        .await
-        {
-            DispatchOutcome::Reply(resp) => resp,
-            DispatchOutcome::Disconnected => {
-                // Peer disconnected while request was waiting -> exit immediately so
-                // `_slot_guard` drops and releases ALL held slots for this connection!
-                break;
-            }
-        };
+        let response =
+            match dispatch_request(req, conn_id, &services, &mut shutdown_rx, &disconnect_rx).await
+            {
+                DispatchOutcome::Reply(resp) => resp,
+                DispatchOutcome::Disconnected => {
+                    // Peer disconnected while request was waiting -> exit immediately so
+                    // `_slot_guard` drops and releases ALL held slots for this connection!
+                    break;
+                }
+            };
 
         let encoded = match encode_json_frame(&response) {
             Ok(b) => b,

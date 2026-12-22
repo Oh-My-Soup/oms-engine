@@ -1,12 +1,12 @@
 use vstd::prelude::*;
 
-use crate::ids::{BranchId, Digest256, KernelError, LeaseEpoch, Revision, WriterId};
-use crate::session::{
-    EntryKind, FencedWriteGuard, LeaseState, MoveState, SessionArena, plan_compaction,
-};
 #[cfg(verus_only)]
 use crate::session::{
     fenced_cas_admitted_spec, fits_compaction_budget, is_valid_parent_path, lemma_arena_acyclic,
+};
+use crate::{
+    ids::{BranchId, Digest256, KernelError, LeaseEpoch, Revision, WriterId},
+    session::{EntryKind, FencedWriteGuard, LeaseState, MoveState, SessionArena, plan_compaction},
 };
 
 verus! {

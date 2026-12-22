@@ -11,6 +11,16 @@
 //! 7. Output byte cap rejects oversized guest responses (`WasmHostError::OutputLimitExceeded`).
 //! 8. Epoch interruption deterministically aborts stalled guests (`WasmHostError::ExecutionTimedOut`).
 
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, CapabilitySpec, ContentBlock,
@@ -22,14 +32,7 @@ use oms_sdk::{
     HostFsReadResponse, ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence};
-use oms_wasm_host::{
-    WasmComponentConfig, WasmComponentHost, WasmHostError, WasmInvocationContext,
-};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmHostError, WasmInvocationContext};
 
 static BASE_HOST: OnceLock<WasmComponentHost> = OnceLock::new();
 
@@ -88,8 +91,11 @@ fn setup_confined_broker() -> (
     let dir = tempfile::tempdir().expect("create temp workspace");
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(workspace.join("nested")).expect("create workspace dirs");
-    std::fs::write(workspace.join("hello.txt"), b"Hello from ConfinedComponent!\n")
-        .expect("write hello.txt");
+    std::fs::write(
+        workspace.join("hello.txt"),
+        b"Hello from ConfinedComponent!\n",
+    )
+    .expect("write hello.txt");
     std::fs::write(workspace.join("nested/data.txt"), b"0123456789abcdef")
         .expect("write nested/data.txt");
 
@@ -304,7 +310,12 @@ async fn test_unauthorized_fs_and_stale_lease_denied() {
     );
 
     // 2. Path traversal & absolute paths denied fail-closed.
-    for bad_path in ["../secret.txt", "/etc/passwd", "nested/../../secret.txt", "a\\b"] {
+    for bad_path in [
+        "../secret.txt",
+        "/etc/passwd",
+        "nested/../../secret.txt",
+        "a\\b",
+    ] {
         let err = host
             .invoke(
                 "wasm_read_file",
@@ -328,7 +339,10 @@ async fn test_unauthorized_fs_and_stale_lease_denied() {
         );
         let sdk_err = err.into_sdk_error();
         assert!(
-            matches!(sdk_err, SdkError::Contract(_) | SdkError::CapabilityDenied(_)),
+            matches!(
+                sdk_err,
+                SdkError::Contract(_) | SdkError::CapabilityDenied(_)
+            ),
             "expected Contract or CapabilityDenied for {bad_path:?}, got: {sdk_err:?}"
         );
     }
@@ -863,7 +877,10 @@ async fn test_t1_c1_ungranted_fs_read_fails_closed_before_broker() {
         )
         .await
         .expect_err("ungranted fs_read must fail closed");
-    assert!(err.is_capability_denied(), "expected capability denied, got {err:?}");
+    assert!(
+        err.is_capability_denied(),
+        "expected capability denied, got {err:?}"
+    );
     assert_eq!(spy.count(), 0, "broker must not be called without grant");
 
     // 2. Subpath / allow_subdirectories / extension / max_read_bytes constraints are all enforced before broker.

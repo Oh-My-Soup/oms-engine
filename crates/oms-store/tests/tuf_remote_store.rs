@@ -5,29 +5,36 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use oms_contracts::{
     CapabilitySpec, ContractSlot, ExecutionContextScope, FsConstraints, InterfaceDeclaration,
-    ModuleId, ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId, RelativeResourcePath,
-    ResourceHandleId, StoreTrustRootId, TrustClass, MANIFEST_SCHEMA_VERSION, RUST_SDK_VERSION,
+    MANIFEST_SCHEMA_VERSION, ModuleId, ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId,
+    RUST_SDK_VERSION, RelativeResourcePath, ResourceHandleId, StoreTrustRootId, TrustClass,
 };
 use oms_platform_fs_safe::ConfinedRoot;
 use oms_store::{
-    current_target_triple, package_module_tar_gz, project_context_scope, sign_local_store,
-    store_cap_flags_from_specs, write_packaged_artifact_to_store, CandidateOrigin,
-    ConfiguredStore, HostGrantStore, MultiStoreResolver, ProjectShadowingConfig, ScopeDecision,
-    ScopeDenyReason, StoreError, StoreKeypair, StoreKernelError, StoreManager, StoreTier,
-    TufBootstrapRoot, TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufStateStore,
-    UserScopeConfig,
+    CandidateOrigin, ConfiguredStore, HostGrantStore, MultiStoreResolver, ProjectShadowingConfig,
+    ScopeDecision, ScopeDenyReason, StoreError, StoreKernelError, StoreKeypair, StoreManager,
+    StoreTier, TufBootstrapRoot, TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey,
+    TufStateStore, UserScopeConfig, current_target_triple, package_module_tar_gz,
+    project_context_scope, sign_local_store, store_cap_flags_from_specs,
+    write_packaged_artifact_to_store,
 };
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::oneshot,
+};
 
 const BASE_TIME: u64 = 1_800_000_000;
 
@@ -171,7 +178,8 @@ async fn handle_static_http_connection(socket: &mut tokio::net::TcpStream, repo_
     let raw_target = parts.next().unwrap_or("/");
 
     if method != "GET" {
-        let resp = b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp =
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = socket.write_all(resp).await;
         let _ = socket.shutdown().await;
         return;
@@ -310,12 +318,7 @@ async fn test_tuf_full_remote_install_with_root_key_rotation_and_confined_handsh
     let k2 = TufSigningKey::generate(2);
     let k3 = TufSigningKey::generate(3);
     let root_v1 = publisher
-        .publish_initial_root(
-            2,
-            key_map(&[&k1, &k2, &k3]),
-            &[&k1, &k2],
-            BASE_TIME + 3600,
-        )
+        .publish_initial_root(2, key_map(&[&k1, &k2, &k3]), &[&k1, &k2], BASE_TIME + 3600)
         .expect("publish 1.root.json");
 
     // Out-of-band bootstrap uses ONLY `1.root.json`!
@@ -329,12 +332,9 @@ async fn test_tuf_full_remote_install_with_root_key_rotation_and_confined_handsh
         "ssh://git@github.com/org/oms-store.git",
         "oci://ghcr.io/oms/store",
     ] {
-        let err = TufRemoteStoreConfig::new(
-            trust_root_id.clone(),
-            forbidden_uri,
-            bootstrap_root.clone(),
-        )
-        .expect_err("non-TUF mutable URI must fail closed");
+        let err =
+            TufRemoteStoreConfig::new(trust_root_id.clone(), forbidden_uri, bootstrap_root.clone())
+                .expect_err("non-TUF mutable URI must fail closed");
         assert!(matches!(
             err,
             StoreError::RemoteMutableStoreDisabledUntilTuf { .. }
@@ -358,21 +358,15 @@ async fn test_tuf_full_remote_install_with_root_key_rotation_and_confined_handsh
     // 3. Package real `oms-store-test-tool` and sign `targets`/`snapshot`/`timestamp`
     //    exclusively with rotated keys (k4, k5) (proving rotation to 2.root.json took effect!).
     let caps = vec![sample_fs_read_cap()];
-    let manifest = build_test_manifest("oms-store-test-tool", "oms-official", "0.1.0", caps.clone());
+    let manifest =
+        build_test_manifest("oms-store-test-tool", "oms-official", "0.1.0", caps.clone());
     let packaged =
         package_module_tar_gz(&manifest, &test_tool_binary_bytes(), &[]).expect("package tool");
     let target = publisher
         .add_packaged_artifact(&packaged)
         .expect("add packaged artifact");
     publisher
-        .publish_metadata(
-            1,
-            1,
-            1,
-            vec![target.clone()],
-            &[&k4, &k5],
-            BASE_TIME + 3600,
-        )
+        .publish_metadata(1, 1, 1, vec![target.clone()], &[&k4, &k5], BASE_TIME + 3600)
         .expect("publish TUF metadata");
 
     // 4. Record exact context-bound grant in `HostGrantStore`.
@@ -454,12 +448,7 @@ async fn test_tuf_rollback_attack_rejected_across_restarts() {
     let k2 = TufSigningKey::generate(2);
     let k3 = TufSigningKey::generate(3);
     let root_v1 = publisher
-        .publish_initial_root(
-            2,
-            key_map(&[&k1, &k2, &k3]),
-            &[&k1, &k2],
-            BASE_TIME + 7200,
-        )
+        .publish_initial_root(2, key_map(&[&k1, &k2, &k3]), &[&k1, &k2], BASE_TIME + 7200)
         .unwrap();
     let bootstrap_root =
         TufBootstrapRoot::from_signed_root(trust_root_id.clone(), root_v1, BASE_TIME).unwrap();
@@ -468,7 +457,8 @@ async fn test_tuf_rollback_attack_rejected_across_restarts() {
     let manifest = build_test_manifest("oms-store-test-tool", "oms-official", "0.1.0", Vec::new());
 
     // Publish v1 metadata and capture signed v1 metadata bytes.
-    let pkg_v1 = package_module_tar_gz(&manifest, &bin_bytes, &[("rev.txt", b"v1", false)]).unwrap();
+    let pkg_v1 =
+        package_module_tar_gz(&manifest, &bin_bytes, &[("rev.txt", b"v1", false)]).unwrap();
     let target_v1 = publisher.add_packaged_artifact(&pkg_v1).unwrap();
     let pub_v1 = publisher
         .publish_metadata(
@@ -485,7 +475,8 @@ async fn test_tuf_rollback_attack_rejected_across_restarts() {
     let saved_targets_v1 = fs::read(env.repo_dir.join("targets.json")).unwrap();
 
     // Publish v2 metadata (`timestamp` v2, `snapshot` v2, `targets` v2).
-    let pkg_v2 = package_module_tar_gz(&manifest, &bin_bytes, &[("rev.txt", b"v2", false)]).unwrap();
+    let pkg_v2 =
+        package_module_tar_gz(&manifest, &bin_bytes, &[("rev.txt", b"v2", false)]).unwrap();
     let target_v2 = publisher.add_packaged_artifact(&pkg_v2).unwrap();
     publisher
         .publish_metadata(
@@ -500,14 +491,19 @@ async fn test_tuf_rollback_attack_rejected_across_restarts() {
 
     let server = LoopbackTufHttpServer::start(env.repo_dir.clone()).await;
     let remote_cfg =
-        TufRemoteStoreConfig::new(trust_root_id.clone(), &server.base_url, bootstrap_root)
-            .unwrap();
+        TufRemoteStoreConfig::new(trust_root_id.clone(), &server.base_url, bootstrap_root).unwrap();
     let ctx = project_context_scope(env.root_path().join("workspace-rb"));
     let policy_epoch = PolicyEpoch::initial();
 
     env.manager
         .grant_store()
-        .grant(&target_v2.module_identity(), &ctx, Vec::new(), policy_epoch, None)
+        .grant(
+            &target_v2.module_identity(),
+            &ctx,
+            Vec::new(),
+            policy_epoch,
+            None,
+        )
         .unwrap();
 
     // Client installs v2, advancing persisted high-water marks to (ts=2, snap=2, targets=2).
@@ -528,8 +524,10 @@ async fn test_tuf_rollback_attack_rejected_across_restarts() {
     assert!(installed_v2.activated);
 
     // ── Simulate full process restart: open fresh `TufStateStore` & `StoreManager` from disk! ──
-    let restarted_tuf_state = TufStateStore::open(&env.tuf_db_path).expect("reopen tuf_state.sqlite");
-    let restarted_grant_store = HostGrantStore::open(&env.grant_db_path).expect("reopen grants.sqlite");
+    let restarted_tuf_state =
+        TufStateStore::open(&env.tuf_db_path).expect("reopen tuf_state.sqlite");
+    let restarted_grant_store =
+        HostGrantStore::open(&env.grant_db_path).expect("reopen grants.sqlite");
     let restarted_manager = StoreManager::new(env.data_root.clone(), restarted_grant_store);
 
     // Vector A: Server rolls `timestamp.json` (and snapshot/targets) back from v2 to v1!
@@ -657,20 +655,12 @@ async fn test_tuf_freeze_expired_metadata_rejected() {
 
     // Metadata expires at `BASE_TIME + 100`, while root expires at `BASE_TIME + 500`.
     publisher
-        .publish_metadata(
-            1,
-            1,
-            1,
-            vec![target.clone()],
-            &[&k1, &k2],
-            BASE_TIME + 100,
-        )
+        .publish_metadata(1, 1, 1, vec![target.clone()], &[&k1, &k2], BASE_TIME + 100)
         .unwrap();
 
     let server = LoopbackTufHttpServer::start(env.repo_dir.clone()).await;
     let online_cfg =
-        TufRemoteStoreConfig::new(trust_root_id.clone(), &server.base_url, bootstrap_root)
-            .unwrap();
+        TufRemoteStoreConfig::new(trust_root_id.clone(), &server.base_url, bootstrap_root).unwrap();
     let ctx = project_context_scope(env.root_path().join("workspace-freeze"));
     let policy_epoch = PolicyEpoch::initial();
 
@@ -814,8 +804,7 @@ async fn test_tuf_mix_and_match_and_threshold_quorum_enforced() {
 
     let server = LoopbackTufHttpServer::start(env.repo_dir.clone()).await;
     let remote_cfg =
-        TufRemoteStoreConfig::new(trust_root_id.clone(), &server.base_url, bootstrap_root)
-            .unwrap();
+        TufRemoteStoreConfig::new(trust_root_id.clone(), &server.base_url, bootstrap_root).unwrap();
     let ctx = project_context_scope(env.root_path().join("workspace-quorum"));
     let policy_epoch = PolicyEpoch::initial();
 
@@ -965,14 +954,7 @@ async fn test_tuf_mix_and_match_and_threshold_quorum_enforced() {
 
     // ── Vector D: Valid 2-of-3 metadata, but 1-byte tampered `.tar.gz` artifact on server ──
     publisher
-        .publish_metadata(
-            1,
-            1,
-            1,
-            vec![target.clone()],
-            &[&k1, &k3],
-            BASE_TIME + 3600,
-        )
+        .publish_metadata(1, 1, 1, vec![target.clone()], &[&k1, &k3], BASE_TIME + 3600)
         .unwrap();
     let artifact_file = publisher.artifact_path(&target.archive_rel_path);
     flip_one_byte(&artifact_file);
@@ -990,7 +972,9 @@ async fn test_tuf_mix_and_match_and_threshold_quorum_enforced() {
             BASE_TIME + 10,
         )
         .await
-        .expect_err("tampered .tar.gz MUST be rejected by TufVerifierState::verify_targets_and_activate");
+        .expect_err(
+            "tampered .tar.gz MUST be rejected by TufVerifierState::verify_targets_and_activate",
+        );
     assert!(
         matches!(
             digest_err,
@@ -1020,18 +1004,14 @@ async fn test_tuf_offline_mode_succeeds_when_fresh_and_fails_when_expired() {
     let k2 = TufSigningKey::generate(2);
     let k3 = TufSigningKey::generate(3);
     let root_v1 = publisher
-        .publish_initial_root(
-            2,
-            key_map(&[&k1, &k2, &k3]),
-            &[&k1, &k2],
-            BASE_TIME + 3600,
-        )
+        .publish_initial_root(2, key_map(&[&k1, &k2, &k3]), &[&k1, &k2], BASE_TIME + 3600)
         .unwrap();
     let bootstrap_root =
         TufBootstrapRoot::from_signed_root(trust_root_id.clone(), root_v1, BASE_TIME).unwrap();
 
     let caps = vec![sample_fs_read_cap()];
-    let manifest = build_test_manifest("oms-store-test-tool", "oms-official", "0.1.0", caps.clone());
+    let manifest =
+        build_test_manifest("oms-store-test-tool", "oms-official", "0.1.0", caps.clone());
     let pkg = package_module_tar_gz(&manifest, &test_tool_binary_bytes(), &[]).unwrap();
     let target = publisher.add_packaged_artifact(&pkg).unwrap();
     publisher
@@ -1149,7 +1129,8 @@ async fn test_tuf_offline_mode_succeeds_when_fresh_and_fails_when_expired() {
 // ============================================================================
 
 #[tokio::test]
-async fn test_multi_store_project_shadowing_blocks_privileged_fallback_on_disabled_project_module() {
+async fn test_multi_store_project_shadowing_blocks_privileged_fallback_on_disabled_project_module()
+{
     let env = TufTestEnv::new();
     let bin_bytes = test_tool_binary_bytes();
     let policy_epoch = PolicyEpoch::initial();
@@ -1179,9 +1160,12 @@ async fn test_multi_store_project_shadowing_blocks_privileged_fallback_on_disabl
         "0.1.0",
         readonly_caps.clone(),
     );
-    let official_pkg =
-        package_module_tar_gz(&official_manifest, &bin_bytes, &[("tier.txt", b"official", false)])
-            .unwrap();
+    let official_pkg = package_module_tar_gz(
+        &official_manifest,
+        &bin_bytes,
+        &[("tier.txt", b"official", false)],
+    )
+    .unwrap();
     let official_target = official_pub.add_packaged_artifact(&official_pkg).unwrap();
     official_pub
         .publish_metadata(
@@ -1224,8 +1208,7 @@ async fn test_multi_store_project_shadowing_blocks_privileged_fallback_on_disabl
         privileged_caps.clone(),
     );
     let soup_pkg =
-        package_module_tar_gz(&soup_manifest, &bin_bytes, &[("tier.txt", b"soup", false)])
-            .unwrap();
+        package_module_tar_gz(&soup_manifest, &bin_bytes, &[("tier.txt", b"soup", false)]).unwrap();
     let soup_target = soup_pub.add_packaged_artifact(&soup_pkg).unwrap();
     soup_pub
         .publish_metadata(
@@ -1252,9 +1235,12 @@ async fn test_multi_store_project_shadowing_blocks_privileged_fallback_on_disabl
         "0.1.0",
         readonly_caps.clone(),
     );
-    let local_pkg =
-        package_module_tar_gz(&local_manifest, &bin_bytes, &[("tier.txt", b"local", false)])
-            .unwrap();
+    let local_pkg = package_module_tar_gz(
+        &local_manifest,
+        &bin_bytes,
+        &[("tier.txt", b"local", false)],
+    )
+    .unwrap();
     let local_target =
         write_packaged_artifact_to_store(&local_dir, &local_root_id, &local_pkg).unwrap();
     let (local_trusted_root, _, _) = sign_local_store(

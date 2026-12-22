@@ -16,6 +16,20 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{ExitCode, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
 use clap::{Args, Parser, Subcommand};
 use ed25519_dalek::SigningKey;
 use oms_contracts::{
@@ -32,52 +46,43 @@ use oms_frontend_tui::{
 use oms_memory_local::LocalMemorySystem;
 use oms_move_kernel::{MoveTxId, NodeId};
 use oms_profile_builder::{
-    assemble_profile_bundle, audit_crate_tcb, AssembleOptions, ProfileSpec, TcbOptInManifest,
-    TCB_OPT_IN_SCHEMA_VERSION,
+    AssembleOptions, ProfileSpec, TCB_OPT_IN_SCHEMA_VERSION, TcbOptInManifest,
+    assemble_profile_bundle, audit_crate_tcb,
 };
 use oms_provider_openai::{
-    default_oms_agent_dir, load_default_oms_live_model, load_live_model_from_agent_dir,
-    resolve_chat_completions_endpoint, resolve_responses_endpoint, AnyOpenAiProvider,
-    ChatCompletionsCompat, ContributionResolver, EpochProvider, EpochSnapshot,
-    LoadedLiveModelProfile, OpenAiApiKind, OpenAiChatCompletionsConfig,
-    OpenAiChatCompletionsProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    ThinkingCallback, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+    AnyOpenAiProvider, ChatCompletionsCompat, ContributionResolver,
+    DEFAULT_OPENAI_RESPONSES_ENDPOINT, EpochProvider, EpochSnapshot, LoadedLiveModelProfile,
+    OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
+    OpenAiResponsesConfig, OpenAiResponsesProvider, ThinkingCallback, default_oms_agent_dir,
+    load_default_oms_live_model, load_live_model_from_agent_dir, resolve_chat_completions_endpoint,
+    resolve_responses_endpoint,
 };
 use oms_runtime::{
-    readonly_workspace_authority_layers, AutoApproveTrustedChannel, DenyAllApprovalChannel,
+    AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY, DenyAllApprovalChannel,
     SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry,
-    DEFAULT_EVENT_CHANNEL_CAPACITY,
+    readonly_workspace_authority_layers,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError, SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{
-    canonical_origin, BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence,
-    LiveEpochs, ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
-    DEFAULT_MAX_PATTERN_BYTES,
+    BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES,
+    LiveEpochFence, LiveEpochs, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, canonical_origin,
 };
 use oms_storage_sqlite::{
-    execute_two_phase_session_move, recover_two_phase_session_move, MoveRecoveryOutcome,
-    SqliteSessionStore, TwoPhaseMoveCoordinator,
+    MoveRecoveryOutcome, SqliteSessionStore, TwoPhaseMoveCoordinator,
+    execute_two_phase_session_move, recover_two_phase_session_move,
 };
 use oms_store::{
+    HostGrantStore, LegacyPluginFormat, OciArtifactRef, OciAttestationEnvelope, OciAuthAnchor,
+    OciStoreClient, OciTrustRoot, STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME, SignedTufRole,
+    StoreConfig, StoreIndex, StoreKeypair, StoreManager, TrustedStoreRoot, TufBootstrapRoot,
+    TufRemoteClient, TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufTargetsRole,
     current_target_triple, execution_context_key, import_legacy_marketplace_plugin,
     import_legacy_marketplace_plugin_with_options, package_module_tar_gz,
     package_quarantined_plugin_to_store, project_context_scope, sign_local_store,
-    write_packaged_artifact_to_store, HostGrantStore, LegacyPluginFormat, OciArtifactRef,
-    OciAttestationEnvelope, OciAuthAnchor, OciStoreClient, OciTrustRoot, SignedTufRole,
-    StoreConfig, StoreIndex, StoreKeypair, StoreManager, TrustedStoreRoot, TufBootstrapRoot,
-    TufRemoteClient, TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufTargetsRole,
-    STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME,
+    write_packaged_artifact_to_store,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 type CliResult<T> = Result<T, String>;
@@ -1199,7 +1204,11 @@ fn cmd_store_init_dev(args: InitDevArgs, json_output: bool) -> CliResult<()> {
     }
 
     write_file_with_mode(&args.key_out, format!("{secret_hex}\n").as_bytes(), 0o600)?;
-    write_file_with_mode(&args.pubkey_out, format!("{pubkey_hex}\n").as_bytes(), 0o644)?;
+    write_file_with_mode(
+        &args.pubkey_out,
+        format!("{pubkey_hex}\n").as_bytes(),
+        0o644,
+    )?;
 
     let (trusted_root, _index, sig_hex) = sign_local_store(
         &args.store_dir,
@@ -1227,7 +1236,10 @@ fn cmd_store_init_dev(args: InitDevArgs, json_output: bool) -> CliResult<()> {
         println!("Initialized signed dev store:");
         println!("  trust_root : {}", out.trust_root_id);
         println!("  store_dir  : {}", out.store_dir.display());
-        println!("  secret_key : {} (mode 0600)", out.secret_key_path.display());
+        println!(
+            "  secret_key : {} (mode 0600)",
+            out.secret_key_path.display()
+        );
         println!("  public_key : {}", out.public_key_path.display());
         println!("  pubkey_hex : {}", out.public_key_hex);
         println!("  index_path : {}", out.index_path.display());
@@ -1244,13 +1256,25 @@ fn cmd_store_publish_dev(args: PublishDevArgs, json_output: bool) -> CliResult<(
     let trust_root_id = StoreTrustRootId::new(args.trust_root.trim())
         .map_err(|e| format!("invalid --trust-root: {e}"))?;
 
-    let secret_hex = fs::read_to_string(&args.key_file)
-        .map_err(|e| format!("failed to read --key-file `{}`: {e}", args.key_file.display()))?;
-    let keypair = StoreKeypair::from_secret_hex(&secret_hex)
-        .map_err(|e| format!("invalid Ed25519 secret key in `{}`: {e}", args.key_file.display()))?;
+    let secret_hex = fs::read_to_string(&args.key_file).map_err(|e| {
+        format!(
+            "failed to read --key-file `{}`: {e}",
+            args.key_file.display()
+        )
+    })?;
+    let keypair = StoreKeypair::from_secret_hex(&secret_hex).map_err(|e| {
+        format!(
+            "invalid Ed25519 secret key in `{}`: {e}",
+            args.key_file.display()
+        )
+    })?;
 
-    let manifest_toml = fs::read_to_string(&args.manifest)
-        .map_err(|e| format!("failed to read --manifest `{}`: {e}", args.manifest.display()))?;
+    let manifest_toml = fs::read_to_string(&args.manifest).map_err(|e| {
+        format!(
+            "failed to read --manifest `{}`: {e}",
+            args.manifest.display()
+        )
+    })?;
     let manifest = ModuleManifest::from_toml_str(&manifest_toml)
         .map_err(|e| format!("invalid module manifest `{}`: {e}", args.manifest.display()))?;
 
@@ -1344,12 +1368,8 @@ fn cmd_store_publish_tuf(args: PublishTufArgs, json_output: bool) -> CliResult<(
 
     let signer = match &args.key_in {
         Some(key_in_path) => {
-            let secret_hex = fs::read_to_string(key_in_path).map_err(|e| {
-                format!(
-                    "failed to read --key-in `{}`: {e}",
-                    key_in_path.display()
-                )
-            })?;
+            let secret_hex = fs::read_to_string(key_in_path)
+                .map_err(|e| format!("failed to read --key-in `{}`: {e}", key_in_path.display()))?;
             TufSigningKey::from_secret_hex(1, &secret_hex).map_err(|e| {
                 format!(
                     "invalid Ed25519 secret key in `{}`: {e}",
@@ -1363,10 +1383,18 @@ fn cmd_store_publish_tuf(args: PublishTufArgs, json_output: bool) -> CliResult<(
     let secret_hex = signer.keypair.secret_key_hex();
     let pubkey_hex = signer.public_key_hex();
     write_file_with_mode(&args.key_out, format!("{secret_hex}\n").as_bytes(), 0o600)?;
-    write_file_with_mode(&args.pubkey_out, format!("{pubkey_hex}\n").as_bytes(), 0o644)?;
+    write_file_with_mode(
+        &args.pubkey_out,
+        format!("{pubkey_hex}\n").as_bytes(),
+        0o644,
+    )?;
 
-    let manifest_toml = fs::read_to_string(&args.manifest)
-        .map_err(|e| format!("failed to read --manifest `{}`: {e}", args.manifest.display()))?;
+    let manifest_toml = fs::read_to_string(&args.manifest).map_err(|e| {
+        format!(
+            "failed to read --manifest `{}`: {e}",
+            args.manifest.display()
+        )
+    })?;
     let manifest = ModuleManifest::from_toml_str(&manifest_toml)
         .map_err(|e| format!("invalid module manifest `{}`: {e}", args.manifest.display()))?;
     let binary_bytes = fs::read(&args.binary)
@@ -1538,9 +1566,8 @@ async fn cmd_store_grant(args: GrantArgs, json_output: bool) -> CliResult<()> {
         }
         (None, None, Some(repo_url), Some(bootstrap_path)) => {
             let now = now_unix_secs();
-            let bootstrap =
-                TufBootstrapRoot::from_path(trust_root_id.clone(), bootstrap_path, now)
-                    .map_err(|e| format!("failed to load TUF --bootstrap-root: {e}"))?;
+            let bootstrap = TufBootstrapRoot::from_path(trust_root_id.clone(), bootstrap_path, now)
+                .map_err(|e| format!("failed to load TUF --bootstrap-root: {e}"))?;
             let tuf_cfg = TufRemoteStoreConfig::new(trust_root_id, repo_url.trim(), bootstrap)
                 .map_err(|e| format!("invalid TUF remote configuration: {e}"))?
                 .with_offline(args.offline);
@@ -1818,7 +1845,10 @@ fn cmd_store_verify(args: VerifyArgs, json_output: bool) -> CliResult<()> {
             "  module           : {}@{}",
             report.identity.module_id, report.identity.version
         );
-        println!("  trust_root       : {}", report.identity.store_trust_root_id);
+        println!(
+            "  trust_root       : {}",
+            report.identity.store_trust_root_id
+        );
         println!(
             "  artifact_sha256  : {}",
             report.identity.artifact_digest.as_hex()
@@ -1853,10 +1883,7 @@ fn cmd_profile_show(args: ProfileShowArgs, json_output: bool) -> CliResult<()> {
         println!("  data_root        : {}", summary.data_root.display());
         println!("  lockfile         : {}", summary.lockfile_path.display());
         println!("  policy_epoch     : {}", summary.policy_epoch.as_u64());
-        println!(
-            "  capability_epoch : {}",
-            summary.capability_epoch.as_u64()
-        );
+        println!("  capability_epoch : {}", summary.capability_epoch.as_u64());
         println!("  active_modules   : {}", summary.active_modules.len());
         for m in &summary.active_modules {
             let tools: Vec<&str> = m
@@ -1913,7 +1940,10 @@ fn cmd_session_import_v3(args: SessionImportV3Args, json_output: bool) -> CliRes
         print_json(&report)?;
     } else {
         println!("Imported legacy JSONL v3 session:");
-        println!("  session_id         : {}", report.header.session_id.as_u64());
+        println!(
+            "  session_id         : {}",
+            report.header.session_id.as_u64()
+        );
         println!("  legacy_session_id  : {}", report.legacy_session_id);
         println!("  legacy_cwd         : {}", report.legacy_cwd);
         if let Some(ref title) = report.title {
@@ -2017,8 +2047,12 @@ fn cmd_session_import_v4(args: SessionImportV4Args, json_output: bool) -> CliRes
 // ============================================================================
 
 async fn cmd_daemon_serve(args: DaemonServeArgs, json_output: bool) -> CliResult<()> {
-    let server = DaemonServer::bind(&args.socket, DaemonServices::new())
-        .map_err(|e| format!("failed to bind daemon socket `{}`: {e}", args.socket.display()))?;
+    let server = DaemonServer::bind(&args.socket, DaemonServices::new()).map_err(|e| {
+        format!(
+            "failed to bind daemon socket `{}`: {e}",
+            args.socket.display()
+        )
+    })?;
     let handle = server.spawn();
 
     let ready = DaemonServeReadyOutput {
@@ -2052,9 +2086,12 @@ async fn cmd_daemon_serve(args: DaemonServeArgs, json_output: bool) -> CliResult
 }
 
 async fn cmd_daemon_ping(args: DaemonPingArgs, json_output: bool) -> CliResult<()> {
-    let mut client = DaemonClient::connect(&args.socket)
-        .await
-        .map_err(|e| format!("failed to connect to daemon socket `{}`: {e}", args.socket.display()))?;
+    let mut client = DaemonClient::connect(&args.socket).await.map_err(|e| {
+        format!(
+            "failed to connect to daemon socket `{}`: {e}",
+            args.socket.display()
+        )
+    })?;
     let daemon_pid = client
         .ping()
         .await
@@ -2180,11 +2217,11 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     ));
 
     // 5. Configure `ConfinedFsCapBroker` with a single `BrokeredRoot` ("workspace").
-    let ws_handle = ResourceHandleId::new("workspace")
-        .map_err(|e| format!("invalid workspace handle: {e}"))?;
+    let ws_handle =
+        ResourceHandleId::new("workspace").map_err(|e| format!("invalid workspace handle: {e}"))?;
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
-    let workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &args.workspace)
-        .map_err(|e| {
+    let workspace_root =
+        BrokeredRoot::open_default(ws_handle.clone(), &args.workspace).map_err(|e| {
             format!(
                 "failed to open confined workspace root `{}`: {e}",
                 args.workspace.display()
@@ -2202,11 +2239,9 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         Option<StreamingLiteralRedactor>,
     ) = if args.oms_catalog {
         let mut loaded = match &args.oms_agent_dir {
-            Some(dir) => load_live_model_from_agent_dir(
-                dir,
-                args.model.as_deref(),
-                Some(epochs.clone()),
-            ),
+            Some(dir) => {
+                load_live_model_from_agent_dir(dir, args.model.as_deref(), Some(epochs.clone()))
+            }
             None => {
                 if let Some(dir) = default_oms_agent_dir() {
                     load_live_model_from_agent_dir(
@@ -2371,8 +2406,9 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                         return;
                     }
                     let clean = match &redactor_for_cb {
-                        Some(r) => String::from_utf8_lossy(&r.redact_bytes(delta.as_bytes()))
-                            .into_owned(),
+                        Some(r) => {
+                            String::from_utf8_lossy(&r.redact_bytes(delta.as_bytes())).into_owned()
+                        }
                         None => delta.to_owned(),
                     };
                     if let Ok(mut guard) = thinking_acc.lock() {
@@ -2615,8 +2651,12 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
 // ============================================================================
 
 fn run_compute_tcb_digest(crate_dir: &Path, json_output: bool) -> CliResult<()> {
-    let audit = audit_crate_tcb(crate_dir)
-        .map_err(|e| format!("TCB source-tree audit failed for `{}`: {e}", crate_dir.display()))?;
+    let audit = audit_crate_tcb(crate_dir).map_err(|e| {
+        format!(
+            "TCB source-tree audit failed for `{}`: {e}",
+            crate_dir.display()
+        )
+    })?;
     let strictly_safe = audit.is_strictly_safe_rust();
     let out = ComputeTcbDigestOutput {
         crate_name: audit.crate_name,
@@ -2638,7 +2678,10 @@ fn run_compute_tcb_digest(crate_dir: &Path, json_output: bool) -> CliResult<()> 
         print_json(&out)?;
     } else {
         println!("Crate TCB Merkle SHA-256 Audit:");
-        println!("  crate            : {}@{}", out.crate_name, out.crate_version);
+        println!(
+            "  crate            : {}@{}",
+            out.crate_name, out.crate_version
+        );
         println!("  source_dir       : {}", out.source_dir.display());
         println!("  tree_sha256      : {}", out.tree_sha256);
         println!("  audited_files    : {}", out.audited_files.len());
@@ -2654,8 +2697,12 @@ fn run_compute_tcb_digest(crate_dir: &Path, json_output: bool) -> CliResult<()> 
 }
 
 fn load_ed25519_signing_key_file(path: &Path) -> CliResult<SigningKey> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to stat --signing-key-file `{}`: {e}", path.display()))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "failed to stat --signing-key-file `{}`: {e}",
+            path.display()
+        )
+    })?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "--signing-key-file `{}` must not be a symlink",
@@ -2668,8 +2715,12 @@ fn load_ed25519_signing_key_file(path: &Path) -> CliResult<SigningKey> {
             path.display()
         ));
     }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read --signing-key-file `{}`: {e}", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "failed to read --signing-key-file `{}`: {e}",
+            path.display()
+        )
+    })?;
     let trimmed = raw.trim();
     let decoded = hex::decode(trimmed).map_err(|e| {
         format!(
@@ -2697,12 +2748,16 @@ fn cmd_build(args: BuildProfileArgs, json_output: bool) -> CliResult<()> {
     let profile_path = args.profile.ok_or_else(|| {
         "missing required `--profile <PATH>` (or run `oms build compute-tcb-digest --crate-dir <DIR>`)".to_owned()
     })?;
-    let output_dir = args
-        .output_dir
-        .ok_or_else(|| "missing required `--output-dir <DIR>` for `oms build --profile`".to_owned())?;
+    let output_dir = args.output_dir.ok_or_else(|| {
+        "missing required `--output-dir <DIR>` for `oms build --profile`".to_owned()
+    })?;
 
-    let profile_spec = ProfileSpec::from_toml_file(&profile_path)
-        .map_err(|e| format!("invalid profile specification `{}`: {e}", profile_path.display()))?;
+    let profile_spec = ProfileSpec::from_toml_file(&profile_path).map_err(|e| {
+        format!(
+            "invalid profile specification `{}`: {e}",
+            profile_path.display()
+        )
+    })?;
 
     let opt_in_manifest = match args.tcb_opt_in {
         Some(ref opt_in_path) => TcbOptInManifest::from_toml_file(opt_in_path).map_err(|e| {
@@ -3110,10 +3165,7 @@ async fn cmd_store_install_oci(args: InstallOciArgs, json_output: bool) -> CliRe
     Ok(())
 }
 
-fn cmd_store_import_marketplace(
-    args: ImportMarketplaceArgs,
-    json_output: bool,
-) -> CliResult<()> {
+fn cmd_store_import_marketplace(args: ImportMarketplaceArgs, json_output: bool) -> CliResult<()> {
     let secret_hex = fs::read_to_string(&args.secret_key_file).map_err(|e| {
         format!(
             "failed to read --secret-key-file `{}`: {e}",
@@ -3129,8 +3181,7 @@ fn cmd_store_import_marketplace(
 
     let publisher_override = match args.publisher_id {
         Some(ref raw_pub) => Some(
-            PublisherId::new(raw_pub.trim())
-                .map_err(|e| format!("invalid --publisher-id: {e}"))?,
+            PublisherId::new(raw_pub.trim()).map_err(|e| format!("invalid --publisher-id: {e}"))?,
         ),
         None => None,
     };
@@ -3212,7 +3263,10 @@ fn cmd_store_import_marketplace(
         print_json(&out)?;
     } else {
         println!("Imported & quarantined legacy marketplace plugin:");
-        println!("  legacy_plugin    : {} ({:?})", out.legacy_plugin_name, out.source_format);
+        println!(
+            "  legacy_plugin    : {} ({:?})",
+            out.legacy_plugin_name, out.source_format
+        );
         println!("  module           : {}@{}", out.module_id, out.version);
         println!("  publisher_id     : {}", out.publisher_id);
         println!("  trust_class      : {:?}", out.trust_class);
@@ -3274,10 +3328,7 @@ fn apply_catalog_overrides(
         return Ok(());
     }
 
-    let base_candidate = match endpoint_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let base_candidate = match endpoint_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => explicit.to_owned(),
         None => {
             let trimmed = loaded.profile.endpoint_url.trim().trim_end_matches('/');
@@ -3504,14 +3555,13 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let running_in_home = home_canon.as_ref().is_some_and(|h| h == &ws_canon);
     let data_dir_inside_workspace = grant_store.assert_outside_project(&workspace).is_err();
 
-    let (context_scope, expose_workspace_root) =
-        resolve_tui_workspace_policy(
-            &workspace,
-            &data_dir,
-            explicit_data_dir,
-            running_in_home,
-            data_dir_inside_workspace,
-        )?;
+    let (context_scope, expose_workspace_root) = resolve_tui_workspace_policy(
+        &workspace,
+        &data_dir,
+        explicit_data_dir,
+        running_in_home,
+        data_dir_inside_workspace,
+    )?;
 
     // 3. Synchronize shared `LiveEpochFence` and confined workspace broker.
     let policy_epoch = grant_store
@@ -3526,12 +3576,17 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         capability_epoch,
     ));
 
-    let ws_handle = ResourceHandleId::new("workspace")
-        .map_err(|e| format!("invalid workspace handle: {e}"))?;
+    let ws_handle =
+        ResourceHandleId::new("workspace").map_err(|e| format!("invalid workspace handle: {e}"))?;
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
     if expose_workspace_root {
-        let workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &workspace)
-            .map_err(|e| format!("failed to open workspace root `{}`: {e}", workspace.display()))?;
+        let workspace_root =
+            BrokeredRoot::open_default(ws_handle.clone(), &workspace).map_err(|e| {
+                format!(
+                    "failed to open workspace root `{}`: {e}",
+                    workspace.display()
+                )
+            })?;
         fs_broker.register_root(workspace_root);
     }
 
@@ -3576,11 +3631,9 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         None
     } else {
         let catalog_res = match &args.oms_agent_dir {
-            Some(dir) => load_live_model_from_agent_dir(
-                dir,
-                args.model.as_deref(),
-                Some(epochs.clone()),
-            ),
+            Some(dir) => {
+                load_live_model_from_agent_dir(dir, args.model.as_deref(), Some(epochs.clone()))
+            }
             None => match default_oms_agent_dir() {
                 Some(dir) => load_live_model_from_agent_dir(
                     &dir,
@@ -3610,8 +3663,7 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let (model_label, thinking_effort, context_window_tokens) = match &loaded_live {
         Some(loaded) => (
             loaded.profile.display_name.clone(),
-            ThinkingEffort::parse(&loaded.profile.thinking_effort)
-                .unwrap_or(ThinkingEffort::High),
+            ThinkingEffort::parse(&loaded.profile.thinking_effort).unwrap_or(ThinkingEffort::High),
             loaded.profile.context_window_tokens,
         ),
         None => (
@@ -3700,10 +3752,11 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                 )
                 .await
             {
-                let _ = update_tx.try_send(InteractiveRuntimeUpdate::Engine(EngineEvent::Warning {
-                    code: "MODULE_SKIP".to_owned(),
-                    message: format!("skipped auto-loading module `{module_id}`: {err}"),
-                }));
+                let _ =
+                    update_tx.try_send(InteractiveRuntimeUpdate::Engine(EngineEvent::Warning {
+                        code: "MODULE_SKIP".to_owned(),
+                        message: format!("skipped auto-loading module `{module_id}`: {err}"),
+                    }));
             }
         }
 
@@ -4020,17 +4073,18 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "oms-cli-write-mode-{}-{nanos}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("oms-cli-write-mode-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let target = tmp_dir.join("secret.key");
         write_file_with_mode(&target, b"top-secret-key", 0o600).expect("write secret file");
 
         assert_eq!(fs::read(&target).unwrap(), b"top-secret-key");
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "secret file must be written with exact mode 0o600");
+        assert_eq!(
+            mode, 0o600,
+            "secret file must be written with exact mode 0o600"
+        );
 
         // Zero lingering temp files left behind.
         let entries: Vec<_> = fs::read_dir(&tmp_dir)
@@ -4052,14 +4106,18 @@ mod tests {
 
     #[test]
     fn t1_h4_long_jwt_token_never_disables_cli_redactor() {
-        let long_jwt = format!("eyJ{}.eyJ{}.sig{}", "a".repeat(180), "b".repeat(180), "c".repeat(120));
+        let long_jwt = format!(
+            "eyJ{}.eyJ{}.sig{}",
+            "a".repeat(180),
+            "b".repeat(180),
+            "c".repeat(120)
+        );
         assert!(long_jwt.len() > DEFAULT_MAX_PATTERN_BYTES);
         let redactor =
             build_cli_api_key_redactor(&long_jwt).expect("long JWT must still build redactor");
-        let scrubbed = String::from_utf8(
-            redactor.redact_bytes(format!("Bearer {long_jwt} ok").as_bytes()),
-        )
-        .unwrap();
+        let scrubbed =
+            String::from_utf8(redactor.redact_bytes(format!("Bearer {long_jwt} ok").as_bytes()))
+                .unwrap();
         assert_eq!(scrubbed, "Bearer [REDACTED] ok");
         assert!(!scrubbed.contains(&long_jwt));
     }

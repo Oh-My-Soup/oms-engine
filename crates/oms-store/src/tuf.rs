@@ -3,31 +3,37 @@
 //! (`TufVerifierState`, `ArchiveBudget`, `validate_relative_components`)
 //! (RFC-0001 v5 §3.2, §5.1–§5.3, R20–R22, B5).
 
-use crate::error::StoreError;
-use crate::fs_util::{atomic_write_file, ensure_private_dir, now_unix_secs};
-use crate::trust::{
-    decode_verifying_key, verify_ed25519_signature, write_packaged_artifact_to_store,
-    PackagedModuleArtifact, SignedTargetEntry, StoreKeypair,
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
+
 use oms_contracts::{
     ArtifactDigest, ContentDigest, RelativeResourcePath, StoreTrustRootId, TargetTriple,
 };
-use oms_platform_fs_safe::{inspect_tar_gz_entries_bounded, ExtractLimits};
+use oms_platform_fs_safe::{ExtractLimits, inspect_tar_gz_entries_bounded};
 use oms_store_kernel::{
-    all_distinct_u64, component_norm_id, normalized_path_hash, validate_relative_components,
     ActivatedTarget, ArchiveBudget, Digest256, RootMeta, SnapshotMeta, StoreKernelError,
-    TargetsMeta, TimestampMeta, TufVerifierState,
+    TargetsMeta, TimestampMeta, TufVerifierState, all_distinct_u64, component_norm_id,
+    normalized_path_hash, validate_relative_components,
 };
-use rusqlite::{params, Connection, OptionalExtension};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use url::Url;
+
+use crate::{
+    error::StoreError,
+    fs_util::{atomic_write_file, ensure_private_dir, now_unix_secs},
+    trust::{
+        PackagedModuleArtifact, SignedTargetEntry, StoreKeypair, decode_verifying_key,
+        verify_ed25519_signature, write_packaged_artifact_to_store,
+    },
+};
 
 /// Schema version of OMS TUF role metadata JSON documents.
 pub const TUF_SCHEMA_VERSION: u32 = 1;
@@ -968,9 +974,7 @@ fn validate_tuf_http_repository_url(raw: &str) -> Result<String, StoreError> {
     }
     if !trimmed.starts_with('/') && !trimmed.starts_with('.') {
         if let Some((before_colon, after_colon)) = trimmed.split_once(':') {
-            if before_colon.contains('@')
-                && !before_colon.contains('/')
-                && !after_colon.is_empty()
+            if before_colon.contains('@') && !before_colon.contains('/') && !after_colon.is_empty()
             {
                 return Err(StoreError::RemoteMutableStoreDisabledUntilTuf {
                     uri: trimmed.to_owned(),
@@ -1363,8 +1367,12 @@ impl TufStateStore {
                 expires_at: u64::MAX,
                 target_digest: Digest256::zero(),
             };
-            let _ =
-                verifier.verify_targets_and_activate(targets_seed, Digest256::zero(), threshold, 0)?;
+            let _ = verifier.verify_targets_and_activate(
+                targets_seed,
+                Digest256::zero(),
+                threshold,
+                0,
+            )?;
         }
 
         debug_assert_eq!(verifier.high_water_root(), persisted.high_water_root);
@@ -1396,7 +1404,9 @@ impl TufStateStore {
         )?;
         let cur_hw_root = sql_i64_to_u64(cur_hw_root_i64)?;
         if new_version <= cur_hw_root {
-            return Err(StoreError::StoreKernel(StoreKernelError::RootVersionMismatch));
+            return Err(StoreError::StoreKernel(
+                StoreKernelError::RootVersionMismatch,
+            ));
         }
 
         tx.execute(
@@ -1451,7 +1461,9 @@ impl TufStateStore {
         let new_targets = verifier.high_water_targets();
 
         if new_root < sql_i64_to_u64(cur_root)? {
-            return Err(StoreError::StoreKernel(StoreKernelError::RootVersionMismatch));
+            return Err(StoreError::StoreKernel(
+                StoreKernelError::RootVersionMismatch,
+            ));
         }
         if new_ts < sql_i64_to_u64(cur_ts)? {
             return Err(StoreError::StoreKernel(StoreKernelError::TimestampRollback));
@@ -1611,7 +1623,14 @@ impl TufRepositoryPublisher {
         signers: &[&TufSigningKey],
         expires_at_unix_secs: u64,
     ) -> Result<SignedTufRole<TufRootRole>, StoreError> {
-        self.publish_root_version(1, threshold, keys, BTreeMap::new(), signers, expires_at_unix_secs)
+        self.publish_root_version(
+            1,
+            threshold,
+            keys,
+            BTreeMap::new(),
+            signers,
+            expires_at_unix_secs,
+        )
     }
 
     /// Build, threshold-sign (with both old-root and new-root quorums in `signers`), and
@@ -1656,7 +1675,11 @@ impl TufRepositoryPublisher {
 
         let signed = SignedTufRole::sign(root_role, signers)?;
         let bytes = signed.to_pretty_json_bytes()?;
-        atomic_write_file(&self.repo_dir.join(format!("{version}.root.json")), &bytes, 0o600)?;
+        atomic_write_file(
+            &self.repo_dir.join(format!("{version}.root.json")),
+            &bytes,
+            0o600,
+        )?;
         atomic_write_file(&self.repo_dir.join("root.json"), &bytes, 0o600)?;
         Ok(signed)
     }
@@ -1681,12 +1704,8 @@ impl TufRepositoryPublisher {
         signers: &[&TufSigningKey],
         expires_at_unix_secs: u64,
     ) -> Result<PublishedTufMetadata, StoreError> {
-        let (signed_targets, targets_sha256) = self.write_targets(
-            targets_version,
-            targets,
-            signers,
-            expires_at_unix_secs,
-        )?;
+        let (signed_targets, targets_sha256) =
+            self.write_targets(targets_version, targets, signers, expires_at_unix_secs)?;
         let (signed_snapshot, snapshot_sha256) = self.write_snapshot(
             snapshot_version,
             targets_version,
@@ -1836,7 +1855,10 @@ pub struct TufRemoteClient {
 
 impl TufRemoteClient {
     /// Construct a new `TufRemoteClient` with redirects unconditionally disabled (`Policy::none()`).
-    pub fn new(config: TufRemoteStoreConfig, state_store: TufStateStore) -> Result<Self, StoreError> {
+    pub fn new(
+        config: TufRemoteStoreConfig,
+        state_store: TufStateStore,
+    ) -> Result<Self, StoreError> {
         let _ = validate_tuf_http_repository_url(&config.repository_url)?;
         let http_client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -2048,127 +2070,126 @@ impl TufRemoteClient {
             .state_store
             .reconstruct_verifier_state(&self.config.trust_root_id)?;
 
-        let (timestamp_raw_json, snapshot_raw_json, targets_raw_json) = if self.config.offline {
-            let ts_raw = persisted.cached_timestamp_json.ok_or_else(|| {
-                StoreError::TufMetadataInvalid(
+        let (timestamp_raw_json, snapshot_raw_json, targets_raw_json) =
+            if self.config.offline {
+                let ts_raw = persisted.cached_timestamp_json.ok_or_else(|| {
+                    StoreError::TufMetadataInvalid(
                     "offline mode requested, but no cached timestamp.json exists in TufStateStore"
                         .to_owned(),
                 )
-            })?;
-            let snap_raw = persisted.cached_snapshot_json.ok_or_else(|| {
-                StoreError::TufMetadataInvalid(
+                })?;
+                let snap_raw = persisted.cached_snapshot_json.ok_or_else(|| {
+                    StoreError::TufMetadataInvalid(
                     "offline mode requested, but no cached snapshot.json exists in TufStateStore"
                         .to_owned(),
                 )
-            })?;
-            let targets_raw = persisted.cached_targets_json.ok_or_else(|| {
-                StoreError::TufMetadataInvalid(
+                })?;
+                let targets_raw = persisted.cached_targets_json.ok_or_else(|| {
+                    StoreError::TufMetadataInvalid(
                     "offline mode requested, but no cached targets.json exists in TufStateStore"
                         .to_owned(),
                 )
-            })?;
-            (ts_raw, snap_raw, targets_raw)
-        } else {
-            // Step 1: Sequential `N+1.root.json` rotations (checked by both old-root and new-root
-            // threshold quorums via `TufVerifierState::apply_root_rotation`).
-            for _ in 0..MAX_TUF_ROOT_ROTATIONS {
-                let next_version = current_root
-                    .signed
-                    .version
-                    .checked_add(1)
-                    .ok_or(StoreError::StoreKernel(StoreKernelError::RootVersionOverflow))?;
-                let rel = format!("{next_version}.root.json");
-                let url = self.config.endpoint_url(&rel)?;
-                let Some(raw_bytes) = self
-                    .http_get_optional_bounded(&url, self.config.max_metadata_bytes)
-                    .await?
-                else {
-                    break;
-                };
+                })?;
+                (ts_raw, snap_raw, targets_raw)
+            } else {
+                // Step 1: Sequential `N+1.root.json` rotations (checked by both old-root and new-root
+                // threshold quorums via `TufVerifierState::apply_root_rotation`).
+                for _ in 0..MAX_TUF_ROOT_ROTATIONS {
+                    let next_version = current_root.signed.version.checked_add(1).ok_or(
+                        StoreError::StoreKernel(StoreKernelError::RootVersionOverflow),
+                    )?;
+                    let rel = format!("{next_version}.root.json");
+                    let url = self.config.endpoint_url(&rel)?;
+                    let Some(raw_bytes) = self
+                        .http_get_optional_bounded(&url, self.config.max_metadata_bytes)
+                        .await?
+                    else {
+                        break;
+                    };
 
-                let candidate_root: SignedTufRole<TufRootRole> =
-                    parse_tuf_json(&raw_bytes, &rel)?;
-                if candidate_root.signed.store_trust_root_id != self.config.trust_root_id {
-                    return Err(StoreError::TufMetadataInvalid(format!(
-                        "rotated root '{rel}' trust_root_id '{}' does not match '{}'",
-                        candidate_root.signed.store_trust_root_id, self.config.trust_root_id
-                    )));
-                }
+                    let candidate_root: SignedTufRole<TufRootRole> =
+                        parse_tuf_json(&raw_bytes, &rel)?;
+                    if candidate_root.signed.store_trust_root_id != self.config.trust_root_id {
+                        return Err(StoreError::TufMetadataInvalid(format!(
+                            "rotated root '{rel}' trust_root_id '{}' does not match '{}'",
+                            candidate_root.signed.store_trust_root_id, self.config.trust_root_id
+                        )));
+                    }
 
-                let old_root_keys = current_root
-                    .signed
-                    .authorized_keys_for_role(TufRoleKind::Root)?;
-                let valid_old_sigs = candidate_root.count_valid_signatures(&old_root_keys)?;
+                    let old_root_keys = current_root
+                        .signed
+                        .authorized_keys_for_role(TufRoleKind::Root)?;
+                    let valid_old_sigs = candidate_root.count_valid_signatures(&old_root_keys)?;
 
-                // Validate new root key material before counting new-root signatures; if key count
-                // or distinctness is malformed, feed into `apply_root_rotation` so `oms-store-kernel`
-                // returns the exact `StoreKernelError`.
-                let candidate_kernel_meta = candidate_root.signed.to_kernel_root_meta();
-                if !candidate_kernel_meta.is_well_formed() {
+                    // Validate new root key material before counting new-root signatures; if key count
+                    // or distinctness is malformed, feed into `apply_root_rotation` so `oms-store-kernel`
+                    // returns the exact `StoreKernelError`.
+                    let candidate_kernel_meta = candidate_root.signed.to_kernel_root_meta();
+                    if !candidate_kernel_meta.is_well_formed() {
+                        verifier.apply_root_rotation(
+                            candidate_kernel_meta.clone(),
+                            valid_old_sigs,
+                            0,
+                            now_unix_secs,
+                        )?;
+                    }
+                    candidate_root.signed.validate()?;
+
+                    let new_root_keys = candidate_root
+                        .signed
+                        .authorized_keys_for_role(TufRoleKind::Root)?;
+                    let valid_new_sigs = candidate_root.count_valid_signatures(&new_root_keys)?;
+
                     verifier.apply_root_rotation(
-                        candidate_kernel_meta.clone(),
+                        candidate_kernel_meta,
                         valid_old_sigs,
-                        0,
+                        valid_new_sigs,
                         now_unix_secs,
                     )?;
+
+                    self.state_store.persist_rotated_root(
+                        &self.config.trust_root_id,
+                        &candidate_root,
+                        now_unix_secs,
+                    )?;
+                    current_root = candidate_root;
                 }
-                candidate_root.signed.validate()?;
 
-                let new_root_keys = candidate_root
+                let ts_url = self.config.endpoint_url("timestamp.json")?;
+                let ts_bytes = self
+                    .http_get_bounded(&ts_url, self.config.max_metadata_bytes)
+                    .await?;
+                let ts_str = bytes_to_utf8(ts_bytes, "timestamp.json")?;
+
+                // Authenticate `timestamp.json` BEFORE fetching `snapshot.json` or `targets.json`!
+                let prelim_ts: SignedTufRole<TufTimestampRole> =
+                    parse_tuf_json(ts_str.as_bytes(), "timestamp.json")?;
+                prelim_ts.signed.validate(&self.config.trust_root_id)?;
+                let ts_keys = current_root
                     .signed
-                    .authorized_keys_for_role(TufRoleKind::Root)?;
-                let valid_new_sigs = candidate_root.count_valid_signatures(&new_root_keys)?;
-
-                verifier.apply_root_rotation(
-                    candidate_kernel_meta,
-                    valid_old_sigs,
-                    valid_new_sigs,
+                    .authorized_keys_for_role(TufRoleKind::Timestamp)?;
+                let prelim_ts_sigs = prelim_ts.count_valid_signatures(&ts_keys)?;
+                let mut prelim_verifier = verifier.clone();
+                prelim_verifier.verify_timestamp(
+                    prelim_ts.signed.to_kernel_timestamp_meta(),
+                    prelim_ts_sigs,
                     now_unix_secs,
                 )?;
 
-                self.state_store.persist_rotated_root(
-                    &self.config.trust_root_id,
-                    &candidate_root,
-                    now_unix_secs,
-                )?;
-                current_root = candidate_root;
-            }
+                let snap_url = self.config.endpoint_url("snapshot.json")?;
+                let snap_bytes = self
+                    .http_get_bounded(&snap_url, self.config.max_metadata_bytes)
+                    .await?;
+                let snap_str = bytes_to_utf8(snap_bytes, "snapshot.json")?;
 
-            let ts_url = self.config.endpoint_url("timestamp.json")?;
-            let ts_bytes = self
-                .http_get_bounded(&ts_url, self.config.max_metadata_bytes)
-                .await?;
-            let ts_str = bytes_to_utf8(ts_bytes, "timestamp.json")?;
+                let targets_url = self.config.endpoint_url("targets.json")?;
+                let targets_bytes = self
+                    .http_get_bounded(&targets_url, self.config.max_metadata_bytes)
+                    .await?;
+                let targets_str = bytes_to_utf8(targets_bytes, "targets.json")?;
 
-            // Authenticate `timestamp.json` BEFORE fetching `snapshot.json` or `targets.json`!
-            let prelim_ts: SignedTufRole<TufTimestampRole> =
-                parse_tuf_json(ts_str.as_bytes(), "timestamp.json")?;
-            prelim_ts.signed.validate(&self.config.trust_root_id)?;
-            let ts_keys = current_root
-                .signed
-                .authorized_keys_for_role(TufRoleKind::Timestamp)?;
-            let prelim_ts_sigs = prelim_ts.count_valid_signatures(&ts_keys)?;
-            let mut prelim_verifier = verifier.clone();
-            prelim_verifier.verify_timestamp(
-                prelim_ts.signed.to_kernel_timestamp_meta(),
-                prelim_ts_sigs,
-                now_unix_secs,
-            )?;
-
-            let snap_url = self.config.endpoint_url("snapshot.json")?;
-            let snap_bytes = self
-                .http_get_bounded(&snap_url, self.config.max_metadata_bytes)
-                .await?;
-            let snap_str = bytes_to_utf8(snap_bytes, "snapshot.json")?;
-
-            let targets_url = self.config.endpoint_url("targets.json")?;
-            let targets_bytes = self
-                .http_get_bounded(&targets_url, self.config.max_metadata_bytes)
-                .await?;
-            let targets_str = bytes_to_utf8(targets_bytes, "targets.json")?;
-
-            (ts_str, snap_str, targets_str)
-        };
+                (ts_str, snap_str, targets_str)
+            };
 
         // Step 2: Verify Timestamp role via `TufVerifierState::verify_timestamp`.
         let signed_timestamp: SignedTufRole<TufTimestampRole> =

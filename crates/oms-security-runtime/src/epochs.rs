@@ -5,10 +5,11 @@
 //! `(lease_epoch, policy_epoch, capability_epoch)` tuples against a shared
 //! [`LiveEpochFence`] **prior** to issuing any OS or network I/O.
 
+use std::sync::{Arc, RwLock};
+
 use oms_contracts::{CapabilityEpoch, LeaseEpoch, PolicyEpoch};
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
 
 /// Snapshot of the three live monotonic fencing epochs enforced at broker boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

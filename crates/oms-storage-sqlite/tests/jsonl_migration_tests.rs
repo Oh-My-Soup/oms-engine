@@ -10,11 +10,11 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
-    blob_ref_for_digest, format_v3_title_slot, session_blob_scope, SqliteSessionStore,
-    JSONL_V3_TITLE_SLOT_BYTES, JSONL_V4_HEADER_TYPE, JSONL_V4_SCHEMA_VERSION,
+    JSONL_V3_TITLE_SLOT_BYTES, JSONL_V4_HEADER_TYPE, JSONL_V4_SCHEMA_VERSION, SqliteSessionStore,
+    blob_ref_for_digest, format_v3_title_slot, session_blob_scope,
 };
 use semver::Version;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 fn assert_store_completely_empty_for_session(store: &SqliteSessionStore, sid: SessionId) {
     assert!(matches!(store.get_title(sid), Err(SdkError::NotFound(_))));
@@ -429,18 +429,12 @@ async fn test_1_import_realistic_oh_my_soup_jsonl_v3_transcript() {
     };
     assert_eq!(call1.logical_call_id, LogicalCallId::new(1));
     assert_eq!(
-        call1
-            .provider_call_id
-            .as_ref()
-            .map(ProviderCallId::as_str),
+        call1.provider_call_id.as_ref().map(ProviderCallId::as_str),
         Some("toolu_read_schema")
     );
     assert_eq!(call2.logical_call_id, LogicalCallId::new(2));
     assert_eq!(
-        call2
-            .provider_call_id
-            .as_ref()
-            .map(ProviderCallId::as_str),
+        call2.provider_call_id.as_ref().map(ProviderCallId::as_str),
         Some("toolu_read_store")
     );
 
@@ -690,7 +684,12 @@ async fn test_3_jsonl_v4_export_import_lossless_roundtrip_with_frozen_receipts()
         .expect("store_frozen_receipt");
 
     let (rev_sub, _) = src_store
-        .transition_injection_receipt(&fence, &frozen_receipt.injection_id, DeliveryState::Submitted, None)
+        .transition_injection_receipt(
+            &fence,
+            &frozen_receipt.injection_id,
+            DeliveryState::Submitted,
+            None,
+        )
         .expect("transition Submitted");
     fence.expected_rev = rev_sub;
 
@@ -749,7 +748,8 @@ async fn test_3_jsonl_v4_export_import_lossless_roundtrip_with_frozen_receipts()
         .store_blob(&ret1_digest, ret1_payload)
         .await
         .expect("store retention payload blob");
-    let ret_key_1 = IdempotencyKey::new("exchange:1:oms-memory-mnemopi").expect("idempotency key 1");
+    let ret_key_1 =
+        IdempotencyKey::new("exchange:1:oms-memory-mnemopi").expect("idempotency key 1");
     let ret1 = RetentionRecord {
         idempotency_key: ret_key_1.clone(),
         exchange_entry_id: 1,
@@ -768,9 +768,11 @@ async fn test_3_jsonl_v4_export_import_lossless_roundtrip_with_frozen_receipts()
         .expect("commit msg1");
 
     // Acknowledge the first retention record so we verify BOTH Acknowledged and Requested statuses!
-    assert!(src_store
-        .ack_retention_at(&ret_key_1, 1_766_050_002_500)
-        .expect("ack retention 1"));
+    assert!(
+        src_store
+            .ack_retention_at(&ret_key_1, 1_766_050_002_500)
+            .expect("ack retention 1")
+    );
 
     let call_id = LogicalCallId::new(1);
     let prov_call_id = ProviderCallId::new("call_diag_01").expect("provider call id");
@@ -888,13 +890,22 @@ async fn test_3_jsonl_v4_export_import_lossless_roundtrip_with_frozen_receipts()
         .expect("load src header")
         .expect("src header exists");
     assert_eq!(imported_header.session_id, src_header.session_id);
-    assert_eq!(imported_header.active_branch_id, src_header.active_branch_id);
+    assert_eq!(
+        imported_header.active_branch_id,
+        src_header.active_branch_id
+    );
     assert_eq!(imported_header.revision, final_rev);
     assert_eq!(imported_header.revision, src_header.revision);
     assert_eq!(imported_header.context_scope, src_header.context_scope);
     assert_eq!(imported_header.schema_version, src_header.schema_version);
-    assert_eq!(imported_header.created_at_unix_ms, src_header.created_at_unix_ms);
-    assert_eq!(imported_header.updated_at_unix_ms, src_header.updated_at_unix_ms);
+    assert_eq!(
+        imported_header.created_at_unix_ms,
+        src_header.created_at_unix_ms
+    );
+    assert_eq!(
+        imported_header.updated_at_unix_ms,
+        src_header.updated_at_unix_ms
+    );
     assert_eq!(imported_header.lease_holder, dst_writer);
     assert_eq!(imported_header.lease_epoch, dst_epoch);
 
@@ -957,8 +968,12 @@ async fn test_3_jsonl_v4_export_import_lossless_roundtrip_with_frozen_receipts()
 
     // RetentionRecord metadata (both BackendAcknowledged and RetentionRequested) & journal preserved!
     assert_eq!(
-        dst_store.load_all_retention(sid).expect("dst all retention"),
-        src_store.load_all_retention(sid).expect("src all retention")
+        dst_store
+            .load_all_retention(sid)
+            .expect("dst all retention"),
+        src_store
+            .load_all_retention(sid)
+            .expect("src all retention")
     );
     assert_eq!(
         dst_store
@@ -1208,7 +1223,10 @@ async fn test_5_v4_rejects_v3_and_tampered_blobs_and_supports_erased_receipts_an
         delivered_at_unix_ms: None,
     };
 
-    for (rec, bytes) in [(&kept_rec, &kept_bytes[..]), (&erased_rec, &erased_bytes[..])] {
+    for (rec, bytes) in [
+        (&kept_rec, &kept_bytes[..]),
+        (&erased_rec, &erased_bytes[..]),
+    ] {
         fence.expected_rev = store_a
             .store_frozen_receipt(&fence, rec, bytes)
             .expect("store frozen");
@@ -1269,12 +1287,17 @@ async fn test_5_v4_rejects_v3_and_tampered_blobs_and_supports_erased_receipts_an
     let exported = store_a.export_jsonl_v4(sid).expect("export v4");
 
     // Tampering with the kept blob's hex payload must fail SHA-256 verification with zero rows!
-    let tampered = exported.replace(&hex::encode(kept_bytes), &hex::encode(b"tampered-receipt-payload"));
+    let tampered = exported.replace(
+        &hex::encode(kept_bytes),
+        &hex::encode(b"tampered-receipt-payload"),
+    );
     assert_ne!(tampered, exported);
     let tamper_target = SqliteSessionStore::open_in_memory().expect("open tamper target");
-    assert!(tamper_target
-        .import_jsonl_v4(&tampered, writer, epoch)
-        .is_err());
+    assert!(
+        tamper_target
+            .import_jsonl_v4(&tampered, writer, epoch)
+            .is_err()
+    );
     assert_store_completely_empty_for_session(&tamper_target, sid);
 
     // Import into a non-empty store that already has another session occupying `seq = 1..=2`.
@@ -1320,4 +1343,3 @@ async fn test_5_v4_rejects_v3_and_tampered_blobs_and_supports_erased_receipts_an
     assert!(!recs[0].erased);
     assert!(recs[1].erased);
 }
-

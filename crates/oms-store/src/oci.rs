@@ -16,17 +16,8 @@
 //!   through `oms-store-kernel` (`ArchiveBudget` + `validate_relative_components`) prior to
 //!   confined `openat2` extraction.
 
-use crate::error::StoreError;
-use crate::fs_util::now_unix_secs;
-use crate::trust::{
-    decode_verifying_key, verify_ed25519_signature, PackagedModuleArtifact, SignedTargetEntry,
-    StoreKeypair, TrustedStoreRoot,
-};
-use crate::tuf::{
-    canonical_tuf_json_bytes, validate_archive_with_kernel, validate_relative_path_with_kernel,
-    TufRoleKind, VerifiedTufCatalog, DEFAULT_TUF_MAX_ARCHIVE_BYTES, DEFAULT_TUF_MAX_METADATA_BYTES,
-    DEFAULT_TUF_REQUEST_TIMEOUT_MS,
-};
+use std::{collections::BTreeMap, time::Duration};
+
 use oms_contracts::{
     ArtifactDigest, ContentDigest, ModuleTransport, RelativeResourcePath, StoreTrustRootId,
     TargetTriple, TrustClass,
@@ -34,9 +25,21 @@ use oms_contracts::{
 use oms_platform_fs_safe::ExtractLimits;
 use oms_store_kernel::{ArchiveBudget, StoreKernelError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::time::Duration;
 use url::Url;
+
+use crate::{
+    error::StoreError,
+    fs_util::now_unix_secs,
+    trust::{
+        PackagedModuleArtifact, SignedTargetEntry, StoreKeypair, TrustedStoreRoot,
+        decode_verifying_key, verify_ed25519_signature,
+    },
+    tuf::{
+        DEFAULT_TUF_MAX_ARCHIVE_BYTES, DEFAULT_TUF_MAX_METADATA_BYTES,
+        DEFAULT_TUF_REQUEST_TIMEOUT_MS, TufRoleKind, VerifiedTufCatalog, canonical_tuf_json_bytes,
+        validate_archive_with_kernel, validate_relative_path_with_kernel,
+    },
+};
 
 /// Canonical OCI Image Manifest v1 schema version (`2`).
 pub const OCI_MANIFEST_SCHEMA_VERSION: u32 = 2;
@@ -304,12 +307,11 @@ impl OciArtifactRef {
             None | Some("latest") => None,
             Some(ver_tag) => {
                 let clean = ver_tag.strip_prefix('v').unwrap_or(ver_tag);
-                let parsed_ver = semver::Version::parse(clean).map_err(|e| {
-                    StoreError::OciInvalidReference {
+                let parsed_ver =
+                    semver::Version::parse(clean).map_err(|e| StoreError::OciInvalidReference {
                         reference: trimmed.to_owned(),
                         reason: format!("OCI tag '{ver_tag}' is not a valid semantic version: {e}"),
-                    }
-                })?;
+                    })?;
                 Some(parsed_ver.to_string())
             }
         };
@@ -451,11 +453,7 @@ impl OciDescriptor {
 pub struct OciImageManifest {
     #[serde(rename = "schemaVersion")]
     pub schema_version: u32,
-    #[serde(
-        rename = "mediaType",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "mediaType", default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
     #[serde(
         rename = "artifactType",
@@ -723,7 +721,10 @@ pub enum OciAuthAnchor {
 impl OciAuthAnchor {
     /// Authenticate the anchor for `oci_ref` at current wall-clock time and return the
     /// verified [`SignedTargetEntry`].
-    pub fn verify_for_ref(&self, oci_ref: &OciArtifactRef) -> Result<SignedTargetEntry, StoreError> {
+    pub fn verify_for_ref(
+        &self,
+        oci_ref: &OciArtifactRef,
+    ) -> Result<SignedTargetEntry, StoreError> {
         self.verify_for_ref_at(oci_ref, now_unix_secs())
     }
 
@@ -901,10 +902,8 @@ pub fn build_oci_module_bundle(
     manifest_bytes.push(b'\n');
     let manifest_digest = ContentDigest::sha256_of(&manifest_bytes);
 
-    let archive_rel_path = RelativeResourcePath::parse(format!(
-        "blobs/sha256/{}.tar.gz",
-        layer_digest.as_hex()
-    ))?;
+    let archive_rel_path =
+        RelativeResourcePath::parse(format!("blobs/sha256/{}.tar.gz", layer_digest.as_hex()))?;
     let _ = validate_relative_path_with_kernel(archive_rel_path.as_str(), &[])?;
 
     let signed_target = SignedTargetEntry {

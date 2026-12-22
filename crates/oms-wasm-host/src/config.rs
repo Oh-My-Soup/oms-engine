@@ -3,8 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::error::WasmHostError;
 use std::time::Duration;
+
+use crate::error::WasmHostError;
 
 /// Default Wasmtime fuel budget per component invocation.
 pub const DEFAULT_MAX_FUEL: u64 = 10_000_000;
@@ -183,9 +184,7 @@ impl WasmComponentConfig {
     pub fn epoch_deadline_ticks(&self) -> u64 {
         let tick_nanos = self.epoch_tick_interval.as_nanos().max(1);
         let dur_nanos = self.max_execution_duration.as_nanos();
-        let ceil_ticks = dur_nanos
-            .saturating_add(tick_nanos.saturating_sub(1))
-            / tick_nanos;
+        let ceil_ticks = dur_nanos.saturating_add(tick_nanos.saturating_sub(1)) / tick_nanos;
         u64::try_from(ceil_ticks)
             .unwrap_or(u64::MAX - 1)
             .max(1)

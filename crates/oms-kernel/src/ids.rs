@@ -440,63 +440,78 @@ macro_rules! define_typed_id {
 
 define_typed_id!(
     /// Unique identifier for an OMS engine instance.
-    EngineId, EngineIdAllocator
+    EngineId,
+    EngineIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a session.
-    SessionId, SessionIdAllocator
+    SessionId,
+    SessionIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a conversation branch within a session arena.
-    BranchId, BranchIdAllocator
+    BranchId,
+    BranchIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a turn execution run.
-    RunId, RunIdAllocator
+    RunId,
+    RunIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a conversational turn.
-    TurnId, TurnIdAllocator
+    TurnId,
+    TurnIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a provider or tool dispatch attempt.
-    AttemptId, AttemptIdAllocator
+    AttemptId,
+    AttemptIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a tool call batch within a turn.
-    BatchId, BatchIdAllocator
+    BatchId,
+    BatchIdAllocator
 );
 define_typed_id!(
     /// Internal OMS logical call identifier (journal primary key; distinct from provider wire IDs).
-    LogicalCallId, LogicalCallIdAllocator
+    LogicalCallId,
+    LogicalCallIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a single external effect lifecycle record.
-    EffectId, EffectIdAllocator
+    EffectId,
+    EffectIdAllocator
 );
 define_typed_id!(
     /// Monotonic lease epoch fencing stale session writers at both broker dispatch and storage commit.
-    LeaseEpoch, LeaseEpochAllocator
+    LeaseEpoch,
+    LeaseEpochAllocator
 );
 define_typed_id!(
     /// Monotonic policy epoch invalidating stale approvals upon policy changes.
-    PolicyEpoch, PolicyEpochAllocator
+    PolicyEpoch,
+    PolicyEpochAllocator
 );
 define_typed_id!(
     /// Monotonic capability epoch invalidating stale approvals upon grant/revocation changes.
-    CapabilityEpoch, CapabilityEpochAllocator
+    CapabilityEpoch,
+    CapabilityEpochAllocator
 );
 define_typed_id!(
     /// Unique identifier for a spawned module process or component instance.
-    ModuleInstanceId, ModuleInstanceIdAllocator
+    ModuleInstanceId,
+    ModuleInstanceIdAllocator
 );
 define_typed_id!(
     /// Monotonic RPC/provider connection epoch rejecting stale post-restart frames/continuations.
-    ConnectionEpoch, ConnectionEpochAllocator
+    ConnectionEpoch,
+    ConnectionEpochAllocator
 );
 define_typed_id!(
     /// Monotonic session revision checked by transactional fencing CAS.
-    Revision, RevisionAllocator
+    Revision,
+    RevisionAllocator
 );
 
 // ---------------------------------------------------------------------------
@@ -505,33 +520,41 @@ define_typed_id!(
 
 define_typed_id!(
     /// Stable identifier for a registered tool.
-    ToolId, ToolIdAllocator
+    ToolId,
+    ToolIdAllocator
 );
 define_typed_id!(
     /// Stable identifier for a resolved concrete resource (e.g., canonical directory/file/endpoint handle).
-    ResourceId, ResourceIdAllocator
+    ResourceId,
+    ResourceIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a single tool/effect invocation binding.
-    InvocationId, InvocationIdAllocator
+    InvocationId,
+    InvocationIdAllocator
 );
 define_typed_id!(
     /// Identity of a writer holding or requesting a session lease.
-    WriterId, WriterIdAllocator
+    WriterId,
+    WriterIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a frozen prompt/memory contribution receipt.
-    ContributionId, ContributionIdAllocator
+    ContributionId,
+    ContributionIdAllocator
 );
 define_typed_id!(
     /// Unique identifier for a steering or follow-up queue item.
-    QueueItemId, QueueItemIdAllocator
+    QueueItemId,
+    QueueItemIdAllocator
 );
 define_typed_id!(
     /// Opaque handle referring to a broker-managed secret (never raw secret bytes).
-    SecretHandleId, SecretHandleIdAllocator
+    SecretHandleId,
+    SecretHandleIdAllocator
 );
 define_typed_id!(
     /// Identifier for a candidate inside a finite retry universe (e.g., credential/endpoint candidate).
-    CandidateId, CandidateIdAllocator
+    CandidateId,
+    CandidateIdAllocator
 );

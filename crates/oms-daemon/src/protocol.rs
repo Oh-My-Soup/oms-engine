@@ -1,14 +1,16 @@
 //! Length-prefixed JSON IPC framing (`uint32_be` length checked against `MAX_IPC_FRAME`
 //! BEFORE allocation) and RPC envelopes for `oms-daemon`.
 
-use crate::auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput};
-use crate::error::{DaemonError, DaemonErrorCode};
-use crate::leases::{LeaseHolder, MoveState, SessionLeaseRecord};
-use crate::slots::{SlotGrant, SlotLaneSnapshot};
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::{
+    auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput},
+    error::{DaemonError, DaemonErrorCode},
+    leases::{LeaseHolder, MoveState, SessionLeaseRecord},
+    slots::{SlotGrant, SlotLaneSnapshot},
+};
 
 /// Maximum permitted IPC JSON frame payload size (1 MiB), enforced BEFORE allocation.
 pub const MAX_IPC_FRAME: usize = 1024 * 1024;

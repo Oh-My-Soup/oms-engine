@@ -2,8 +2,8 @@ use oms_store_kernel::{
     ArchiveBudget, CandidateOrigin, Digest256, GrantAdmissionRequest, HostGrant, MAX_DEPTH,
     ModuleCandidate, ProjectModuleState, RootMeta, ScopeDecision, ScopeDenyReason, SnapshotMeta,
     StoreCapFlags, StoreKernelError, TargetsMeta, TimestampMeta, TufVerifierState,
-    component_norm_id, normalized_path_hash, resolve_project_shadowing,
-    validate_relative_components, evaluate_grant_admission, evaluate_grant_store_admission,
+    component_norm_id, evaluate_grant_admission, evaluate_grant_store_admission,
+    normalized_path_hash, resolve_project_shadowing, validate_relative_components,
 };
 
 #[test]

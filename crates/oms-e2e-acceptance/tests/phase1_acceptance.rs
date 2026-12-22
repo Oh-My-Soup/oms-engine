@@ -21,16 +21,28 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::VecDeque,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
 use async_trait::async_trait;
-use oms_confinement::{spawn_confined, ConfinementPolicy};
+use oms_confinement::{ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationDomain,
     BranchId, CanonicalMessage, CapabilityEpoch, CapabilitySpec, ConnectionEpoch, ContentBlock,
     ContentDigest, ContractSlot, EffectLifecycleState, EngineEvent, EngineId,
     ExecutionContextScope, ExecutionOwner, FsConstraints, HttpBrokerRequest, InjectionReceipt,
     JournalEntry, LeaseEpoch, LogicalCallId, MessageRole, MiddlewareProposal, ModuleId,
-    ModuleIdentity, ModuleManifest, ModuleTransport, MountMode, PolicyEpoch, PromptContribution,
-    ProjectionConstraints, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
+    ModuleIdentity, ModuleManifest, ModuleTransport, MountMode, PolicyEpoch, ProjectionConstraints,
+    PromptContribution, ProviderAccountAffinity, ProviderCallId, ProviderEvent,
     ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, PublisherId, RedirectPolicy,
     RelativeResourcePath, ReplayAttachment, ReplayMode, ResourceHandleId, RetentionRecord,
     SchedulingClass, SecretHandleId, SessionId, SpeculationClass, StorageFence, StoreTrustRootId,
@@ -40,44 +52,40 @@ use oms_contracts::{
 use oms_kernel::{CapFlags, CapabilitySet, NativeCorrelationPolicy, ResourceScope};
 use oms_memory_local::LocalMemorySystem;
 use oms_provider_openai::{
-    encode_responses_request_with_options, Clock, ContributionResolver, EncodeOptions,
-    EpochProvider, EpochSnapshot, FallbackReason, FixedClock, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, RequestReplayStrategy,
+    Clock, ContributionResolver, EncodeOptions, EpochProvider, EpochSnapshot, FallbackReason,
+    FixedClock, OpenAiResponsesConfig, OpenAiResponsesProvider, RequestReplayStrategy,
+    encode_responses_request_with_options,
 };
 use oms_runtime::{
-    canonical_resource_id, delegate_subagent_authority, delegate_subagent_layers,
-    delegate_subagent_strict_attenuate, readonly_workspace_authority_layers, ApprovalPolicyConfig,
-    AutoApproveTrustedChannel, CrashFaultPoint, RuntimeError, SessionCoordinator,
-    SessionCoordinatorConfig, ToolHost, ToolRegistry,
+    ApprovalPolicyConfig, AutoApproveTrustedChannel, CrashFaultPoint, RuntimeError,
+    SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry, canonical_resource_id,
+    delegate_subagent_authority, delegate_subagent_layers, delegate_subagent_strict_attenuate,
+    readonly_workspace_authority_layers,
 };
 use oms_sdk::{
-    default_handshake_info, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, HttpCredentialBroker, MemorySystem, Middleware, Provider, RpcToolClient,
-    SdkError, SessionStore, Tool, ToolExecutionContext, ToolStreamEvent, TrustedApprovalChannel,
+    HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest, HostFsReadResponse,
+    HttpCredentialBroker, MemorySystem, Middleware, Provider, RpcToolClient, SdkError,
+    SessionStore, Tool, ToolExecutionContext, ToolStreamEvent, TrustedApprovalChannel,
+    default_handshake_info,
 };
 use oms_security_runtime::{
-    redact_whole, BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence,
-    ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, ProtectedSecret,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, redact_whole,
 };
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{
-    current_target_triple, package_module_tar_gz, project_context_scope, sign_local_store,
-    write_packaged_artifact_to_store, GrantCheck, HostGrantStore, ProjectLockfile, StoreConfig,
-    StoreError, StoreKeypair, StoreManager,
+    GrantCheck, HostGrantStore, ProjectLockfile, StoreConfig, StoreError, StoreKeypair,
+    StoreManager, current_target_triple, package_module_tar_gz, project_context_scope,
+    sign_local_store, write_packaged_artifact_to_store,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use semver::Version;
-use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+};
 
 // ============================================================================
 // Shared Paths & Helpers
@@ -128,7 +136,11 @@ fn ensure_oms_cli_binary() -> PathBuf {
         .status()
         .expect("failed to invoke cargo build for oms-cli");
     assert!(status.success(), "cargo build -p oms-cli failed");
-    assert!(oms_bin.exists(), "oms binary missing at {}", oms_bin.display());
+    assert!(
+        oms_bin.exists(),
+        "oms binary missing at {}",
+        oms_bin.display()
+    );
     oms_bin
 }
 
@@ -160,7 +172,9 @@ async fn spawn_mock_openai_sse_server(
     Arc<Mutex<Vec<CapturedHttpRequest>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
     let addr = listener.local_addr().expect("local_addr");
     let endpoint = format!("http://{addr}/v1/responses");
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -431,7 +445,12 @@ impl Tool for TimedRecordingTool {
             .arguments_json
             .get("label")
             .and_then(Value::as_str)
-            .or_else(|| invocation.arguments_json.get("path").and_then(Value::as_str))
+            .or_else(|| {
+                invocation
+                    .arguments_json
+                    .get("path")
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("default")
             .to_owned();
         let delay_ms = invocation
@@ -957,7 +976,8 @@ async fn scenario_00_phase1_full_deliverable_cli_walkthrough() {
 
     // 7. Directly mutate `memory.sqlite` on disk AFTER session close!
     {
-        let mem = LocalMemorySystem::open(data_dir.join("memory.sqlite")).expect("open memory.sqlite");
+        let mem =
+            LocalMemorySystem::open(data_dir.join("memory.sqlite")).expect("open memory.sqlite");
         let scope = project_context_scope(&workspace);
         let updated = mem
             .update_note(&scope, "arch_rule", "MUTATED_AFTER_CLOSE")
@@ -1139,7 +1159,10 @@ async fn scenario_01_reverse_order_tool_completions_canonical_publication() {
     .await
     .unwrap();
 
-    let summary = coord.run_turn("run reverse-order tool batch").await.unwrap();
+    let summary = coord
+        .run_turn("run reverse-order tool batch")
+        .await
+        .unwrap();
     assert_eq!(exec_count.load(Ordering::SeqCst), 5);
     assert_eq!(summary.tool_results.len(), 5);
 
@@ -1163,8 +1186,14 @@ async fn scenario_01_reverse_order_tool_completions_canonical_publication() {
             .position(|(k, l)| k == kind && l == lbl)
             .expect("timeline event present")
     };
-    assert!(pos("end", "r3") < pos("end", "r2"), "r3 must finish before r2");
-    assert!(pos("end", "r2") < pos("end", "r1"), "r2 must finish before r1");
+    assert!(
+        pos("end", "r3") < pos("end", "r2"),
+        "r3 must finish before r2"
+    );
+    assert!(
+        pos("end", "r2") < pos("end", "r1"),
+        "r2 must finish before r1"
+    );
     assert!(
         pos("end", "r1") < pos("start", "w4"),
         "Write barrier w4 MUST wait until all preceding Reads finish"
@@ -1434,7 +1463,10 @@ async fn scenario_03_plugin_crash_mid_call_no_double_publish() {
                 arguments_json: json!({}),
             }],
         ),
-        make_text_turn("resp_s03_2", "Observed plugin crash safely as OutcomeUnknown."),
+        make_text_turn(
+            "resp_s03_2",
+            "Observed plugin crash safely as OutcomeUnknown.",
+        ),
     ]));
 
     let store = SqliteSessionStore::open_in_memory().unwrap();
@@ -1454,7 +1486,10 @@ async fn scenario_03_plugin_crash_mid_call_no_double_publish() {
     let summary = coord.run_turn("invoke crashing plugin").await.unwrap();
     assert_eq!(summary.tool_results.len(), 1);
     assert!(
-        matches!(summary.tool_results[0].outcome, ToolOutcome::OutcomeUnknown { .. }),
+        matches!(
+            summary.tool_results[0].outcome,
+            ToolOutcome::OutcomeUnknown { .. }
+        ),
         "mid-call plugin crash MUST resolve to OutcomeUnknown, got {:?}",
         summary.tool_results[0].outcome
     );
@@ -1573,11 +1608,12 @@ async fn scenario_04_runtime_crash_after_may_have_dispatched_no_blind_replay() {
             BranchId::new(1),
             "gpt-5-codex",
         );
-        let (mut coord, report) = SessionCoordinator::builder(cfg, reopened_store.clone(), provider)
-            .with_tools(registry)
-            .recover_session(true)
-            .await
-            .expect("recover_session must succeed");
+        let (mut coord, report) =
+            SessionCoordinator::builder(cfg, reopened_store.clone(), provider)
+                .with_tools(registry)
+                .recover_session(true)
+                .await
+                .expect("recover_session must succeed");
 
         assert_eq!(report.lease_epoch, LeaseEpoch::new(2));
         assert_eq!(report.recovered_effects.len(), 1);
@@ -1601,7 +1637,10 @@ async fn scenario_04_runtime_crash_after_may_have_dispatched_no_blind_replay() {
             .unwrap();
         assert!(remaining_pending.is_empty());
 
-        let summary = coord.run_turn("continue after crash recovery").await.unwrap();
+        let summary = coord
+            .run_turn("continue after crash recovery")
+            .await
+            .unwrap();
         assert_eq!(summary.final_text, "Recovered safely without blind replay.");
         assert_eq!(side_effects.load(Ordering::SeqCst), 0);
     }
@@ -1739,7 +1778,10 @@ async fn scenario_05_middleware_arg_mutation_invalidates_approval() {
         .await
         .unwrap();
 
-        let summary = coord.run_turn("run sensitive_op with reprompt").await.unwrap();
+        let summary = coord
+            .run_turn("run sensitive_op with reprompt")
+            .await
+            .unwrap();
         assert_eq!(executions.load(Ordering::SeqCst), 0);
         assert_eq!(summary.approval_invalidations, 1);
         let prompts = channel.requests.lock().unwrap();
@@ -1749,8 +1791,7 @@ async fn scenario_05_middleware_arg_mutation_invalidates_approval() {
             "must prompt initially for safe.txt AND re-prompt for mutated evil.txt"
         );
         assert_ne!(
-            prompts[0].binding.finalized_op_digest,
-            prompts[1].binding.finalized_op_digest,
+            prompts[0].binding.finalized_op_digest, prompts[1].binding.finalized_op_digest,
             "re-prompt MUST bind to the new finalized_op_digest of mutated arguments"
         );
     }
@@ -1912,16 +1953,13 @@ async fn scenario_06_child_delegation_broader_permissions_denied() {
         BranchId::new(1),
         "gpt-5-codex",
     );
-    let mut coord = SessionCoordinator::builder(
-        cfg,
-        SqliteSessionStore::open_in_memory().unwrap(),
-        provider,
-    )
-    .with_authority_layers(child_layers)
-    .with_tools(registry)
-    .create_session()
-    .await
-    .unwrap();
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_authority_layers(child_layers)
+            .with_tools(registry)
+            .create_session()
+            .await
+            .unwrap();
 
     let summary = coord.run_turn("exercise attenuated child").await.unwrap();
     assert_eq!(write_execs.load(Ordering::SeqCst), 0);
@@ -1955,7 +1993,11 @@ async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
     let outside_secret = tmp.path().join("outside_secret.txt");
     let data_dir = tmp.path().join("oms-data");
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(workspace.join("allowed.txt"), "AUTHORIZED_WORKSPACE_CONTENT").unwrap();
+    std::fs::write(
+        workspace.join("allowed.txt"),
+        "AUTHORIZED_WORKSPACE_CONTENT",
+    )
+    .unwrap();
     std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE_WORKSPACE_S07").unwrap();
     std::os::unix::fs::symlink(&outside_secret, workspace.join("escape_link")).unwrap();
 
@@ -1966,11 +2008,8 @@ async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
         .trim()
         .to_owned();
     let trust_root_id = StoreTrustRootId::new("oms-store-dev").unwrap();
-    let store_cfg = StoreConfig::from_source(
-        trust_root_id,
-        pubkey_hex,
-        store_dev.to_str().unwrap(),
-    );
+    let store_cfg =
+        StoreConfig::from_source(trust_root_id, pubkey_hex, store_dev.to_str().unwrap());
     let trusted_root = store_cfg.admit_phase1().unwrap();
     let verified_index = trusted_root.load_verified_index().unwrap();
     let target = verified_index
@@ -1993,7 +2032,14 @@ async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
 
     let store_mgr = StoreManager::new(data_dir.clone(), grant_store);
     let installed = store_mgr
-        .install_from_store_config(&store_cfg, "oms/tool-files", None, &context, policy_epoch, false)
+        .install_from_store_config(
+            &store_cfg,
+            "oms/tool-files",
+            None,
+            &context,
+            policy_epoch,
+            false,
+        )
         .await
         .expect("install real oms/tool-files");
     assert!(installed.activated);
@@ -2076,17 +2122,14 @@ async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
         "gpt-5-codex",
     );
     cfg.authorization_domain = domain;
-    let mut coord = SessionCoordinator::builder(
-        cfg,
-        SqliteSessionStore::open_in_memory().unwrap(),
-        provider,
-    )
-    .with_epochs(epochs)
-    .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
-    .with_tools(registry)
-    .create_session()
-    .await
-    .unwrap();
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_epochs(epochs)
+            .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
+            .with_tools(registry)
+            .create_session()
+            .await
+            .unwrap();
 
     let summary = coord.run_turn("exercise FS confinement").await.unwrap();
     assert_eq!(summary.tool_results.len(), 4);
@@ -2178,8 +2221,8 @@ async fn scenario_08_plugin_flooded_progress_bounded_memory_and_cancel() {
     let policy = ConfinementPolicy::new(&bin_path, "e2e-scenario-08-flood")
         .with_allow_network(false)
         .with_allow_subprocess(false);
-    let mut child = spawn_confined(&policy, std::iter::empty::<&str>())
-        .expect("spawn confined flood tool");
+    let mut child =
+        spawn_confined(&policy, std::iter::empty::<&str>()).expect("spawn confined flood tool");
 
     // Tight flow-control & outstanding-bytes ceiling enforced strictly by host RpcEndpoint!
     let limits = WireLimits {
@@ -2310,7 +2353,11 @@ async fn scenario_09_mid_invocation_host_call_callback_zero_deadlock() {
     std::fs::create_dir_all(workspace.join("subdir")).unwrap();
     std::fs::write(workspace.join("alpha.txt"), "ALPHA_PAYLOAD").unwrap();
     std::fs::write(workspace.join("beta.txt"), "BETA_PAYLOAD").unwrap();
-    std::fs::write(workspace.join("subdir").join("nested.txt"), "NESTED_PAYLOAD").unwrap();
+    std::fs::write(
+        workspace.join("subdir").join("nested.txt"),
+        "NESTED_PAYLOAD",
+    )
+    .unwrap();
 
     // Install & load REAL confined `oms/tool-files` from `/home/oms/oms-next/oms-store-dev/`
     let store_dev = oms_store_dev_dir();
@@ -2346,7 +2393,14 @@ async fn scenario_09_mid_invocation_host_call_callback_zero_deadlock() {
         .unwrap();
     let store_mgr = StoreManager::new(data_dir, grant_store);
     store_mgr
-        .install_from_store_config(&store_cfg, "oms/tool-files", None, &context, policy_epoch, false)
+        .install_from_store_config(
+            &store_cfg,
+            "oms/tool-files",
+            None,
+            &context,
+            policy_epoch,
+            false,
+        )
         .await
         .expect("install oms/tool-files");
 
@@ -2410,7 +2464,10 @@ async fn scenario_09_mid_invocation_host_call_callback_zero_deadlock() {
                 },
             ],
         ),
-        make_text_turn("resp_s09_2", "Concurrent HostCall callbacks completed deadlock-free."),
+        make_text_turn(
+            "resp_s09_2",
+            "Concurrent HostCall callbacks completed deadlock-free.",
+        ),
     ]));
 
     let mut cfg = SessionCoordinatorConfig::new(
@@ -2420,17 +2477,14 @@ async fn scenario_09_mid_invocation_host_call_callback_zero_deadlock() {
         "gpt-5-codex",
     );
     cfg.authorization_domain = domain;
-    let mut coord = SessionCoordinator::builder(
-        cfg,
-        SqliteSessionStore::open_in_memory().unwrap(),
-        provider,
-    )
-    .with_epochs(epochs)
-    .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
-    .with_tools(registry)
-    .create_session()
-    .await
-    .unwrap();
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_epochs(epochs)
+            .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
+            .with_tools(registry)
+            .create_session()
+            .await
+            .unwrap();
 
     let mut ev_rx = coord.subscribe_events();
 
@@ -2526,7 +2580,8 @@ async fn scenario_10_stale_writer_rejected_by_lease_epoch_at_broker_and_sqlite()
         .expect("Writer B lease takeover succeeds");
     });
 
-    let cfg_a = SessionCoordinatorConfig::new(EngineId::new(1), session_id, branch_id, "gpt-5-codex");
+    let cfg_a =
+        SessionCoordinatorConfig::new(EngineId::new(1), session_id, branch_id, "gpt-5-codex");
     let mut writer_a = SessionCoordinator::builder(cfg_a, store.clone(), provider_a)
         .with_epochs(epochs.clone())
         .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
@@ -2721,7 +2776,8 @@ async fn scenario_11_memory_mutation_after_close_frozen_receipt_replays_identica
                 })),
         );
 
-        let cfg = SessionCoordinatorConfig::new(EngineId::new(1), session_id, branch_id, "gpt-5-codex");
+        let cfg =
+            SessionCoordinatorConfig::new(EngineId::new(1), session_id, branch_id, "gpt-5-codex");
         let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider)
             .with_epochs(epochs.clone())
             .with_local_memory(Arc::clone(&memory))
@@ -2734,8 +2790,10 @@ async fn scenario_11_memory_mutation_after_close_frozen_receipt_replays_identica
         turn1_frozen_bytes = store
             .load_receipt_content(&s1.frozen_receipts[0].injection_id, session_id)
             .unwrap();
-        assert!(String::from_utf8_lossy(&turn1_frozen_bytes)
-            .contains("Original immutable session fact: v1"));
+        assert!(
+            String::from_utf8_lossy(&turn1_frozen_bytes)
+                .contains("Original immutable session fact: v1")
+        );
     }
 
     // Mutate `memory.sqlite` directly AFTER session close!
@@ -2770,7 +2828,8 @@ async fn scenario_11_memory_mutation_after_close_frozen_receipt_replays_identica
                 })),
         );
 
-        let cfg = SessionCoordinatorConfig::new(EngineId::new(2), session_id, branch_id, "gpt-5-codex");
+        let cfg =
+            SessionCoordinatorConfig::new(EngineId::new(2), session_id, branch_id, "gpt-5-codex");
         let (mut resumed, report) = SessionCoordinator::builder(cfg, reopened_store, provider)
             .with_epochs(epochs)
             .with_memory(guarded_mem, None)
@@ -2883,15 +2942,12 @@ async fn scenario_12_expired_provider_continuation_clean_canonical_fallback() {
         BranchId::new(1),
         "gpt-5-codex",
     );
-    let mut coord = SessionCoordinator::builder(
-        cfg,
-        SqliteSessionStore::open_in_memory().unwrap(),
-        provider,
-    )
-    .with_epochs(epochs)
-    .create_session()
-    .await
-    .unwrap();
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_epochs(epochs)
+            .create_session()
+            .await
+            .unwrap();
 
     // Turn 1: establishes continuation `resp_cont_1` with TTL = 60s
     coord.run_turn("Prompt_One").await.unwrap();
@@ -3136,7 +3192,10 @@ async fn scenario_13_artifact_tamper_after_lock_fails_activation() {
         )
         .await
         .expect_err("tampered .tar.gz MUST fail pre-extraction digest check");
-    assert!(matches!(archive_tamper_err, StoreError::DigestMismatch { .. }));
+    assert!(matches!(
+        archive_tamper_err,
+        StoreError::DigestMismatch { .. }
+    ));
 
     // Vector C: Tamper 1 byte in `store-index.json` -> Ed25519 InvalidSignature!
     let index_path = trusted_root.index_path();
@@ -3174,7 +3233,10 @@ async fn scenario_14_untrusted_project_lockfile_and_cross_context_grant_denied()
         let err = ProjectLockfile::from_toml_str(malicious_toml)
             .expect_err("lockfile with authority fields MUST be rejected");
         assert!(
-            matches!(err, StoreError::UntrustedLockfileCannotGrantAuthority { .. }),
+            matches!(
+                err,
+                StoreError::UntrustedLockfileCannotGrantAuthority { .. }
+            ),
             "expected UntrustedLockfileCannotGrantAuthority, got {err:?}"
         );
     }
@@ -3239,7 +3301,14 @@ async fn scenario_14_untrusted_project_lockfile_and_cross_context_grant_denied()
 
     // Install succeeds in Project A
     let installed_a = store_mgr
-        .install_from_store_config(&local_cfg, "oms/tool-files", None, &ctx_a, policy_epoch, false)
+        .install_from_store_config(
+            &local_cfg,
+            "oms/tool-files",
+            None,
+            &ctx_a,
+            policy_epoch,
+            false,
+        )
         .await
         .expect("install in granted Project A succeeds");
     assert!(installed_a.activated);
@@ -3253,14 +3322,24 @@ async fn scenario_14_untrusted_project_lockfile_and_cross_context_grant_denied()
     assert_eq!(audit.len(), 1);
     assert!(!audit[0].activated_in_context);
     assert!(
-        matches!(audit[0].grant_check, GrantCheck::CrossContextGrantDenied { .. }),
+        matches!(
+            audit[0].grant_check,
+            GrantCheck::CrossContextGrantDenied { .. }
+        ),
         "expected CrossContextGrantDenied for Project B despite UserGlobal + Project A grants, got {:?}",
         audit[0].grant_check
     );
 
     // Attempting to install/activate in Project B fails closed with `CrossContextGrantDenied`!
     let cross_err = store_mgr
-        .install_from_store_config(&local_cfg, "oms/tool-files", None, &ctx_b, policy_epoch, false)
+        .install_from_store_config(
+            &local_cfg,
+            "oms/tool-files",
+            None,
+            &ctx_b,
+            policy_epoch,
+            false,
+        )
         .await
         .expect_err("Project B MUST NOT inherit grants from UserGlobal or Project A");
     assert!(
@@ -3419,4 +3498,3 @@ async fn scenario_15_chunk_split_literal_secret_redacted_and_eof_equivalent() {
 
     let _ = server_handle.await;
 }
-

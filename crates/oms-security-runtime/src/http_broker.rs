@@ -13,18 +13,26 @@
 //! - Diagnostic scrubbing through [`StreamingLiteralRedactor`] and registered secret literals so
 //!   credentials never leak in error strings.
 
-use crate::epochs::LiveEpochFence;
-use crate::redactor::{redact_whole, ProtectedSecret, StreamingLiteralRedactor};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
 use async_trait::async_trait;
 use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
-use reqwest::header::{HeaderName, HeaderValue, LOCATION};
-use reqwest::Method;
-use std::collections::{BTreeMap, HashMap};
-use std::fmt;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use reqwest::{
+    Method,
+    header::{HeaderName, HeaderValue, LOCATION},
+};
 use url::Url;
+
+use crate::{
+    epochs::LiveEpochFence,
+    redactor::{ProtectedSecret, StreamingLiteralRedactor, redact_whole},
+};
 
 /// Maximum redirect hops followed when permitted by [`RedirectPolicy`].
 pub const DEFAULT_MAX_REDIRECTS: u8 = 3;
@@ -241,11 +249,7 @@ pub struct ScopedHttpCredentialBroker {
 
 impl fmt::Debug for ScopedHttpCredentialBroker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secret_count = self
-            .secrets
-            .read()
-            .map(|g| g.len())
-            .unwrap_or_default();
+        let secret_count = self.secrets.read().map(|g| g.len()).unwrap_or_default();
         let has_redactor = self
             .redactor
             .read()
@@ -329,7 +333,8 @@ impl ScopedHttpCredentialBroker {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let prev = guard.insert(entry.handle.clone(), entry.clone());
-            prev.as_ref().is_some_and(|old| is_scope_narrowed(old, &entry))
+            prev.as_ref()
+                .is_some_and(|old| is_scope_narrowed(old, &entry))
         };
         if narrowed {
             let _ = self.epochs.bump_capability();
@@ -467,9 +472,7 @@ fn validate_caller_headers(
         }
 
         let header_value = HeaderValue::from_str(raw_value).map_err(|err| {
-            SdkError::InvalidArgument(format!(
-                "invalid HTTP header value for '{lower}': {err}"
-            ))
+            SdkError::InvalidArgument(format!("invalid HTTP header value for '{lower}': {err}"))
         })?;
         validated.push((header_name, header_value));
     }
@@ -487,7 +490,17 @@ impl ScopedHttpCredentialBroker {
         &self,
         req: HttpBrokerRequest,
         streaming: bool,
-    ) -> Result<(reqwest::Response, u16, BTreeMap<String, String>, String, u8, Duration), SdkError> {
+    ) -> Result<
+        (
+            reqwest::Response,
+            u16,
+            BTreeMap<String, String>,
+            String,
+            u8,
+            Duration,
+        ),
+        SdkError,
+    > {
         // 1. Validate live epoch fence BEFORE any URL parsing or network I/O (R13, B3).
         self.epochs
             .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
@@ -504,9 +517,9 @@ impl ScopedHttpCredentialBroker {
 
         // 3. Parse and validate URL (HTTP/HTTPS only, zero embedded userinfo).
         let initial_url = Url::parse(&req.url).map_err(|err| {
-            SdkError::InvalidArgument(self.scrub_diagnostic(&format!(
-                "invalid HTTP request URL: {err}"
-            )))
+            SdkError::InvalidArgument(
+                self.scrub_diagnostic(&format!("invalid HTTP request URL: {err}")),
+            )
         })?;
         let initial_origin = canonical_origin(&initial_url)?;
 
@@ -780,9 +793,9 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
 
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| {
-            SdkError::Internal(self.scrub_diagnostic(&format!(
-                "HTTP broker failed reading response body: {err}"
-            )))
+            SdkError::Internal(
+                self.scrub_diagnostic(&format!("HTTP broker failed reading response body: {err}")),
+            )
         })? {
             if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
                 return Err(SdkError::CapabilityDenied(format!(

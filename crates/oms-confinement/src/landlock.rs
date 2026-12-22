@@ -1,14 +1,17 @@
 //! Linux Landlock LSM (ABI v1–v6) probing, ruleset construction, and `pre_exec` enforcement.
 
-use std::collections::HashSet;
-use std::ffi::CString;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    ffi::CString,
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
+    path::{Path, PathBuf},
+};
 
-use crate::error::ConfinementError;
-use crate::policy::ConfinementPolicy;
+use crate::{error::ConfinementError, policy::ConfinementPolicy};
 
 // Linux Landlock syscall numbers (identical across x86_64, aarch64, riscv64, etc.).
 const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
@@ -92,11 +95,8 @@ const FS_READ_WRITE_FILE: u64 =
     LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
 
 const SYSTEM_LIB_DIRS: &[&str] = &["/lib", "/lib64", "/usr/lib", "/usr/lib64"];
-const SYSTEM_LD_CONFIG_PATHS: &[&str] = &[
-    "/etc/ld.so.cache",
-    "/etc/ld.so.conf",
-    "/etc/ld.so.conf.d",
-];
+const SYSTEM_LD_CONFIG_PATHS: &[&str] =
+    &["/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"];
 
 #[repr(C)]
 struct LandlockRulesetAttr {
@@ -194,13 +194,12 @@ impl PreparedLandlock {
     pub(crate) fn prepare(policy: &ConfinementPolicy) -> Result<Self, ConfinementError> {
         let abi_version = probe_abi_version()?;
 
-        let canonical_exec_path =
-            std::fs::canonicalize(&policy.exec_path).map_err(|e| {
-                ConfinementError::InvalidExecPath {
-                    path: policy.exec_path.clone(),
-                    reason: format!("cannot canonicalize executable: {e}"),
-                }
-            })?;
+        let canonical_exec_path = std::fs::canonicalize(&policy.exec_path).map_err(|e| {
+            ConfinementError::InvalidExecPath {
+                path: policy.exec_path.clone(),
+                reason: format!("cannot canonicalize executable: {e}"),
+            }
+        })?;
         let exec_meta = std::fs::metadata(&canonical_exec_path).map_err(|e| {
             ConfinementError::InvalidExecPath {
                 path: canonical_exec_path.clone(),
@@ -358,11 +357,10 @@ fn add_path_rule(
     ignore_missing: bool,
     seen: &mut HashSet<(u64, u64, u64)>,
 ) -> Result<(), ConfinementError> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        ConfinementError::InvalidPolicy {
+    let c_path =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| ConfinementError::InvalidPolicy {
             reason: format!("path '{}' contains an interior NUL byte", path.display()),
-        }
-    })?;
+        })?;
 
     let raw_path_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if raw_path_fd < 0 {

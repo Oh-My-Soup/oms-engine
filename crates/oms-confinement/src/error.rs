@@ -1,6 +1,4 @@
-use std::fmt;
-use std::io;
-use std::path::PathBuf;
+use std::{fmt, io, path::PathBuf};
 
 /// Errors returned by `oms-confinement`.
 ///

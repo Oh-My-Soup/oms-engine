@@ -1,11 +1,11 @@
 use vstd::prelude::*;
 
+#[cfg(verus_only)]
+use crate::authority::{ApprovalBinding, ApprovalContext, DenyReason, PolicyDecision};
 use crate::authority::{
     ApprovalMode, AuthorityLayers, CapabilitySet, InternalEvent, PolicyEvalInput, ResourceScope,
     evaluate_policy, project_public_event, project_unprivileged_public_event,
 };
-#[cfg(verus_only)]
-use crate::authority::{ApprovalBinding, ApprovalContext, DenyReason, PolicyDecision};
 #[cfg(verus_only)]
 use crate::ids::{CapabilityEpoch, Digest256, LeaseEpoch, PolicyEpoch, ResourceId};
 

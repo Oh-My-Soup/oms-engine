@@ -2,28 +2,34 @@
 //! `TCB_BUILD_ATTESTATION.json` emission, and optional `cargo build` + runtime attestation
 //! verification (`oms build --profile`, RFC-0001 v5 §4.3, §5.2, §7 Phase 3).
 
-use crate::attestation::{
-    BundledConfinedArtifactRecord, StaticTcbCrateRecord, TcbBuildAttestation,
-    TcbBuildAttestationPayload, ATTESTATION_SCHEMA_VERSION,
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::{OsStr, OsString},
+    fmt::Write as _,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Command,
 };
-use crate::error::ProfileBuildError;
-use crate::opt_in::{verify_static_module_against_opt_in, TcbOptInManifest};
-use crate::spec::{
-    validate_rust_constructor_expr, ProfileModuleSpec, ProfileSlotKind, ProfileSpec,
-    ProfileTransport, RegistrationAdapterKind, PROFILE_SCHEMA_VERSION,
-};
-use crate::tcb_audit::{compute_crate_tcb_digest, sha256_hex};
+
 use ed25519_dalek::SigningKey;
 use oms_contracts::{ContractSlot, ModuleTransport, TrustClass};
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::env;
-use std::ffi::{OsStr, OsString};
-use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use crate::{
+    attestation::{
+        ATTESTATION_SCHEMA_VERSION, BundledConfinedArtifactRecord, StaticTcbCrateRecord,
+        TcbBuildAttestation, TcbBuildAttestationPayload,
+    },
+    error::ProfileBuildError,
+    opt_in::{TcbOptInManifest, verify_static_module_against_opt_in},
+    spec::{
+        PROFILE_SCHEMA_VERSION, ProfileModuleSpec, ProfileSlotKind, ProfileSpec, ProfileTransport,
+        RegistrationAdapterKind, validate_rust_constructor_expr,
+    },
+    tcb_audit::{compute_crate_tcb_digest, sha256_hex},
+};
 
 /// WebAssembly binary magic prefix (`\0asm`).
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
@@ -185,8 +191,7 @@ pub fn assemble_profile_bundle(
                         )));
                     }
                 } else {
-                    cargo_path_deps
-                        .insert(verified.audit.crate_name.clone(), canonical_crate_dir);
+                    cargo_path_deps.insert(verified.audit.crate_name.clone(), canonical_crate_dir);
                 }
                 linked_static_crate_idents
                     .insert(verified.audit.crate_name.clone(), crate_ident.clone());
@@ -219,8 +224,7 @@ pub fn assemble_profile_bundle(
             }
             ProfileTransport::ConfinedComponent | ProfileTransport::ConfinedNative => {
                 let (actual_sha256, bytes, file_name) = validate_confined_artifact(module)?;
-                let bundled_rel_path =
-                    format!("bundled_artifacts/{actual_sha256}/{file_name}");
+                let bundled_rel_path = format!("bundled_artifacts/{actual_sha256}/{file_name}");
 
                 bundled_confined_artifacts.push(BundledConfinedArtifactRecord {
                     module_id: module.module_id.clone(),
@@ -238,21 +242,20 @@ pub fn assemble_profile_bundle(
                     bytes,
                 });
 
-                let default_adapter = if module.registration_adapter
-                    == RegistrationAdapterKind::CrateLink
-                {
-                    match module.transport {
-                        ProfileTransport::ConfinedComponent => {
-                            RegistrationAdapterKind::ConfinedComponentBundle
+                let default_adapter =
+                    if module.registration_adapter == RegistrationAdapterKind::CrateLink {
+                        match module.transport {
+                            ProfileTransport::ConfinedComponent => {
+                                RegistrationAdapterKind::ConfinedComponentBundle
+                            }
+                            ProfileTransport::ConfinedNative => {
+                                RegistrationAdapterKind::ConfinedNativeBundle
+                            }
+                            ProfileTransport::TrustedStatic => RegistrationAdapterKind::CrateLink,
                         }
-                        ProfileTransport::ConfinedNative => {
-                            RegistrationAdapterKind::ConfinedNativeBundle
-                        }
-                        ProfileTransport::TrustedStatic => RegistrationAdapterKind::CrateLink,
-                    }
-                } else {
-                    module.registration_adapter
-                };
+                    } else {
+                        module.registration_adapter
+                    };
 
                 codegen_entries.push(CodegenModuleEntry {
                     module_id: module.module_id.clone(),
@@ -518,10 +521,8 @@ fn render_main_rs(
     };
     let profile_manifest_json = serde_json::to_string_pretty(&baked_manifest)
         .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
-    let profile_manifest_literal =
-        serde_json::to_string(&profile_manifest_json).map_err(|e| {
-            ProfileBuildError::JsonError(e.to_string())
-        })?;
+    let profile_manifest_literal = serde_json::to_string(&profile_manifest_json)
+        .map_err(|e| ProfileBuildError::JsonError(e.to_string()))?;
 
     let mut out = String::new();
     let _ = writeln!(
@@ -606,7 +607,10 @@ fn render_main_rs(
     let _ = writeln!(out, "    pub crate_name: Option<&'static str>,");
     let _ = writeln!(out, "    pub registration_adapter: &'static str,");
     let _ = writeln!(out, "    pub sha256: &'static str,");
-    let _ = writeln!(out, "    pub bundled_artifact_rel_path: Option<&'static str>,");
+    let _ = writeln!(
+        out,
+        "    pub bundled_artifact_rel_path: Option<&'static str>,"
+    );
     let _ = writeln!(out, "    pub constructor_probe_expr: Option<&'static str>,");
     let _ = writeln!(out, "    pub link_probe: fn(),");
     let _ = writeln!(out, "}}");
@@ -1140,20 +1144,23 @@ fn compile_and_verify_profile_binary(
             ),
         });
     }
-    let desc_json: serde_json::Value =
-        serde_json::from_slice(&desc_out.stdout).map_err(|e| {
-            ProfileBuildError::BinaryVerificationFailed {
-                flag: "--describe".to_owned(),
-                reason: format!("invalid JSON describe payload: {e}"),
-            }
-        })?;
-    if desc_json.get("profile_kind").and_then(serde_json::Value::as_str)
+    let desc_json: serde_json::Value = serde_json::from_slice(&desc_out.stdout).map_err(|e| {
+        ProfileBuildError::BinaryVerificationFailed {
+            flag: "--describe".to_owned(),
+            reason: format!("invalid JSON describe payload: {e}"),
+        }
+    })?;
+    if desc_json
+        .get("profile_kind")
+        .and_then(serde_json::Value::as_str)
         != Some(profile.profile_kind_str())
         || desc_json
             .get("interactive_agent_loop")
             .and_then(serde_json::Value::as_bool)
             != Some(profile.profile_kind().is_operational_runtime())
-        || desc_json.get("profile_name").and_then(serde_json::Value::as_str)
+        || desc_json
+            .get("profile_name")
+            .and_then(serde_json::Value::as_str)
             != Some(profile.profile_name.as_str())
         || desc_json
             .get("module_count")
@@ -1265,8 +1272,7 @@ fn cargo_registry_cache_dir_from_values(
     cargo_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    resolve_cargo_home_from_values(cargo_home, home)
-        .map(|dir| dir.join("registry").join("cache"))
+    resolve_cargo_home_from_values(cargo_home, home).map(|dir| dir.join("registry").join("cache"))
 }
 
 fn cargo_registry_cache_dir() -> Option<PathBuf> {

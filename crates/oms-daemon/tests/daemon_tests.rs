@@ -1,14 +1,13 @@
+use std::{os::unix::fs::PermissionsExt, time::Duration};
+
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
 use oms_daemon::{
-    format_lane_key, read_ipc_frame, redact_for_wire, AuthSnapshotResponse, DaemonClient,
-    DaemonError, DaemonServer, DaemonServices, LeaseHolder, MoveState, SessionLeaseService,
-    StoredCredentialInput, MAX_IPC_FRAME,
+    AuthSnapshotResponse, DaemonClient, DaemonError, DaemonServer, DaemonServices, LeaseHolder,
+    MAX_IPC_FRAME, MoveState, SessionLeaseService, StoredCredentialInput, format_lane_key,
+    read_ipc_frame, redact_for_wire,
 };
 use serde_json::json;
-use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
+use tokio::{io::AsyncWriteExt, net::UnixStream};
 
 fn holder(engine_id: u64, pid: u32) -> LeaseHolder {
     LeaseHolder {
@@ -84,7 +83,10 @@ async fn uds_exclusive_leases_takeover_and_2pc_freeze_gate_mutations_and_upgrade
         .claim_lease(sid, holder(20, 2002), 60_000)
         .await
         .expect_err("second client must be blocked while lease is active");
-    assert!(matches!(conflict, DaemonError::LeaseConflict(_)), "{conflict:?}");
+    assert!(
+        matches!(conflict, DaemonError::LeaseConflict(_)),
+        "{conflict:?}"
+    );
 
     // Client 1 heartbeat succeeds and mutation validates via oms-kernel::check_fenced_cas
     let renewed = client1
@@ -112,7 +114,10 @@ async fn uds_exclusive_leases_takeover_and_2pc_freeze_gate_mutations_and_upgrade
         .validate_mutation(sid, EngineId::new(10), LeaseEpoch::new(1))
         .await
         .expect_err("displaced writer with stale epoch 1 must be fenced out");
-    assert!(matches!(stale_err, DaemonError::StaleLeaseEpoch(_)), "{stale_err:?}");
+    assert!(
+        matches!(stale_err, DaemonError::StaleLeaseEpoch(_)),
+        "{stale_err:?}"
+    );
 
     // Daemon self-upgrade is allowed while all sessions are Active
     client2.begin_self_upgrade().await.unwrap();
@@ -125,26 +130,38 @@ async fn uds_exclusive_leases_takeover_and_2pc_freeze_gate_mutations_and_upgrade
         .validate_mutation(sid, EngineId::new(20), LeaseEpoch::new(2))
         .await
         .expect_err("frozen session must block mutations");
-    assert!(matches!(mut_blocked, DaemonError::SessionFrozen(_)), "{mut_blocked:?}");
+    assert!(
+        matches!(mut_blocked, DaemonError::SessionFrozen(_)),
+        "{mut_blocked:?}"
+    );
 
     let takeover_blocked = client1
         .takeover_lease(sid, holder(10, 1001), 60_000, "attempt while frozen")
         .await
         .expect_err("frozen session must block takeover");
-    assert!(matches!(takeover_blocked, DaemonError::SessionFrozen(_)), "{takeover_blocked:?}");
+    assert!(
+        matches!(takeover_blocked, DaemonError::SessionFrozen(_)),
+        "{takeover_blocked:?}"
+    );
 
     let upgrade_blocked = client2
         .begin_self_upgrade()
         .await
         .expect_err("frozen session must block daemon self-upgrade");
-    assert!(matches!(upgrade_blocked, DaemonError::UpgradeBlocked(_)), "{upgrade_blocked:?}");
+    assert!(
+        matches!(upgrade_blocked, DaemonError::UpgradeBlocked(_)),
+        "{upgrade_blocked:?}"
+    );
 
     // Wrong tx_id cannot thaw
     let wrong_thaw = client2
         .thaw_session(sid, "wrong-tx")
         .await
         .expect_err("wrong tx_id cannot thaw");
-    assert!(matches!(wrong_thaw, DaemonError::SessionFrozen(_)), "{wrong_thaw:?}");
+    assert!(
+        matches!(wrong_thaw, DaemonError::SessionFrozen(_)),
+        "{wrong_thaw:?}"
+    );
 
     // 5. Matching `thaw` restores MoveState::Active -> mutations and self-upgrade succeed again!
     let thawed = client2.thaw_session(sid, "move-tx-01").await.unwrap();
@@ -318,10 +335,16 @@ async fn uds_auth_broker_etag_snapshots_refresh_cooldown_and_zero_secret_leak_on
     };
     assert_eq!(snap.etag, etag1);
     assert_eq!(snap.credentials.len(), 1);
-    assert_eq!(snap.credentials[0].access_token.as_deref(), Some("acc_initial_token"));
+    assert_eq!(
+        snap.credentials[0].access_token.as_deref(),
+        Some("acc_initial_token")
+    );
     assert!(snap.credentials[0].has_refresh_credential);
     assert_eq!(snap.credentials[0].metadata["tier"], json!("pro"));
-    assert_eq!(snap.credentials[0].metadata["nested"]["region"], json!("us-east"));
+    assert_eq!(
+        snap.credentials[0].metadata["nested"]["region"],
+        json!("us-east")
+    );
 
     // ETag conditional request matches -> NotModified!
     let not_mod = client.auth_snapshot(Some(etag1)).await.unwrap();
@@ -418,7 +441,10 @@ async fn t1_h3_daemon_bind_hardens_parent_dir_and_rejects_symlinks_and_non_socke
 
     let server = DaemonServer::bind(&sock_path, DaemonServices::new()).unwrap();
     let dir_mode = std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700, "socket parent dir must be tightened to 0o700");
+    assert_eq!(
+        dir_mode, 0o700,
+        "socket parent dir must be tightened to 0o700"
+    );
     let handle = server.spawn();
 
     // Verify same-UID peer connects and succeeds under SO_PEERCRED enforcement.
@@ -647,7 +673,10 @@ async fn h25_disconnecting_client_cancels_queued_slot_wait_and_releases_held_slo
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(observer.slot_status(&lane_b).await.unwrap().queued_waiters, 1);
+    assert_eq!(
+        observer.slot_status(&lane_b).await.unwrap().queued_waiters,
+        1
+    );
 
     // Drop Client A while blocked on lane_b.
     blocked_a.abort();

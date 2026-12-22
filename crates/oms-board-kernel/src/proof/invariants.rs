@@ -1,26 +1,28 @@
 use vstd::prelude::*;
 
-use crate::beads_dag::{
-    BeadPriority, BeadRecord, DepEdge, admit_dep_edge_preserving_ranks, atomic_claim_bead,
-    can_add_edge_bounded_acyclic, can_add_edge_preserving_ranks, close_bead, is_bead_ready,
-    promote_blocker_priority, validate_strict_dag_order,
-};
 #[cfg(verus_only)]
 use crate::beads_dag::{
     BeadStatus, bead_ready_spec, is_dep_chain_spec, lemma_dep_chain_implies_bounded_reachability,
     lemma_dep_chain_strictly_decreasing_rank, lemma_strict_dag_no_cycles_any_length,
     lemma_strict_dag_no_self_loops, lemma_strict_dag_no_two_cycles, strict_dag_order_spec,
 };
-use crate::clock::{
-    AgentId, BoardKernelError, FileHash, RollupCitation, SymbolHash, Watermark, WatermarkClock,
-    validate_rollup_provenance,
-};
-use crate::turf::{
-    BoardGovernanceState, TurfScope, WriteGateDecision, scopes_overlap,
-    theorem_1_halt_blocks_non_moderator_writes, theorem_2_dibs_turf_mutual_exclusion,
-};
 #[cfg(verus_only)]
 use crate::turf::scopes_overlap_spec;
+use crate::{
+    beads_dag::{
+        BeadPriority, BeadRecord, DepEdge, admit_dep_edge_preserving_ranks, atomic_claim_bead,
+        can_add_edge_bounded_acyclic, can_add_edge_preserving_ranks, close_bead, is_bead_ready,
+        promote_blocker_priority, validate_strict_dag_order,
+    },
+    clock::{
+        AgentId, BoardKernelError, FileHash, RollupCitation, SymbolHash, Watermark, WatermarkClock,
+        validate_rollup_provenance,
+    },
+    turf::{
+        BoardGovernanceState, TurfScope, WriteGateDecision, scopes_overlap,
+        theorem_1_halt_blocks_non_moderator_writes, theorem_2_dibs_turf_mutual_exclusion,
+    },
+};
 
 verus! {
 

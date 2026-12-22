@@ -28,11 +28,12 @@ pub mod kernel_bridge;
 pub mod tool_host;
 
 pub use coordinator::{
-    mint_kernel_approval, revalidate_approval_for_args, static_module_digest, ActiveRunHandle,
-    ApprovalPolicyConfig, AutoApproveTrustedChannel, CompactionResult, ContributionBlobLoader,
-    DenyAllApprovalChannel, InMemoryBlobLoader, PreToolIoHook, RecoveredEffect, RecoveryReport,
-    SessionCoordinator, SessionCoordinatorBuilder, SessionCoordinatorConfig, TurnSummary,
-    DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_MAX_TURN_STEPS, DEFAULT_PROMPT_BUDGET_BYTES,
+    ActiveRunHandle, ApprovalPolicyConfig, AutoApproveTrustedChannel, CompactionResult,
+    ContributionBlobLoader, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_MAX_TURN_STEPS,
+    DEFAULT_PROMPT_BUDGET_BYTES, DenyAllApprovalChannel, InMemoryBlobLoader, PreToolIoHook,
+    RecoveredEffect, RecoveryReport, SessionCoordinator, SessionCoordinatorBuilder,
+    SessionCoordinatorConfig, TurnSummary, mint_kernel_approval, revalidate_approval_for_args,
+    static_module_digest,
 };
 pub use error::{CrashFaultPoint, RuntimeError};
 pub use kernel_bridge::{
@@ -43,8 +44,8 @@ pub use kernel_bridge::{
     delegate_subagent_authority, delegate_subagent_layers, delegate_subagent_strict_attenuate,
     digest256_from_artifact_digest, digest256_from_bytes, digest256_from_content_digest,
     from_kernel_contribution_state, from_kernel_effect_state, from_kernel_logical_call_id,
-    non_empty_error_payload, readonly_workspace_authority_layers, sha256_bytes,
-    to_kernel_batch_id, to_kernel_branch_id, to_kernel_capability_epoch, to_kernel_effect_id,
+    non_empty_error_payload, readonly_workspace_authority_layers, sha256_bytes, to_kernel_batch_id,
+    to_kernel_branch_id, to_kernel_capability_epoch, to_kernel_effect_id,
     to_kernel_execution_owner, to_kernel_lease_epoch, to_kernel_policy_epoch,
     to_kernel_scheduling_class, to_kernel_session_id, to_kernel_turn_id,
     unbounded_authority_layers, validate_json_schema,

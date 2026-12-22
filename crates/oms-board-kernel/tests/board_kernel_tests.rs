@@ -1,19 +1,20 @@
-use oms_board_kernel::proof::invariants::{
-    BoardGovernanceStep, theorem_beads_atomic_claim_mutual_exclusion,
-    theorem_dibs_hierarchical_mutual_exclusion,
-    theorem_governance_step_preserves_inv_and_monotonic_clock,
-    theorem_halt_soundness_and_moderator_only_unhalt,
-    verified_trace_beads_claim_ready_and_dag_cycle_rejection,
-    verified_trace_dibs_path_vs_symbol_overlap_and_ttl_expiry,
-    verified_trace_halt_and_moderator_unhalt, verified_trace_watermark_and_rollup_provenance,
-};
 use oms_board_kernel::{
-    AgentId, BeadPriority, BeadRecord, BeadStatus, BoardGovernanceState, BoardKernelError,
-    DepEdge, DibsLease, FileHash, MAX_BEAD_PRIORITY, RollupCitation, ScopeHash, SymbolHash,
-    TurfScope, Watermark, WatermarkClock, WriteGateDecision, admit_dep_edge_preserving_ranks,
+    AgentId, BeadPriority, BeadRecord, BeadStatus, BoardGovernanceState, BoardKernelError, DepEdge,
+    DibsLease, FileHash, MAX_BEAD_PRIORITY, RollupCitation, ScopeHash, SymbolHash, TurfScope,
+    Watermark, WatermarkClock, WriteGateDecision, admit_dep_edge_preserving_ranks,
     atomic_claim_bead, can_add_edge_bounded_acyclic, can_add_edge_preserving_ranks, close_bead,
     collect_ready_frontier, is_bead_ready, is_reachable_within_steps, opt_agent_eq,
-    promote_blocker_priority, scopes_overlap, theorem_1_halt_blocks_non_moderator_writes,
+    promote_blocker_priority,
+    proof::invariants::{
+        BoardGovernanceStep, theorem_beads_atomic_claim_mutual_exclusion,
+        theorem_dibs_hierarchical_mutual_exclusion,
+        theorem_governance_step_preserves_inv_and_monotonic_clock,
+        theorem_halt_soundness_and_moderator_only_unhalt,
+        verified_trace_beads_claim_ready_and_dag_cycle_rejection,
+        verified_trace_dibs_path_vs_symbol_overlap_and_ttl_expiry,
+        verified_trace_halt_and_moderator_unhalt, verified_trace_watermark_and_rollup_provenance,
+    },
+    scopes_overlap, theorem_1_halt_blocks_non_moderator_writes,
     theorem_2_dibs_turf_mutual_exclusion, validate_rollup_provenance, validate_strict_dag_order,
 };
 
@@ -31,16 +32,15 @@ fn test_watermark_clock_monotonicity_and_u64_max_overflow() {
     assert_eq!(clock.current(), Watermark::new(0));
     for expected in 1..=32u64 {
         let prev = clock.current();
-        let next = clock.advance().expect("clock should advance below u64::MAX");
+        let next = clock
+            .advance()
+            .expect("clock should advance below u64::MAX");
         assert_eq!(next.as_u64(), expected);
         assert!(next.0 > prev.0);
         assert_eq!(clock.current(), next);
     }
 
-    assert_eq!(
-        Watermark::new(10).checked_add(25),
-        Ok(Watermark::new(35))
-    );
+    assert_eq!(Watermark::new(10).checked_add(25), Ok(Watermark::new(35)));
     assert_eq!(
         Watermark::new(u64::MAX - 4).checked_add(5),
         Err(BoardKernelError::ClockOverflow)
@@ -219,7 +219,11 @@ fn test_dibs_turf_mutual_exclusion_path_vs_symbol_and_whole_board() {
         Ok(Watermark::new(101))
     );
     assert!(state.check_inv());
-    assert!(state.evaluate_may_write(agent_a, false, sym_f1).is_allowed());
+    assert!(
+        state
+            .evaluate_may_write(agent_a, false, sym_f1)
+            .is_allowed()
+    );
     assert_eq!(
         theorem_2_dibs_turf_mutual_exclusion(&state, agent_a, agent_b, file_f, sym_f1, 0),
         WriteGateDecision::BlockedByDibs { holder: agent_a }
@@ -361,7 +365,10 @@ fn test_halt_emergency_freeze_and_moderator_only_unhalt() {
     assert!(state.halted);
 
     // Moderator can drop DIBS during HALT and then UNHALT
-    assert_eq!(state.drop_dibs(moderator, true, scope), Ok(Watermark::new(8)));
+    assert_eq!(
+        state.drop_dibs(moderator, true, scope),
+        Ok(Watermark::new(8))
+    );
     assert_eq!(
         state.evaluate_may_write(moderator, true, scope),
         WriteGateDecision::Allowed
@@ -650,7 +657,8 @@ fn test_verified_non_vacuity_proof_witness_traces_execute_cleanly() {
         sym_hash: SymbolHash::new(89),
     };
     let mut gov = BoardGovernanceState::new(Watermark::new(0));
-    gov.acquire_dibs(AgentId::new(1), false, scope_path, 5).unwrap();
+    gov.acquire_dibs(AgentId::new(1), false, scope_path, 5)
+        .unwrap();
     assert_eq!(
         theorem_dibs_hierarchical_mutual_exclusion(
             &mut gov,

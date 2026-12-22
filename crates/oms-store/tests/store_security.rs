@@ -3,21 +3,24 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
 use oms_contracts::{
     ArtifactDigest, CapabilitySpec, ContractSlot, ExecutionContextScope, FsConstraints,
-    InterfaceDeclaration, ModuleId, ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId,
-    RelativeResourcePath, ResourceHandleId, StoreTrustRootId, TrustClass, MANIFEST_SCHEMA_VERSION,
-    RUST_SDK_VERSION,
+    InterfaceDeclaration, MANIFEST_SCHEMA_VERSION, ModuleId, ModuleManifest, ModuleTransport,
+    PolicyEpoch, PublisherId, RUST_SDK_VERSION, RelativeResourcePath, ResourceHandleId,
+    StoreTrustRootId, TrustClass,
 };
 use oms_store::{
-    current_target_triple, package_module_tar_gz, project_context_scope, sign_local_store,
-    write_packaged_artifact_to_store, GrantCheck, HostGrantStore, LockedModuleEntry,
-    ProjectLockfile, StoreConfig, StoreError, StoreIndex, StoreKeypair, StoreManager,
-    TrustedStoreRoot, STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION,
+    GrantCheck, HostGrantStore, LockedModuleEntry, ProjectLockfile, STORE_INDEX_FILENAME,
+    STORE_INDEX_SCHEMA_VERSION, StoreConfig, StoreError, StoreIndex, StoreKeypair, StoreManager,
+    TrustedStoreRoot, current_target_triple, package_module_tar_gz, project_context_scope,
+    sign_local_store, write_packaged_artifact_to_store,
 };
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// Guard that cleans up read-only immutable generations (`0o500` / `0o400`) inside a
@@ -139,7 +142,13 @@ async fn test_1_scenario_13_tampering_rejected_and_active_generation_untouched()
 
     env.manager
         .grant_store()
-        .grant(&target_v1.module_identity(), &ctx, caps.clone(), policy_epoch, None)
+        .grant(
+            &target_v1.module_identity(),
+            &ctx,
+            caps.clone(),
+            policy_epoch,
+            None,
+        )
         .expect("grant v1");
 
     let installed_v1 = env
@@ -155,7 +164,10 @@ async fn test_1_scenario_13_tampering_rejected_and_active_generation_untouched()
         .await
         .expect("v1 install must succeed");
     assert!(installed_v1.activated);
-    assert_eq!(installed_v1.identity.artifact_digest, pkg_v1.artifact_digest);
+    assert_eq!(
+        installed_v1.identity.artifact_digest,
+        pkg_v1.artifact_digest
+    );
 
     // 2. Publish v0.2.0 to store, sign it, grant it, then TAMPER 1 BYTE of v0.2.0's `.tar.gz`!
     let manifest_v2 = build_test_manifest("oms-store-test-tool", "oms-dev", "0.2.0", caps.clone());
@@ -178,7 +190,13 @@ async fn test_1_scenario_13_tampering_rejected_and_active_generation_untouched()
 
     env.manager
         .grant_store()
-        .grant(&target_v2.module_identity(), &ctx, caps.clone(), policy_epoch, None)
+        .grant(
+            &target_v2.module_identity(),
+            &ctx,
+            caps.clone(),
+            policy_epoch,
+            None,
+        )
         .expect("grant v2");
 
     // Flip 1 byte in v0.2.0 `.tar.gz` AFTER signing/resolution.
@@ -254,7 +272,11 @@ async fn test_1_scenario_13_tampering_rejected_and_active_generation_untouched()
     let gen_bin_dir = installed_v1.generation_dir.join("bin");
     let gen_bin_path = installed_v1.entrypoint_path.clone();
     // Temporarily lift read-only bits to simulate an external disk tamper attack.
-    fs::set_permissions(&installed_v1.generation_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(
+        &installed_v1.generation_dir,
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     fs::set_permissions(&gen_bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&gen_bin_path, fs::Permissions::from_mode(0o700)).unwrap();
     flip_one_byte(&gen_bin_path);
@@ -299,35 +321,41 @@ async fn test_2_scenario_14_untrusted_lockfile_and_cross_context_grant_denied() 
     // 1. Untrusted `.oms/oms.lock` attempting to inject authority fields MUST be rejected!
     let mut valid_lock = ProjectLockfile::new();
     valid_lock.upsert_entry(LockedModuleEntry::from_signed_target(&target));
-    let valid_toml = valid_lock.to_toml_string().expect("serialize valid lockfile");
+    let valid_toml = valid_lock
+        .to_toml_string()
+        .expect("serialize valid lockfile");
 
-    let malicious_lock_top_level = format!(
-        "{valid_toml}\n[grants]\nallow_all = true\n"
-    );
+    let malicious_lock_top_level = format!("{valid_toml}\n[grants]\nallow_all = true\n");
     let err1 = ProjectLockfile::from_toml_str(&malicious_lock_top_level)
         .expect_err("top-level [grants] in oms.lock must fail closed");
     assert!(
-        matches!(err1, StoreError::UntrustedLockfileCannotGrantAuthority { .. }),
+        matches!(
+            err1,
+            StoreError::UntrustedLockfileCannotGrantAuthority { .. }
+        ),
         "expected UntrustedLockfileCannotGrantAuthority, got: {err1:?}"
     );
 
-    let malicious_lock_module_field = format!(
-        "{valid_toml}\ngranted_capabilities = [\"fs_read\"]\n"
-    );
+    let malicious_lock_module_field =
+        format!("{valid_toml}\ngranted_capabilities = [\"fs_read\"]\n");
     let err2 = ProjectLockfile::from_toml_str(&malicious_lock_module_field)
         .expect_err("granted_capabilities in oms.lock must fail closed");
     assert!(
-        matches!(err2, StoreError::UntrustedLockfileCannotGrantAuthority { .. }),
+        matches!(
+            err2,
+            StoreError::UntrustedLockfileCannotGrantAuthority { .. }
+        ),
         "expected UntrustedLockfileCannotGrantAuthority, got: {err2:?}"
     );
 
-    let malicious_lock_trust_roots = format!(
-        "{valid_toml}\n[trust_roots]\nevil = \"0000\"\n"
-    );
+    let malicious_lock_trust_roots = format!("{valid_toml}\n[trust_roots]\nevil = \"0000\"\n");
     let err3 = ProjectLockfile::from_toml_str(&malicious_lock_trust_roots)
         .expect_err("trust_roots in oms.lock must fail closed");
     assert!(
-        matches!(err3, StoreError::UntrustedLockfileCannotGrantAuthority { .. }),
+        matches!(
+            err3,
+            StoreError::UntrustedLockfileCannotGrantAuthority { .. }
+        ),
         "expected UntrustedLockfileCannotGrantAuthority, got: {err3:?}"
     );
 
@@ -357,12 +385,18 @@ async fn test_2_scenario_14_untrusted_lockfile_and_cross_context_grant_denied() 
         )
         .expect("grant in UserGlobal");
 
-    assert!(env
-        .manager
-        .grant_store()
-        .is_authorized(&identity, &ExecutionContextScope::UserGlobal, &caps, policy_epoch)
-        .unwrap()
-        .is_authorized());
+    assert!(
+        env.manager
+            .grant_store()
+            .is_authorized(
+                &identity,
+                &ExecutionContextScope::UserGlobal,
+                &caps,
+                policy_epoch
+            )
+            .unwrap()
+            .is_authorized()
+    );
 
     let user_to_proj_b = env
         .manager
@@ -492,16 +526,18 @@ async fn test_2_scenario_14_untrusted_lockfile_and_cross_context_grant_denied() 
     ));
 
     // 7. Grant store refuses being placed inside a project repo directory.
-    assert!(env
-        .manager
-        .grant_store()
-        .assert_outside_project(&env.data_root)
-        .is_err());
-    assert!(env
-        .manager
-        .grant_store()
-        .assert_outside_project(Path::new("/tmp/some-other-project-repo"))
-        .is_ok());
+    assert!(
+        env.manager
+            .grant_store()
+            .assert_outside_project(&env.data_root)
+            .is_err()
+    );
+    assert!(
+        env.manager
+            .grant_store()
+            .assert_outside_project(Path::new("/tmp/some-other-project-repo"))
+            .is_ok()
+    );
     assert!(env.grant_db_path.exists());
 }
 
@@ -532,7 +568,10 @@ async fn test_3_remote_mutable_stores_disabled_until_tuf() {
             .admit_phase1()
             .expect_err("remote mutable store must be rejected in Phase 1");
         assert!(
-            matches!(admit_err, StoreError::RemoteMutableStoreDisabledUntilTuf { .. }),
+            matches!(
+                admit_err,
+                StoreError::RemoteMutableStoreDisabledUntilTuf { .. }
+            ),
             "expected RemoteMutableStoreDisabledUntilTuf for '{uri}', got: {admit_err:?}"
         );
 
@@ -613,7 +652,13 @@ async fn test_4_end_to_end_package_sign_install_confined_handshake_activate_veri
     let grant_record = env
         .manager
         .grant_store()
-        .grant(&target.module_identity(), &project_ctx, caps.clone(), policy_epoch, None)
+        .grant(
+            &target.module_identity(),
+            &project_ctx,
+            caps.clone(),
+            policy_epoch,
+            None,
+        )
         .expect("record local context-bound host grant");
     assert_eq!(grant_record.identity, target.module_identity());
 
@@ -646,19 +691,28 @@ async fn test_4_end_to_end_package_sign_install_confined_handshake_activate_veri
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(gen_dir_mode, 0o500, "generation dir must be 0o500 read-only");
+    assert_eq!(
+        gen_dir_mode, 0o500,
+        "generation dir must be 0o500 read-only"
+    );
     let bin_mode = fs::metadata(&installed.entrypoint_path)
         .unwrap()
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(bin_mode, 0o500, "generation executable must be 0o500 read-only");
+    assert_eq!(
+        bin_mode, 0o500,
+        "generation executable must be 0o500 read-only"
+    );
     let manifest_mode = fs::metadata(installed.generation_dir.join("oms-module.toml"))
         .unwrap()
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(manifest_mode, 0o400, "generation manifest must be 0o400 read-only");
+    assert_eq!(
+        manifest_mode, 0o400,
+        "generation manifest must be 0o400 read-only"
+    );
 
     // Verify resolution-only oms.lock was written cleanly and parses with zero authority fields.
     let lock_path = env.manager.lockfile_path_for_context(&project_ctx);
@@ -854,11 +908,12 @@ async fn test_5_deferred_activation_revocation_gc_and_trust_class_enforcement() 
     assert!(activated.grant_check.is_authorized());
 
     // Revoke grant -> verify_installed still passes cryptographic hash check and reports Denied.
-    assert!(env
-        .manager
-        .grant_store()
-        .revoke(&target.module_identity(), &ctx)
-        .expect("revoke grant"));
+    assert!(
+        env.manager
+            .grant_store()
+            .revoke(&target.module_identity(), &ctx)
+            .expect("revoke grant")
+    );
     let post_revoke = env
         .manager
         .verify_installed("oms-store-test-tool", &ctx)
@@ -901,15 +956,21 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
     // ------------------------------------------------------------------------
     let manifest_native =
         build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", caps.clone());
-    let pkg_g1 =
-        package_module_tar_gz(&manifest_native, &bin_bytes, &[("rev.txt", b"gen-1", false)])
-            .expect("package native g1");
+    let pkg_g1 = package_module_tar_gz(
+        &manifest_native,
+        &bin_bytes,
+        &[("rev.txt", b"gen-1", false)],
+    )
+    .expect("package native g1");
     let target_g1 = write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &pkg_g1)
         .expect("write native g1 artifact");
 
-    let pkg_g2 =
-        package_module_tar_gz(&manifest_native, &bin_bytes, &[("rev.txt", b"gen-2", false)])
-            .expect("package native g2");
+    let pkg_g2 = package_module_tar_gz(
+        &manifest_native,
+        &bin_bytes,
+        &[("rev.txt", b"gen-2", false)],
+    )
+    .expect("package native g2");
     assert_ne!(pkg_g1.artifact_digest, pkg_g2.artifact_digest);
 
     // Sign store with generation G1, grant G1, install & activate G1 -> verify_installed passes.
@@ -1001,8 +1062,7 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
         .find("oms-store-test-tool", &current_target_triple())
         .expect("g1 lock entry must remain intact");
     assert_eq!(
-        locked_entry_after_stage.artifact_digest,
-        pkg_g1.artifact_digest,
+        locked_entry_after_stage.artifact_digest, pkg_g1.artifact_digest,
         "staging ungranted g2 MUST NOT overwrite active g1 lockfile entry"
     );
 
@@ -1067,7 +1127,10 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
         .expect("g2 lock entry must exist after activate_installed");
     assert_eq!(locked_entry_g2.artifact_digest, pkg_g2.artifact_digest);
     assert_eq!(locked_entry_g2.manifest_sha256, target_g2.manifest_sha256);
-    assert_eq!(locked_entry_g2.module_identity(), target_g2.module_identity());
+    assert_eq!(
+        locked_entry_g2.module_identity(),
+        target_g2.module_identity()
+    );
 
     let report_g2 = env
         .manager

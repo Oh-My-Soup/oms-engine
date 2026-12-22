@@ -1,9 +1,11 @@
 use vstd::prelude::*;
 
-use crate::ids::{ConnectionEpoch, Digest256, KernelError};
-use crate::queue::{QueueKind, SteeringQueue};
 #[cfg(verus_only)]
 use crate::queue::{ContinuationStatus, QueueItemState};
+use crate::{
+    ids::{ConnectionEpoch, Digest256, KernelError},
+    queue::{QueueKind, SteeringQueue},
+};
 
 verus! {
 

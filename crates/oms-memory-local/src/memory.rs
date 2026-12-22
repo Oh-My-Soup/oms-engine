@@ -1,6 +1,11 @@
 //! `LocalMemorySystem` — Local SQLite-backed implementation of `oms_sdk::MemorySystem`
 //! scoped per [`ExecutionContextScope`] (RFC-0001 §4.4 Slot 2).
 
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ArtifactDigest, BlobRef, BranchId, ContentDigest, ExecutionContextScope, IdempotencyKey,
@@ -8,12 +13,10 @@ use oms_contracts::{
     RetentionRecord, SessionId, StoreTrustRootId, TargetTriple, TrustClass,
 };
 use oms_sdk::{MemorySystem, SdkError};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 /// A locally stored memory note scoped to an [`ExecutionContextScope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,8 +416,8 @@ impl LocalMemorySystem {
             .optional()
             .map_err(sqlite_err)?;
 
-        let (stored_hex, bytes) = row
-            .ok_or_else(|| SdkError::NotFound(format!("memory blob `{blob_ref}` not found")))?;
+        let (stored_hex, bytes) =
+            row.ok_or_else(|| SdkError::NotFound(format!("memory blob `{blob_ref}` not found")))?;
 
         let actual_hex = hex::encode(Sha256::digest(&bytes));
         if actual_hex != stored_hex || blob_ref.as_str() != format!("blob:sha256:{actual_hex}") {

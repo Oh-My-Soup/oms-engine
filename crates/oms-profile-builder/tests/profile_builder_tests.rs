@@ -3,18 +3,21 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
 use ed25519_dalek::SigningKey;
 use oms_contracts::{ModuleTransport, TrustClass};
 use oms_profile_builder::{
-    assemble_profile_bundle, audit_crate_tcb, compute_crate_tcb_digest, sha256_hex,
-    AssembleOptions, ProfileBuildError, ProfileKind, ProfileModuleSpec, ProfileSpec,
-    ProfileTransport, RegistrationAdapterKind, TcbApprovalEntry, TcbBuildAttestation,
-    TcbOptInManifest, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_SCHEMA_VERSION,
-    TCB_OPT_IN_SCHEMA_VERSION,
+    AssembleOptions, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_SCHEMA_VERSION,
+    ProfileBuildError, ProfileKind, ProfileModuleSpec, ProfileSpec, ProfileTransport,
+    RegistrationAdapterKind, TCB_OPT_IN_SCHEMA_VERSION, TcbApprovalEntry, TcbBuildAttestation,
+    TcbOptInManifest, assemble_profile_bundle, audit_crate_tcb, compute_crate_tcb_digest,
+    sha256_hex,
 };
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use tempfile::TempDir;
 
 fn oms_next_root() -> PathBuf {
@@ -271,8 +274,13 @@ fn test_2_source_modification_after_opt_in_fails_closed_with_digest_mismatch() {
 
     // Baseline assembly before modification succeeds.
     let baseline_out = scratch.path().join("baseline_out");
-    assemble_profile_bundle(&profile, &opt_in, &baseline_out, &AssembleOptions::default())
-        .expect("baseline unmodified crate must assemble");
+    assemble_profile_bundle(
+        &profile,
+        &opt_in,
+        &baseline_out,
+        &AssembleOptions::default(),
+    )
+    .expect("baseline unmodified crate must assemble");
 
     // Mutate `src/lib.rs` after operator TCB approval was granted.
     fs::write(
@@ -281,7 +289,8 @@ fn test_2_source_modification_after_opt_in_fails_closed_with_digest_mismatch() {
     )
     .expect("tamper src/lib.rs");
 
-    let tampered_sha = compute_crate_tcb_digest(&crate_dir).expect("compute tampered Merkle digest");
+    let tampered_sha =
+        compute_crate_tcb_digest(&crate_dir).expect("compute tampered Merkle digest");
     assert_ne!(initial_sha, tampered_sha);
 
     let tampered_out = scratch.path().join("tampered_out");
@@ -608,8 +617,7 @@ fn test_4_determinism_and_ed25519_attestation_signature_verification() {
 
     // Roundtrip `oms-profile.toml` serialization & parsing.
     let profile_toml = profile.to_toml_string().expect("serialize profile TOML");
-    let reparsed_profile =
-        ProfileSpec::from_toml_str(&profile_toml).expect("reparse profile TOML");
+    let reparsed_profile = ProfileSpec::from_toml_str(&profile_toml).expect("reparse profile TOML");
     assert_eq!(profile, reparsed_profile);
 
     let opt_in = TcbOptInManifest {
@@ -766,13 +774,9 @@ fn test_5_hybrid_profile_verifies_static_tcb_and_confined_artifacts_readonly() {
     // Restore valid `.wasm` bytes and assemble hybrid bundle.
     fs::write(&wasm_file, wasm_bytes).expect("restore valid wasm");
     let hybrid_out = scratch.path().join("hybrid_ok");
-    let report = assemble_profile_bundle(
-        &profile,
-        &opt_in,
-        &hybrid_out,
-        &AssembleOptions::default(),
-    )
-    .expect("valid hybrid profile must assemble");
+    let report =
+        assemble_profile_bundle(&profile, &opt_in, &hybrid_out, &AssembleOptions::default())
+            .expect("valid hybrid profile must assemble");
 
     assert_eq!(report.bundled_artifact_paths.len(), 2);
     for bundled_path in &report.bundled_artifact_paths {
@@ -883,7 +887,10 @@ fn test_6_symlinks_in_tcb_source_tree_and_confined_artifacts_are_rejected() {
         &AssembleOptions::default(),
     )
     .expect_err("symlinked confined artifact must fail closed");
-    assert!(matches!(err_wasm, ProfileBuildError::SymlinkRejected { .. }));
+    assert!(matches!(
+        err_wasm,
+        ProfileBuildError::SymlinkRejected { .. }
+    ));
 }
 
 // ============================================================================
@@ -1002,7 +1009,10 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
         .verify(Some(&verifying_key))
         .expect("printed attestation Ed25519 signature & self-digest must verify");
 
-    assert_eq!(printed_att.profile_kind, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION);
+    assert_eq!(
+        printed_att.profile_kind,
+        PROFILE_KIND_LINKAGE_PROBE_ATTESTATION
+    );
     assert_eq!(printed_att.profile_name, "e2e-minimal-openai");
     assert_eq!(printed_att.binary_name, "oms-custom-minimal");
     assert!(printed_att.rustc_version.contains("1.100.1"));
@@ -1065,7 +1075,10 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     assert!(desc_out.status.success());
     let desc_json: serde_json::Value =
         serde_json::from_slice(&desc_out.stdout).expect("parse --describe JSON");
-    assert_eq!(desc_json["profile_kind"], PROFILE_KIND_LINKAGE_PROBE_ATTESTATION);
+    assert_eq!(
+        desc_json["profile_kind"],
+        PROFILE_KIND_LINKAGE_PROBE_ATTESTATION
+    );
     assert_eq!(desc_json["interactive_agent_loop"], false);
     assert_eq!(desc_json["profile_name"], "e2e-minimal-openai");
     assert_eq!(desc_json["binary_name"], "oms-custom-minimal");
@@ -1080,7 +1093,10 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     assert!(prof_out.status.success());
     let prof_json: serde_json::Value =
         serde_json::from_slice(&prof_out.stdout).expect("parse --print-profile JSON");
-    assert_eq!(prof_json["profile_kind"], PROFILE_KIND_LINKAGE_PROBE_ATTESTATION);
+    assert_eq!(
+        prof_json["profile_kind"],
+        PROFILE_KIND_LINKAGE_PROBE_ATTESTATION
+    );
     assert_eq!(prof_json["interactive_agent_loop"], false);
 
     // Execute `<binary> --help` and verify honest linkage-probe banner.
@@ -1158,7 +1174,11 @@ fn test_8_t1_c2_rust_constructor_expr_injection_and_unapproved_expr_fail_closed(
         opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
         profile_name: "ctor-approval".to_owned(),
         approved_by: "secops@oms.local".to_owned(),
-        approved_modules: vec![make_approval("oms/ctor-safe", "oms-ctor-safe", crate_sha.clone())],
+        approved_modules: vec![make_approval(
+            "oms/ctor-safe",
+            "oms-ctor-safe",
+            crate_sha.clone(),
+        )],
     };
     let err_missing = assemble_profile_bundle(
         &prof_valid_expr,
@@ -1256,7 +1276,10 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
         "extra/evil.rs MUST be included in Merkle tree_sha256"
     );
     assert!(
-        after_extra.audited_files.iter().any(|p| p == "extra/evil.rs"),
+        after_extra
+            .audited_files
+            .iter()
+            .any(|p| p == "extra/evil.rs"),
         "extra/evil.rs must appear in audited_files"
     );
     assert!(
@@ -1301,9 +1324,12 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
         "#![forbid(unsafe_code)]\ninclude!(\"../escape.rs\");\n",
         None,
     );
-    let err_inc_escape = audit_crate_tcb(&crate_c)
-        .expect_err("include!(\"../escape.rs\") must fail closed");
-    assert!(matches!(err_inc_escape, ProfileBuildError::InvalidProfileSpec(_)));
+    let err_inc_escape =
+        audit_crate_tcb(&crate_c).expect_err("include!(\"../escape.rs\") must fail closed");
+    assert!(matches!(
+        err_inc_escape,
+        ProfileBuildError::InvalidProfileSpec(_)
+    ));
 
     let crate_d = scratch.path().join("oms-escape-path-attr");
     write_synthetic_crate(
@@ -1313,9 +1339,12 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
         "#![forbid(unsafe_code)]\n#[path = \"/tmp/evil.rs\"]\nmod evil;\n",
         None,
     );
-    let err_path_escape = audit_crate_tcb(&crate_d)
-        .expect_err("#[path = \"/tmp/evil.rs\"] must fail closed");
-    assert!(matches!(err_path_escape, ProfileBuildError::InvalidProfileSpec(_)));
+    let err_path_escape =
+        audit_crate_tcb(&crate_d).expect_err("#[path = \"/tmp/evil.rs\"] must fail closed");
+    assert!(matches!(
+        err_path_escape,
+        ProfileBuildError::InvalidProfileSpec(_)
+    ));
 
     // 4. `target/` and `.git/` and `.DS_Store` are ignored so build artifacts don't poison Merkle root.
     let crate_e = scratch.path().join("oms-ignore-target");
@@ -1342,10 +1371,9 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
 // ============================================================================
 #[test]
 fn l6_l7_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
-    let assembler_src = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/assembler.rs"),
-    )
-    .expect("read src/assembler.rs");
+    let assembler_src =
+        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/assembler.rs"))
+            .expect("read src/assembler.rs");
     assert!(
         !assembler_src.contains("/home/oms"),
         "L6 regression: assembler.rs must not hardcode workstation path `/home/oms`"

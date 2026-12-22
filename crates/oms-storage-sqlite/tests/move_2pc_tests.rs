@@ -1,6 +1,11 @@
 //! Comprehensive integration & crash-recovery tests for Distributed Two-Phase Session Moves (`2PC`)
 //! in `oms-storage-sqlite` wired onto `oms-move-kernel` (RFC-0001 v5 §3.2, §4.4 Slot 4, §7 Phase 3).
 
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use oms_contracts::{
     ArtifactDigest, BranchId, CanonicalMessage, ContentBlock, ContentDigest, DeliveryState,
     EffectId, EffectLifecycleState, EngineId, ExecutionContextScope, IdempotencyKey,
@@ -9,15 +14,13 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
-    abort_two_phase_move, blob_ref_for_digest, commit_dest_move_in,
-    execute_two_phase_session_move, finalize_source_moved_out, prepare_dest_move_in,
-    prepare_source_move_out, recover_two_phase_session_move, session_blob_scope,
     CoordinatorDecision, MoveKernelError, MoveRecoveryOutcome, MoveState, MoveTxId, NodeId,
-    SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator,
+    SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator, abort_two_phase_move,
+    blob_ref_for_digest, commit_dest_move_in, execute_two_phase_session_move,
+    finalize_source_moved_out, prepare_dest_move_in, prepare_source_move_out,
+    recover_two_phase_session_move, session_blob_scope,
 };
 use semver::Version;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -235,12 +238,7 @@ async fn seed_rich_session(
         .store_frozen_receipt(&fence(rev), &frozen_r2, &submitted_receipt_bytes)
         .expect("store frozen receipt 2");
     let (rev, _) = source
-        .transition_injection_receipt(
-            &fence(rev),
-            &submitted_id,
-            DeliveryState::Submitted,
-            None,
-        )
+        .transition_injection_receipt(&fence(rev), &submitted_id, DeliveryState::Submitted, None)
         .expect("receipt 2 -> Submitted");
 
     // Unscoped blob referenced by retention outbox records.
@@ -297,9 +295,11 @@ async fn seed_rich_session(
         .await
         .expect("commit exchange 1");
 
-    assert!(source
-        .ack_retention_at(&retention_acked_key, 1_700_100_001_500)
-        .expect("ack retention 1"));
+    assert!(
+        source
+            .ack_retention_at(&retention_acked_key, 1_700_100_001_500)
+            .expect("ack retention 1")
+    );
 
     // Exchange 2 (child entry_id = 2, parent_entry_id = Some(1), plus pending ret2).
     let ret2 = RetentionRecord {
@@ -589,34 +589,47 @@ async fn test_2_split_brain_and_stale_writer_fencing_across_all_phases() {
     ));
 
     // Direct `SqliteSessionStore` mutations on BOTH `source` and `dest` fail closed!
-    assert!(source
-        .append_journal_entry(
-            &src_old_fence,
-            sample_journal_entry(sid, bid, 99, None, None, EffectLifecycleState::Prepared),
-        )
-        .await
-        .is_err());
-    assert!(source
-        .update_title(&src_bumped_fence, "illegal write during PreparingMove")
-        .is_err());
-    assert!(source
-        .replace_lease(sid, writer_src, LeaseEpoch::new(99))
-        .is_err());
-    assert!(source.set_move_state(sid, &src_bumped_fence, false).is_err());
+    assert!(
+        source
+            .append_journal_entry(
+                &src_old_fence,
+                sample_journal_entry(sid, bid, 99, None, None, EffectLifecycleState::Prepared),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .update_title(&src_bumped_fence, "illegal write during PreparingMove")
+            .is_err()
+    );
+    assert!(
+        source
+            .replace_lease(sid, writer_src, LeaseEpoch::new(99))
+            .is_err()
+    );
+    assert!(
+        source
+            .set_move_state(sid, &src_bumped_fence, false)
+            .is_err()
+    );
 
-    assert!(dest
-        .append_journal_entry(
+    assert!(
+        dest.append_journal_entry(
             &dst_staged_fence,
             sample_journal_entry(sid, bid, 99, None, None, EffectLifecycleState::Prepared),
         )
         .await
-        .is_err());
-    assert!(dest
-        .update_title(&dst_staged_fence, "illegal write during PreparedInbound")
-        .is_err());
-    assert!(dest
-        .replace_lease(sid, writer_dst, LeaseEpoch::new(99))
-        .is_err());
+        .is_err()
+    );
+    assert!(
+        dest.update_title(&dst_staged_fence, "illegal write during PreparedInbound")
+            .is_err()
+    );
+    assert!(
+        dest.replace_lease(sid, writer_dst, LeaseEpoch::new(99))
+            .is_err()
+    );
     assert!(dest.set_move_state(sid, &dst_staged_fence, false).is_err());
 
     // Out-of-order commit_dest before coordinator Commit decision fails closed!
@@ -643,18 +656,29 @@ async fn test_2_split_brain_and_stale_writer_fencing_across_all_phases() {
             move_state: MoveState::MovedOut
         }) if session_id == sid
     ));
-    assert!(source
-        .commit_exchange_atomic(
-            &src_old_fence,
-            sample_text_message(3, Some(2), MessageRole::User, "split-brain attempt", vec![], vec![]),
-            sample_journal_entry(sid, bid, 3, None, None, EffectLifecycleState::Recorded),
-            vec![],
-        )
-        .await
-        .is_err());
-    assert!(source
-        .replace_lease(sid, writer_src, LeaseEpoch::new(500))
-        .is_err());
+    assert!(
+        source
+            .commit_exchange_atomic(
+                &src_old_fence,
+                sample_text_message(
+                    3,
+                    Some(2),
+                    MessageRole::User,
+                    "split-brain attempt",
+                    vec![],
+                    vec![]
+                ),
+                sample_journal_entry(sid, bid, 3, None, None, EffectLifecycleState::Recorded),
+                vec![],
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .replace_lease(sid, writer_src, LeaseEpoch::new(500))
+            .is_err()
+    );
 
     // 4. Stale epoch on `dest` fails with `StaleLeaseFence` / `StaleEpoch`, while active epoch succeeds!
     assert!(matches!(
@@ -875,7 +899,10 @@ async fn test_4_crash_recovery_pre_commit_conservative_abort_and_refusal_after_c
             ..
         })
     ));
-    assert!(dest.update_title(&dst_fence, "blocked on AbortedInbound").is_err());
+    assert!(
+        dest.update_title(&dst_fence, "blocked on AbortedInbound")
+            .is_err()
+    );
 
     // 2. Source is restored to `Active` with a strictly higher `lease_epoch` (epoch 3 > 2 > 1)!
     assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
@@ -1043,7 +1070,9 @@ async fn test_6_tampered_bundle_digest_rejection_fails_closed_before_activation(
 
     // Tamper A: Modify 1 byte of a canonical transcript message payload!
     let mut bad_transcript_bundle = prep_src.bundle.clone();
-    if let ContentBlock::Text { text } = &mut bad_transcript_bundle.transcript_arena[0].message.content[0] {
+    if let ContentBlock::Text { text } =
+        &mut bad_transcript_bundle.transcript_arena[0].message.content[0]
+    {
         let mut bytes = text.clone().into_bytes();
         bytes[0] ^= 0x01;
         *text = String::from_utf8(bytes).expect("valid utf8 1-byte flip");
@@ -1153,7 +1182,14 @@ async fn test_7_multi_hop_2pc_chaining_node1_to_node2_to_node3_and_back() {
                 expected_rev: hop1.committed_revision,
                 expected_lease_epoch: hop1.dest_active_epoch,
             },
-            sample_text_message(3, Some(2), MessageRole::User, "Turn on Node 2", vec![], vec![]),
+            sample_text_message(
+                3,
+                Some(2),
+                MessageRole::User,
+                "Turn on Node 2",
+                vec![],
+                vec![],
+            ),
             sample_journal_entry(sid, bid, 3, None, None, EffectLifecycleState::Recorded),
             vec![],
         )
@@ -1240,7 +1276,10 @@ async fn c3_stale_aborted_recovery_rejected_against_newer_prepared_move() {
     let stale_err = recover_two_phase_session_move(&coordinator, &source, &dest, tx_1, writer_src)
         .expect_err("stale recovery for tx_1 must NOT clobber newer prepared move tx_2");
     assert!(
-        matches!(stale_err, SessionMoveError::Kernel(MoveKernelError::TxMismatch)),
+        matches!(
+            stale_err,
+            SessionMoveError::Kernel(MoveKernelError::TxMismatch)
+        ),
         "expected TxMismatch, got {stale_err:?}"
     );
 
@@ -1312,9 +1351,10 @@ async fn h15_ack_retention_refused_during_preparing_move_and_moved_out() {
     assert!(matches!(err_src_moved, SdkError::FenceConflict(_)));
 
     // On `Active` destination, retention ack succeeds!
-    assert!(dest
-        .ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_999)
-        .expect("retention ack succeeds on Active dest"));
+    assert!(
+        dest.ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_999)
+            .expect("retention ack succeeds on Active dest")
+    );
 }
 
 /// Astra H16:
@@ -1430,10 +1470,21 @@ async fn h13_grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed()
     let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
 
     source
-        .create_session(sample_header(sid, bid, writer_src, LeaseEpoch::new(1)), writer_src, LeaseEpoch::new(1))
+        .create_session(
+            sample_header(sid, bid, writer_src, LeaseEpoch::new(1)),
+            writer_src,
+            LeaseEpoch::new(1),
+        )
         .unwrap();
 
-    let msg = sample_text_message(1, None, MessageRole::Assistant, "Retained exchange", vec![], vec![]);
+    let msg = sample_text_message(
+        1,
+        None,
+        MessageRole::Assistant,
+        "Retained exchange",
+        vec![],
+        vec![],
+    );
     let msg_bytes = serde_json::to_vec(&msg).unwrap();
     let msg_ref = blob_ref_for_digest(&ContentDigest::sha256_of(&msg_bytes)).unwrap();
     let ret = RetentionRecord {
@@ -1474,7 +1525,9 @@ async fn h13_grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed()
         .expect("grouped commit persists retention payload blob automatically");
 
     // 1. JSONL v4 roundtrip carries the retention payload blob!
-    let v4 = source.export_jsonl_v4(sid).expect("export v4 with retention blob");
+    let v4 = source
+        .export_jsonl_v4(sid)
+        .expect("export v4 with retention blob");
     let v4_import_store = SqliteSessionStore::open_in_memory().unwrap();
     v4_import_store
         .import_jsonl_v4(&v4, writer_dst, LeaseEpoch::new(1))

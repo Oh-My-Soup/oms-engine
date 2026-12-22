@@ -1,12 +1,15 @@
 //! Safe, atomic filesystem and timestamp helpers (`#![forbid(unsafe_code)]`).
 
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use crate::error::StoreError;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -69,7 +72,10 @@ pub(crate) fn atomic_write_file(
 ) -> Result<(), StoreError> {
     let parent = target_path.parent().ok_or_else(|| {
         StoreError::io(
-            format!("atomic write target '{}' has no parent", target_path.display()),
+            format!(
+                "atomic write target '{}' has no parent",
+                target_path.display()
+            ),
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"),
         )
     })?;
@@ -199,8 +205,9 @@ pub(crate) fn make_tree_readonly(root: &Path, include_root: bool) -> Result<(), 
             } else if meta.is_file() {
                 let exec = (meta.permissions().mode() & 0o111) != 0;
                 let mode = if exec { 0o500 } else { 0o400 };
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode))
-                    .map_err(|e| StoreError::io(format!("chmod readonly '{}'", path.display()), e))?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).map_err(|e| {
+                    StoreError::io(format!("chmod readonly '{}'", path.display()), e)
+                })?;
             }
         }
     }

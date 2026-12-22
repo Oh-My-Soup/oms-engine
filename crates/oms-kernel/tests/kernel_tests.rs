@@ -1,33 +1,41 @@
-use oms_kernel::authority::{
-    ApprovalBinding, ApprovalChannel, ApprovalContext, ApprovalMode, AuthorityLayers, CapFlags,
-    CapabilitySet, DenyReason, InternalEvent, PolicyDecision, PolicyEvalInput, PublicEventKind,
-    ResourceScope, admit_capability, delegate_capabilities, delegate_strict_attenuate,
-    evaluate_policy, project_public_event, project_unprivileged_public_event,
-};
-use oms_kernel::ids::{
-    AttemptId, BatchId, BranchId, CandidateId, CapabilityEpoch, CheckedIdCounter, ConnectionEpoch,
-    ContributionId, Digest256, EffectId, EngineId, EngineIdAllocator, InvocationId, KernelError,
-    LeaseEpoch, LogicalCallId, LogicalCallIdAllocator, ModuleInstanceId, PolicyEpoch, ResourceId,
-    Revision, RunId, SecretHandleId, SessionId, ToolId, TurnId, WriterId,
-};
-use oms_kernel::queue::{ContinuationStatus, QueueItemState, QueueKind, SteeringQueue};
-use oms_kernel::retry::{RetryController, RetryStatus};
-use oms_kernel::schedule::{
-    FrontierScheduler, OpStatus, ProgressClassification, SchedulingClass, effect_waits_for_exec,
-};
-use oms_kernel::session::{
-    EntryKind, FencedWriteGuard, LeaseState, MoveState, SessionArena, check_fenced_cas,
-    plan_compaction,
-};
-use oms_kernel::turn::{
-    CallProposal, ContributionRecord, ContributionState, EffectCall, EffectState, ErrorPayload,
-    ExecutionOwner, LateEvidenceDisposition, NativeCorrelationPolicy, NonExecutionProof,
-    TerminalOutcome, TurnBatch, validate_native_correlation,
+use oms_kernel::{
+    authority::{
+        ApprovalBinding, ApprovalChannel, ApprovalContext, ApprovalMode, AuthorityLayers, CapFlags,
+        CapabilitySet, DenyReason, InternalEvent, PolicyDecision, PolicyEvalInput, PublicEventKind,
+        ResourceScope, admit_capability, delegate_capabilities, delegate_strict_attenuate,
+        evaluate_policy, project_public_event, project_unprivileged_public_event,
+    },
+    ids::{
+        AttemptId, BatchId, BranchId, CandidateId, CapabilityEpoch, CheckedIdCounter,
+        ConnectionEpoch, ContributionId, Digest256, EffectId, EngineId, EngineIdAllocator,
+        InvocationId, KernelError, LeaseEpoch, LogicalCallId, LogicalCallIdAllocator,
+        ModuleInstanceId, PolicyEpoch, ResourceId, Revision, RunId, SecretHandleId, SessionId,
+        ToolId, TurnId, WriterId,
+    },
+    queue::{ContinuationStatus, QueueItemState, QueueKind, SteeringQueue},
+    retry::{RetryController, RetryStatus},
+    schedule::{
+        FrontierScheduler, OpStatus, ProgressClassification, SchedulingClass, effect_waits_for_exec,
+    },
+    session::{
+        EntryKind, FencedWriteGuard, LeaseState, MoveState, SessionArena, check_fenced_cas,
+        plan_compaction,
+    },
+    turn::{
+        CallProposal, ContributionRecord, ContributionState, EffectCall, EffectState, ErrorPayload,
+        ExecutionOwner, LateEvidenceDisposition, NativeCorrelationPolicy, NonExecutionProof,
+        TerminalOutcome, TurnBatch, validate_native_correlation,
+    },
 };
 
 fn valid_err(code: u32) -> ErrorPayload {
-    ErrorPayload::from_slices(code, b"ERR_CODE", b"non-empty diagnostic message", Digest256::from_u64(code as u64))
-        .expect("valid error payload")
+    ErrorPayload::from_slices(
+        code,
+        b"ERR_CODE",
+        b"non-empty diagnostic message",
+        Digest256::from_u64(code as u64),
+    )
+    .expect("valid error payload")
 }
 
 // ---------------------------------------------------------------------------
@@ -49,11 +57,23 @@ fn ids_monotonic_non_wrapping_and_exhaustion_at_u64_max() {
     assert_eq!(eng_alloc.allocate(), Ok(EngineId::new(1)));
     assert_eq!(eng_alloc.allocate(), Ok(EngineId::new(2)));
 
-    assert_eq!(LeaseEpoch::new(u64::MAX).checked_next(), Err(KernelError::IdExhausted));
+    assert_eq!(
+        LeaseEpoch::new(u64::MAX).checked_next(),
+        Err(KernelError::IdExhausted)
+    );
     assert_eq!(PolicyEpoch::new(5).checked_next(), Ok(PolicyEpoch::new(6)));
-    assert_eq!(CapabilityEpoch::new(u64::MAX).checked_next(), Err(KernelError::IdExhausted));
-    assert_eq!(ConnectionEpoch::new(9).checked_next(), Ok(ConnectionEpoch::new(10)));
-    assert_eq!(Revision::new(u64::MAX).checked_next(), Err(KernelError::IdExhausted));
+    assert_eq!(
+        CapabilityEpoch::new(u64::MAX).checked_next(),
+        Err(KernelError::IdExhausted)
+    );
+    assert_eq!(
+        ConnectionEpoch::new(9).checked_next(),
+        Ok(ConnectionEpoch::new(10))
+    );
+    assert_eq!(
+        Revision::new(u64::MAX).checked_next(),
+        Err(KernelError::IdExhausted)
+    );
 
     // Verify all 15 RFC typed IDs are distinct nominal types.
     let _ = (
@@ -125,7 +145,10 @@ fn single_call_lifecycle_crash_recovery_cancel_and_late_reply() {
     assert_eq!(c.adopted_count, 1);
 
     // Late reply after Recorded is rejected and never creates a second outcome.
-    assert_eq!(c.complete(Digest256::from_u64(999)), Err(KernelError::AlreadyRecorded));
+    assert_eq!(
+        c.complete(Digest256::from_u64(999)),
+        Err(KernelError::AlreadyRecorded)
+    );
     assert_eq!(c.adopt_recorded(), Err(KernelError::AlreadyRecorded));
     assert_eq!(
         c.observe_late_evidence(Digest256::from_u64(999)),
@@ -166,7 +189,10 @@ fn single_call_lifecycle_crash_recovery_cancel_and_late_reply() {
     c3.reject_post_commit(NonExecutionProof::ProvenNotStarted, valid_err(409))
         .unwrap();
     assert_eq!(c3.state, EffectState::Denied);
-    assert!(matches!(c3.adopt_recorded().unwrap(), TerminalOutcome::Denied { .. }));
+    assert!(matches!(
+        c3.adopt_recorded().unwrap(),
+        TerminalOutcome::Denied { .. }
+    ));
 }
 
 #[test]
@@ -292,11 +318,17 @@ fn turn_batch_reverse_order_flush_mixed_outcomes_and_b4_correlation() {
     let pub_out = batch.published_outcomes();
     assert_eq!(pub_out.len(), 3);
     assert_eq!(pub_out[0].canonical_index, 0);
-    assert!(matches!(pub_out[0].outcome, TerminalOutcome::OutcomeUnknown { .. }));
+    assert!(matches!(
+        pub_out[0].outcome,
+        TerminalOutcome::OutcomeUnknown { .. }
+    ));
     assert_eq!(pub_out[1].canonical_index, 2);
     assert!(matches!(pub_out[1].outcome, TerminalOutcome::Denied { .. }));
     assert_eq!(pub_out[2].canonical_index, 3);
-    assert!(matches!(pub_out[2].outcome, TerminalOutcome::Completed { .. }));
+    assert!(matches!(
+        pub_out[2].outcome,
+        TerminalOutcome::Completed { .. }
+    ));
     assert!(pub_out[0].logical_call_id.0 < pub_out[1].logical_call_id.0);
     assert!(pub_out[1].logical_call_id.0 < pub_out[2].logical_call_id.0);
 
@@ -356,8 +388,12 @@ fn steering_queue_ownership_continuation_invalidation_and_fifo_freeze() {
     let ep2 = ConnectionEpoch::new(2);
     q.establish_continuation(ep1).unwrap();
 
-    let i0 = q.enqueue(QueueKind::Steering, Digest256::from_u64(1)).unwrap();
-    let i1 = q.enqueue(QueueKind::FollowUp, Digest256::from_u64(2)).unwrap();
+    let i0 = q
+        .enqueue(QueueKind::Steering, Digest256::from_u64(1))
+        .unwrap();
+    let i1 = q
+        .enqueue(QueueKind::FollowUp, Digest256::from_u64(2))
+        .unwrap();
     assert_eq!((i0, i1), (0, 1));
 
     assert_eq!(q.claim_next_queued(), Ok(0));
@@ -447,7 +483,10 @@ fn frontier_scheduler_matches_pairwise_spec_and_b2_progress() {
     for i in [0, 1, 2, 3] {
         sched.start_op(i).unwrap();
     }
-    assert_eq!(sched.classify_progress(), ProgressClassification::HasRunning { idx: 0 });
+    assert_eq!(
+        sched.classify_progress(),
+        ProgressClassification::HasRunning { idx: 0 }
+    );
     for i in [3, 2, 1, 0] {
         sched.complete_op(i).unwrap();
         for k in 0..classes.len() {
@@ -456,7 +495,10 @@ fn frontier_scheduler_matches_pairwise_spec_and_b2_progress() {
     }
 
     // Now 4(Read) is eligible; mark ExternalBlocked and verify B2 classification.
-    assert_eq!(sched.classify_progress(), ProgressClassification::HasEligible { idx: 4 });
+    assert_eq!(
+        sched.classify_progress(),
+        ProgressClassification::HasEligible { idx: 4 }
+    );
     sched.mark_external_blocked(4).unwrap();
     assert_eq!(
         sched.classify_progress(),
@@ -543,7 +585,10 @@ fn authority_intersection_non_amplification_precedence_toctou_and_secrets() {
         invocation: child,
     };
     assert_eq!(admit_capability(&layers, &child), Ok(child));
-    assert_eq!(admit_capability(&layers, &broader_child), Err(KernelError::CapabilityDenied));
+    assert_eq!(
+        admit_capability(&layers, &broader_child),
+        Err(KernelError::CapabilityDenied)
+    );
 
     assert_eq!(
         evaluate_policy(&PolicyEvalInput {
@@ -555,7 +600,9 @@ fn authority_intersection_non_amplification_precedence_toctou_and_secrets() {
             requires_prompt: false,
             approval_mode: ApprovalMode::Yolo,
         }),
-        PolicyDecision::Deny { reason: DenyReason::ToolDeny }
+        PolicyDecision::Deny {
+            reason: DenyReason::ToolDeny
+        }
     );
     assert_eq!(
         evaluate_policy(&PolicyEvalInput {
@@ -567,7 +614,9 @@ fn authority_intersection_non_amplification_precedence_toctou_and_secrets() {
             requires_prompt: false,
             approval_mode: ApprovalMode::Yolo,
         }),
-        PolicyDecision::Deny { reason: DenyReason::UserDeny }
+        PolicyDecision::Deny {
+            reason: DenyReason::UserDeny
+        }
     );
     assert_eq!(
         evaluate_policy(&PolicyEvalInput {
@@ -644,7 +693,10 @@ fn authority_intersection_non_amplification_precedence_toctou_and_secrets() {
         secret_scope: ResourceScope::Single(777),
     };
     let auth_ev = project_public_event(&internal, &authorized_viewer);
-    assert_eq!(auth_ev.authorized_secret_handle, Some(SecretHandleId::new(777)));
+    assert_eq!(
+        auth_ev.authorized_secret_handle,
+        Some(SecretHandleId::new(777))
+    );
     assert!(auth_ev.secret_redacted); // raw secret material was still stripped!
 }
 
@@ -679,7 +731,12 @@ fn session_arena_acyclicity_fenced_cas_and_compaction() {
         expected_epoch: LeaseEpoch::new(5),
     };
     assert_eq!(
-        check_fenced_cas(Revision::new(0), &lease, MoveState::PreparingMove, &ok_guard),
+        check_fenced_cas(
+            Revision::new(0),
+            &lease,
+            MoveState::PreparingMove,
+            &ok_guard
+        ),
         Err(KernelError::SessionMoveBlocksMutation)
     );
 
@@ -773,7 +830,10 @@ fn session_arena_acyclicity_fenced_cas_and_compaction() {
             },
         )
         .unwrap();
-    assert_eq!(arena.walk_branch_oldest_first(idx3).unwrap(), vec![0, 1, 2, 3]);
+    assert_eq!(
+        arena.walk_branch_oldest_first(idx3).unwrap(),
+        vec![0, 1, 2, 3]
+    );
 
     // Stale source revision rejected!
     assert_eq!(
@@ -808,28 +868,43 @@ fn retry_controller_strict_lex_decrease_and_exhaustion() {
         Some(KernelError::EmptyCandidateUniverse)
     );
 
-    let mut ctrl = RetryController::new(
-        vec![CandidateId::new(10), CandidateId::new(20)],
-        1,
-    )
-    .unwrap();
+    let mut ctrl =
+        RetryController::new(vec![CandidateId::new(10), CandidateId::new(20)], 1).unwrap();
 
     // Round 1: budget=1, unattempted=2 -> (1,1) -> (1,0)
     assert_eq!(ctrl.try_next_candidate(), Ok(CandidateId::new(10)));
-    assert_eq!((ctrl.remaining_budget(), ctrl.remaining_unattempted()), (1, 1));
+    assert_eq!(
+        (ctrl.remaining_budget(), ctrl.remaining_unattempted()),
+        (1, 1)
+    );
     assert_eq!(ctrl.try_next_candidate(), Ok(CandidateId::new(20)));
-    assert_eq!((ctrl.remaining_budget(), ctrl.remaining_unattempted()), (1, 0));
+    assert_eq!(
+        (ctrl.remaining_budget(), ctrl.remaining_unattempted()),
+        (1, 0)
+    );
 
     // Start round 2: budget=0, unattempted=1
-    assert_eq!(ctrl.start_next_round_with_budget(), Ok(CandidateId::new(10)));
-    assert_eq!((ctrl.remaining_budget(), ctrl.remaining_unattempted()), (0, 1));
+    assert_eq!(
+        ctrl.start_next_round_with_budget(),
+        Ok(CandidateId::new(10))
+    );
+    assert_eq!(
+        (ctrl.remaining_budget(), ctrl.remaining_unattempted()),
+        (0, 1)
+    );
 
     // Remaining candidate in final round: (0, 0)
     assert_eq!(ctrl.try_next_candidate(), Ok(CandidateId::new(20)));
-    assert_eq!((ctrl.remaining_budget(), ctrl.remaining_unattempted()), (0, 0));
+    assert_eq!(
+        (ctrl.remaining_budget(), ctrl.remaining_unattempted()),
+        (0, 0)
+    );
 
     // Exhausted!
-    assert_eq!(ctrl.try_next_candidate(), Err(KernelError::RetryBudgetExhausted));
+    assert_eq!(
+        ctrl.try_next_candidate(),
+        Err(KernelError::RetryBudgetExhausted)
+    );
     assert_eq!(ctrl.status(), RetryStatus::Exhausted);
     assert_eq!(
         ctrl.retry_current_with_budget(),

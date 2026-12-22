@@ -6,17 +6,25 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_board_kernel::{
+    AgentId, BeadPriority, BeadRecord, BoardGovernanceState, BoardKernelError, DepEdge, FileHash,
+    RollupCitation, SymbolHash, TurfScope, Watermark, WriteGateDecision,
     admit_dep_edge_preserving_ranks, atomic_claim_bead, can_add_edge_bounded_acyclic, close_bead,
-    is_bead_ready, validate_rollup_provenance, AgentId, BeadPriority, BeadRecord,
-    BoardGovernanceState, BoardKernelError, DepEdge, FileHash, RollupCitation, SymbolHash,
-    TurfScope, Watermark, WriteGateDecision,
+    is_bead_ready, validate_rollup_provenance,
 };
 use oms_compaction_kernel::{
-    find_valid_middle_cut, fit_standard_capture_dimensions, map_model_point_to_native,
-    ring_slot_index, select_minimal_shake_stage, should_trigger_shake, ShakeSpanItem, ShakeStage,
-    MAX_CAPTURE_H, MAX_CAPTURE_W,
+    MAX_CAPTURE_H, MAX_CAPTURE_W, ShakeSpanItem, ShakeStage, find_valid_middle_cut,
+    fit_standard_capture_dimensions, map_model_point_to_native, ring_slot_index,
+    select_minimal_shake_stage, should_trigger_shake,
 };
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
@@ -24,44 +32,41 @@ use oms_contracts::{
     LogicalCallId, PolicyEpoch, ResourceHandleId, SessionId, SpeculationClass,
 };
 use oms_frontend_tui::{
-    buffer_to_string, render_oh_my_soup_to_test_buffer, ApprovalChannelError, ComposerShapeId,
-    InteractiveRuntimeUpdate, InteractiveTuiSession, ThinkingEffort, TrustedTuiApprovalChannel,
-    UiChromeConfig, UntrustedUiEvent,
+    ApprovalChannelError, ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession,
+    ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig, UntrustedUiEvent, buffer_to_string,
+    render_oh_my_soup_to_test_buffer,
 };
 use oms_kernel::{
-    admit_capability, check_fenced_cas, AuthorityLayers, BranchId as KernelBranchId, CapFlags,
-    CapabilitySet, Digest256 as KernelDigest256, EntryKind, FencedWriteGuard, LeaseState,
+    AuthorityLayers, BranchId as KernelBranchId, CapFlags, CapabilitySet,
+    Digest256 as KernelDigest256, EntryKind, FencedWriteGuard, LeaseState,
     MoveState as KernelMoveState, ResourceScope, Revision, SessionArena,
-    WriterId as KernelWriterId,
+    WriterId as KernelWriterId, admit_capability, check_fenced_cas,
 };
 use oms_mnemopi_kernel::{
-    fuse_five_voices, BeliefEpoch, BeliefId, BeliefLedgerState, RewardCounter, SubjectSlotHash,
-    DEFAULT_RRF_K, SCORE_SCALE,
+    BeliefEpoch, BeliefId, BeliefLedgerState, DEFAULT_RRF_K, RewardCounter, SCORE_SCALE,
+    SubjectSlotHash, fuse_five_voices,
 };
 use oms_move_kernel::{
-    init_move, validate_fenced_write_on_node, CoordinatorDecision, LeaseEpoch as MoveLeaseEpoch,
-    MoveTxId, NodeId, NodeMoveMode, PayloadDigest256, SessionRev, SourceNodeState,
-    WriterId as MoveWriterId,
+    CoordinatorDecision, LeaseEpoch as MoveLeaseEpoch, MoveTxId, NodeId, NodeMoveMode,
+    PayloadDigest256, SessionRev, SourceNodeState, WriterId as MoveWriterId, init_move,
+    validate_fenced_write_on_node,
 };
-use oms_provider_openai::{load_live_model_from_agent_dir, OpenAiApiKind};
+use oms_provider_openai::{OpenAiApiKind, load_live_model_from_agent_dir};
 use oms_redaction_kernel::{
-    redact_multi_whole_exec, LiteralRule, VerifiedLiteralRedactor, VerifiedMultiLiteralRedactor,
+    LiteralRule, VerifiedLiteralRedactor, VerifiedMultiLiteralRedactor, redact_multi_whole_exec,
 };
 use oms_sdk::TrustedApprovalChannel;
 use oms_store_kernel::{
-    evaluate_grant_store_admission, normalized_path_hash, resolve_project_shadowing, ArchiveBudget,
-    CandidateOrigin, Digest256 as StoreDigest256, GrantAdmissionRequest, HostGrant,
+    ArchiveBudget, CandidateOrigin, Digest256 as StoreDigest256, GrantAdmissionRequest, HostGrant,
     ModuleCandidate, ProjectModuleState, RootMeta, ScopeDecision, ScopeDenyReason, SnapshotMeta,
-    StoreCapFlags, TargetsMeta, TimestampMeta, TufVerifierState,
+    StoreCapFlags, TargetsMeta, TimestampMeta, TufVerifierState, evaluate_grant_store_admission,
+    normalized_path_hash, resolve_project_shadowing,
 };
 use serde_json::Value;
-use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 // ============================================================================
 // Shared CLI & Mock HTTP Server Helpers
@@ -593,7 +598,9 @@ async fn phase4_scenario_02_interactive_tui_pty_startup_matches_oh_my_soup_chrom
     let help_out = run_oms_cmd(&oms_bin, &["--help"], &[]);
     assert!(help_out.status.success());
     let help_str = String::from_utf8_lossy(&help_out.stdout);
-    for expected in ["tui", "store", "profile", "session", "daemon", "build", "run"] {
+    for expected in [
+        "tui", "store", "profile", "session", "daemon", "build", "run",
+    ] {
         assert!(
             help_str.contains(expected),
             "oms --help missing subcommand `{expected}`:\n{help_str}"
@@ -774,10 +781,7 @@ sys.exit(rc)
     let loaded = load_live_model_from_agent_dir(&agent_dir, None, None)
         .expect("load_live_model_from_agent_dir");
     assert_eq!(loaded.profile.api_kind, OpenAiApiKind::ChatCompletions);
-    assert_eq!(
-        loaded.profile.display_name,
-        "Qwen3-32B FP8 (local-vllm)"
-    );
+    assert_eq!(loaded.profile.display_name, "Qwen3-32B FP8 (local-vllm)");
     assert_eq!(loaded.profile.context_window_tokens, 131_072);
 
     let chrome = UiChromeConfig {
@@ -1059,14 +1063,16 @@ fn phase4_scenario_03_all_seven_verus_kernels_compose_in_one_workspace() {
         )
         .unwrap();
     let bad_path = vec![b"..".to_vec(), b"escape".to_vec()];
-    assert!(budget
-        .admit_entry(
-            &bad_path,
-            &custom_reserved,
-            16,
-            normalized_path_hash(&bad_path),
-        )
-        .is_err());
+    assert!(
+        budget
+            .admit_entry(
+                &bad_path,
+                &custom_reserved,
+                16,
+                normalized_path_hash(&bad_path),
+            )
+            .is_err()
+    );
 
     let ctx_a = StoreDigest256::from_u64(100);
     let ro_caps = StoreCapFlags {
@@ -1160,28 +1166,32 @@ fn phase4_scenario_03_all_seven_verus_kernels_compose_in_one_workspace() {
     assert!(mv.check_inv());
     assert_eq!(mv.source.mode, NodeMoveMode::MovedOut);
     assert_eq!(mv.dest.mode, NodeMoveMode::Active);
-    assert!(validate_fenced_write_on_node(
-        mv.source.mode,
-        mv.source.rev,
-        mv.source.lease_holder,
-        mv.source.lease_epoch,
-        mv.source.lease_valid,
-        mv.source.rev,
-        MoveWriterId::new(1),
-        mv.source.lease_epoch,
-    )
-    .is_err());
-    assert!(validate_fenced_write_on_node(
-        mv.dest.mode,
-        mv.dest.rev,
-        mv.dest.lease_holder,
-        mv.dest.lease_epoch,
-        mv.dest.lease_valid,
-        mv.dest.rev,
-        MoveWriterId::new(2),
-        mv.dest.lease_epoch,
-    )
-    .is_ok());
+    assert!(
+        validate_fenced_write_on_node(
+            mv.source.mode,
+            mv.source.rev,
+            mv.source.lease_holder,
+            mv.source.lease_epoch,
+            mv.source.lease_valid,
+            mv.source.rev,
+            MoveWriterId::new(1),
+            mv.source.lease_epoch,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_fenced_write_on_node(
+            mv.dest.mode,
+            mv.dest.rev,
+            mv.dest.lease_holder,
+            mv.dest.lease_epoch,
+            mv.dest.lease_valid,
+            mv.dest.rev,
+            MoveWriterId::new(2),
+            mv.dest.lease_epoch,
+        )
+        .is_ok()
+    );
 
     // 5. `oms-board-kernel` (136 proofs): DIBS turf exclusion + HALT + ROLLUP + Beads DAG
     let alpha = AgentId::new(1);
@@ -1252,14 +1262,10 @@ fn phase4_scenario_03_all_seven_verus_kernels_compose_in_one_workspace() {
     assert!(s1 >= s0 && s1 <= SCORE_SCALE);
 
     let weights = [3_000u64, 3_000, 1_500, 1_500, 1_000];
-    let r_base = fuse_five_voices(weights, [Some(2), None, None, None, None], DEFAULT_RRF_K)
-        .unwrap();
-    let r_more = fuse_five_voices(
-        weights,
-        [Some(1), Some(3), None, None, None],
-        DEFAULT_RRF_K,
-    )
-    .unwrap();
+    let r_base =
+        fuse_five_voices(weights, [Some(2), None, None, None, None], DEFAULT_RRF_K).unwrap();
+    let r_more =
+        fuse_five_voices(weights, [Some(1), Some(3), None, None, None], DEFAULT_RRF_K).unwrap();
     assert!(r_more >= r_base);
 
     // 7. `oms-compaction-kernel` (79 proofs): 4-stage hysteresis + atomic cut + capture/ring bounds
@@ -1309,8 +1315,8 @@ fn phase4_scenario_03_all_seven_verus_kernels_compose_in_one_workspace() {
 
     let (cap_w, cap_h) = fit_standard_capture_dimensions(3840, 2160).unwrap();
     assert!(cap_w <= MAX_CAPTURE_W && cap_h <= MAX_CAPTURE_H);
-    let (nx, ny) = map_model_point_to_native(cap_w - 1, cap_h - 1, cap_w, cap_h, 3840, 2160)
-        .unwrap();
+    let (nx, ny) =
+        map_model_point_to_native(cap_w - 1, cap_h - 1, cap_w, cap_h, 3840, 2160).unwrap();
     assert!(nx < 3840 && ny < 2160);
 
     let slot_a = ring_slot_index(usize::MAX - 2, 5, usize::MAX, 1);

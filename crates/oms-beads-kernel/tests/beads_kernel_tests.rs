@@ -1,17 +1,18 @@
-use oms_beads_kernel::proof::invariants::{
-    BeadsGraphStep, theorem_1_optimistic_cas_claim_mutual_exclusion,
-    theorem_3_open_ready_blocked_exact_partition, theorem_4_blocker_close_auto_promotion,
-    theorem_5_critical_path_priority_inheritance, theorem_6_epic_completion_rollup,
-    theorem_7_paging_bounds_and_progress, theorem_graph_step_preserves_inv,
-    verified_trace_dag_cycles_partition_and_auto_promotion,
-    verified_trace_effective_priority_exact_minimum, verified_trace_paging_bounds,
-    verified_trace_priority_step_and_epic_rollup, verified_trace_types_and_cas_lifecycle,
-};
 use oms_beads_kernel::{
-    AgentId, BeadId, BeadIssueType, BeadNode, BeadPriority, BeadRev, BeadStatus,
-    BeadsGraphState, BeadsKernelError, DepEdge, DepKind, MAX_BEAD_PRIORITY, PageBounds,
-    atomic_claim_bead, check_edge_would_create_cycle, close_bead, compute_page_bounds,
-    effective_priority_step, is_reachable_exact, release_claim, reopen_bead,
+    AgentId, BeadId, BeadIssueType, BeadNode, BeadPriority, BeadRev, BeadStatus, BeadsGraphState,
+    BeadsKernelError, DepEdge, DepKind, MAX_BEAD_PRIORITY, PageBounds, atomic_claim_bead,
+    check_edge_would_create_cycle, close_bead, compute_page_bounds, effective_priority_step,
+    is_reachable_exact,
+    proof::invariants::{
+        BeadsGraphStep, theorem_1_optimistic_cas_claim_mutual_exclusion,
+        theorem_3_open_ready_blocked_exact_partition, theorem_4_blocker_close_auto_promotion,
+        theorem_5_critical_path_priority_inheritance, theorem_6_epic_completion_rollup,
+        theorem_7_paging_bounds_and_progress, theorem_graph_step_preserves_inv,
+        verified_trace_dag_cycles_partition_and_auto_promotion,
+        verified_trace_effective_priority_exact_minimum, verified_trace_paging_bounds,
+        verified_trace_priority_step_and_epic_rollup, verified_trace_types_and_cas_lifecycle,
+    },
+    release_claim, reopen_bead,
 };
 
 #[test]
@@ -238,11 +239,7 @@ fn test_04_dag_edge_admission_rejects_self_loops_duplicates_and_cycles() {
 
 #[test]
 fn test_05_stateless_check_edge_would_create_cycle_for_sqlite_tx() {
-    let edges = vec![
-        DepEdge::new(0, 1),
-        DepEdge::new(1, 2),
-        DepEdge::new(2, 3),
-    ];
+    let edges = vec![DepEdge::new(0, 1), DepEdge::new(1, 2), DepEdge::new(2, 3)];
 
     assert!(is_reachable_exact(4, &edges, 0, 3));
     assert!(!is_reachable_exact(4, &edges, 3, 0));
@@ -520,10 +517,26 @@ fn test_11_paging_bounds_normal_and_multi_page_walk() {
     assert_eq!(
         pages,
         vec![
-            PageBounds { start: 0, end: 80, has_more: true },
-            PageBounds { start: 80, end: 160, has_more: true },
-            PageBounds { start: 160, end: 240, has_more: true },
-            PageBounds { start: 240, end: 250, has_more: false },
+            PageBounds {
+                start: 0,
+                end: 80,
+                has_more: true
+            },
+            PageBounds {
+                start: 80,
+                end: 160,
+                has_more: true
+            },
+            PageBounds {
+                start: 160,
+                end: 240,
+                has_more: true
+            },
+            PageBounds {
+                start: 240,
+                end: 250,
+                has_more: false
+            },
         ]
     );
 }
@@ -533,32 +546,56 @@ fn test_12_paging_bounds_edge_cases_and_usize_max_overflow_immunity() {
     // Empty payload
     assert_eq!(
         compute_page_bounds(0, 0, 8_000),
-        PageBounds { start: 0, end: 0, has_more: false }
+        PageBounds {
+            start: 0,
+            end: 0,
+            has_more: false
+        }
     );
     assert_eq!(
         compute_page_bounds(0, 100, 8_000),
-        PageBounds { start: 0, end: 0, has_more: false }
+        PageBounds {
+            start: 0,
+            end: 0,
+            has_more: false
+        }
     );
     // Exact boundary and past-end offset
     assert_eq!(
         compute_page_bounds(100, 100, 8_000),
-        PageBounds { start: 100, end: 100, has_more: false }
+        PageBounds {
+            start: 100,
+            end: 100,
+            has_more: false
+        }
     );
     assert_eq!(
         compute_page_bounds(100, 999, 8_000),
-        PageBounds { start: 100, end: 100, has_more: false }
+        PageBounds {
+            start: 100,
+            end: 100,
+            has_more: false
+        }
     );
     // Zero page size
     let zero_cap = compute_page_bounds(100, 10, 0);
     assert_eq!(
         zero_cap,
-        PageBounds { start: 10, end: 10, has_more: true }
+        PageBounds {
+            start: 10,
+            end: 10,
+            has_more: true
+        }
     );
     assert_eq!(zero_cap.page_len(), 0);
     // Extreme usize::MAX boundary — zero overflow!
     assert_eq!(
         compute_page_bounds(usize::MAX, usize::MAX - 5, 8_000),
-        PageBounds { start: usize::MAX - 5, end: usize::MAX, has_more: false }
+        PageBounds {
+            start: usize::MAX - 5,
+            end: usize::MAX,
+            has_more: false
+        }
     );
     assert_eq!(
         compute_page_bounds(usize::MAX, usize::MAX - 10_000, 8_000),
@@ -570,7 +607,11 @@ fn test_12_paging_bounds_edge_cases_and_usize_max_overflow_immunity() {
     );
     assert_eq!(
         compute_page_bounds(usize::MAX, usize::MAX, usize::MAX),
-        PageBounds { start: usize::MAX, end: usize::MAX, has_more: false }
+        PageBounds {
+            start: usize::MAX,
+            end: usize::MAX,
+            has_more: false
+        }
     );
 }
 
@@ -695,8 +736,14 @@ fn test_14_verified_proof_theorems_runtime_execution() {
         .unwrap();
     g.add_blocking_edge(0, 1).unwrap();
 
-    assert_eq!(theorem_3_open_ready_blocked_exact_partition(&g, 0), (false, true));
-    assert_eq!(theorem_3_open_ready_blocked_exact_partition(&g, 1), (true, false));
+    assert_eq!(
+        theorem_3_open_ready_blocked_exact_partition(&g, 0),
+        (false, true)
+    );
+    assert_eq!(
+        theorem_3_open_ready_blocked_exact_partition(&g, 1),
+        (true, false)
+    );
 
     let eff = theorem_5_critical_path_priority_inheritance(&g);
     assert_eq!(eff, vec![BeadPriority(0), BeadPriority(0)]);
@@ -709,7 +756,14 @@ fn test_14_verified_proof_theorems_runtime_execution() {
     assert!(theorem_6_epic_completion_rollup(&g, 0));
 
     let page = theorem_7_paging_bounds_and_progress(1_000, 200, 300);
-    assert_eq!(page, PageBounds { start: 200, end: 500, has_more: true });
+    assert_eq!(
+        page,
+        PageBounds {
+            start: 200,
+            end: 500,
+            has_more: true
+        }
+    );
 }
 
 #[test]

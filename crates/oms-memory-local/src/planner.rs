@@ -16,7 +16,11 @@
 //!   enforcing user deletion overrides (detecting revoked/erased receipts, invalidating the cache
 //!   epoch, and rebuilding strictly from remaining authorized contributions).
 
-use crate::memory::scope_key;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashSet},
+};
+
 use oms_contracts::{
     BlobRef, BranchId, CanonicalMessage, ContentDigest, ContractError, DeliveryState,
     ExecutionContextScope, InjectionReceipt, ModuleId, PromptContribution, PromptRegion, SessionId,
@@ -26,8 +30,8 @@ use oms_sdk::SdkError;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashSet};
+
+use crate::memory::scope_key;
 
 /// Policy governing memory contributions that attempt privileged `SystemInstructions` or
 /// `ToolDefs` placement without explicit trusted allowlisting (RFC-0001 §4.4 Slot 2).
@@ -475,7 +479,11 @@ impl PromptPlanner {
 
         for cand in candidates {
             let dedup_key = (
-                cand.contribution.module_identity.module_id.as_str().to_owned(),
+                cand.contribution
+                    .module_identity
+                    .module_id
+                    .as_str()
+                    .to_owned(),
                 cand.contribution.contribution_id.clone(),
             );
             if seen_keys.insert(dedup_key) {

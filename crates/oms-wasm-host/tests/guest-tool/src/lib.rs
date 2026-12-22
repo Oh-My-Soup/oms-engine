@@ -304,8 +304,9 @@ impl Guest for GuestToolPlugin {
             },
             ToolDescriptor {
                 name: "wasm_direct_fs_probe".to_owned(),
-                description: "Attempt direct WASI std::fs::read_to_string to verify zero ambient FS."
-                    .to_owned(),
+                description:
+                    "Attempt direct WASI std::fs::read_to_string to verify zero ambient FS."
+                        .to_owned(),
                 input_schema_json: serde_json::json!({
                     "type": "object",
                     "properties": {

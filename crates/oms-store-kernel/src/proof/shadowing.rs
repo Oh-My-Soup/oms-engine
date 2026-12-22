@@ -1,12 +1,14 @@
 use vstd::prelude::*;
 
-use crate::shadowing::{
-    CandidateOrigin, GrantAdmissionRequest, HostGrant, ModuleCandidate, ProjectModuleState,
-    evaluate_grant_admission, resolve_project_shadowing,
-};
 #[cfg(verus_only)]
 use crate::shadowing::{ScopeDecision, ScopeDenyReason, grant_admits_request_spec};
-use crate::types::{Digest256, StoreCapFlags};
+use crate::{
+    shadowing::{
+        CandidateOrigin, GrantAdmissionRequest, HostGrant, ModuleCandidate, ProjectModuleState,
+        evaluate_grant_admission, resolve_project_shadowing,
+    },
+    types::{Digest256, StoreCapFlags},
+};
 
 verus! {
 

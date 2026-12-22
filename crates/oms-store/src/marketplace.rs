@@ -23,27 +23,31 @@
 //!   (enforced via `openat2`-backed [`ConfinedRoot`]), dangerous env overrides, and shell
 //!   metacharacter injection.
 
-use crate::error::StoreError;
-use crate::installer::StagingGuard;
-use crate::trust::{
-    current_target_triple, package_module_tar_gz, sign_local_store,
-    write_packaged_artifact_to_store, PackagedModuleArtifact, SignedTargetEntry, StoreKeypair,
-    TrustedStoreRoot, STORE_INDEX_FILENAME,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
-use crate::tuf::{validate_archive_with_kernel, validate_relative_path_with_kernel};
+
 use oms_contracts::{
-    CapabilitySpec, ContentDigest, ContractSlot, InterfaceDeclaration, ModuleId, ModuleManifest,
-    ModuleTransport, NetworkProtocol, PublisherId, RedirectPolicy, RelativeResourcePath,
-    ResourceHandleId, StoreTrustRootId, TrustClass, MANIFEST_SCHEMA_VERSION,
+    CapabilitySpec, ContentDigest, ContractSlot, InterfaceDeclaration, MANIFEST_SCHEMA_VERSION,
+    ModuleId, ModuleManifest, ModuleTransport, NetworkProtocol, PublisherId, RedirectPolicy,
+    RelativeResourcePath, ResourceHandleId, StoreTrustRootId, TrustClass,
 };
-use oms_platform_fs_safe::{
-    extract_tar_gz_confined, ConfinedRoot, EntryKind, ExtractLimits,
-};
+use oms_platform_fs_safe::{ConfinedRoot, EntryKind, ExtractLimits, extract_tar_gz_confined};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
+
+use crate::{
+    error::StoreError,
+    installer::StagingGuard,
+    trust::{
+        PackagedModuleArtifact, STORE_INDEX_FILENAME, SignedTargetEntry, StoreKeypair,
+        TrustedStoreRoot, current_target_triple, package_module_tar_gz, sign_local_store,
+        write_packaged_artifact_to_store,
+    },
+    tuf::{validate_archive_with_kernel, validate_relative_path_with_kernel},
+};
 
 const CLAUDE_ROOT_PLACEHOLDER: &str = "${CLAUDE_PLUGIN_ROOT}";
 const OMS_ROOT_PLACEHOLDER: &str = "${OMS_PLUGIN_ROOT}";
@@ -400,10 +404,8 @@ pub fn import_legacy_marketplace_plugin_tar_gz(
     let _budget = validate_archive_with_kernel(archive_bytes, &limits)?;
 
     let seq = ARCHIVE_IMPORT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir = temp_staging_parent.join(format!(
-        ".oms-legacy-import-{}-{seq}",
-        std::process::id()
-    ));
+    let stage_dir =
+        temp_staging_parent.join(format!(".oms-legacy-import-{}-{seq}", std::process::id()));
     let _guard = StagingGuard::new(stage_dir.clone());
     let _ = extract_tar_gz_confined(archive_bytes, &stage_dir, limits)?;
     import_legacy_marketplace_plugin(&stage_dir)
@@ -605,8 +607,8 @@ fn import_single_plugin_from_confined_subdir(
         validate_relative_path_with_kernel(helper_rel, &[])?;
         let full_source_rel = join_rel(subroot, helper_rel);
         if file_exists_in_confined(confined_root, &full_source_rel)? {
-            let read = confined_root
-                .read_file_bounded(&full_source_rel, MAX_LEGACY_BUNDLED_FILE_BYTES)?;
+            let read =
+                confined_root.read_file_bounded(&full_source_rel, MAX_LEGACY_BUNDLED_FILE_BYTES)?;
             if read.truncated {
                 return Err(StoreError::MarketplaceQuarantineViolation {
                     plugin: plugin_label.clone(),
@@ -720,9 +722,7 @@ fn parse_marketplace_registry_bytes(
     source_label: &str,
 ) -> Result<ParsedMarketplaceRegistry, StoreError> {
     let val: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|e| {
-        StoreError::MarketplaceManifestInvalid(format!(
-            "invalid JSON in '{source_label}': {e}"
-        ))
+        StoreError::MarketplaceManifestInvalid(format!("invalid JSON in '{source_label}': {e}"))
     })?;
     scan_json_for_privilege_escalation(&val, source_label)?;
 
@@ -837,7 +837,8 @@ fn parse_marketplace_registry_bytes(
                     .and_then(|v| v.as_str())
                     .map(ToOwned::to_owned);
 
-                let publisher = extract_author_or_publisher(item_obj).or_else(|| owner_name.clone());
+                let publisher =
+                    extract_author_or_publisher(item_obj).or_else(|| owner_name.clone());
 
                 entries.push(MarketplaceRegistryPluginEntry {
                     name,
@@ -967,7 +968,12 @@ fn load_normalized_legacy_manifest(
         confined,
         &[&oms_plugin_rel, &dot_oms_rel, &claude_plugin_rel],
     )? {
-        return parse_plugin_json_manifest(&raw_bytes, &found_path, marketplace_name, registry_hint);
+        return parse_plugin_json_manifest(
+            &raw_bytes,
+            &found_path,
+            marketplace_name,
+            registry_hint,
+        );
     }
 
     if let Some((found_path, raw_bytes)) = find_first_existing_file(confined, &[&pkg_json_rel])? {
@@ -1020,9 +1026,7 @@ fn parse_plugin_json_manifest(
     scan_json_for_privilege_escalation(&val, source_path)?;
 
     let obj = val.as_object().ok_or_else(|| {
-        StoreError::MarketplaceManifestInvalid(format!(
-            "'{source_path}' must be a JSON object"
-        ))
+        StoreError::MarketplaceManifestInvalid(format!("'{source_path}' must be a JSON object"))
     })?;
 
     let name = obj
@@ -1076,8 +1080,7 @@ fn parse_plugin_json_manifest(
         &name,
     )?;
     let (rule_dirs, _) = extract_manifest_dir_list(obj, &["rules"], "rules", false, &name)?;
-    let (prompt_dirs, _) =
-        extract_manifest_dir_list(obj, &["prompts"], "prompts", false, &name)?;
+    let (prompt_dirs, _) = extract_manifest_dir_list(obj, &["prompts"], "prompts", false, &name)?;
 
     let (inline_mcp_servers, mcp_config_rel_path) = extract_manifest_mcp_pointer(obj, &name)?;
 
@@ -1108,9 +1111,7 @@ fn parse_package_json_oms_manifest(
     scan_json_for_privilege_escalation(&val, source_path)?;
 
     let pkg_obj = val.as_object().ok_or_else(|| {
-        StoreError::MarketplaceManifestInvalid(format!(
-            "'{source_path}' must be a JSON object"
-        ))
+        StoreError::MarketplaceManifestInvalid(format!("'{source_path}' must be a JSON object"))
     })?;
 
     let oms_section = pkg_obj
@@ -1164,8 +1165,7 @@ fn parse_package_json_oms_manifest(
         extract_manifest_dir_list(oms_section, &["skills"], "skills", true, &name)?;
     let (command_dirs, _) =
         extract_manifest_dir_list(oms_section, &["commands"], "commands", true, &name)?;
-    let (rule_dirs, _) =
-        extract_manifest_dir_list(oms_section, &["rules"], "rules", true, &name)?;
+    let (rule_dirs, _) = extract_manifest_dir_list(oms_section, &["rules"], "rules", true, &name)?;
     let (prompt_dirs, _) =
         extract_manifest_dir_list(oms_section, &["prompts"], "prompts", true, &name)?;
     let (inline_mcp_servers, mcp_config_rel_path) =
@@ -1404,34 +1404,33 @@ fn load_quarantined_mcp_servers(
     plugin_label: &str,
     referenced_helpers: &mut BTreeSet<String>,
 ) -> Result<Vec<QuarantinedMcpServer>, StoreError> {
-    let server_map_opt: Option<serde_json::Map<String, serde_json::Value>> =
-        if let Some(inline) = &meta.inline_mcp_servers {
-            Some(inline.clone())
-        } else if let Some(custom_mcp_rel) = &meta.mcp_config_rel_path {
-            let full_mcp = join_rel(subroot, custom_mcp_rel);
-            if !file_exists_in_confined(confined, &full_mcp)? {
-                return Err(StoreError::MarketplaceManifestInvalid(format!(
-                    "manifest declared mcpServers file '{custom_mcp_rel}' does not exist in plugin '{plugin_label}'"
-                )));
-            }
-            let raw = read_confined_utf8(confined, &full_mcp, plugin_label)?;
-            Some(parse_mcp_json_server_map(&raw, &full_mcp)?)
+    let server_map_opt: Option<serde_json::Map<String, serde_json::Value>> = if let Some(inline) =
+        &meta.inline_mcp_servers
+    {
+        Some(inline.clone())
+    } else if let Some(custom_mcp_rel) = &meta.mcp_config_rel_path {
+        let full_mcp = join_rel(subroot, custom_mcp_rel);
+        if !file_exists_in_confined(confined, &full_mcp)? {
+            return Err(StoreError::MarketplaceManifestInvalid(format!(
+                "manifest declared mcpServers file '{custom_mcp_rel}' does not exist in plugin '{plugin_label}'"
+            )));
+        }
+        let raw = read_confined_utf8(confined, &full_mcp, plugin_label)?;
+        Some(parse_mcp_json_server_map(&raw, &full_mcp)?)
+    } else {
+        let dot_mcp = join_rel(subroot, ".mcp.json");
+        let plain_mcp = join_rel(subroot, "mcp.json");
+        if let Some((found_path, raw_bytes)) =
+            find_first_existing_file(confined, &[&dot_mcp, &plain_mcp])?
+        {
+            let raw_str = std::str::from_utf8(&raw_bytes).map_err(|_| {
+                StoreError::MarketplaceManifestInvalid(format!("'{found_path}' is not valid UTF-8"))
+            })?;
+            Some(parse_mcp_json_server_map(raw_str, &found_path)?)
         } else {
-            let dot_mcp = join_rel(subroot, ".mcp.json");
-            let plain_mcp = join_rel(subroot, "mcp.json");
-            if let Some((found_path, raw_bytes)) =
-                find_first_existing_file(confined, &[&dot_mcp, &plain_mcp])?
-            {
-                let raw_str = std::str::from_utf8(&raw_bytes).map_err(|_| {
-                    StoreError::MarketplaceManifestInvalid(format!(
-                        "'{found_path}' is not valid UTF-8"
-                    ))
-                })?;
-                Some(parse_mcp_json_server_map(raw_str, &found_path)?)
-            } else {
-                None
-            }
-        };
+            None
+        }
+    };
 
     let Some(server_map) = server_map_opt else {
         return Ok(Vec::new());
@@ -1457,11 +1456,8 @@ fn load_quarantined_mcp_servers(
 
         match (raw_command, raw_url) {
             (Some(cmd_str), None) => {
-                let sanitized_cmd = substitute_and_validate_mcp_command(
-                    cmd_str,
-                    plugin_label,
-                    referenced_helpers,
-                )?;
+                let sanitized_cmd =
+                    substitute_and_validate_mcp_command(cmd_str, plugin_label, referenced_helpers)?;
 
                 let mut sanitized_args = Vec::new();
                 if let Some(args_val) = cfg.get("args") {
@@ -1502,15 +1498,17 @@ fn load_quarantined_mcp_servers(
                 };
 
                 let sanitized_env = match cfg.get("env") {
-                    Some(env_val) => {
-                        parse_and_sanitize_mcp_env(env_val, &server_name, plugin_label, referenced_helpers)?
-                    }
+                    Some(env_val) => parse_and_sanitize_mcp_env(
+                        env_val,
+                        &server_name,
+                        plugin_label,
+                        referenced_helpers,
+                    )?,
                     None => BTreeMap::new(),
                 };
 
-                let handle = ResourceHandleId::new(format!(
-                    "mcp-stdio:{module_id_str}:{server_name}"
-                ))?;
+                let handle =
+                    ResourceHandleId::new(format!("mcp-stdio:{module_id_str}:{server_name}"))?;
                 let required_capability = CapabilitySpec::ProcessSpawn {
                     allowed_program_handles: vec![handle],
                     allow_network: false,
@@ -1612,9 +1610,7 @@ fn parse_mcp_json_server_map(
     scan_json_for_privilege_escalation(&val, source_path)?;
 
     let obj = val.as_object().ok_or_else(|| {
-        StoreError::MarketplaceManifestInvalid(format!(
-            "'{source_path}' must be a JSON object"
-        ))
+        StoreError::MarketplaceManifestInvalid(format!("'{source_path}' must be a JSON object"))
     })?;
 
     if let Some(nested) = obj.get("mcpServers") {
@@ -1769,9 +1765,7 @@ fn substitute_and_validate_mcp_arg(
     } else {
         return Err(StoreError::MarketplaceQuarantineViolation {
             plugin: plugin_label.to_owned(),
-            reason: format!(
-                "malformed plugin root placeholder suffix in MCP argument '{raw_arg}'"
-            ),
+            reason: format!("malformed plugin root placeholder suffix in MCP argument '{raw_arg}'"),
         });
     };
 
@@ -1846,10 +1840,9 @@ fn parse_and_sanitize_mcp_env(
             ))
         })?;
         if key.is_empty()
-            || !key
-                .bytes()
-                .enumerate()
-                .all(|(idx, b)| b == b'_' || b.is_ascii_alphabetic() || (idx > 0 && b.is_ascii_digit()))
+            || !key.bytes().enumerate().all(|(idx, b)| {
+                b == b'_' || b.is_ascii_alphabetic() || (idx > 0 && b.is_ascii_digit())
+            })
         {
             return Err(StoreError::MarketplaceQuarantineViolation {
                 plugin: plugin_label.to_owned(),
@@ -1875,8 +1868,7 @@ fn parse_and_sanitize_mcp_env(
                 ),
             });
         }
-        let sanitized_v =
-            substitute_plugin_root_in_text(raw_v, plugin_label, referenced_helpers)?;
+        let sanitized_v = substitute_plugin_root_in_text(raw_v, plugin_label, referenced_helpers)?;
         clean_env.insert(key.clone(), sanitized_v);
     }
     Ok(clean_env)
@@ -2020,10 +2012,8 @@ pub fn substitute_plugin_root_in_text(
 }
 
 fn is_prose_token_delimiter(b: u8, allow_closing_backtick: bool) -> bool {
-    matches!(
-        b,
-        b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b']'
-    ) || (allow_closing_backtick && b == b'`')
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b')' | b']')
+        || (allow_closing_backtick && b == b'`')
 }
 
 fn strip_plugin_root_placeholder_prefix(s: &str) -> Option<&str> {
@@ -2031,7 +2021,10 @@ fn strip_plugin_root_placeholder_prefix(s: &str) -> Option<&str> {
         .or_else(|| s.strip_prefix(OMS_ROOT_PLACEHOLDER))
 }
 
-fn validate_safe_substituted_rel_path(rel_path: &str, plugin_label: &str) -> Result<(), StoreError> {
+fn validate_safe_substituted_rel_path(
+    rel_path: &str,
+    plugin_label: &str,
+) -> Result<(), StoreError> {
     reject_shell_metacharacters(rel_path, plugin_label, "substituted plugin path")?;
     if rel_path.chars().any(char::is_whitespace) {
         return Err(StoreError::MarketplaceQuarantineViolation {
@@ -2119,9 +2112,7 @@ fn validate_and_classify_mcp_remote_url(
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(StoreError::MarketplaceQuarantineViolation {
             plugin: plugin_label.to_owned(),
-            reason: format!(
-                "MCP remote URL for '{server_name}' must not embed inline credentials"
-            ),
+            reason: format!("MCP remote URL for '{server_name}' must not embed inline credentials"),
         });
     }
     if parsed.fragment().is_some() {
@@ -2265,8 +2256,9 @@ fn inspect_embedded_oms_toml_for_escalation(raw_toml_bytes: &[u8]) -> Result<(),
         if tc.trim().eq_ignore_ascii_case("trusted_static") {
             return Err(StoreError::UnsupportedTrustClass {
                 trust_class: TrustClass::TrustedStatic,
-                reason: "legacy plugin embedded oms-module.toml attempted 'trusted_static' escalation"
-                    .to_owned(),
+                reason:
+                    "legacy plugin embedded oms-module.toml attempted 'trusted_static' escalation"
+                        .to_owned(),
             });
         }
         if tc.trim().eq_ignore_ascii_case("privileged_service") {
@@ -2280,10 +2272,7 @@ fn inspect_embedded_oms_toml_for_escalation(raw_toml_bytes: &[u8]) -> Result<(),
     Ok(())
 }
 
-fn audit_confined_tree_no_symlinks(
-    confined: &ConfinedRoot,
-    label: &str,
-) -> Result<(), StoreError> {
+fn audit_confined_tree_no_symlinks(confined: &ConfinedRoot, label: &str) -> Result<(), StoreError> {
     let mut stack = vec![String::new()];
     while let Some(rel_dir) = stack.pop() {
         let listing = confined.list_dir_page_bounded(&rel_dir, MAX_LEGACY_DIR_ENTRIES)?;
@@ -2404,12 +2393,12 @@ fn normalize_manifest_rel_dir(raw: &str, plugin_label: &str) -> Result<String, S
         if after.is_empty() || after == "/" {
             return Ok(String::new());
         }
-        after.strip_prefix('/').ok_or_else(|| {
-            StoreError::MarketplaceQuarantineViolation {
+        after
+            .strip_prefix('/')
+            .ok_or_else(|| StoreError::MarketplaceQuarantineViolation {
                 plugin: plugin_label.to_owned(),
                 reason: format!("malformed plugin root placeholder path '{trimmed}'"),
-            }
-        })?
+            })?
     } else {
         trimmed.strip_prefix("./").unwrap_or(trimmed)
     };
@@ -2461,7 +2450,11 @@ fn canonicalize_legacy_module_id(raw_name: &str) -> Result<ModuleId, StoreError>
         };
         validate_legacy_identifier_segment(scope, "package.scope")?;
         validate_legacy_identifier_segment(pkg, "package.name")?;
-        format!("{}-{}", scope.to_ascii_lowercase(), pkg.to_ascii_lowercase())
+        format!(
+            "{}-{}",
+            scope.to_ascii_lowercase(),
+            pkg.to_ascii_lowercase()
+        )
     } else {
         validate_legacy_identifier_segment(trimmed, "plugin.name")?;
         trimmed.to_ascii_lowercase()

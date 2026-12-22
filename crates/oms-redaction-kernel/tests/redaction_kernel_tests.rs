@@ -152,11 +152,8 @@ fn multi_literal_longest_match_earliest_tiebreak_and_chunk_invariance() {
 #[test]
 fn multi_literal_validation_errors() {
     assert_eq!(
-        VerifiedMultiLiteralRedactor::new(
-            vec![LiteralRule::new(vec![], b"[X]".to_vec())],
-            16,
-        )
-        .err(),
+        VerifiedMultiLiteralRedactor::new(vec![LiteralRule::new(vec![], b"[X]".to_vec())], 16,)
+            .err(),
         Some(RedactionKernelError::EmptyPattern)
     );
     assert_eq!(

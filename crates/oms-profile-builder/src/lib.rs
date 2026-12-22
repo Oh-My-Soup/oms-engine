@@ -26,22 +26,22 @@ pub mod opt_in;
 pub mod spec;
 pub mod tcb_audit;
 
-pub use assembler::{assemble_profile_bundle, AssembleOptions, AssembledProfileReport};
+pub use assembler::{AssembleOptions, AssembledProfileReport, assemble_profile_bundle};
 pub use attestation::{
-    canonical_json_bytes, AttestationSignature, BundledConfinedArtifactRecord,
-    StaticTcbCrateRecord, TcbBuildAttestation, TcbBuildAttestationPayload,
-    ATTESTATION_SCHEMA_VERSION, ATTESTATION_SIGNING_DOMAIN,
+    ATTESTATION_SCHEMA_VERSION, ATTESTATION_SIGNING_DOMAIN, AttestationSignature,
+    BundledConfinedArtifactRecord, StaticTcbCrateRecord, TcbBuildAttestation,
+    TcbBuildAttestationPayload, canonical_json_bytes,
 };
 pub use error::ProfileBuildError;
 pub use opt_in::{
-    verify_static_module_against_opt_in, TcbApprovalEntry, TcbOptInManifest, VerifiedStaticModule,
-    TCB_OPT_IN_SCHEMA_VERSION,
+    TCB_OPT_IN_SCHEMA_VERSION, TcbApprovalEntry, TcbOptInManifest, VerifiedStaticModule,
+    verify_static_module_against_opt_in,
 };
 pub use spec::{
+    MAX_PROFILE_NAME_LEN, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_SCHEMA_VERSION,
     ProfileKind, ProfileModuleSpec, ProfileSlotKind, ProfileSpec, ProfileTransport,
-    RegistrationAdapterKind, MAX_PROFILE_NAME_LEN, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION,
-    PROFILE_SCHEMA_VERSION,
+    RegistrationAdapterKind,
 };
 pub use tcb_audit::{
-    audit_crate_tcb, compute_crate_tcb_digest, read_regular_file_sha256, sha256_hex, CrateTcbAudit,
+    CrateTcbAudit, audit_crate_tcb, compute_crate_tcb_digest, read_regular_file_sha256, sha256_hex,
 };

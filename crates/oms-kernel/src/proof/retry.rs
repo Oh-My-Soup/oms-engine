@@ -1,9 +1,11 @@
 use vstd::prelude::*;
 
-use crate::ids::{CandidateId, KernelError};
-use crate::retry::RetryController;
 #[cfg(verus_only)]
 use crate::retry::{RetryStatus, lex_lt};
+use crate::{
+    ids::{CandidateId, KernelError},
+    retry::RetryController,
+};
 
 verus! {
 

@@ -2,13 +2,15 @@
 //! self-digesting, and strict Ed25519 signature creation & verification
 //! (RFC-0001 v5 §4.3, §5.2, §7 Phase 3).
 
-use crate::error::ProfileBuildError;
-use crate::spec::PROFILE_KIND_LINKAGE_PROBE_ATTESTATION;
-use crate::tcb_audit::sha256_hex;
+use std::collections::BTreeMap;
+
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use oms_contracts::{ArtifactDigest, ModuleTransport, TrustClass};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+
+use crate::{
+    error::ProfileBuildError, spec::PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, tcb_audit::sha256_hex,
+};
 
 fn default_profile_kind() -> String {
     PROFILE_KIND_LINKAGE_PROBE_ATTESTATION.to_owned()

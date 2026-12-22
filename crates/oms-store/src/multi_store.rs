@@ -17,24 +17,27 @@
 //!   [`ScopeDenyReason::TrustVerificationFailed`] rather than silently downgrading to a
 //!   lower-priority store.
 
-use crate::error::StoreError;
-use crate::fs_util::{now_unix_ms, now_unix_secs};
-use crate::grants::{capability_is_satisfied_by, execution_context_key, HostGrantStore};
-use crate::installer::{InstalledModule, StoreManager};
-use crate::trust::{current_target_triple, SignedTargetEntry, TrustedStoreRoot};
-use crate::tuf::{
-    artifact_digest_to_kernel, sha256_bytes_to_kernel_digest, TufRemoteClient,
-    TufRemoteStoreConfig, TufStateStore,
-};
 use oms_contracts::{
     CapabilitySpec, ExecutionContextScope, ModuleIdentity, PolicyEpoch, StoreTrustRootId,
     TargetTriple,
 };
 use oms_store_kernel::{
-    resolve_project_shadowing, CandidateOrigin, Digest256, GrantAdmissionRequest, HostGrant,
-    ModuleCandidate, ProjectModuleState, ScopeDecision, ScopeDenyReason, StoreCapFlags,
+    CandidateOrigin, Digest256, GrantAdmissionRequest, HostGrant, ModuleCandidate,
+    ProjectModuleState, ScopeDecision, ScopeDenyReason, StoreCapFlags, resolve_project_shadowing,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::StoreError,
+    fs_util::{now_unix_ms, now_unix_secs},
+    grants::{HostGrantStore, capability_is_satisfied_by, execution_context_key},
+    installer::{InstalledModule, StoreManager},
+    trust::{SignedTargetEntry, TrustedStoreRoot, current_target_triple},
+    tuf::{
+        TufRemoteClient, TufRemoteStoreConfig, TufStateStore, artifact_digest_to_kernel,
+        sha256_bytes_to_kernel_digest,
+    },
+};
 
 const AUTO_PRIORITY_SENTINEL: u32 = u32::MAX;
 

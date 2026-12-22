@@ -15,17 +15,17 @@ pub use archive::{
     ascii_lower_spec, component_norm_id_spec, is_builtin_reserved_name_spec,
     path_components_valid_spec,
 };
+#[cfg(verus_only)]
+pub use shadowing::grant_admits_request_spec;
 pub use shadowing::{
     CandidateOrigin, GrantAdmissionRequest, HostGrant, ModuleCandidate, ProjectModuleState,
     ScopeDecision, ScopeDenyReason, evaluate_grant_admission, evaluate_grant_store_admission,
     resolve_project_shadowing,
 };
 #[cfg(verus_only)]
-pub use shadowing::grant_admits_request_spec;
+pub use tuf::all_distinct_u64_spec;
 pub use tuf::{
     ActivatedTarget, RootMeta, SnapshotMeta, TargetsMeta, TimestampMeta, TufVerifierState,
     all_distinct_u64,
 };
-#[cfg(verus_only)]
-pub use tuf::all_distinct_u64_spec;
 pub use types::{Digest256, StoreCapFlags, StoreKernelError};

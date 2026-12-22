@@ -2,23 +2,28 @@
 //! `store-index.json` + detached `store-index.sig`, and deterministic `.tar.gz` module
 //! packaging helpers (RFC-0001 §5.1–§5.2, Scenario 13).
 
-use crate::error::StoreError;
-use crate::fs_util::{atomic_write_file, ensure_private_dir};
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compression, write::GzEncoder};
 use oms_contracts::{
     ArtifactDigest, CapabilitySpec, ContentDigest, ModuleId, ModuleIdentity, ModuleManifest,
     ModuleTransport, PublisherId, RelativeResourcePath, StoreTrustRootId, TargetTriple, TrustClass,
 };
 use oms_platform_fs_safe::{
-    is_reserved_metadata_component, validate_relative_path, CaseCollisionTracker, ConfinedRoot,
+    CaseCollisionTracker, ConfinedRoot, is_reserved_metadata_component, validate_relative_path,
 };
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+
+use crate::{
+    error::StoreError,
+    fs_util::{atomic_write_file, ensure_private_dir},
+};
 
 /// Schema version of `store-index.json`.
 pub const STORE_INDEX_SCHEMA_VERSION: u32 = 1;
@@ -167,9 +172,7 @@ pub fn is_remote_store_uri(source: &str) -> bool {
     // SCP-style git remote syntax, e.g. `git@github.com:org/repo.git`.
     if !trimmed.starts_with('/') && !trimmed.starts_with('.') {
         if let Some((before_colon, after_colon)) = trimmed.split_once(':') {
-            if before_colon.contains('@')
-                && !before_colon.contains('/')
-                && !after_colon.is_empty()
+            if before_colon.contains('@') && !before_colon.contains('/') && !after_colon.is_empty()
             {
                 return true;
             }
@@ -259,16 +262,16 @@ impl TrustedStoreRoot {
 
         let confined_store = ConfinedRoot::open(&self.root_path)?;
 
-        let index_read = confined_store
-            .read_file_bounded(STORE_INDEX_FILENAME, MAX_STORE_INDEX_BYTES)?;
+        let index_read =
+            confined_store.read_file_bounded(STORE_INDEX_FILENAME, MAX_STORE_INDEX_BYTES)?;
         if index_read.truncated {
             return Err(StoreError::InvalidStoreIndex(format!(
                 "{STORE_INDEX_FILENAME} exceeds max size of {MAX_STORE_INDEX_BYTES} bytes"
             )));
         }
 
-        let sig_read = confined_store
-            .read_file_bounded(STORE_INDEX_SIG_FILENAME, MAX_STORE_SIG_BYTES)?;
+        let sig_read =
+            confined_store.read_file_bounded(STORE_INDEX_SIG_FILENAME, MAX_STORE_SIG_BYTES)?;
         if sig_read.truncated {
             return Err(StoreError::InvalidSignature {
                 reason: format!(
@@ -460,7 +463,9 @@ impl StoreIndex {
     pub fn canonical_json_bytes(&self) -> Result<Vec<u8>, StoreError> {
         self.validate()?;
         let mut canonical = self.clone();
-        canonical.targets.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        canonical
+            .targets
+            .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         let mut bytes = serde_json::to_vec_pretty(&canonical)?;
         bytes.push(b'\n');
         Ok(bytes)
@@ -584,9 +589,8 @@ pub fn decode_verifying_key(public_key_hex: &str) -> Result<VerifyingKey, StoreE
             v.len()
         ))
     })?;
-    VerifyingKey::from_bytes(&bytes).map_err(|e| {
-        StoreError::InvalidTrustRoot(format!("invalid Ed25519 public key point: {e}"))
-    })
+    VerifyingKey::from_bytes(&bytes)
+        .map_err(|e| StoreError::InvalidTrustRoot(format!("invalid Ed25519 public key point: {e}")))
 }
 
 /// Verify an Ed25519 detached signature (hex-encoded) over `message` against `public_key_hex`.
@@ -599,11 +603,12 @@ pub fn verify_ed25519_signature(
     let sig_raw = hex::decode(signature_hex.trim()).map_err(|e| StoreError::InvalidSignature {
         reason: format!("invalid Ed25519 signature hex: {e}"),
     })?;
-    let sig_bytes: [u8; 64] = sig_raw.try_into().map_err(|v: Vec<u8>| {
-        StoreError::InvalidSignature {
-            reason: format!("Ed25519 signature must be 64 bytes, got {}", v.len()),
-        }
-    })?;
+    let sig_bytes: [u8; 64] =
+        sig_raw
+            .try_into()
+            .map_err(|v: Vec<u8>| StoreError::InvalidSignature {
+                reason: format!("Ed25519 signature must be 64 bytes, got {}", v.len()),
+            })?;
     let signature = Signature::from_bytes(&sig_bytes);
     verifying_key
         .verify(message, &signature)
@@ -670,7 +675,11 @@ pub fn package_module_tar_gz(
     let mut entries: Vec<(String, &[u8], u32)> = Vec::with_capacity(2 + extra_files.len());
 
     validate_and_track_archive_file(&mut tracker, "oms-module.toml")?;
-    entries.push(("oms-module.toml".to_owned(), manifest_toml.as_bytes(), 0o600));
+    entries.push((
+        "oms-module.toml".to_owned(),
+        manifest_toml.as_bytes(),
+        0o600,
+    ));
 
     validate_and_track_archive_file(&mut tracker, entrypoint_rel_path.as_str())?;
     entries.push((
@@ -824,10 +833,8 @@ pub fn sign_local_store(
     // digest BEFORE signing the store index.
     let confined_store = ConfinedRoot::open(store_root_dir)?;
     for target in &index.targets {
-        let read = confined_store.read_file_bounded(
-            target.archive_rel_path.as_str(),
-            MAX_LOCAL_ARTIFACT_BYTES,
-        )?;
+        let read = confined_store
+            .read_file_bounded(target.archive_rel_path.as_str(), MAX_LOCAL_ARTIFACT_BYTES)?;
         if read.truncated {
             return Err(StoreError::InvalidStoreIndex(format!(
                 "artifact '{}' exceeds max local artifact size ({MAX_LOCAL_ARTIFACT_BYTES} bytes)",

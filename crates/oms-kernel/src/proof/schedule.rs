@@ -1,11 +1,13 @@
 use vstd::prelude::*;
 
-use crate::ids::LogicalCallId;
-use crate::schedule::{FrontierScheduler, SchedulingClass};
 #[cfg(verus_only)]
 use crate::schedule::{
     OpStatus, ProgressClassification, ScheduledOp, effect_waits_for, is_valid_dep_path,
     lemma_dep_path_strictly_increasing, pairwise_eligible,
+};
+use crate::{
+    ids::LogicalCallId,
+    schedule::{FrontierScheduler, SchedulingClass},
 };
 
 verus! {

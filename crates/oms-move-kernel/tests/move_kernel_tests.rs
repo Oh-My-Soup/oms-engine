@@ -1,19 +1,20 @@
-use oms_move_kernel::proof::invariants::{
-    MoveTransitionStep, theorem_1_init_establishes_inv_and_mutual_exclusion,
-    theorem_1_step_preserves_inv_and_mutual_exclusion,
-    verified_theorem_3_monotonic_fencing_commit_dest,
-    verified_theorem_3_monotonic_fencing_decide_and_abort,
-    verified_theorem_3_monotonic_fencing_prepare_source,
-    verified_theorem_4_idempotency_commit_dest, verified_theorem_4_idempotency_decide_and_abort,
-    verified_theorem_4_idempotency_decide_commit,
-    verified_theorem_4_idempotency_finalize_source_moved_out,
-    verified_theorem_4_idempotency_prepare_dest, verified_theorem_4_idempotency_prepare_source,
-    verified_theorem_5_non_vacuity_complete_2pc_move,
-    verified_theorem_5_non_vacuity_conservative_2pc_abort,
-};
 use oms_move_kernel::{
     CoordinatorDecision, DestNodeState, LeaseEpoch, Move2pcMachine, MoveKernelError, MoveTxId,
     NodeId, NodeMoveMode, PayloadDigest256, SessionRev, SourceNodeState, WriterId, init_move,
+    proof::invariants::{
+        MoveTransitionStep, theorem_1_init_establishes_inv_and_mutual_exclusion,
+        theorem_1_step_preserves_inv_and_mutual_exclusion,
+        verified_theorem_3_monotonic_fencing_commit_dest,
+        verified_theorem_3_monotonic_fencing_decide_and_abort,
+        verified_theorem_3_monotonic_fencing_prepare_source,
+        verified_theorem_4_idempotency_commit_dest,
+        verified_theorem_4_idempotency_decide_and_abort,
+        verified_theorem_4_idempotency_decide_commit,
+        verified_theorem_4_idempotency_finalize_source_moved_out,
+        verified_theorem_4_idempotency_prepare_dest, verified_theorem_4_idempotency_prepare_source,
+        verified_theorem_5_non_vacuity_complete_2pc_move,
+        verified_theorem_5_non_vacuity_conservative_2pc_abort,
+    },
     validate_fenced_write_on_node,
 };
 
@@ -106,13 +107,23 @@ fn test_init_move_validation_rejects_invalid_inputs() {
 
     // Zero tx_id rejected
     assert_eq!(
-        init_move(MoveTxId::new(0), active_src, NodeId::new(2), LeaseEpoch::new(0)),
+        init_move(
+            MoveTxId::new(0),
+            active_src,
+            NodeId::new(2),
+            LeaseEpoch::new(0)
+        ),
         Err(MoveKernelError::TxMismatch)
     );
 
     // Identical source and destination nodes rejected
     assert_eq!(
-        init_move(MoveTxId::new(1), active_src, NodeId::new(1), LeaseEpoch::new(0)),
+        init_move(
+            MoveTxId::new(1),
+            active_src,
+            NodeId::new(1),
+            LeaseEpoch::new(0)
+        ),
         Err(MoveKernelError::DistinctNodesRequired)
     );
 
@@ -128,7 +139,12 @@ fn test_init_move_validation_rejects_invalid_inputs() {
         bad_src.mode = non_active;
         bad_src.lease_valid = false;
         assert_eq!(
-            init_move(MoveTxId::new(1), bad_src, NodeId::new(2), LeaseEpoch::new(0)),
+            init_move(
+                MoveTxId::new(1),
+                bad_src,
+                NodeId::new(2),
+                LeaseEpoch::new(0)
+            ),
             Err(MoveKernelError::SourceNotActive)
         );
     }
@@ -137,7 +153,12 @@ fn test_init_move_validation_rejects_invalid_inputs() {
     let mut locked_src = active_src;
     locked_src.active_tx = Some(MoveTxId::new(99));
     assert_eq!(
-        init_move(MoveTxId::new(1), locked_src, NodeId::new(2), LeaseEpoch::new(0)),
+        init_move(
+            MoveTxId::new(1),
+            locked_src,
+            NodeId::new(2),
+            LeaseEpoch::new(0)
+        ),
         Err(MoveKernelError::TxMismatch)
     );
 }
@@ -215,8 +236,13 @@ fn test_happy_path_2pc_move_end_to_end_and_multi_hop_chaining() {
         .dest
         .into_active_source()
         .expect("committed destination must promote cleanly to active source");
-    let mut m2 = init_move(MoveTxId::new(1002), hop2_src, NodeId::new(3), LeaseEpoch::new(0))
-        .expect("second hop init_move must succeed");
+    let mut m2 = init_move(
+        MoveTxId::new(1002),
+        hop2_src,
+        NodeId::new(3),
+        LeaseEpoch::new(0),
+    )
+    .expect("second hop init_move must succeed");
     assert_eq!(
         theorem_1_step_preserves_inv_and_mutual_exclusion(
             &mut m2,
@@ -279,8 +305,7 @@ fn test_duplicate_idempotent_retries_at_every_stage() {
         LeaseEpoch::new(4),
     );
 
-    let mut m =
-        init_move(MoveTxId::new(77), src, NodeId::new(20), LeaseEpoch::new(8)).unwrap();
+    let mut m = init_move(MoveTxId::new(77), src, NodeId::new(20), LeaseEpoch::new(8)).unwrap();
 
     // Stage 1: prepare_source idempotency (via verified theorem helper + extra retry)
     let ep_s = verified_theorem_4_idempotency_prepare_source(&mut m).unwrap();
@@ -294,7 +319,10 @@ fn test_duplicate_idempotent_retries_at_every_stage() {
         verified_theorem_4_idempotency_prepare_dest(&mut m, SessionRev::new(99), digest).unwrap();
     assert_eq!(ep_d, LeaseEpoch::new(9));
     let snap_d = m;
-    assert_eq!(m.prepare_dest(SessionRev::new(99), digest), Ok(LeaseEpoch::new(9)));
+    assert_eq!(
+        m.prepare_dest(SessionRev::new(99), digest),
+        Ok(LeaseEpoch::new(9))
+    );
     assert_eq!(m, snap_d);
     // Retrying prepare_source after prepare_dest is also idempotent
     assert_eq!(m.prepare_source(), Ok(LeaseEpoch::new(5)));
@@ -609,7 +637,10 @@ fn test_conservative_abort_recovery_before_commit_and_stale_epoch_fencing() {
     );
 
     // All forward transitions on the aborted machine are permanently rejected
-    assert_eq!(m2.prepare_source(), Err(MoveKernelError::AbortAlreadyDecided));
+    assert_eq!(
+        m2.prepare_source(),
+        Err(MoveKernelError::AbortAlreadyDecided)
+    );
     assert_eq!(
         m2.prepare_dest(SessionRev::new(33), digest),
         Err(MoveKernelError::AbortAlreadyDecided)
@@ -628,8 +659,13 @@ fn test_conservative_abort_recovery_before_commit_and_stale_epoch_fencing() {
     );
 
     // Recovered source can cleanly initiate a brand-new move transaction
-    let m_next =
-        init_move(MoveTxId::new(303), m2.source, NodeId::new(3), LeaseEpoch::new(0)).unwrap();
+    let m_next = init_move(
+        MoveTxId::new(303),
+        m2.source,
+        NodeId::new(3),
+        LeaseEpoch::new(0),
+    )
+    .unwrap();
     assert_no_split_brain(&m_next);
 }
 
@@ -691,8 +727,13 @@ fn test_counter_overflow_fail_closed_at_u64_max() {
         w,
         LeaseEpoch::new(u64::MAX),
     );
-    let mut m_src_max =
-        init_move(MoveTxId::new(501), max_epoch_src, NodeId::new(2), LeaseEpoch::new(0)).unwrap();
+    let mut m_src_max = init_move(
+        MoveTxId::new(501),
+        max_epoch_src,
+        NodeId::new(2),
+        LeaseEpoch::new(0),
+    )
+    .unwrap();
     let snap_src_max = m_src_max;
     assert_eq!(
         m_src_max.prepare_source(),

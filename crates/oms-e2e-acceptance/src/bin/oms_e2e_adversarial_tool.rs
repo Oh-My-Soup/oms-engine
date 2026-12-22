@@ -4,15 +4,16 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, ConnectionEpoch, ContractSlot, MountMode, SchedulingClass, SpeculationClass,
     ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
-use oms_sdk::{default_handshake_info, RpcToolServer, SdkError, Tool, ToolExecutionContext};
+use oms_sdk::{RpcToolServer, SdkError, Tool, ToolExecutionContext, default_handshake_info};
 use oms_wire::WireLimits;
 use serde_json::json;
-use std::sync::Arc;
 
 struct CrashNowTool;
 
@@ -21,7 +22,8 @@ impl Tool for CrashNowTool {
     fn descriptor(&self) -> ToolDescriptor {
         ToolDescriptor {
             tool_id: "crash_now".to_owned(),
-            description: "Crashes the confined tool process mid-invocation (Scenario 3).".to_owned(),
+            description: "Crashes the confined tool process mid-invocation (Scenario 3)."
+                .to_owned(),
             input_schema_json: json!({
                 "type": "object",
                 "properties": {}
@@ -99,7 +101,11 @@ impl Tool for FloodProgressTool {
             }
             if let Err(err) = ctx
                 .progress
-                .emit(format!("flood-{seq}:{payload}"), Some(seq), Some(max_frames))
+                .emit(
+                    format!("flood-{seq}:{payload}"),
+                    Some(seq),
+                    Some(max_frames),
+                )
                 .await
             {
                 return Err(err);

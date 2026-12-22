@@ -10,10 +10,11 @@
 //! 3. **EOF Equivalence**: For every input and every arbitrary chunk partition,
 //!    `concat(push_chunk(...), finish()) == redact_whole(secrets, full_input)` byte-for-byte.
 
-use oms_redaction_kernel::{
-    redact_multi_whole_exec, LiteralRule, RedactionKernelError, VerifiedMultiLiteralRedactor,
-};
 use std::fmt;
+
+use oms_redaction_kernel::{
+    LiteralRule, RedactionKernelError, VerifiedMultiLiteralRedactor, redact_multi_whole_exec,
+};
 use thiserror::Error;
 
 /// Default upper bound (in bytes) for any single protected literal pattern.

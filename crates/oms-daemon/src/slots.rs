@@ -6,19 +6,20 @@
 //! - Higher-limit waiters passing lower-limit waiters (`active_count < waiter.max_concurrency`)
 //! - Automatic release of active leases and queued waiters when a client UDS connection drops!
 
-use crate::error::DaemonError;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Mutex,
+};
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
 use tokio::sync::{oneshot, watch};
+
+use crate::error::DaemonError;
 
 /// Format a canonical provider concurrency lane key `shared:<provider>:<cred_sha256>`.
 pub fn format_lane_key(provider: &str, credential_material: &[u8]) -> Result<String, DaemonError> {
-    if provider.is_empty()
-        || provider.contains(':')
-        || provider.chars().any(char::is_whitespace)
-    {
+    if provider.is_empty() || provider.contains(':') || provider.chars().any(char::is_whitespace) {
         return Err(DaemonError::InvalidLaneKey(provider.to_owned()));
     }
     let digest = Sha256::digest(credential_material);
@@ -351,9 +352,7 @@ fn dispatch_lane_waiters(state: &mut BrokerState, lane_key: &str) {
             // Prune disconnected/cancelled waiters first.
             lane.waiters.retain(|w| !w.tx.is_closed());
             let active = lane.active.len();
-            lane.waiters
-                .iter()
-                .position(|w| active < w.max_concurrency)
+            lane.waiters.iter().position(|w| active < w.max_concurrency)
         };
 
         let Some(idx) = eligible_idx else {

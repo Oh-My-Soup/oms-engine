@@ -2,6 +2,7 @@
 name = "oms-memory-local"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100.1"
 license = "MIT"
 description = "Local SQLite note memory and prompt planner for OMS"
 
@@ -20,3 +21,6 @@ tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", 
 
 [dev-dependencies]
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
+
+[lints]
+workspace = true

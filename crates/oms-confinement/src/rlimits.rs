@@ -2,8 +2,7 @@
 
 use std::io;
 
-use crate::error::ConfinementError;
-use crate::policy::ResourceLimits;
+use crate::{error::ConfinementError, policy::ResourceLimits};
 
 /// Precomputed kernel `rlimit` entries ready for zero-allocation `setrlimit` inside `pre_exec`.
 ///

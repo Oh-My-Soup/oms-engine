@@ -12,17 +12,15 @@
 //! `granted_capabilities`, `trust_roots`, `authority`, etc.) is rejected with
 //! [`StoreError::UntrustedLockfileCannotGrantAuthority`].
 
-use crate::error::StoreError;
-use crate::fs_util::atomic_write_file;
-use crate::trust::SignedTargetEntry;
+use std::{collections::HashMap, fs, path::Path};
+
 use oms_contracts::{
     ArtifactDigest, CapabilitySpec, ContentDigest, ModuleId, ModuleIdentity, ModuleTransport,
     PublisherId, RelativeResourcePath, StoreTrustRootId, TargetTriple, TrustClass,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
+
+use crate::{error::StoreError, fs_util::atomic_write_file, trust::SignedTargetEntry};
 
 /// Current schema version of `oms.lock`.
 pub const LOCKFILE_SCHEMA_VERSION: u32 = 1;

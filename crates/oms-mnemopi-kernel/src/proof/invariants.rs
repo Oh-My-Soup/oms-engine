@@ -1,11 +1,7 @@
 use vstd::prelude::*;
 
-use crate::belief::{
-    BeliefEpoch, BeliefId, BeliefLedgerState, MAX_CONFIDENCE_BP, SubjectSlotHash,
-};
 #[cfg(verus_only)]
 use crate::belief::BeliefStatus;
-use crate::reward::{DEFAULT_RRF_K, RewardCounter, fuse_five_voices, rrf_term};
 #[cfg(verus_only)]
 use crate::reward::{
     MAX_VOICE_WEIGHT_BP, RRF_SCALE, SCORE_SCALE, conservative_reward_score_bp_spec,
@@ -13,7 +9,11 @@ use crate::reward::{
     rrf_optional_voice_spec, rrf_term_spec, smoothed_empirical_rate_bp_spec,
     uncertainty_penalty_bp_spec, valid_five_voice_inputs_spec, valid_reward_params_spec,
 };
-use crate::types::MnemopiKernelError;
+use crate::{
+    belief::{BeliefEpoch, BeliefId, BeliefLedgerState, MAX_CONFIDENCE_BP, SubjectSlotHash},
+    reward::{DEFAULT_RRF_K, RewardCounter, fuse_five_voices, rrf_term},
+    types::MnemopiKernelError,
+};
 
 verus! {
 

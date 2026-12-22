@@ -1,9 +1,5 @@
 use vstd::prelude::*;
 
-use crate::claim::{atomic_claim_bead, close_bead, release_claim, reopen_bead};
-use crate::dag::{
-    BeadsGraphState, check_edge_would_create_cycle, effective_priority_step, is_reachable_exact,
-};
 #[cfg(verus_only)]
 use crate::dag::{
     acyclic_spec, bead_blocked_spec, bead_ready_spec, epic_complete_spec,
@@ -12,13 +8,19 @@ use crate::dag::{
     lemma_acyclic_no_cycles_any_length, lemma_open_ready_blocked_partition,
     lemma_unreachable_if_no_outgoing_edge, lemma_walk_implies_reaches, reaches_within_steps_spec,
 };
-use crate::paging::{PageBounds, compute_page_bounds};
-use crate::types::{
-    AgentId, BeadId, BeadIssueType, BeadNode, BeadPriority, BeadRev, BeadsKernelError, DepEdge,
-    DepKind,
-};
 #[cfg(verus_only)]
 use crate::types::{BeadStatus, MAX_BEAD_PRIORITY};
+use crate::{
+    claim::{atomic_claim_bead, close_bead, release_claim, reopen_bead},
+    dag::{
+        BeadsGraphState, check_edge_would_create_cycle, effective_priority_step, is_reachable_exact,
+    },
+    paging::{PageBounds, compute_page_bounds},
+    types::{
+        AgentId, BeadId, BeadIssueType, BeadNode, BeadPriority, BeadRev, BeadsKernelError, DepEdge,
+        DepKind,
+    },
+};
 
 verus! {
 

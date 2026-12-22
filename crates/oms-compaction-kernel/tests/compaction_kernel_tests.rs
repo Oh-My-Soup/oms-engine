@@ -1,19 +1,20 @@
-use oms_compaction_kernel::proof::invariants::{
-    verified_theorem_1_compacted_stage_never_retriggers_shake,
-    verified_theorem_2_exec_monotonic_cost_chain,
-    verified_theorem_2_minimal_stage_maximizes_retained_fidelity,
-    verified_theorem_3_atomic_cut_never_splits_exchange_group,
-    verified_theorem_4_coordinate_monotonicity,
-    verified_theorem_4_standard_capture_and_point_in_bounds,
-    verified_theorem_5_ring_slot_in_bounds_and_distinct,
-    verified_theorem_6_non_vacuity_compaction_and_scalar_trace,
-};
 use oms_compaction_kernel::{
     CompactionKernelError, MAX_CAPTURE_H, MAX_CAPTURE_W, ShakeSpanItem, ShakeStage,
-    checked_ring_slot_index, find_valid_middle_cut, fits_hysteresis_budget,
-    fit_capture_dimensions, fit_standard_capture_dimensions, is_valid_exchange_cut,
-    map_model_point_to_native, ring_slot_index, select_minimal_shake_stage, should_trigger_shake,
-    stage_cost, validate_span_items,
+    checked_ring_slot_index, find_valid_middle_cut, fit_capture_dimensions,
+    fit_standard_capture_dimensions, fits_hysteresis_budget, is_valid_exchange_cut,
+    map_model_point_to_native,
+    proof::invariants::{
+        verified_theorem_1_compacted_stage_never_retriggers_shake,
+        verified_theorem_2_exec_monotonic_cost_chain,
+        verified_theorem_2_minimal_stage_maximizes_retained_fidelity,
+        verified_theorem_3_atomic_cut_never_splits_exchange_group,
+        verified_theorem_4_coordinate_monotonicity,
+        verified_theorem_4_standard_capture_and_point_in_bounds,
+        verified_theorem_5_ring_slot_in_bounds_and_distinct,
+        verified_theorem_6_non_vacuity_compaction_and_scalar_trace,
+    },
+    ring_slot_index, select_minimal_shake_stage, should_trigger_shake, stage_cost,
+    validate_span_items,
 };
 
 fn sample_transcript() -> Vec<ShakeSpanItem> {
@@ -145,10 +146,7 @@ fn test_widened_hysteresis_non_oscillation_and_minimal_stage_selection() {
     );
 
     // Widened u128 overflow immunity near u64::MAX
-    assert!(fits_hysteresis_budget(
-        (u64::MAX / 5) * 4,
-        u64::MAX
-    ));
+    assert!(fits_hysteresis_budget((u64::MAX / 5) * 4, u64::MAX));
     assert!(!should_trigger_shake((u64::MAX / 5) * 4, u64::MAX));
 }
 
@@ -289,22 +287,24 @@ fn test_fit_capture_dimensions_and_coordinate_projection_bounds() {
         fit_capture_dimensions(u32::MAX, u32::MAX, MAX_CAPTURE_W, MAX_CAPTURE_H).unwrap();
     assert!(1 <= max_cw && max_cw <= MAX_CAPTURE_W);
     assert!(1 <= max_ch && max_ch <= MAX_CAPTURE_H);
-    let (ext_x, ext_y) = map_model_point_to_native(
-        max_cw - 1,
-        max_ch - 1,
-        max_cw,
-        max_ch,
-        u32::MAX,
-        u32::MAX,
-    )
-    .unwrap();
+    let (ext_x, ext_y) =
+        map_model_point_to_native(max_cw - 1, max_ch - 1, max_cw, max_ch, u32::MAX, u32::MAX)
+            .unwrap();
     assert!(ext_x < u32::MAX && ext_y < u32::MAX);
 
     // 5. Monotonicity sweep across capture width/height
     for x in 0..127u32 {
-        let (p1, p2) =
-            verified_theorem_4_coordinate_monotonicity(x * 10, 0, x * 10 + 9, 719, 1280, 720, 3840, 2160)
-                .unwrap();
+        let (p1, p2) = verified_theorem_4_coordinate_monotonicity(
+            x * 10,
+            0,
+            x * 10 + 9,
+            719,
+            1280,
+            720,
+            3840,
+            2160,
+        )
+        .unwrap();
         assert!(p1.0 <= p2.0 && p2.0 < 3840);
         assert!(p1.1 <= p2.1 && p2.1 < 2160);
     }

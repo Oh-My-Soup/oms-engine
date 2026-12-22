@@ -1,15 +1,7 @@
 use vstd::prelude::*;
 
-use crate::scalar::{
-    MAX_CAPTURE_H, MAX_CAPTURE_W, fit_capture_dimensions, fit_standard_capture_dimensions,
-    map_model_point_to_native, ring_slot_index,
-};
 #[cfg(verus_only)]
 use crate::scalar::{lemma_project_coord_monotonic, lemma_ring_slot_index_injective};
-use crate::shake::{
-    ShakeSpanItem, ShakeStage, find_valid_middle_cut, fits_hysteresis_budget,
-    select_minimal_shake_stage, should_trigger_shake, stage_cost, validate_span_items,
-};
 #[cfg(verus_only)]
 use crate::shake::{
     all_items_valid_spec, fits_hysteresis_budget_spec, is_valid_exchange_cut_spec,
@@ -17,7 +9,17 @@ use crate::shake::{
     lemma_protected_tokens_preserved_across_stages, lemma_stage_cost_monotonic,
     protected_tokens_spec, should_trigger_shake_spec, stage_cost_spec,
 };
-use crate::types::CompactionKernelError;
+use crate::{
+    scalar::{
+        MAX_CAPTURE_H, MAX_CAPTURE_W, fit_capture_dimensions, fit_standard_capture_dimensions,
+        map_model_point_to_native, ring_slot_index,
+    },
+    shake::{
+        ShakeSpanItem, ShakeStage, find_valid_middle_cut, fits_hysteresis_budget,
+        select_minimal_shake_stage, should_trigger_shake, stage_cost, validate_span_items,
+    },
+    types::CompactionKernelError,
+};
 
 verus! {
 

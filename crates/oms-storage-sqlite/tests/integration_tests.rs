@@ -1,5 +1,10 @@
 //! Integration & acceptance tests for `oms-storage-sqlite` (RFC-0001 Scenarios 4 & 10, B1, R12, R14).
 
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
 use oms_contracts::{
     ArtifactDigest, BlobRef, BranchId, CanonicalMessage, ConnectionEpoch, ContentBlock,
     ContentDigest, Continuation, ContractError, DeliveryState, EffectId, EffectLifecycleState,
@@ -9,12 +14,10 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
-    blob_ref_for_digest, session_blob_scope, GroupedExchangeCommit, MoveState, SessionForkLineage,
-    SessionIdCounters, SqliteSessionStore,
+    GroupedExchangeCommit, MoveState, SessionForkLineage, SessionIdCounters, SqliteSessionStore,
+    blob_ref_for_digest, session_blob_scope,
 };
 use semver::Version;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -42,7 +45,12 @@ impl Drop for TempDbPath {
     }
 }
 
-fn sample_header(session_id: SessionId, branch_id: BranchId, writer: EngineId, epoch: LeaseEpoch) -> SessionHeader {
+fn sample_header(
+    session_id: SessionId,
+    branch_id: BranchId,
+    writer: EngineId,
+    epoch: LeaseEpoch,
+) -> SessionHeader {
     SessionHeader {
         session_id,
         active_branch_id: branch_id,
@@ -307,7 +315,10 @@ async fn scenario_10_stale_writer_rejected_after_lease_replacement() {
         .update_title(&new_fence_r4, "valid title")
         .expect("update title after unfreeze");
     assert_eq!(rev5, 5);
-    assert_eq!(store.get_title(sid).unwrap().as_deref(), Some("valid title"));
+    assert_eq!(
+        store.get_title(sid).unwrap().as_deref(),
+        Some("valid title")
+    );
 
     // Invalidating lease blocks even current writer_id + lease_epoch.
     store.invalidate_lease(sid).expect("invalidate lease");
@@ -547,7 +558,13 @@ async fn atomic_exchange_retention_outbox_idempotency_and_receipt_adoption() {
         session_id: sid,
         branch_id: bid,
     };
-    let frozen_receipt = sample_receipt("inj-turn1", rendered, scope.clone(), DeliveryState::Frozen, None);
+    let frozen_receipt = sample_receipt(
+        "inj-turn1",
+        rendered,
+        scope.clone(),
+        DeliveryState::Frozen,
+        None,
+    );
     let rev = store
         .store_frozen_receipt(&fence(0), &frozen_receipt, rendered)
         .expect("store frozen receipt");
@@ -566,7 +583,13 @@ async fn atomic_exchange_retention_outbox_idempotency_and_receipt_adoption() {
 
     // Also store a second receipt that stays Submitted (not yet acknowledged) — must NOT be adopted!
     let other_bytes = b"<memory_contribution>Unacknowledged turn</memory_contribution>";
-    let unacked_receipt = sample_receipt("inj-unacked", other_bytes, scope, DeliveryState::Frozen, None);
+    let unacked_receipt = sample_receipt(
+        "inj-unacked",
+        other_bytes,
+        scope,
+        DeliveryState::Frozen,
+        None,
+    );
     let rev = store
         .store_frozen_receipt(&fence(rev), &unacked_receipt, other_bytes)
         .expect("store unacked frozen receipt");
@@ -626,7 +649,10 @@ async fn atomic_exchange_retention_outbox_idempotency_and_receipt_adoption() {
     assert_eq!(adopted[0].delivered_at_unix_ms, Some(1_700_000_000_500));
 
     // The unacknowledged receipt remains Submitted with delivered_at == None!
-    let still_submitted = store.load_injection_receipt("inj-unacked").unwrap().unwrap();
+    let still_submitted = store
+        .load_injection_receipt("inj-unacked")
+        .unwrap()
+        .unwrap();
     assert_eq!(still_submitted.delivery_state, DeliveryState::Submitted);
     assert_eq!(still_submitted.delivered_at_unix_ms, None);
 
@@ -665,7 +691,10 @@ async fn atomic_exchange_retention_outbox_idempotency_and_receipt_adoption() {
     assert!(store.load_pending_retention(sid).unwrap().is_empty());
     let all_ret_after = store.load_all_retention(sid).unwrap();
     assert_eq!(all_ret_after.len(), 1);
-    assert_eq!(all_ret_after[0].status, RetentionStatus::BackendAcknowledged);
+    assert_eq!(
+        all_ret_after[0].status,
+        RetentionStatus::BackendAcknowledged
+    );
 
     // Canonical transcript DAG acyclicity: parent_entry_id >= entry_id must be rejected & rollback!
     let cur_rev = store.load_header(sid).await.unwrap().unwrap().revision;
@@ -686,7 +715,10 @@ async fn atomic_exchange_retention_outbox_idempotency_and_receipt_adoption() {
         .await
         .expect_err("parent_entry_id >= entry_id must fail");
     assert!(matches!(bad_parent_err, SdkError::InvalidArgument(_)));
-    assert_eq!(store.load_header(sid).await.unwrap().unwrap().revision, cur_rev);
+    assert_eq!(
+        store.load_header(sid).await.unwrap().unwrap().revision,
+        cur_rev
+    );
 }
 
 #[tokio::test]
@@ -779,7 +811,13 @@ async fn injection_receipt_delivery_invariants_and_erasure() {
 
     // 1. Frozen receipt with non-null delivered_at rejected!
     let bytes1 = b"frozen-1";
-    let bad_frozen = sample_receipt("bad-frozen", bytes1, scope.clone(), DeliveryState::Frozen, Some(123));
+    let bad_frozen = sample_receipt(
+        "bad-frozen",
+        bytes1,
+        scope.clone(),
+        DeliveryState::Frozen,
+        Some(123),
+    );
     let err = store
         .store_frozen_receipt(&fence(0), &bad_frozen, bytes1)
         .expect_err("Frozen with delivered_at must fail");
@@ -789,19 +827,36 @@ async fn injection_receipt_delivery_invariants_and_erasure() {
     ));
 
     // 2. record_injection_receipt fails if referenced blob was NOT persisted first!
-    let unpersisted = sample_receipt("missing-blob", b"never-stored", scope.clone(), DeliveryState::Frozen, None);
+    let unpersisted = sample_receipt(
+        "missing-blob",
+        b"never-stored",
+        scope.clone(),
+        DeliveryState::Frozen,
+        None,
+    );
     let err = store
         .record_injection_receipt(&fence(0), &unpersisted)
         .expect_err("missing blob must fail before commit");
     assert!(matches!(err, SdkError::NotFound(_)));
 
     // 3. Valid Frozen -> Submitted -> reject NotDelivered & DeliveryUnknown with non-null delivered_at!
-    let ok_frozen = sample_receipt("r-not-delivered", bytes1, scope.clone(), DeliveryState::Frozen, None);
+    let ok_frozen = sample_receipt(
+        "r-not-delivered",
+        bytes1,
+        scope.clone(),
+        DeliveryState::Frozen,
+        None,
+    );
     let rev = store
         .store_frozen_receipt(&fence(0), &ok_frozen, bytes1)
         .expect("store valid frozen");
     let (rev, _) = store
-        .transition_injection_receipt(&fence(rev), "r-not-delivered", DeliveryState::Submitted, None)
+        .transition_injection_receipt(
+            &fence(rev),
+            "r-not-delivered",
+            DeliveryState::Submitted,
+            None,
+        )
         .expect("Frozen -> Submitted");
 
     let bad_not_delivered = store.transition_injection_receipt(
@@ -909,7 +964,9 @@ async fn commit_exchange_atomic_rolls_back_completely_on_unacknowledged_receipt(
     // Store a receipt and move it only to Submitted (NOT Acknowledged!).
     let bytes = b"submitted-only";
     let frozen = sample_receipt("inj-sub", bytes, scope, DeliveryState::Frozen, None);
-    let rev = store.store_frozen_receipt(&fence(0), &frozen, bytes).unwrap();
+    let rev = store
+        .store_frozen_receipt(&fence(0), &frozen, bytes)
+        .unwrap();
     let (rev, submitted) = store
         .transition_injection_receipt(&fence(rev), "inj-sub", DeliveryState::Submitted, None)
         .unwrap();
@@ -970,18 +1027,19 @@ async fn commit_exchange_atomic_rolls_back_completely_on_unacknowledged_receipt(
 #[cfg(unix)]
 #[test]
 fn t1_h4_sqlite_open_enforces_0700_private_parent_and_0600_db_file() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
     use oms_storage_sqlite::TwoPhaseMoveCoordinator;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let base_dir = std::env::temp_dir().join(format!(
-        "oms-sqlite-perms-{}-{nanos}",
-        std::process::id()
-    ));
+    let base_dir =
+        std::env::temp_dir().join(format!("oms-sqlite-perms-{}-{nanos}", std::process::id()));
     let data_dir = base_dir.join("private-db-dir");
     let session_db = data_dir.join("sessions.sqlite");
     let coord_db = data_dir.join("coord.sqlite");
@@ -1050,11 +1108,28 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
     // Persist two separate Acknowledged receipts bound to distinct provider effects (10 and 20).
     let bytes_target = b"<memory>Targeted receipt for effect 10</memory>";
     let bytes_other = b"<memory>Unrelated acknowledged receipt for effect 20</memory>";
-    let r_target = sample_receipt("inj-target-10", bytes_target, scope.clone(), DeliveryState::Frozen, None);
-    let r_other = sample_receipt("inj-other-20", bytes_other, scope.clone(), DeliveryState::Frozen, None);
+    let r_target = sample_receipt(
+        "inj-target-10",
+        bytes_target,
+        scope.clone(),
+        DeliveryState::Frozen,
+        None,
+    );
+    let r_other = sample_receipt(
+        "inj-other-20",
+        bytes_other,
+        scope.clone(),
+        DeliveryState::Frozen,
+        None,
+    );
 
     let rev = store
-        .store_frozen_receipt_for_effect(&fence(0), &r_target, bytes_target, Some(EffectId::new(10)))
+        .store_frozen_receipt_for_effect(
+            &fence(0),
+            &r_target,
+            bytes_target,
+            Some(EffectId::new(10)),
+        )
         .expect("store target frozen receipt");
     let (rev, _) = store
         .transition_injection_receipt_for_effect(
@@ -1095,8 +1170,20 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         )
         .unwrap();
 
-    assert_eq!(store.load_receipts_for_effect(sid, EffectId::new(10)).unwrap().len(), 1);
-    assert_eq!(store.load_receipts_for_effect(sid, EffectId::new(20)).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .load_receipts_for_effect(sid, EffectId::new(10))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .load_receipts_for_effect(sid, EffectId::new(20))
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Simulate C2: provider response completed (effect 10) BEFORE canonical adoption.
     let prov_resp_payload = serde_json::json!({
@@ -1130,7 +1217,10 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         Some(LogicalCallId::new(1)),
         EffectLifecycleState::Completed,
     );
-    let rev = store.append_journal_entry(&fence(rev), tool_done).await.unwrap();
+    let rev = store
+        .append_journal_entry(&fence(rev), tool_done)
+        .await
+        .unwrap();
 
     let pending_outcomes = store.load_pending_provider_outcomes(sid).unwrap();
     assert_eq!(pending_outcomes.len(), 1);
@@ -1188,7 +1278,11 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
     assert!(matches!(err_dangling, SdkError::NotFound(_)));
     assert!(store.load_transcript(sid, bid).await.unwrap().is_empty());
     assert_eq!(
-        store.load_injection_receipt("inj-target-10").unwrap().unwrap().delivery_state,
+        store
+            .load_injection_receipt("inj-target-10")
+            .unwrap()
+            .unwrap()
+            .delivery_state,
         DeliveryState::Acknowledged
     );
 
@@ -1259,27 +1353,44 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
 
     // 2. Real scoped canonical message blobs persisted matching retention payload_refs!
     assert_eq!(
-        store.load_blob_scoped(&msg1_ref, &session_blob_scope(sid)).unwrap(),
+        store
+            .load_blob_scoped(&msg1_ref, &session_blob_scope(sid))
+            .unwrap(),
         msg1_bytes
     );
     assert_eq!(
-        store.load_blob_scoped(&msg2_ref, &session_blob_scope(sid)).unwrap(),
+        store
+            .load_blob_scoped(&msg2_ref, &session_blob_scope(sid))
+            .unwrap(),
         msg2_bytes
     );
     assert_eq!(store.load_pending_retention(sid).unwrap().len(), 2);
 
     // 3. H12: ONLY `inj-target-10` promoted to CanonicallyAdopted; `inj-other-20` stayed Acknowledged!
     assert_eq!(
-        store.load_injection_receipt("inj-target-10").unwrap().unwrap().delivery_state,
+        store
+            .load_injection_receipt("inj-target-10")
+            .unwrap()
+            .unwrap()
+            .delivery_state,
         DeliveryState::CanonicallyAdopted
     );
     assert_eq!(
-        store.load_injection_receipt("inj-other-20").unwrap().unwrap().delivery_state,
+        store
+            .load_injection_receipt("inj-other-20")
+            .unwrap()
+            .unwrap()
+            .delivery_state,
         DeliveryState::Acknowledged
     );
 
     // 4. C2: Pending provider outcome for effect 10 is now resolved!
-    assert!(store.load_pending_provider_outcomes(sid).unwrap().is_empty());
+    assert!(
+        store
+            .load_pending_provider_outcomes(sid)
+            .unwrap()
+            .is_empty()
+    );
 
     // 5. Continuation and ID counters persisted atomically!
     assert_eq!(store.load_continuation(sid).unwrap(), Some(cont));
@@ -1500,7 +1611,11 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
     };
 
     store
-        .create_session(sample_header(parent_sid, bid1, writer, epoch), writer, epoch)
+        .create_session(
+            sample_header(parent_sid, bid1, writer, epoch),
+            writer,
+            epoch,
+        )
         .unwrap();
 
     let fence = |branch: BranchId, rev: u64| StorageFence {
@@ -1533,7 +1648,12 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
         .store_frozen_receipt(&fence(bid1, 0), &r_adopted, adopted_bytes)
         .unwrap();
     let (rev, _) = store
-        .transition_injection_receipt(&fence(bid1, rev), "inj-parent-adopted", DeliveryState::Submitted, None)
+        .transition_injection_receipt(
+            &fence(bid1, rev),
+            "inj-parent-adopted",
+            DeliveryState::Submitted,
+            None,
+        )
         .unwrap();
     let (rev, acked) = store
         .transition_injection_receipt(
@@ -1556,7 +1676,12 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
         .store_frozen_receipt(&fence(bid1, rev), &r_sub, sub_bytes)
         .unwrap();
     let (rev, _) = store
-        .transition_injection_receipt(&fence(bid1, rev), "inj-parent-submitted", DeliveryState::Submitted, None)
+        .transition_injection_receipt(
+            &fence(bid1, rev),
+            "inj-parent-submitted",
+            DeliveryState::Submitted,
+            None,
+        )
         .unwrap();
 
     let mut msg1 = sample_message(1, None, "Parent message 1", vec![acked]);
@@ -1569,7 +1694,14 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
         .commit_exchange_atomic(
             &fence(bid1, rev),
             msg1,
-            sample_journal_entry(parent_sid, bid1, 1, None, None, EffectLifecycleState::Recorded),
+            sample_journal_entry(
+                parent_sid,
+                bid1,
+                1,
+                None,
+                None,
+                EffectLifecycleState::Recorded,
+            ),
             vec![],
         )
         .await
@@ -1579,7 +1711,14 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
         .commit_exchange_atomic(
             &fence(bid1, rev),
             sample_message(2, Some(1), "Parent message 2", vec![]),
-            sample_journal_entry(parent_sid, bid1, 2, None, None, EffectLifecycleState::Recorded),
+            sample_journal_entry(
+                parent_sid,
+                bid1,
+                2,
+                None,
+                None,
+                EffectLifecycleState::Recorded,
+            ),
             vec![],
         )
         .await
@@ -1590,7 +1729,14 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
         .commit_exchange_atomic(
             &fence(bid2, rev),
             sample_message(1, None, "Other branch message", vec![]),
-            sample_journal_entry(parent_sid, bid2, 3, None, None, EffectLifecycleState::Recorded),
+            sample_journal_entry(
+                parent_sid,
+                bid2,
+                3,
+                None,
+                None,
+                EffectLifecycleState::Recorded,
+            ),
             vec![],
         )
         .await
@@ -1629,13 +1775,18 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
     );
 
     // Child inherited exact branch 1 transcript (2 messages, NOT branch 2).
-    let child_tx = store.load_transcript(child_sid, BranchId::initial()).await.unwrap();
+    let child_tx = store
+        .load_transcript(child_sid, BranchId::initial())
+        .await
+        .unwrap();
     assert_eq!(child_tx.len(), 2);
     assert_eq!(child_tx[0].entry_id, 1);
     assert_eq!(child_tx[1].entry_id, 2);
 
     // Child inherited adopted receipts with FRESH child-scoped injection_id (no H10 collision!).
-    let child_adopted = store.load_adopted_receipts(child_sid, BranchId::initial()).unwrap();
+    let child_adopted = store
+        .load_adopted_receipts(child_sid, BranchId::initial())
+        .unwrap();
     assert_eq!(child_adopted.len(), 1);
     assert_ne!(child_adopted[0].injection_id, "inj-parent-adopted");
     assert_eq!(
@@ -1681,14 +1832,31 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
                 expected_lease_epoch: child_hdr.lease_epoch,
             },
             sample_message(3, Some(2), "Child-only message 3", vec![]),
-            sample_journal_entry(child_sid, BranchId::initial(), 1, None, None, EffectLifecycleState::Recorded),
+            sample_journal_entry(
+                child_sid,
+                BranchId::initial(),
+                1,
+                None,
+                None,
+                EffectLifecycleState::Recorded,
+            ),
             vec![],
         )
         .await
         .expect("child appends independently");
     assert_eq!(child_rev1, 1);
-    assert_eq!(store.load_transcript(child_sid, BranchId::initial()).await.unwrap().len(), 3);
-    assert_eq!(store.load_transcript(parent_sid, bid1).await.unwrap().len(), 2);
+    assert_eq!(
+        store
+            .load_transcript(child_sid, BranchId::initial())
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        store.load_transcript(parent_sid, bid1).await.unwrap().len(),
+        2
+    );
 
     // Forking into an already existing session_id fails with FenceConflict.
     assert!(matches!(
@@ -1740,7 +1908,12 @@ async fn l2_list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
     assert_eq!(all.len(), 4);
     assert_eq!(
         all.iter()
-            .map(|s| (s.session_id.as_u64(), s.message_count, s.revision, s.move_state.as_str()))
+            .map(|s| (
+                s.session_id.as_u64(),
+                s.message_count,
+                s.revision,
+                s.move_state.as_str()
+            ))
             .collect::<Vec<_>>(),
         vec![
             (1, 2, 2, "Active"),
@@ -1753,15 +1926,20 @@ async fn l2_list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
     // Pagination slices!
     let page1 = store.list_sessions(2, 0).unwrap();
     assert_eq!(
-        page1.iter().map(|s| s.session_id.as_u64()).collect::<Vec<_>>(),
+        page1
+            .iter()
+            .map(|s| s.session_id.as_u64())
+            .collect::<Vec<_>>(),
         vec![1, 42]
     );
     let page2 = store.list_sessions(2, 2).unwrap();
     assert_eq!(
-        page2.iter().map(|s| s.session_id.as_u64()).collect::<Vec<_>>(),
+        page2
+            .iter()
+            .map(|s| s.session_id.as_u64())
+            .collect::<Vec<_>>(),
         vec![10_500, 99_999]
     );
     assert!(store.list_sessions(2, 4).unwrap().is_empty());
     assert!(store.list_sessions(0, 0).unwrap().is_empty());
 }
-

@@ -14,19 +14,25 @@
 //! - **Cryptographic Identity Non-Inheritance**: Changing `store_trust_root_id`, `publisher_id`,
 //!   or `artifact_digest` NEVER inherits prior grants!
 
-use crate::error::StoreError;
-use crate::fs_util::{ensure_private_dir, now_unix_ms, now_unix_secs};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
 use oms_contracts::{
     ArtifactDigest, CapabilityEpoch, CapabilityGrant, CapabilitySpec, ContentDigest,
     ExecutionContextScope, ModuleId, ModuleIdentity, ModuleTransport, PolicyEpoch, PublisherId,
     RedirectPolicy, RelativeResourcePath, StoreTrustRootId, TargetTriple,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+
+use crate::{
+    error::StoreError,
+    fs_util::{ensure_private_dir, now_unix_ms, now_unix_secs},
+};
 
 const META_POLICY_EPOCH_KEY: &str = "current_policy_epoch";
 const META_CAPABILITY_EPOCH_KEY: &str = "current_capability_epoch";
@@ -249,7 +255,8 @@ impl HostGrantStore {
     /// Verify that this Host Grant Store resides strictly OUTSIDE `project_root` (RFC-0001 §5.2).
     pub fn assert_outside_project(&self, project_root: &Path) -> Result<(), StoreError> {
         let db_canon = fs::canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
-        let proj_canon = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let proj_canon =
+            fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         if db_canon.starts_with(&proj_canon) {
             return Err(StoreError::GrantStorePathUnsafe(format!(
                 "grant store '{}' must not reside inside project directory '{}'",
@@ -504,8 +511,9 @@ impl HostGrantStore {
             // Verify full cryptographic identity equality (no version/target/transport drift).
             if &record.identity != identity {
                 return Ok(GrantCheck::Denied {
-                    reason: "module identity metadata (version/target/transport) does not match grant"
-                        .to_owned(),
+                    reason:
+                        "module identity metadata (version/target/transport) does not match grant"
+                            .to_owned(),
                     missing_capabilities: requested.to_vec(),
                 });
             }
@@ -623,10 +631,7 @@ impl HostGrantStore {
             } => Err(StoreError::CrossContextGrantDenied {
                 module_id: identity.module_id.as_str().to_owned(),
                 requested_context: execution_context_key(&requested_context),
-                granted_contexts: granted_contexts
-                    .iter()
-                    .map(execution_context_key)
-                    .collect(),
+                granted_contexts: granted_contexts.iter().map(execution_context_key).collect(),
             }),
             GrantCheck::Denied { reason, .. } => Err(StoreError::GrantDenied {
                 module_id: identity.module_id.as_str().to_owned(),
@@ -714,10 +719,7 @@ impl HostGrantStore {
 }
 
 /// Conservative capability containment check (`requested ⊆ granted`, fail-closed).
-pub fn capability_is_satisfied_by(
-    requested: &CapabilitySpec,
-    granted: &[CapabilitySpec],
-) -> bool {
+pub fn capability_is_satisfied_by(requested: &CapabilitySpec, granted: &[CapabilitySpec]) -> bool {
     granted
         .iter()
         .any(|g| single_capability_covers(g, requested))
@@ -806,9 +808,7 @@ fn single_capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec
                 allowed_program_handles: r_progs,
                 allow_network: r_net,
             },
-        ) => {
-            (!r_net || *g_net) && r_progs.iter().all(|h| g_progs.contains(h))
-        }
+        ) => (!r_net || *g_net) && r_progs.iter().all(|h| g_progs.contains(h)),
         (
             CapabilitySpec::NetworkConnect {
                 origin: g_origin,
@@ -915,7 +915,10 @@ pub(crate) fn canonicalize_network_origin(raw: &str) -> Option<String> {
 }
 
 fn origins_equal(a: &str, b: &str) -> bool {
-    match (canonicalize_network_origin(a), canonicalize_network_origin(b)) {
+    match (
+        canonicalize_network_origin(a),
+        canonicalize_network_origin(b),
+    ) {
         (Some(ca), Some(cb)) => ca == cb,
         _ => a == b,
     }
@@ -937,7 +940,9 @@ fn redirect_policy_covers(granted: &RedirectPolicy, requested: &RedirectPolicy) 
     }
 }
 
-fn decode_grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<HostGrantRecord, StoreError>> {
+fn decode_grant_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<HostGrantRecord, StoreError>> {
     let grant_id: String = row.get(0)?;
     let store_trust_root_id: String = row.get(1)?;
     let publisher_id: String = row.get(2)?;

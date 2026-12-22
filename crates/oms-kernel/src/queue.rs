@@ -2,10 +2,10 @@ use vstd::prelude::*;
 #[cfg(verus_only)]
 use vstd::std_specs::cmp::PartialEqSpecImpl;
 
-use crate::ids::{
-    ConnectionEpoch, Digest256, KernelError, QueueItemId, QueueItemIdAllocator,
+use crate::{
+    ids::{ConnectionEpoch, Digest256, KernelError, QueueItemId, QueueItemIdAllocator},
+    invariants::KernelMachine,
 };
-use crate::invariants::KernelMachine;
 
 verus! {
 

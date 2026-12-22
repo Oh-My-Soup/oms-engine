@@ -23,18 +23,18 @@ pub mod server;
 pub mod slots;
 
 pub use auth_broker::{
-    redact_for_wire, AuthBrokerService, AuthSnapshotResponse, CredentialRefresher,
-    DefaultInProcessRefresher, RedactedAuthSnapshot, RedactedCredentialEntry,
-    RefreshedTokenResult, StoredCredential, StoredCredentialInput,
+    AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DefaultInProcessRefresher,
+    RedactedAuthSnapshot, RedactedCredentialEntry, RefreshedTokenResult, StoredCredential,
+    StoredCredentialInput, redact_for_wire,
 };
 pub use client::DaemonClient;
 pub use error::{DaemonError, DaemonErrorCode};
 pub use leases::{LeaseHolder, MoveState, SessionLeaseRecord, SessionLeaseService};
 pub use protocol::{
-    decode_json_frame, encode_json_frame, read_ipc_frame, write_ipc_frame, DaemonRequest,
-    DaemonResponse, MAX_IPC_FRAME,
+    DaemonRequest, DaemonResponse, MAX_IPC_FRAME, decode_json_frame, encode_json_frame,
+    read_ipc_frame, write_ipc_frame,
 };
 pub use server::{DaemonServer, DaemonServerHandle, DaemonServices};
 pub use slots::{
-    format_lane_key, validate_lane_key, ProviderSlotBroker, SlotGrant, SlotLaneSnapshot,
+    ProviderSlotBroker, SlotGrant, SlotLaneSnapshot, format_lane_key, validate_lane_key,
 };

@@ -3,42 +3,40 @@
 //! `PromptPlanner`, streaming secret redactor, and concurrent tool execution
 //! (RFC-0001 §§2–4, §7 Phases 1B–1E, Scenarios 1–15).
 
-use crate::error::{CrashFaultPoint, RuntimeError};
-use crate::kernel_bridge::{
-    approval_context_from_binding, canonical_native_call_id, canonical_op_content_digest,
-    canonical_op_digest, canonical_tool_id, capability_sets_from_specs, content_digest_from_json,
-    digest256_from_bytes, digest256_from_content_digest, from_kernel_effect_state,
-    from_kernel_logical_call_id, non_empty_error_payload, to_kernel_batch_id, to_kernel_branch_id,
-    to_kernel_effect_id, to_kernel_execution_owner, to_kernel_logical_call_id,
-    to_kernel_scheduling_class, to_kernel_turn_id, unbounded_authority_layers,
-    validate_json_schema,
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use crate::tool_host::{RegisteredTool, ToolBackend, ToolRegistry};
+
 use async_trait::async_trait;
 use oms_compaction_kernel::{
-    find_valid_middle_cut, fits_hysteresis_budget, select_minimal_shake_stage, stage_cost,
-    validate_span_items, ShakeSpanItem, ShakeStage,
+    ShakeSpanItem, ShakeStage, find_valid_middle_cut, fits_hysteresis_budget,
+    select_minimal_shake_stage, stage_cost, validate_span_items,
 };
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
     AuthorizationDomain, BatchId, BlobRef, BranchId, CanonicalMessage, CapabilitySpec,
     ContentBlock, ContentDigest, Continuation, DeliveryState, EffectId, EffectLifecycleState,
-    EngineEvent, EngineId, ExecutionContextScope, ExecutionOwner, IdempotencyKey,
-    InjectionReceipt, JournalEntry, LeaseEpoch, LogicalCallId, MessageRole, MiddlewareProposal,
-    ModuleId, PromptRegion, ProviderEvent, ProviderFinishReason, ProviderRequestPlan,
-    ProviderTurnResult, RelativeResourcePath, ReplayAttachment, ResourceHandleId, RetentionRecord,
-    RetentionStatus, RunId, SessionHeader, SessionId, StorageFence, TokenUsage, ToolCallSpec,
-    ToolInvocation, ToolOutcome, ToolOutput, ToolProgressUpdate, ToolResultBlock, TrajectoryEvent,
-    TurnId, SESSION_SCHEMA_VERSION,
+    EngineEvent, EngineId, ExecutionContextScope, ExecutionOwner, IdempotencyKey, InjectionReceipt,
+    JournalEntry, LeaseEpoch, LogicalCallId, MessageRole, MiddlewareProposal, ModuleId,
+    PromptRegion, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult,
+    RelativeResourcePath, ReplayAttachment, ResourceHandleId, RetentionRecord, RetentionStatus,
+    RunId, SESSION_SCHEMA_VERSION, SessionHeader, SessionId, StorageFence, TokenUsage,
+    ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput, ToolProgressUpdate, ToolResultBlock,
+    TrajectoryEvent, TurnId,
 };
 use oms_kernel::{
-    self, admit_capability, evaluate_policy, ApprovalBinding, ApprovalChannel, ApprovalMode,
-    AuthorityLayers, CallProposal, ContributionIdAllocator, ContributionRecord, DenyReason,
-    EffectCall, EntryKind, FencedWriteGuard, FrontierScheduler, KernelError,
-    LateEvidenceDisposition, LeaseState, LogicalCallIdAllocator as KernelLogicalCallIdAllocator,
-    MoveState as KernelMoveState, NativeCorrelationPolicy, NonExecutionProof, PolicyDecision,
-    PolicyEvalInput, ProgressClassification, Revision as KernelRevision, SessionArena, TurnBatch,
-    WriterId as KernelWriterId,
+    self, ApprovalBinding, ApprovalChannel, ApprovalMode, AuthorityLayers, CallProposal,
+    ContributionIdAllocator, ContributionRecord, DenyReason, EffectCall, EntryKind,
+    FencedWriteGuard, FrontierScheduler, KernelError, LateEvidenceDisposition, LeaseState,
+    LogicalCallIdAllocator as KernelLogicalCallIdAllocator, MoveState as KernelMoveState,
+    NativeCorrelationPolicy, NonExecutionProof, PolicyDecision, PolicyEvalInput,
+    ProgressClassification, Revision as KernelRevision, SessionArena, TurnBatch,
+    WriterId as KernelWriterId, admit_capability, evaluate_policy,
 };
 use oms_memory_local::{LocalMemorySystem, PromptPlanner, ReplayResult};
 use oms_sdk::{
@@ -47,18 +45,30 @@ use oms_sdk::{
 };
 use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
 use oms_storage_sqlite::{
-    context_blob_scope, session_blob_scope, GroupedExchangeCommit, SessionIdCounters,
-    SqliteSessionStore, UNSCOPED_BLOB_SCOPE,
+    GroupedExchangeCommit, SessionIdCounters, SqliteSessionStore, UNSCOPED_BLOB_SCOPE,
+    context_blob_scope, session_blob_scope,
 };
 use oms_wire::WireError;
 use semver::Version;
-use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc};
-use tokio::task::JoinSet;
+use serde_json::{Value, json};
+use tokio::{
+    sync::{broadcast, mpsc},
+    task::JoinSet,
+};
+
+use crate::{
+    error::{CrashFaultPoint, RuntimeError},
+    kernel_bridge::{
+        approval_context_from_binding, canonical_native_call_id, canonical_op_content_digest,
+        canonical_op_digest, canonical_tool_id, capability_sets_from_specs,
+        content_digest_from_json, digest256_from_bytes, digest256_from_content_digest,
+        from_kernel_effect_state, from_kernel_logical_call_id, non_empty_error_payload,
+        to_kernel_batch_id, to_kernel_branch_id, to_kernel_effect_id, to_kernel_execution_owner,
+        to_kernel_logical_call_id, to_kernel_scheduling_class, to_kernel_turn_id,
+        unbounded_authority_layers, validate_json_schema,
+    },
+    tool_host::{RegisteredTool, ToolBackend, ToolRegistry},
+};
 
 /// Default prompt byte budget for [`PromptPlanner::plan`].
 pub const DEFAULT_PROMPT_BUDGET_BYTES: usize = 256 * 1024;
@@ -392,7 +402,8 @@ impl SessionCoordinatorBuilder {
     /// Convenience helper wiring a [`LocalMemorySystem`] as both [`MemorySystem`] and
     /// [`ContributionBlobLoader`].
     pub fn with_local_memory(mut self, memory: Arc<LocalMemorySystem>) -> Self {
-        let loader: Arc<dyn ContributionBlobLoader> = Arc::clone(&memory) as Arc<dyn ContributionBlobLoader>;
+        let loader: Arc<dyn ContributionBlobLoader> =
+            Arc::clone(&memory) as Arc<dyn ContributionBlobLoader>;
         let mem: Arc<dyn MemorySystem> = memory;
         self.memory = Some(mem);
         self.contribution_loader = Some(loader);
@@ -487,9 +498,9 @@ impl SessionCoordinatorBuilder {
             updated_at_unix_ms: now,
         };
 
-        let created =
-            self.store
-                .create_session(header, self.config.engine_id, initial_lease)?;
+        let created = self
+            .store
+            .create_session(header, self.config.engine_id, initial_lease)?;
         let id_counters = self
             .store
             .load_session_id_counters(self.config.session_id)?;
@@ -704,14 +715,18 @@ impl SessionCoordinatorBuilder {
             historical_middleware_injection_ids,
             active_run: Arc::new(std::sync::Mutex::new(None)),
             next_run_id: RunId::new(id_counters.next_run_id),
-            next_turn_id: TurnId::new(max_turn_id.checked_add(1).ok_or_else(|| {
-                RuntimeError::Kernel(KernelError::IdExhausted)
-            })?),
+            next_turn_id: TurnId::new(
+                max_turn_id
+                    .checked_add(1)
+                    .ok_or_else(|| RuntimeError::Kernel(KernelError::IdExhausted))?,
+            ),
             next_attempt_id: oms_contracts::AttemptId::new(id_counters.next_attempt_id),
             next_batch_id: BatchId::new(id_counters.next_batch_id),
-            next_effect_id: EffectId::new(max_effect_id.checked_add(1).ok_or_else(|| {
-                RuntimeError::Kernel(KernelError::IdExhausted)
-            })?),
+            next_effect_id: EffectId::new(
+                max_effect_id
+                    .checked_add(1)
+                    .ok_or_else(|| RuntimeError::Kernel(KernelError::IdExhausted))?,
+            ),
             logical_call_id_alloc: KernelLogicalCallIdAllocator::new(
                 max_logical_call_id
                     .checked_add(1)
@@ -747,8 +762,7 @@ impl SessionCoordinatorBuilder {
             let k_lcid = to_kernel_logical_call_id(
                 entry.logical_call_id.unwrap_or_else(LogicalCallId::initial),
             );
-            let k_eid =
-                to_kernel_effect_id(entry.effect_id.unwrap_or_else(EffectId::initial));
+            let k_eid = to_kernel_effect_id(entry.effect_id.unwrap_or_else(EffectId::initial));
             let k_tid = canonical_tool_id(tool_name.as_deref().unwrap_or("provider_turn"));
             let k_digest = digest256_from_content_digest(&entry.payload_digest);
 
@@ -814,13 +828,14 @@ impl SessionCoordinatorBuilder {
                         rec.submit(k_eid)?;
                         rec.mark_delivery_unknown()?;
                         let fence = coordinator.storage_fence();
-                        let (new_rev, _) = coordinator.store.transition_injection_receipt_for_effect(
-                            &fence,
-                            &inj_id,
-                            DeliveryState::DeliveryUnknown,
-                            None,
-                            entry.effect_id,
-                        )?;
+                        let (new_rev, _) =
+                            coordinator.store.transition_injection_receipt_for_effect(
+                                &fence,
+                                &inj_id,
+                                DeliveryState::DeliveryUnknown,
+                                None,
+                                entry.effect_id,
+                            )?;
                         coordinator.observed_rev = new_rev;
                         recovered_unknown_receipts.push(inj_id);
                     }
@@ -1455,11 +1470,8 @@ impl SessionCoordinator {
 
         // 1. Identify atomic `ToolCall <-> ToolResult` exchange groups and protected tail.
         let group_ids = assign_atomic_exchange_groups(&source_messages);
-        let protected_flags = compute_protected_flags(
-            &source_messages,
-            &group_ids,
-            context_limit_tokens,
-        );
+        let protected_flags =
+            compute_protected_flags(&source_messages, &group_ids, context_limit_tokens);
 
         // 2. Build progressive stage-1/2/3 candidate projections & verified `ShakeSpanItem`s.
         let mut stage1_messages = Vec::with_capacity(messages_before);
@@ -1517,9 +1529,8 @@ impl SessionCoordinator {
             ));
         }
 
-        let before_tokens = stage_cost(&shake_items, ShakeStage::Stage0None).map_err(|e| {
-            RuntimeError::Internal(format!("compaction stage0 cost error: {e:?}"))
-        })?;
+        let before_tokens = stage_cost(&shake_items, ShakeStage::Stage0None)
+            .map_err(|e| RuntimeError::Internal(format!("compaction stage0 cost error: {e:?}")))?;
 
         // Already within 80% hysteresis ceiling: no compaction mutation needed.
         if fits_hysteresis_budget(before_tokens, context_limit_tokens) {
@@ -1539,12 +1550,14 @@ impl SessionCoordinator {
 
         let (mut compacted_messages, mut applied_stage) = match selected_stage {
             ShakeStage::Stage0None => (source_messages.clone(), ShakeStage::Stage0None),
-            ShakeStage::Stage1PruneOldToolOutputs => {
-                (stage1_messages.clone(), ShakeStage::Stage1PruneOldToolOutputs)
-            }
-            ShakeStage::Stage2FoldThinkingTraces => {
-                (stage2_messages.clone(), ShakeStage::Stage2FoldThinkingTraces)
-            }
+            ShakeStage::Stage1PruneOldToolOutputs => (
+                stage1_messages.clone(),
+                ShakeStage::Stage1PruneOldToolOutputs,
+            ),
+            ShakeStage::Stage2FoldThinkingTraces => (
+                stage2_messages.clone(),
+                ShakeStage::Stage2FoldThinkingTraces,
+            ),
             ShakeStage::Stage3SummarizeMiddleSpan => {
                 let summarized = build_stage3_middle_span_projection(
                     &stage2_messages,
@@ -1564,10 +1577,7 @@ impl SessionCoordinator {
             }
         };
 
-        let mut after_tokens: u64 = compacted_messages
-            .iter()
-            .map(estimate_message_tokens)
-            .sum();
+        let mut after_tokens: u64 = compacted_messages.iter().map(estimate_message_tokens).sum();
 
         // Escalate cleanly if realized summary wrapper tokens slightly exceed 80% budget.
         if !fits_hysteresis_budget(after_tokens, context_limit_tokens)
@@ -1580,10 +1590,7 @@ impl SessionCoordinator {
                 context_limit_tokens,
             )?;
             applied_stage = ShakeStage::Stage3SummarizeMiddleSpan;
-            after_tokens = compacted_messages
-                .iter()
-                .map(estimate_message_tokens)
-                .sum();
+            after_tokens = compacted_messages.iter().map(estimate_message_tokens).sum();
         }
         if !fits_hysteresis_budget(after_tokens, context_limit_tokens)
             && applied_stage.rank() < ShakeStage::Stage4AggressiveTailOnly.rank()
@@ -1594,15 +1601,14 @@ impl SessionCoordinator {
                 context_limit_tokens,
             )?;
             applied_stage = ShakeStage::Stage4AggressiveTailOnly;
-            after_tokens = compacted_messages
-                .iter()
-                .map(estimate_message_tokens)
-                .sum();
+            after_tokens = compacted_messages.iter().map(estimate_message_tokens).sum();
         }
 
         // Hard mathematical invariant verification: `5 * after_tokens <= 4 * context_limit_tokens`.
         if !fits_hysteresis_budget(after_tokens, context_limit_tokens) {
-            return Err(RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible));
+            return Err(RuntimeError::Kernel(
+                KernelError::CompactionBudgetInfeasible,
+            ));
         }
 
         let messages_after = compacted_messages.len();
@@ -1698,8 +1704,7 @@ impl SessionCoordinator {
             .unwrap_or_default()
             .into_iter()
             .filter(|r| {
-                !self.is_middleware_receipt(r)
-                    && !self.revoked_scopes.contains(&r.visibility_scope)
+                !self.is_middleware_receipt(r) && !self.revoked_scopes.contains(&r.visibility_scope)
             })
             .collect();
 
@@ -1725,9 +1730,7 @@ impl SessionCoordinator {
         plan.plan_digest = content_digest_from_json(&plan_json);
 
         let (prov_tx, mut prov_rx) = mpsc::channel::<ProviderEvent>(64);
-        let drain_task = tokio::spawn(async move {
-            while prov_rx.recv().await.is_some() {}
-        });
+        let drain_task = tokio::spawn(async move { while prov_rx.recv().await.is_some() {} });
 
         let turn_result = self.provider.stream_turn(plan, prov_tx).await?;
         let _ = drain_task.await;
@@ -1926,11 +1929,11 @@ impl SessionCoordinator {
                 .collect();
             let sid = self.session_id;
             let store_ref = &self.store;
-            let replay = self.planner.replay_from_frozen_receipts(
-                &adopted,
-                &self.revoked_scopes,
-                |r| store_ref.load_receipt_content(&r.injection_id, sid),
-            )?;
+            let replay =
+                self.planner
+                    .replay_from_frozen_receipts(&adopted, &self.revoked_scopes, |r| {
+                        store_ref.load_receipt_content(&r.injection_id, sid)
+                    })?;
             let active_ids: BTreeSet<&str> = replay
                 .replayed_injection_ids
                 .iter()
@@ -2196,13 +2199,15 @@ impl SessionCoordinator {
                 for (receipt, k_rec) in &mut active_frozen_contributions {
                     let _ = k_rec.resolve_non_delivery(NonExecutionProof::ProvenNotStarted);
                     let fence = self.storage_fence();
-                    if let Ok((new_rev, updated)) = self.store.transition_injection_receipt_for_effect(
-                        &fence,
-                        &receipt.injection_id,
-                        DeliveryState::NotDelivered,
-                        None,
-                        Some(provider_effect_id),
-                    ) {
+                    if let Ok((new_rev, updated)) =
+                        self.store.transition_injection_receipt_for_effect(
+                            &fence,
+                            &receipt.injection_id,
+                            DeliveryState::NotDelivered,
+                            None,
+                            Some(provider_effect_id),
+                        )
+                    {
                         self.observed_rev = new_rev;
                         *receipt = updated;
                     }
@@ -2244,13 +2249,15 @@ impl SessionCoordinator {
                 for (receipt, k_rec) in &mut active_frozen_contributions {
                     let _ = k_rec.resolve_non_delivery(NonExecutionProof::ProvenNotStarted);
                     let fence = self.storage_fence();
-                    if let Ok((new_rev, updated)) = self.store.transition_injection_receipt_for_effect(
-                        &fence,
-                        &receipt.injection_id,
-                        DeliveryState::NotDelivered,
-                        None,
-                        Some(provider_effect_id),
-                    ) {
+                    if let Ok((new_rev, updated)) =
+                        self.store.transition_injection_receipt_for_effect(
+                            &fence,
+                            &receipt.injection_id,
+                            DeliveryState::NotDelivered,
+                            None,
+                            Some(provider_effect_id),
+                        )
+                    {
                         self.observed_rev = new_rev;
                         *receipt = updated;
                     }
@@ -2269,8 +2276,7 @@ impl SessionCoordinator {
                     }),
                 ) {
                     let fence = self.storage_fence();
-                    if let Ok(new_rev) =
-                        self.store.append_journal_entry(&fence, denied_entry).await
+                    if let Ok(new_rev) = self.store.append_journal_entry(&fence, denied_entry).await
                     {
                         self.observed_rev = new_rev;
                     }
@@ -2399,9 +2405,7 @@ impl SessionCoordinator {
                         }),
                     )?;
                     let fence = self.storage_fence();
-                    if let Ok(new_rev) =
-                        self.store.append_journal_entry(&fence, fail_entry).await
-                    {
+                    if let Ok(new_rev) = self.store.append_journal_entry(&fence, fail_entry).await {
                         self.observed_rev = new_rev;
                     }
                     if was_cancelled {
@@ -2721,8 +2725,7 @@ impl SessionCoordinator {
                             message
                         };
                         let _ = event_tx.send(EngineEvent::Warning {
-                            code: provider_code
-                                .unwrap_or_else(|| "provider_refusal".to_owned()),
+                            code: provider_code.unwrap_or_else(|| "provider_refusal".to_owned()),
                             message: safe_msg,
                         });
                     }
@@ -3046,10 +3049,7 @@ impl SessionCoordinator {
                             lcid.as_u64()
                         ),
                         severity: registered.descriptor.approval_severity,
-                        summary: format!(
-                            "Approve tool `{tool_name}` (call {})",
-                            lcid.as_u64()
-                        ),
+                        summary: format!("Approve tool `{tool_name}` (call {})", lcid.as_u64()),
                         requested_capabilities: effective_caps.clone(),
                         binding: contract_binding.clone(),
                         speculation_class: registered.descriptor.speculation_class,
@@ -3079,10 +3079,8 @@ impl SessionCoordinator {
                         }
                         ApprovalDecision::ApprovedOnce { binding, .. }
                         | ApprovalDecision::ApprovedForScope { binding, .. } => {
-                            let approved_ctx = approval_context_from_binding(
-                                &binding,
-                                resolved_path.as_deref(),
-                            );
+                            let approved_ctx =
+                                approval_context_from_binding(&binding, resolved_path.as_deref());
                             let bound = match ApprovalBinding::mint(
                                 self.approval_policy.channel_kind,
                                 approved_ctx,
@@ -3201,8 +3199,7 @@ impl SessionCoordinator {
             if let Some(mutated_args) = post_approval_mutated_args {
                 let (mutated_handles, mutated_path, mutated_caps) =
                     resolve_invocation_resources(&registered.descriptor, &mutated_args);
-                let mutated_content_digest =
-                    canonical_op_content_digest(&tool_name, &mutated_args);
+                let mutated_content_digest = canonical_op_content_digest(&tool_name, &mutated_args);
                 let live_reauth = self.epochs.current();
                 let mutated_contract_binding = AuthorizationBinding {
                     finalized_op_digest: mutated_content_digest,
@@ -3371,10 +3368,8 @@ impl SessionCoordinator {
                         }
                         ApprovalDecision::ApprovedOnce { binding, .. }
                         | ApprovalDecision::ApprovedForScope { binding, .. } => {
-                            let fresh_ctx = approval_context_from_binding(
-                                &binding,
-                                mutated_path.as_deref(),
-                            );
+                            let fresh_ctx =
+                                approval_context_from_binding(&binding, mutated_path.as_deref());
                             let fresh_binding = match ApprovalBinding::mint(
                                 self.approval_policy.channel_kind,
                                 fresh_ctx,
@@ -3412,11 +3407,7 @@ impl SessionCoordinator {
                                 ));
                                 batch.deny_prepared_call(
                                     idx,
-                                    non_empty_error_payload(
-                                        403,
-                                        "reapproval_invalidated",
-                                        &reason,
-                                    ),
+                                    non_empty_error_payload(403, "reapproval_invalidated", &reason),
                                 )?;
                                 slots[idx].final_outcome = Some(ToolOutcome::Denied {
                                     reason,
@@ -3615,7 +3606,9 @@ impl SessionCoordinator {
                     }
                     let reason = match (epoch_check, binding_check) {
                         (Err(e), _) => format!("broker pre-I/O rejected stale epoch: {e}"),
-                        (_, Err(e)) => format!("broker pre-I/O approval revalidation failed: {e:?}"),
+                        (_, Err(e)) => {
+                            format!("broker pre-I/O approval revalidation failed: {e:?}")
+                        }
                         _ => unreachable!(),
                     };
                     batch.reject_post_commit_call(
@@ -3908,14 +3901,13 @@ impl SessionCoordinator {
         let mut terminal_journal_entries: Vec<JournalEntry> = Vec::with_capacity(slots.len() + 2);
         for (idx, slot) in slots.iter().enumerate() {
             if slot.needs_terminal_journal {
-                let redacted_outcome = self.redact_tool_outcome(
-                    slot.final_outcome.clone().unwrap_or_else(|| {
+                let redacted_outcome =
+                    self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
                         ToolOutcome::OutcomeUnknown {
                             reason: "missing runtime outcome for recorded kernel effect".to_owned(),
                             last_observed_state: EffectLifecycleState::Recorded,
                         }
-                    }),
-                );
+                    }));
                 let terminal_state = match &redacted_outcome {
                     ToolOutcome::Completed { .. } => EffectLifecycleState::Completed,
                     ToolOutcome::Failed { .. } => EffectLifecycleState::Failed,
@@ -4014,12 +4006,13 @@ impl SessionCoordinator {
 
         for published in batch.published_outcomes() {
             let slot = &slots[published.canonical_index];
-            let outcome = self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
-                ToolOutcome::OutcomeUnknown {
-                    reason: "missing runtime outcome for recorded kernel effect".to_owned(),
-                    last_observed_state: EffectLifecycleState::Recorded,
-                }
-            }));
+            let outcome =
+                self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
+                    ToolOutcome::OutcomeUnknown {
+                        reason: "missing runtime outcome for recorded kernel effect".to_owned(),
+                        last_observed_state: EffectLifecycleState::Recorded,
+                    }
+                }));
             let block = ToolResultBlock {
                 logical_call_id: from_kernel_logical_call_id(published.logical_call_id),
                 provider_call_id: slot.spec.provider_call_id.clone(),
@@ -4127,7 +4120,9 @@ impl SessionCoordinator {
         }
         for block in &ordered_results {
             let summary_text = match &block.outcome {
-                ToolOutcome::Completed { output } => extract_text_from_blocks(&output.content_blocks),
+                ToolOutcome::Completed { output } => {
+                    extract_text_from_blocks(&output.content_blocks)
+                }
                 ToolOutcome::Failed { message, .. } => message.clone(),
                 ToolOutcome::Denied { reason, .. } => reason.clone(),
                 ToolOutcome::Cancelled { reason, .. } => reason.clone(),
@@ -4261,12 +4256,13 @@ impl SessionCoordinator {
         while *emitted_count < published.len() {
             let item = published[*emitted_count];
             let slot = &slots[item.canonical_index];
-            let outcome = self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
-                ToolOutcome::OutcomeUnknown {
-                    reason: "outcome unavailable at publication".to_owned(),
-                    last_observed_state: EffectLifecycleState::Recorded,
-                }
-            }));
+            let outcome =
+                self.redact_tool_outcome(slot.final_outcome.clone().unwrap_or_else(|| {
+                    ToolOutcome::OutcomeUnknown {
+                        reason: "outcome unavailable at publication".to_owned(),
+                        last_observed_state: EffectLifecycleState::Recorded,
+                    }
+                }));
             let result = ToolResultBlock {
                 logical_call_id: from_kernel_logical_call_id(item.logical_call_id),
                 provider_call_id: slot.spec.provider_call_id.clone(),
@@ -4545,12 +4541,7 @@ impl SessionCoordinator {
         redact_json_value_recursive(value, redactor)
     }
 
-    async fn emit_trajectory_event(
-        &self,
-        turn_id: Option<TurnId>,
-        category: &str,
-        payload: Value,
-    ) {
+    async fn emit_trajectory_event(&self, turn_id: Option<TurnId>, category: &str, payload: Value) {
         if self.observers.is_empty() {
             return;
         }
@@ -4568,7 +4559,8 @@ impl SessionCoordinator {
         };
         for obs in &self.observers {
             // Bounded non-blocking delivery: observer slowness or errors never stall or fail a turn.
-            let _ = tokio::time::timeout(Duration::from_millis(25), obs.observe(event.clone())).await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(25), obs.observe(event.clone())).await;
         }
     }
 
@@ -4738,9 +4730,7 @@ fn runtime_error_code(err: &RuntimeError) -> &'static str {
 // ============================================================================
 
 fn estimate_message_tokens(msg: &CanonicalMessage) -> u64 {
-    let bytes = serde_json::to_vec(msg)
-        .map(|v| v.len() as u64)
-        .unwrap_or(0);
+    let bytes = serde_json::to_vec(msg).map(|v| v.len() as u64).unwrap_or(0);
     bytes.div_ceil(4).saturating_add(4)
 }
 
@@ -4999,8 +4989,8 @@ fn build_stage3_middle_span_projection(
     // Fallback to verified `oms_compaction_kernel::find_valid_middle_cut` if summary cost
     // prevented `plan_compaction` from admitting a summary stub.
     let desired = messages.len() / 2;
-    let cut = find_valid_middle_cut(shake_items, 0, desired, messages.len())
-        .unwrap_or(messages.len());
+    let cut =
+        find_valid_middle_cut(shake_items, 0, desired, messages.len()).unwrap_or(messages.len());
     let mut out = Vec::new();
     for (idx, msg) in messages.iter().enumerate() {
         if idx >= cut || shake_items[idx].protected {
@@ -5051,7 +5041,11 @@ struct BroadcastProgressSink {
 
 #[async_trait]
 impl ProgressSink for BroadcastProgressSink {
-    async fn report(&self, mut update: ToolProgressUpdate, _chunk: Vec<u8>) -> Result<(), SdkError> {
+    async fn report(
+        &self,
+        mut update: ToolProgressUpdate,
+        _chunk: Vec<u8>,
+    ) -> Result<(), SdkError> {
         if let Some(ref redactor) = self.redactor {
             let safe = redactor.redact_bytes(update.message.as_bytes());
             update.message = String::from_utf8_lossy(&safe).into_owned();

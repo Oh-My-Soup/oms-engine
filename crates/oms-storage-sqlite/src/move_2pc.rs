@@ -27,18 +27,12 @@
 //!    conservatively aborts back to `source = Active` with a strictly bumped `lease_epoch` (fencing
 //!    pre-move writers) and cleans/fences `dest = AbortedInbound` if coordinator remained `Pending`.
 
-use crate::jsonl_migration::{
-    collect_message_blob_refs, load_transcript_arena_conn, TranscriptArenaRow,
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::Path,
+    sync::{Arc, Mutex},
 };
-use crate::schema::{
-    configure_pragmas, context_blob_scope, i64_to_u64, lifecycle_state_to_db, now_unix_ms,
-    retention_status_to_db, session_blob_scope, sha256_hex_from_blob_ref, sqlite_err, u64_to_i64,
-    verify_digest_and_blob_ref, MoveState, UNSCOPED_BLOB_SCOPE,
-};
-use crate::store::{
-    harden_sqlite_db_files, insert_injection_receipt_tx, persist_verified_blob_tx,
-    prepare_private_sqlite_path, verify_blob_persisted_tx, SqliteSessionStore,
-};
+
 use oms_contracts::{
     BlobRef, BranchId, ContentDigest, ContractError, EngineId, ExecutionContextScope,
     InjectionReceipt, JournalEntry, LeaseEpoch, RetentionRecord, RetentionStatus, SessionHeader,
@@ -46,18 +40,30 @@ use oms_contracts::{
 };
 use oms_move_kernel::{
     CoordinatorDecision, DestNodeState, LeaseEpoch as KernelLeaseEpoch, Move2pcMachine,
-    MoveKernelError, MoveTxId, NodeId, NodeMoveMode, PayloadDigest256, SessionRev,
-    SourceNodeState, WriterId,
+    MoveKernelError, MoveTxId, NodeId, NodeMoveMode, PayloadDigest256, SessionRev, SourceNodeState,
+    WriterId,
 };
 use oms_sdk::SdkError;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
 use thiserror::Error;
+
+use crate::{
+    jsonl_migration::{TranscriptArenaRow, collect_message_blob_refs, load_transcript_arena_conn},
+    schema::{
+        MoveState, UNSCOPED_BLOB_SCOPE, configure_pragmas, context_blob_scope, i64_to_u64,
+        lifecycle_state_to_db, now_unix_ms, retention_status_to_db, session_blob_scope,
+        sha256_hex_from_blob_ref, sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
+    },
+    store::{
+        SqliteSessionStore, harden_sqlite_db_files, insert_injection_receipt_tx,
+        persist_verified_blob_tx, prepare_private_sqlite_path, verify_blob_persisted_tx,
+    },
+};
 
 /// Domain separation prefix for 256-bit canonical session move snapshot digests.
 pub const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
@@ -468,8 +474,10 @@ impl TwoPhaseMoveCoordinator {
             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
         }
         let conn = self.lock_conn()?;
-        Ok(load_coordinator_tx_with_reserved_conn(&conn, tx_id.as_u64())?
-            .is_some_and(|(_, reserved)| reserved))
+        Ok(
+            load_coordinator_tx_with_reserved_conn(&conn, tx_id.as_u64())?
+                .is_some_and(|(_, reserved)| reserved),
+        )
     }
 
     /// Load the durable coordinator transaction record for `tx_id`, if registered.
@@ -542,9 +550,10 @@ impl TwoPhaseMoveCoordinator {
                     ],
                 )
                 .map_err(sqlite_err)?;
-                let rec = load_coordinator_tx_conn(&tx, prepared_source.tx_id)?.ok_or_else(
-                    || SdkError::Internal("updated coordinator tx missing".to_owned()),
-                )?;
+                let rec =
+                    load_coordinator_tx_conn(&tx, prepared_source.tx_id)?.ok_or_else(|| {
+                        SdkError::Internal("updated coordinator tx missing".to_owned())
+                    })?;
                 tx.commit().map_err(sqlite_err)?;
                 return Ok(rec);
             }
@@ -726,7 +735,8 @@ impl TwoPhaseMoveCoordinator {
                 observed: dst.revision,
             });
         }
-        if live_dst_digest != live_src_digest || dst_meta.snapshot_digest != src_meta.snapshot_digest
+        if live_dst_digest != live_src_digest
+            || dst_meta.snapshot_digest != src_meta.snapshot_digest
         {
             return Err(SessionMoveError::DigestMismatch {
                 context: format!("coordinator commit check for session {session_id}"),
@@ -851,10 +861,7 @@ impl SqliteSessionStore {
     /// Validate a fenced mutation attempt against this node's live `(move_state, revision,
     /// lease_holder, lease_epoch, lease_valid)` using the Verus-verified
     /// [`oms_move_kernel::validate_fenced_write_on_node`] predicate.
-    pub fn validate_fenced_mutation(
-        &self,
-        fence: &StorageFence,
-    ) -> Result<u64, SessionMoveError> {
+    pub fn validate_fenced_mutation(&self, fence: &StorageFence) -> Result<u64, SessionMoveError> {
         let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
         let conn = self.lock_conn()?;
         let row: Option<(i64, i64, i64, i64, String)> = conn
@@ -1197,7 +1204,12 @@ pub fn prepare_source_move_out(
                  move_state = 'PreparingMove',
                  move_tx_id = ?3
              WHERE session_id = ?4 AND move_state = 'Active'",
-            params![updated_header_json, bumped_epoch_i64, tx_id_i64, session_id_i64],
+            params![
+                updated_header_json,
+                bumped_epoch_i64,
+                tx_id_i64,
+                session_id_i64
+            ],
         )
         .map_err(sqlite_err)?;
     if changed != 1 {
@@ -1421,7 +1433,8 @@ pub fn prepare_dest_move_in(
             }
             MoveState::Active => {
                 if let Some(meta) = &existing_meta {
-                    if meta.role == NodeRole::Destination && meta.active_tx_id == Some(tx_id.as_u64())
+                    if meta.role == NodeRole::Destination
+                        && meta.active_tx_id == Some(tx_id.as_u64())
                     {
                         return Err(SessionMoveError::CommitAlreadyDecided {
                             tx_id: tx_id.as_u64(),
@@ -1468,9 +1481,9 @@ pub fn prepare_dest_move_in(
     }
 
     // 2. Stage session header (`move_state = 'PreparedInbound'`, `lease_valid = 0`) + all tables!
-    let tentative_dest_epoch = initial_dest_epoch.checked_add(1).ok_or(
-        SessionMoveError::Kernel(MoveKernelError::CounterOverflow),
-    )?;
+    let tentative_dest_epoch = initial_dest_epoch
+        .checked_add(1)
+        .ok_or(SessionMoveError::Kernel(MoveKernelError::CounterOverflow))?;
     let mut staged_header = bundle.header.clone();
     staged_header.lease_epoch = LeaseEpoch::new(tentative_dest_epoch);
     let staged_header_json = serde_json::to_string(&staged_header)
@@ -1854,8 +1867,9 @@ pub fn finalize_source_moved_out(
         CoordinatorDecision::Commit => {}
     }
 
-    let dst_obs = inspect_node_session_state(dest, session_id, false)?
-        .ok_or(SessionMoveError::Kernel(MoveKernelError::InvalidPhaseTransition))?;
+    let dst_obs = inspect_node_session_state(dest, session_id, false)?.ok_or(
+        SessionMoveError::Kernel(MoveKernelError::InvalidPhaseTransition),
+    )?;
     let dst_meta = dst_obs
         .move_meta
         .ok_or(SessionMoveError::Kernel(MoveKernelError::TxMismatch))?;
@@ -2071,16 +2085,15 @@ pub fn abort_two_phase_move(
     if coord_is_reserved {
         let src_prepared_for_this_tx = src_obs.move_state == MoveState::PreparingMove
             && src_obs.move_tx_id == Some(tx_id.as_u64())
-            && src_obs
-                .move_meta
-                .as_ref()
-                .is_some_and(|m| m.role == NodeRole::Source && m.active_tx_id == Some(tx_id.as_u64()));
+            && src_obs.move_meta.as_ref().is_some_and(|m| {
+                m.role == NodeRole::Source && m.active_tx_id == Some(tx_id.as_u64())
+            });
         let dst_prepared_for_this_tx = dst_obs.as_ref().is_some_and(|d| {
             d.move_state == MoveState::PreparedInbound
                 && d.move_tx_id == Some(tx_id.as_u64())
-                && d.move_meta
-                    .as_ref()
-                    .is_some_and(|m| m.role == NodeRole::Destination && m.active_tx_id == Some(tx_id.as_u64()))
+                && d.move_meta.as_ref().is_some_and(|m| {
+                    m.role == NodeRole::Destination && m.active_tx_id == Some(tx_id.as_u64())
+                })
         });
 
         if !src_prepared_for_this_tx && !dst_prepared_for_this_tx {
@@ -2646,7 +2659,7 @@ fn load_coordinator_tx_with_reserved_conn(
         other => {
             return Err(SessionMoveError::Storage(SdkError::Internal(format!(
                 "corrupt coordinator decision `{other}`"
-            ))))
+            ))));
         }
     };
     let digest_bytes = decode_digest_hex_32(&digest_hex)?;
@@ -3807,8 +3820,9 @@ fn stage_transcript_arena_tx(
             None => None,
         };
         let created_i64 = u64_to_i64(row.created_at_unix_ms, "created_at_unix_ms")?;
-        let msg_json = serde_json::to_string(&row.message)
-            .map_err(|e| SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}")))?;
+        let msg_json = serde_json::to_string(&row.message).map_err(|e| {
+            SdkError::Internal(format!("failed to serialize CanonicalMessage: {e}"))
+        })?;
 
         if preserve_exact_seq {
             let seq_i64 = u64_to_i64(row.seq, "seq")?;
@@ -4092,7 +4106,10 @@ fn compute_canonical_snapshot_digest(
     hash_u64(&mut hasher, header.session_id.as_u64());
     hash_u64(&mut hasher, header.active_branch_id.as_u64());
     hash_u64(&mut hasher, header.revision);
-    hash_canonical_value(&mut hasher, &serde_json::to_value(&header.context_scope).map_err(json_err)?);
+    hash_canonical_value(
+        &mut hasher,
+        &serde_json::to_value(&header.context_scope).map_err(json_err)?,
+    );
     hash_bytes(&mut hasher, header.schema_version.to_string().as_bytes());
     hash_u64(&mut hasher, header.created_at_unix_ms);
     match title {
@@ -4235,8 +4252,7 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
         }
         Value::Object(map) => {
             hasher.update([0x06]);
-            let sorted: BTreeMap<&str, &Value> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
             hash_u64(hasher, sorted.len() as u64);
             for (k, v) in sorted {
                 hash_bytes(hasher, k.as_bytes());

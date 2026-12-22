@@ -2,6 +2,7 @@
 name = "oms-store"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100.1"
 description = "Signed module installer and permission grant store for OMS"
 license = "MIT"
 
@@ -18,7 +19,11 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
 rand_core = { version = "0.6", features = ["getrandom"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+    "stream",
+] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -46,3 +51,6 @@ tempfile = "3"
 [[bin]]
 name = "oms-store-test-tool"
 path = "src/bin/oms_store_test_tool.rs"
+
+[lints]
+workspace = true

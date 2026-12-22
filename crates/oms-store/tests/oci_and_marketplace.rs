@@ -4,33 +4,39 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
 use oms_contracts::{
     ArtifactDigest, CapabilitySpec, ContentDigest, ContractSlot, ExecutionContextScope,
-    FsConstraints, InterfaceDeclaration, ModuleId, ModuleManifest, ModuleTransport,
-    NetworkProtocol, PolicyEpoch, PublisherId, RedirectPolicy, RelativeResourcePath,
-    ResourceHandleId, StoreTrustRootId, TrustClass, MANIFEST_SCHEMA_VERSION, RUST_SDK_VERSION,
+    FsConstraints, InterfaceDeclaration, MANIFEST_SCHEMA_VERSION, ModuleId, ModuleManifest,
+    ModuleTransport, NetworkProtocol, PolicyEpoch, PublisherId, RUST_SDK_VERSION, RedirectPolicy,
+    RelativeResourcePath, ResourceHandleId, StoreTrustRootId, TrustClass,
 };
 use oms_store::{
+    GrantCheck, HostGrantStore, LegacyPluginFormat, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OciArtifactRef,
+    OciAttestationEnvelope, OciAuthAnchor, OciModuleBundle, OciTrustRoot, ProjectLockfile,
+    QuarantinedMcpTransport, StoreConfig, StoreError, StoreKeypair, StoreManager, TufBootstrapRoot,
+    TufRemoteClient, TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufStateStore,
     build_oci_module_bundle, current_target_triple, import_legacy_marketplace_plugin,
     import_legacy_marketplace_plugin_tar_gz, package_module_tar_gz,
     package_quarantined_plugin_to_store, parse_marketplace_registry_index, project_context_scope,
-    GrantCheck, HostGrantStore, LegacyPluginFormat, OciArtifactRef, OciAttestationEnvelope,
-    OciAuthAnchor, OciModuleBundle, OciTrustRoot, ProjectLockfile, QuarantinedMcpTransport,
-    StoreConfig, StoreError, StoreKeypair, StoreManager, TufBootstrapRoot, TufRemoteClient,
-    TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufStateStore,
-    OCI_IMAGE_MANIFEST_MEDIA_TYPE,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::oneshot,
+};
 
 const BASE_TIME: u64 = 1_850_000_000;
 
@@ -414,8 +420,12 @@ async fn test_1_live_oci_v2_registry_pull_attestation_confined_handshake_and_act
     let policy_epoch = PolicyEpoch::initial();
 
     // 1. Package `oms-store-test-tool` (`ConfinedNative`) and build OCI Distribution v1.1 bundle.
-    let manifest =
-        build_confined_native_manifest("oms-store-test-tool", "oms-official", "0.1.0", caps.clone());
+    let manifest = build_confined_native_manifest(
+        "oms-store-test-tool",
+        "oms-official",
+        "0.1.0",
+        caps.clone(),
+    );
     let packaged =
         package_module_tar_gz(&manifest, &test_tool_binary_bytes(), &[]).expect("package tar.gz");
     let oci_bundle = build_oci_module_bundle(
@@ -524,8 +534,7 @@ async fn test_1_live_oci_v2_registry_pull_attestation_confined_handshake_and_act
         .unwrap();
 
     let tuf_http = LoopbackStaticHttpServer::start(tuf_repo_dir).await;
-    let tuf_cfg =
-        TufRemoteStoreConfig::new(tuf_root_id, &tuf_http.base_url, bootstrap).unwrap();
+    let tuf_cfg = TufRemoteStoreConfig::new(tuf_root_id, &tuf_http.base_url, bootstrap).unwrap();
     let tuf_state = TufStateStore::open(env.data_root.join("tuf_oci.sqlite")).unwrap();
     let tuf_client = TufRemoteClient::new(tuf_cfg, tuf_state).unwrap();
     let verified_catalog = tuf_client
@@ -661,10 +670,7 @@ async fn test_2_mutable_oci_tags_and_unpinned_references_rejected_fail_closed() 
             oci_server.authority,
             oci_bundle.manifest_digest.as_hex()
         ),
-        format!(
-            "oci://{}/oms/tool-files@md5:1234",
-            oci_server.authority
-        ),
+        format!("oci://{}/oms/tool-files@md5:1234", oci_server.authority),
         format!(
             "https://{}/oms/tool-files@sha256:{}",
             oci_server.authority,
@@ -819,11 +825,12 @@ async fn test_3_tampered_oci_manifest_or_layer_blob_rejected_before_extraction()
         trusted_root: oci_bundle.trust_root.clone(),
         signed_entry: forged_attestation,
     };
-    assert!(env
-        .manager
-        .install_from_oci(&mismatched_uri, &forged_anchor, &ctx, policy_epoch, false)
-        .await
-        .is_err());
+    assert!(
+        env.manager
+            .install_from_oci(&mismatched_uri, &forged_anchor, &ctx, policy_epoch, false)
+            .await
+            .is_err()
+    );
 
     oci_server.shutdown().await;
 }
@@ -842,8 +849,12 @@ async fn test_4_cross_project_host_grant_non_inheritance_enforced_on_oci_pulls()
     let caps = vec![sample_fs_read_cap()];
     let policy_epoch = PolicyEpoch::initial();
 
-    let manifest =
-        build_confined_native_manifest("oms-store-test-tool", "oms-official", "0.1.0", caps.clone());
+    let manifest = build_confined_native_manifest(
+        "oms-store-test-tool",
+        "oms-official",
+        "0.1.0",
+        caps.clone(),
+    );
     let packaged = package_module_tar_gz(&manifest, &test_tool_binary_bytes(), &[]).unwrap();
     let oci_bundle = build_oci_module_bundle(
         "oms/tool-files",
@@ -1003,7 +1014,10 @@ async fn test_5_legacy_claude_code_plugin_quarantined_and_signed_to_local_store(
     let quarantined =
         import_legacy_marketplace_plugin(&plugin_dir).expect("import Claude Code plugin");
 
-    assert_eq!(quarantined.source_format, LegacyPluginFormat::ClaudeCodePlugin);
+    assert_eq!(
+        quarantined.source_format,
+        LegacyPluginFormat::ClaudeCodePlugin
+    );
     assert_eq!(quarantined.manifest.module_id.as_str(), "claude-review");
     assert_eq!(
         quarantined.manifest.module_package_version,
@@ -1014,24 +1028,36 @@ async fn test_5_legacy_claude_code_plugin_quarantined_and_signed_to_local_store(
         TrustClass::TrustedStatic,
         "legacy plugins MUST NEVER receive TrustedStatic trust class"
     );
-    assert_eq!(quarantined.manifest.trust_class, TrustClass::ConfinedComponent);
-    assert_eq!(quarantined.manifest.transport, ModuleTransport::WasmComponent);
+    assert_eq!(
+        quarantined.manifest.trust_class,
+        TrustClass::ConfinedComponent
+    );
+    assert_eq!(
+        quarantined.manifest.transport,
+        ModuleTransport::WasmComponent
+    );
 
     // Check sanitized skills, commands, and substituted `${CLAUDE_PLUGIN_ROOT}` paths.
     assert_eq!(quarantined.skills.len(), 1);
     assert_eq!(quarantined.skills[0].name, "review");
-    assert!(quarantined.skills[0]
-        .content
-        .contains("assets/servers/helper"));
-    assert!(!quarantined.skills[0]
-        .content
-        .contains("${CLAUDE_PLUGIN_ROOT}"));
+    assert!(
+        quarantined.skills[0]
+            .content
+            .contains("assets/servers/helper")
+    );
+    assert!(
+        !quarantined.skills[0]
+            .content
+            .contains("${CLAUDE_PLUGIN_ROOT}")
+    );
 
     assert_eq!(quarantined.commands.len(), 1);
     assert_eq!(quarantined.commands[0].name, "audit");
-    assert!(quarantined.commands[0]
-        .content
-        .contains("assets/servers/helper"));
+    assert!(
+        quarantined.commands[0]
+            .content
+            .contains("assets/servers/helper")
+    );
 
     // Check quarantined MCP servers & required default-deny capabilities.
     assert_eq!(quarantined.mcp_servers.len(), 2);
@@ -1043,10 +1069,7 @@ async fn test_5_legacy_claude_code_plugin_quarantined_and_signed_to_local_store(
     assert_eq!(stdio_srv.transport, QuarantinedMcpTransport::Stdio);
     assert_eq!(stdio_srv.command.as_deref(), Some("assets/servers/helper"));
     assert_eq!(stdio_srv.cwd.as_deref(), Some("assets"));
-    assert_eq!(
-        stdio_srv.args,
-        vec!["--root=assets", "--mode", "readonly"]
-    );
+    assert_eq!(stdio_srv.args, vec!["--root=assets", "--mode", "readonly"]);
 
     let has_process_spawn = quarantined.required_capabilities.iter().any(|cap| {
         matches!(
@@ -1148,13 +1171,14 @@ async fn test_5_legacy_claude_code_plugin_quarantined_and_signed_to_local_store(
     assert!(installed.activated);
     assert_eq!(installed.trust_class, TrustClass::ConfinedComponent);
 
-    let lockfile = ProjectLockfile::load_from_path(
-        &env.manager.lockfile_path_for_context(&proj_ctx),
-    )
-    .expect("load oms.lock");
-    assert!(lockfile
-        .find("claude-review", &current_target_triple())
-        .is_some());
+    let lockfile =
+        ProjectLockfile::load_from_path(&env.manager.lockfile_path_for_context(&proj_ctx))
+            .expect("load oms.lock");
+    assert!(
+        lockfile
+            .find("claude-review", &current_target_triple())
+            .is_some()
+    );
 
     let verify_report = env
         .manager
@@ -1417,7 +1441,10 @@ async fn test_7_legacy_oh_my_soup_marketplace_index_parsed_quarantined_and_verif
         quarantined.manifest.module_package_version,
         semver::Version::new(0, 3, 1)
     );
-    assert_eq!(quarantined.manifest.trust_class, TrustClass::ConfinedComponent);
+    assert_eq!(
+        quarantined.manifest.trust_class,
+        TrustClass::ConfinedComponent
+    );
     assert!(
         quarantined.required_capabilities.is_empty(),
         "purely declarative legacy plugin MUST have required_capabilities == []"
@@ -1426,9 +1453,11 @@ async fn test_7_legacy_oh_my_soup_marketplace_index_parsed_quarantined_and_verif
     assert_eq!(quarantined.commands.len(), 1);
     assert_eq!(quarantined.rules.len(), 1);
     assert_eq!(quarantined.prompts.len(), 1);
-    assert!(quarantined.skills[0]
-        .content
-        .contains("assets/rules/rust-safety.mdc"));
+    assert!(
+        quarantined.skills[0]
+            .content
+            .contains("assets/rules/rust-safety.mdc")
+    );
 
     // 3. Also verify legacy `package.json` `"oms"` field + `.tar.gz` archive import (`OhMySoupPlugin`).
     let npm_oms_dir = env.root_path().join("npm-oms-plugin");
@@ -1446,11 +1475,18 @@ async fn test_7_legacy_oh_my_soup_marketplace_index_parsed_quarantined_and_verif
         .unwrap(),
     )
     .unwrap();
-    fs::write(npm_oms_dir.join("commands/note.md"), "# Note\nTake a note.\n").unwrap();
+    fs::write(
+        npm_oms_dir.join("commands/note.md"),
+        "# Note\nTake a note.\n",
+    )
+    .unwrap();
 
     let npm_quarantined =
         import_legacy_marketplace_plugin(&npm_oms_dir).expect("import package.json oms plugin");
-    assert_eq!(npm_quarantined.source_format, LegacyPluginFormat::OhMySoupPlugin);
+    assert_eq!(
+        npm_quarantined.source_format,
+        LegacyPluginFormat::OhMySoupPlugin
+    );
     assert_eq!(
         npm_quarantined.manifest.module_id.as_str(),
         "oh-my-soup-quick-notes"
@@ -1459,9 +1495,8 @@ async fn test_7_legacy_oh_my_soup_marketplace_index_parsed_quarantined_and_verif
 
     // Build a `.tar.gz` of `npm_oms_dir` and test `import_legacy_marketplace_plugin_tar_gz`.
     let legacy_tar_gz = tar_gz_directory(&npm_oms_dir);
-    let tar_quarantined =
-        import_legacy_marketplace_plugin_tar_gz(&legacy_tar_gz, env.root_path())
-            .expect("import legacy plugin from .tar.gz");
+    let tar_quarantined = import_legacy_marketplace_plugin_tar_gz(&legacy_tar_gz, env.root_path())
+        .expect("import legacy plugin from .tar.gz");
     assert_eq!(
         tar_quarantined.packaged_artifact.artifact_digest,
         npm_quarantined.packaged_artifact.artifact_digest
@@ -1625,7 +1660,10 @@ fn t1_m2_subpath_covers_and_canonical_origin_matching() {
         subpath: None,
         constraints: FsConstraints::default(),
     };
-    assert!(oms_store::capability_is_satisfied_by(&req_root, &grant_flat));
+    assert!(oms_store::capability_is_satisfied_by(
+        &req_root,
+        &grant_flat
+    ));
 
     // Requesting nested subpath when allow_subdirectories = true succeeds.
     let grant_recursive = vec![CapabilitySpec::FsRead {
@@ -1706,7 +1744,9 @@ fn t1_m2_marketplace_rejects_node_options_env_and_bare_dotdot_arg() {
 
     // 2. Bare `".."` or `"--dir=.."` MCP args MUST be rejected fail closed.
     for bad_arg in ["..", "--root=..", "subdir/.."] {
-        let dir = tmp.path().join(format!("bad-arg-{}", bad_arg.replace(['/', '=', '.'], "_")));
+        let dir = tmp
+            .path()
+            .join(format!("bad-arg-{}", bad_arg.replace(['/', '=', '.'], "_")));
         fs::create_dir_all(dir.join(".claude-plugin")).unwrap();
         fs::write(
             dir.join(".claude-plugin/plugin.json"),
@@ -1747,14 +1787,9 @@ async fn t1_m7_expired_or_mismatched_verified_tuf_catalog_rejected_on_oci_pull()
         package_module_tar_gz(&manifest, &test_tool_binary_bytes(), &[]).expect("package tar.gz");
     let kp = StoreKeypair::generate();
     let trust_root_id = StoreTrustRootId::new("tuf-oci-expiry").unwrap();
-    let oci_bundle = build_oci_module_bundle(
-        "oms/tool-files",
-        &trust_root_id,
-        &packaged,
-        &kp,
-        BASE_TIME,
-    )
-    .unwrap();
+    let oci_bundle =
+        build_oci_module_bundle("oms/tool-files", &trust_root_id, &packaged, &kp, BASE_TIME)
+            .unwrap();
     let oci_ref = oci_bundle.artifact_ref("127.0.0.1:5000").unwrap();
 
     // Build a valid TUF catalog whose roles expire at BASE_TIME + 3600.
@@ -1771,7 +1806,14 @@ async fn t1_m7_expired_or_mismatched_verified_tuf_catalog_rejected_on_oci_pull()
         .unwrap();
     let target = tuf_pub.add_packaged_artifact(&packaged).unwrap();
     let published = tuf_pub
-        .publish_metadata(1, 1, 1, vec![target.clone()], &[&tk1, &tk2], BASE_TIME + 3600)
+        .publish_metadata(
+            1,
+            1,
+            1,
+            vec![target.clone()],
+            &[&tk1, &tk2],
+            BASE_TIME + 3600,
+        )
         .unwrap();
 
     let catalog = oms_store::VerifiedTufCatalog {
@@ -1856,11 +1898,7 @@ fn tar_gz_directory(src_dir: &Path) -> Vec<u8> {
     enc.finish().unwrap()
 }
 
-fn append_dir_clean<W: std::io::Write>(
-    tar: &mut tar::Builder<W>,
-    dir: &Path,
-    rel_prefix: &str,
-) {
+fn append_dir_clean<W: std::io::Write>(tar: &mut tar::Builder<W>, dir: &Path, rel_prefix: &str) {
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();

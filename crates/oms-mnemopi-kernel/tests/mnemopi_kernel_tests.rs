@@ -1,17 +1,18 @@
-use oms_mnemopi_kernel::proof::invariants::{
-    BeliefTransitionStep, theorem_1_init_establishes_inv,
-    theorem_1_step_preserves_inv_and_monotonicity,
-    verified_theorem_2_supersession_replaces_prior_active,
-    verified_theorem_3_recall_suppression_sound_and_complete,
-    verified_theorem_4_exec_helpful_monotonicity,
-    verified_theorem_5_exec_rrf_rank_monotonicity,
-    verified_theorem_5_exec_voice_inclusion_monotonicity,
-    verified_theorem_6_non_vacuity_mnemopi_end_to_end,
-};
 use oms_mnemopi_kernel::{
     BeliefEpoch, BeliefId, BeliefLedgerState, BeliefStatus, DEFAULT_RRF_K, MAX_CONFIDENCE_BP,
     MAX_VOICE_WEIGHT_BP, MnemopiKernelError, RRF_SCALE, RewardCounter, SCORE_SCALE,
-    SubjectSlotHash, fuse_five_voices, rrf_term,
+    SubjectSlotHash, fuse_five_voices,
+    proof::invariants::{
+        BeliefTransitionStep, theorem_1_init_establishes_inv,
+        theorem_1_step_preserves_inv_and_monotonicity,
+        verified_theorem_2_supersession_replaces_prior_active,
+        verified_theorem_3_recall_suppression_sound_and_complete,
+        verified_theorem_4_exec_helpful_monotonicity,
+        verified_theorem_5_exec_rrf_rank_monotonicity,
+        verified_theorem_5_exec_voice_inclusion_monotonicity,
+        verified_theorem_6_non_vacuity_mnemopi_end_to_end,
+    },
+    rrf_term,
 };
 
 #[test]
@@ -22,10 +23,7 @@ fn test_checked_wrappers_and_overflow_rejection() {
         BeliefId::new(u64::MAX).checked_next(),
         Err(MnemopiKernelError::CounterOverflow)
     );
-    assert_eq!(
-        BeliefEpoch::new(0).checked_next(),
-        Ok(BeliefEpoch::new(1))
-    );
+    assert_eq!(BeliefEpoch::new(0).checked_next(), Ok(BeliefEpoch::new(1)));
     assert_eq!(
         BeliefEpoch::new(u64::MAX).checked_next(),
         Err(MnemopiKernelError::CounterOverflow)
@@ -170,7 +168,9 @@ fn test_cross_slot_contradiction_preserves_single_active_per_slot() {
     let target_slot = SubjectSlotHash::new(2);
 
     let b1 = ledger.assert_superseding_belief(old_slot, 7_000).unwrap();
-    let b2 = ledger.assert_superseding_belief(target_slot, 7_500).unwrap();
+    let b2 = ledger
+        .assert_superseding_belief(target_slot, 7_500)
+        .unwrap();
 
     // Contradict b1 while placing the replacement claim onto target_slot (which already has active b2!)
     let b3 = ledger
@@ -191,10 +191,7 @@ fn test_cross_slot_contradiction_preserves_single_active_per_slot() {
             at_epoch: BeliefEpoch::new(53),
         }
     );
-    assert_eq!(
-        ledger.filter_recallable_belief_ids(),
-        vec![b3]
-    );
+    assert_eq!(ledger.filter_recallable_belief_ids(), vec![b3]);
 }
 
 #[test]
@@ -226,7 +223,10 @@ fn test_universal_transition_step_runner_preserves_invariant() {
         assert!(ledger.check_inv());
         assert!(ledger.current_epoch.0 >= prev_epoch);
     }
-    assert_eq!(ledger.filter_recallable_belief_ids(), vec![BeliefId::new(3)]);
+    assert_eq!(
+        ledger.filter_recallable_belief_ids(),
+        vec![BeliefId::new(3)]
+    );
 }
 
 #[test]

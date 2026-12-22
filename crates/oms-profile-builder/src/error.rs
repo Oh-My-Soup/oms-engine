@@ -2,6 +2,7 @@
 //! (RFC-0001 v5 §4.3, §5.2, §7 Phase 3).
 
 use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Fail-closed error taxonomy for `oms-profile-builder` (`oms build --profile`).
@@ -123,9 +124,7 @@ pub enum ProfileBuildError {
     AttestationVerificationFailed(String),
 
     /// Invoking `cargo build` or `rustc` on the assembled single-binary crate failed.
-    #[error(
-        "profile binary compilation failed (`{command}`, exit={exit_code:?}): {stderr}"
-    )]
+    #[error("profile binary compilation failed (`{command}`, exit={exit_code:?}): {stderr}")]
     CompilationFailed {
         command: String,
         exit_code: Option<i32>,

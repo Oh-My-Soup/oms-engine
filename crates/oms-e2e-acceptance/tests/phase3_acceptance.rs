@@ -10,6 +10,15 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::VecDeque,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use oms_contracts::{
@@ -22,9 +31,9 @@ use oms_contracts::{
 use oms_memory_local::LocalMemorySystem;
 use oms_move_kernel::{MoveTxId, NodeId};
 use oms_profile_builder::{
-    sha256_hex, ProfileModuleSpec, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
-    TcbApprovalEntry, TcbBuildAttestation, TcbOptInManifest, PROFILE_SCHEMA_VERSION,
-    TCB_OPT_IN_SCHEMA_VERSION,
+    PROFILE_SCHEMA_VERSION, ProfileModuleSpec, ProfileSpec, ProfileTransport,
+    RegistrationAdapterKind, TCB_OPT_IN_SCHEMA_VERSION, TcbApprovalEntry, TcbBuildAttestation,
+    TcbOptInManifest, sha256_hex,
 };
 use oms_runtime::{
     AutoApproveTrustedChannel, SessionCoordinator, SessionCoordinatorConfig, ToolBackend, ToolHost,
@@ -33,27 +42,23 @@ use oms_runtime::{
 use oms_sdk::{Provider, SdkError, SessionStore};
 use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence};
 use oms_storage_sqlite::{
-    prepare_source_move_out, MoveState, SessionMoveError, SqliteSessionStore,
-    TwoPhaseMoveCoordinator,
+    MoveState, SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator,
+    prepare_source_move_out,
 };
 use oms_store::{
-    build_oci_module_bundle, package_module_tar_gz, project_context_scope, HostGrantStore,
-    OciModuleBundle, StoreKeypair, StoreManager, TrustedStoreRoot, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
-    OMS_MODULE_CONFIG_MEDIA_TYPE, OMS_MODULE_LAYER_MEDIA_TYPE,
+    HostGrantStore, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OMS_MODULE_CONFIG_MEDIA_TYPE,
+    OMS_MODULE_LAYER_MEDIA_TYPE, OciModuleBundle, StoreKeypair, StoreManager, TrustedStoreRoot,
+    build_oci_module_bundle, package_module_tar_gz, project_context_scope,
 };
 use oms_tool_board::{AgentCredentials, BEADS_TOOL_ID, BOARD_TOOL_ID};
 use oms_tool_desktop::{DESKTOP_ACT_TOOL_ID, DESKTOP_OBSERVE_TOOL_ID};
 use oms_tool_re_disasm::DISASM_TOOL_ID;
-use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{mpsc, watch},
+};
 
 // ============================================================================
 // Shared Workspace, CLI, Scripted Provider & Binary Synthesis Helpers
@@ -183,12 +188,10 @@ impl Provider for ScriptedProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         self.observed_plans.lock().unwrap().push(plan);
-        let turn = self
-            .turns
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or_else(|| SdkError::Internal("scripted provider turns exhausted".to_owned()))?;
+        let turn =
+            self.turns.lock().unwrap().pop_front().ok_or_else(|| {
+                SdkError::Internal("scripted provider turns exhausted".to_owned())
+            })?;
 
         let _ = event_tx
             .send(ProviderEvent::RequestAcknowledged {
@@ -340,19 +343,28 @@ async fn spawn_local_oci_v2_registry(
                     Some((
                         OCI_IMAGE_MANIFEST_MEDIA_TYPE,
                         b.manifest_bytes.as_slice(),
-                        format!("Docker-Content-Digest: sha256:{}\r\n", b.manifest_digest.as_hex()),
+                        format!(
+                            "Docker-Content-Digest: sha256:{}\r\n",
+                            b.manifest_digest.as_hex()
+                        ),
                     ))
                 } else if raw_path == expected_config_path {
                     Some((
                         OMS_MODULE_CONFIG_MEDIA_TYPE,
                         b.config_bytes.as_slice(),
-                        format!("Docker-Content-Digest: sha256:{}\r\n", b.config_digest.as_hex()),
+                        format!(
+                            "Docker-Content-Digest: sha256:{}\r\n",
+                            b.config_digest.as_hex()
+                        ),
                     ))
                 } else if raw_path == expected_layer_path {
                     Some((
                         OMS_MODULE_LAYER_MEDIA_TYPE,
                         b.layer_bytes.as_slice(),
-                        format!("Docker-Content-Digest: sha256:{}\r\n", b.layer_digest.as_hex()),
+                        format!(
+                            "Docker-Content-Digest: sha256:{}\r\n",
+                            b.layer_digest.as_hex()
+                        ),
                     ))
                 } else {
                     None
@@ -778,7 +790,10 @@ fn phase3_scenario_01_cli_build_profile_enforces_tcb_opt_in_and_emits_signed_att
     let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
     let verifying_key = signing_key.verifying_key();
     let key_file_path = tmp.path().join("profile-attestation.key");
-    write_secret_file_0600(&key_file_path, &format!("{}\n", hex::encode(signing_key.to_bytes())));
+    write_secret_file_0600(
+        &key_file_path,
+        &format!("{}\n", hex::encode(signing_key.to_bytes())),
+    );
 
     let assembled_dir = tmp.path().join("assembled-profile");
     let ok_build = run_oms_cmd(
@@ -828,7 +843,8 @@ fn phase3_scenario_01_cli_build_profile_enforces_tcb_opt_in_and_emits_signed_att
     assert!(main_rs.contains("use oms_provider_openai as _;"));
     assert!(main_rs.contains("use oms_middleware_core as _;"));
 
-    let att_raw = std::fs::read_to_string(assembled_dir.join("TCB_BUILD_ATTESTATION.json")).unwrap();
+    let att_raw =
+        std::fs::read_to_string(assembled_dir.join("TCB_BUILD_ATTESTATION.json")).unwrap();
     let attestation = TcbBuildAttestation::from_json_str(&att_raw).expect("parse attestation");
     attestation
         .verify(Some(&verifying_key))
@@ -1100,7 +1116,10 @@ async fn phase3_scenario_02_distributed_2pc_session_move_cli_fences_source_and_r
     // 5. Resume Turn 2 seamlessly on `dest.sqlite` via `SessionCoordinator::recover_session`,
     //    verifying preserved canonical transcript + replayed frozen `InjectionReceipt`s!
     let dest_store = SqliteSessionStore::open(&dest_db_path).expect("open dest.sqlite");
-    assert_eq!(dest_store.move_state(session_id).unwrap(), MoveState::Active);
+    assert_eq!(
+        dest_store.move_state(session_id).unwrap(),
+        MoveState::Active
+    );
 
     let provider_node2 = Arc::new(ScriptedProvider::new(vec![make_text_turn(
         "resp_turn2_dest",
@@ -1111,12 +1130,15 @@ async fn phase3_scenario_02_distributed_2pc_session_move_cli_fences_source_and_r
         SessionCoordinatorConfig::new(dest_writer, session_id, branch_id, "gpt-5-codex");
     cfg_dest.context_scope = context_scope;
 
-    let (mut coord_dest, recovery_report) =
-        SessionCoordinator::builder(cfg_dest, dest_store.clone(), Arc::clone(&provider_node2) as _)
-            .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
-            .recover_session(false)
-            .await
-            .expect("recover moved session on dest.sqlite");
+    let (mut coord_dest, recovery_report) = SessionCoordinator::builder(
+        cfg_dest,
+        dest_store.clone(),
+        Arc::clone(&provider_node2) as _,
+    )
+    .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
+    .recover_session(false)
+    .await
+    .expect("recover moved session on dest.sqlite");
 
     assert_eq!(recovery_report.revision, pre_move_rev);
     assert!(recovery_report.recovered_effects.is_empty());
@@ -1129,7 +1151,9 @@ async fn phase3_scenario_02_distributed_2pc_session_move_cli_fences_source_and_r
         "frozen InjectionReceipt and its scoped blob must survive 2PC transfer to dest.sqlite"
     );
     assert_eq!(
-        recovery_report.replayed_contributions.replayed_injection_ids[0],
+        recovery_report
+            .replayed_contributions
+            .replayed_injection_ids[0],
         turn1_receipt_id
     );
 
@@ -1711,11 +1735,7 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
         .expect("spawn confined oms/tool-re-disasm from store");
     assert!(disasm_handle.applied_confinement().pid > 0);
 
-    for tool_id in [
-        DISASM_TOOL_ID,
-        DESKTOP_OBSERVE_TOOL_ID,
-        DESKTOP_ACT_TOOL_ID,
-    ] {
+    for tool_id in [DISASM_TOOL_ID, DESKTOP_OBSERVE_TOOL_ID, DESKTOP_ACT_TOOL_ID] {
         let reg = registry
             .get(tool_id)
             .unwrap_or_else(|| panic!("expected `{tool_id}` registered"));
@@ -1815,24 +1835,19 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
         SqliteSessionStore::open(data_dir.join("sessions.sqlite")).expect("open sessions.sqlite");
     let session_id = SessionId::new(104);
     let branch_id = BranchId::initial();
-    let mut coord_cfg = SessionCoordinatorConfig::new(
-        EngineId::new(404),
-        session_id,
-        branch_id,
-        "gpt-5-codex",
-    );
+    let mut coord_cfg =
+        SessionCoordinatorConfig::new(EngineId::new(404), session_id, branch_id, "gpt-5-codex");
     coord_cfg.context_scope = proj_scope;
     coord_cfg.authorization_domain = auth_domain;
 
-    let mut coordinator =
-        SessionCoordinator::builder(coord_cfg, session_store.clone(), provider)
-            .with_epochs(epochs)
-            .with_tools(registry)
-            .with_host_caps(fs_broker)
-            .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
-            .create_session()
-            .await
-            .expect("create scenario 4 session");
+    let mut coordinator = SessionCoordinator::builder(coord_cfg, session_store.clone(), provider)
+        .with_epochs(epochs)
+        .with_tools(registry)
+        .with_host_caps(fs_broker)
+        .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
+        .create_session()
+        .await
+        .expect("create scenario 4 session");
 
     let summary = coordinator
         .run_turn("Analyze sample_phase3.elf with disasm and run checks in the virtual desktop.")
@@ -1877,11 +1892,11 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
             let rows = output.details_json["query"]["rows"]
                 .as_array()
                 .expect("disasm query rows");
-            let fn_names: Vec<&str> = rows
-                .iter()
-                .filter_map(|r| r["name"].as_str())
-                .collect();
-            assert!(fn_names.contains(&"main"), "decoded functions: {fn_names:?}");
+            let fn_names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
+            assert!(
+                fn_names.contains(&"main"),
+                "decoded functions: {fn_names:?}"
+            );
             assert!(
                 fn_names.contains(&"phase3_helper"),
                 "decoded functions: {fn_names:?}"
@@ -1927,10 +1942,7 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
         .shutdown_confined_tools()
         .await
         .expect("shutdown confined registry tools");
-    tool_host
-        .shutdown_all()
-        .await
-        .expect("shutdown tool_host");
+    tool_host.shutdown_all().await.expect("shutdown tool_host");
     drop(coordinator);
 
     let _ = StoreManager::new(data_dir, grant_store).remove_all_managed_data();
@@ -2315,24 +2327,19 @@ async fn phase3_scenario_05_governed_board_dibs_halt_and_beads_dag_through_confi
         SqliteSessionStore::open(data_dir.join("sessions.sqlite")).expect("open sessions.sqlite");
     let session_id = SessionId::new(105);
     let branch_id = BranchId::initial();
-    let mut coord_cfg = SessionCoordinatorConfig::new(
-        EngineId::new(505),
-        session_id,
-        branch_id,
-        "gpt-5-codex",
-    );
+    let mut coord_cfg =
+        SessionCoordinatorConfig::new(EngineId::new(505), session_id, branch_id, "gpt-5-codex");
     coord_cfg.context_scope = proj_scope;
     coord_cfg.authorization_domain = auth_domain;
 
-    let mut coordinator =
-        SessionCoordinator::builder(coord_cfg, session_store.clone(), provider)
-            .with_epochs(epochs)
-            .with_tools(registry)
-            .with_host_caps(fs_broker)
-            .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
-            .create_session()
-            .await
-            .expect("create scenario 5 session");
+    let mut coordinator = SessionCoordinator::builder(coord_cfg, session_store.clone(), provider)
+        .with_epochs(epochs)
+        .with_tools(registry)
+        .with_host_caps(fs_broker)
+        .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
+        .create_session()
+        .await
+        .expect("create scenario 5 session");
 
     let summary = coordinator
         .run_turn("Coordinate multi-agent DIBS/HALT governance and Beads dependency frontier.")
@@ -2355,21 +2362,25 @@ async fn phase3_scenario_05_governed_board_dibs_halt_and_beads_dag_through_confi
     assert_eq!(completed_details(2)["prefix"], "p3");
     assert_eq!(completed_details(3)["type"], "DIBS");
     assert_eq!(
-        completed_details(4)["allowed"], true,
+        completed_details(4)["allowed"],
+        true,
         "DIBS holder agent-a must be allowed to write src/lib.rs"
     );
     assert_eq!(
-        completed_details(5)["allowed"], false,
+        completed_details(5)["allowed"],
+        false,
         "non-holder agent-b must be blocked by agent-a's DIBS on src/lib.rs"
     );
     assert_eq!(completed_details(8)["type"], "HALT");
     assert_eq!(
-        completed_details(9)["allowed"], false,
+        completed_details(9)["allowed"],
+        false,
         "emergency HALT must block even DIBS holder agent-a"
     );
     assert_eq!(completed_details(10)["type"], "UNHALT");
     assert_eq!(
-        completed_details(11)["allowed"], true,
+        completed_details(11)["allowed"],
+        true,
         "moderator UNHALT must restore DIBS holder agent-a write permission"
     );
 
@@ -2444,10 +2455,7 @@ async fn phase3_scenario_05_governed_board_dibs_halt_and_beads_dag_through_confi
         .shutdown_confined_tools()
         .await
         .expect("shutdown confined board/beads process");
-    tool_host
-        .shutdown_all()
-        .await
-        .expect("shutdown tool_host");
+    tool_host.shutdown_all().await.expect("shutdown tool_host");
     drop(coordinator);
 
     let _ = StoreManager::new(data_dir, grant_store).remove_all_managed_data();

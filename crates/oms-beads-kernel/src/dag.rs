@@ -1,13 +1,15 @@
 use vstd::prelude::*;
 
-use crate::claim::{atomic_claim_bead, close_bead, release_claim, reopen_bead};
 #[cfg(verus_only)]
 use crate::claim::{
     can_atomic_claim_spec, can_close_bead_spec, can_release_claim_spec, can_reopen_bead_spec,
 };
-use crate::types::{
-    AgentId, BeadId, BeadIssueType, BeadNode, BeadPriority, BeadRev, BeadStatus,
-    BeadsKernelError, DepEdge, opt_usize_eq,
+use crate::{
+    claim::{atomic_claim_bead, close_bead, release_claim, reopen_bead},
+    types::{
+        AgentId, BeadId, BeadIssueType, BeadNode, BeadPriority, BeadRev, BeadStatus,
+        BeadsKernelError, DepEdge, opt_usize_eq,
+    },
 };
 
 verus! {

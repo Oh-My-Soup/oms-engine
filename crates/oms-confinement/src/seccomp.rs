@@ -749,13 +749,23 @@ mod tests {
 
         // clone with CLONE_THREAD -> ALLOW
         assert_eq!(
-            eval_bpf(prog, a, arch::SYS_CLONE, [u64::from(CLONE_THREAD), 0, 0, 0, 0, 0]),
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_CLONE,
+                [u64::from(CLONE_THREAD), 0, 0, 0, 0, 0]
+            ),
             SECCOMP_RET_ALLOW
         );
 
         // clone without CLONE_THREAD (fork-like) -> EPERM
         assert_eq!(
-            eval_bpf(prog, a, arch::SYS_CLONE, [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]),
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_CLONE,
+                [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]
+            ),
             RET_EPERM
         );
 
@@ -783,11 +793,21 @@ mod tests {
 
         // socketpair(AF_UNIX) -> ALLOW, socketpair(AF_INET) -> EPERM
         assert_eq!(
-            eval_bpf(prog, a, arch::SYS_SOCKETPAIR, [u64::from(AF_UNIX_U32), 0, 0, 0, 0, 0]),
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_SOCKETPAIR,
+                [u64::from(AF_UNIX_U32), 0, 0, 0, 0, 0]
+            ),
             SECCOMP_RET_ALLOW
         );
         assert_eq!(
-            eval_bpf(prog, a, arch::SYS_SOCKETPAIR, [libc::AF_INET as u64, 0, 0, 0, 0, 0]),
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_SOCKETPAIR,
+                [libc::AF_INET as u64, 0, 0, 0, 0, 0]
+            ),
             RET_EPERM
         );
 
@@ -805,7 +825,12 @@ mod tests {
         // prctl(PR_SET_PDEATHSIG / PR_SET_DUMPABLE / PR_SET_PTRACER) -> EPERM; benign prctl -> ALLOW
         for blocked_op in [PR_SET_PDEATHSIG, PR_SET_DUMPABLE, PR_SET_PTRACER] {
             assert_eq!(
-                eval_bpf(prog, a, arch::SYS_PRCTL, [u64::from(blocked_op), 0, 0, 0, 0, 0]),
+                eval_bpf(
+                    prog,
+                    a,
+                    arch::SYS_PRCTL,
+                    [u64::from(blocked_op), 0, 0, 0, 0, 0]
+                ),
                 RET_EPERM,
                 "prctl op {blocked_op:#x} must be EPERM"
             );
@@ -852,17 +877,32 @@ mod tests {
         }
         // clone with namespace flag STILL blocked
         assert_eq!(
-            eval_bpf(prog, a, arch::SYS_CLONE, [u64::from(CLONE_NEWNET), 0, 0, 0, 0, 0]),
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_CLONE,
+                [u64::from(CLONE_NEWNET), 0, 0, 0, 0, 0]
+            ),
             RET_EPERM
         );
         // clone without CLONE_THREAD (fork) now allowed
         assert_eq!(
-            eval_bpf(prog, a, arch::SYS_CLONE, [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]),
+            eval_bpf(
+                prog,
+                a,
+                arch::SYS_CLONE,
+                [libc::SIGCHLD as u64, 0, 0, 0, 0, 0]
+            ),
             SECCOMP_RET_ALLOW
         );
         // socket now allowed
         assert_eq!(
-            eval_bpf(prog, a, libc::SYS_socket as u32, [libc::AF_INET as u64, 0, 0, 0, 0, 0]),
+            eval_bpf(
+                prog,
+                a,
+                libc::SYS_socket as u32,
+                [libc::AF_INET as u64, 0, 0, 0, 0, 0]
+            ),
             SECCOMP_RET_ALLOW
         );
     }

@@ -8,16 +8,17 @@
 //! - Two-phase session move `MoveState::{Active, Frozen}` blocking mutations AND daemon self-upgrade
 //! - Verification against `oms_kernel::LeaseState` and `oms_kernel::check_fenced_cas`!
 
-use crate::error::DaemonError;
+use std::{collections::BTreeMap, sync::Mutex};
+
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
 use oms_kernel::{
-    check_fenced_cas, FencedWriteGuard, LeaseEpoch as KernelLeaseEpoch,
-    LeaseState as KernelLeaseState, MoveState as KernelMoveState, Revision as KernelRevision,
-    WriterId as KernelWriterId,
+    FencedWriteGuard, LeaseEpoch as KernelLeaseEpoch, LeaseState as KernelLeaseState,
+    MoveState as KernelMoveState, Revision as KernelRevision, WriterId as KernelWriterId,
+    check_fenced_cas,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+
+use crate::error::DaemonError;
 
 /// Identity of the engine process currently holding a session lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,7 +329,11 @@ impl SessionLeaseService {
 
     /// 2PC move phase 1 (`freeze`): transitions `MoveState::Active -> MoveState::Frozen`,
     /// blocking mutations, lease transitions, and daemon self-upgrade until [`Self::thaw`].
-    pub fn freeze(&self, session_id: SessionId, tx_id: impl Into<String>) -> Result<MoveState, DaemonError> {
+    pub fn freeze(
+        &self,
+        session_id: SessionId,
+        tx_id: impl Into<String>,
+    ) -> Result<MoveState, DaemonError> {
         let tx_id = tx_id.into();
         if tx_id.is_empty() {
             return Err(DaemonError::InvalidArgument(

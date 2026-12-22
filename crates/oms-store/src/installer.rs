@@ -16,44 +16,50 @@
 //!    AND the active context's resolution-only `oms.lock`. Staging without activation leaves both
 //!    the active pointer and the active context lockfile completely untouched.
 
-use crate::error::StoreError;
-use crate::fs_util::{
-    atomic_write_file, ensure_private_dir, make_tree_readonly, now_unix_secs,
-    remove_tree_best_effort, sync_dir, sync_tree,
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
-use crate::grants::{execution_context_key, GrantCheck, HostGrantRecord, HostGrantStore};
-use crate::lockfile::{LockedModuleEntry, ProjectLockfile};
-use crate::oci::{OciArtifactRef, OciAuthAnchor, OciStoreClient};
-use crate::trust::{
-    collect_manifest_capabilities, current_target_triple, SignedTargetEntry, StoreConfig,
-    TrustedStoreRoot,
-};
-use crate::tuf::{TufRemoteClient, TufRemoteStoreConfig, TufStateStore};
+
 use async_trait::async_trait;
-use oms_confinement::{spawn_confined, ConfinementPolicy};
+use oms_confinement::{ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     ArtifactDigest, CapabilitySpec, ConnectionEpoch, ContentDigest, ContractSlot,
     ExecutionContextScope, ModuleIdentity, ModuleManifest, ModuleTransport, PolicyEpoch,
     RelativeResourcePath, ToolDescriptor, TrustClass,
 };
-use oms_platform_fs_safe::{
-    extract_tar_gz_confined, ConfinedRoot, EntryKind, ExtractLimits,
-};
+use oms_platform_fs_safe::{ConfinedRoot, EntryKind, ExtractLimits, extract_tar_gz_confined};
 use oms_sdk::{
-    default_handshake_info, HostCapProxy, HostFsListRequest, HostFsListResponse,
-    HostFsReadRequest, HostFsReadResponse, RpcToolClient, SdkError,
+    HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest, HostFsReadResponse,
+    RpcToolClient, SdkError, default_handshake_info,
 };
-use oms_wire::{trust_class_to_wire, WireDeadlines, WireLimits};
+use oms_wire::{WireDeadlines, WireLimits, trust_class_to_wire};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+
+use crate::{
+    error::StoreError,
+    fs_util::{
+        atomic_write_file, ensure_private_dir, make_tree_readonly, now_unix_secs,
+        remove_tree_best_effort, sync_dir, sync_tree,
+    },
+    grants::{GrantCheck, HostGrantRecord, HostGrantStore, execution_context_key},
+    lockfile::{LockedModuleEntry, ProjectLockfile},
+    oci::{OciArtifactRef, OciAuthAnchor, OciStoreClient},
+    trust::{
+        SignedTargetEntry, StoreConfig, TrustedStoreRoot, collect_manifest_capabilities,
+        current_target_triple,
+    },
+    tuf::{TufRemoteClient, TufRemoteStoreConfig, TufStateStore},
+};
 
 /// Maximum accepted size of `oms-module.toml` inside an extracted archive (256 KiB).
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -241,7 +247,8 @@ impl StoreManager {
 
     /// Path to the host-owned integrity receipt for `digest`.
     pub fn receipt_path(&self, digest: &ArtifactDigest) -> PathBuf {
-        self.manifests_dir().join(format!("{}.json", digest.as_hex()))
+        self.manifests_dir()
+            .join(format!("{}.json", digest.as_hex()))
     }
 
     /// Directory holding temporary staging extractions (`staging/`).
@@ -257,11 +264,7 @@ impl StoreManager {
     }
 
     /// Path to the atomic activation pointer file for `(module_id, context)`.
-    pub fn active_pointer_path(
-        &self,
-        module_id: &str,
-        context: &ExecutionContextScope,
-    ) -> PathBuf {
+    pub fn active_pointer_path(&self, module_id: &str, context: &ExecutionContextScope) -> PathBuf {
         self.active_dir_for_context(context)
             .join(format!("{}.json", safe_module_key(module_id)))
     }
@@ -304,9 +307,8 @@ impl StoreManager {
             return Ok(0);
         }
         let mut removed = 0usize;
-        let entries = fs::read_dir(&staging_root).map_err(|e| {
-            StoreError::io(format!("read_dir '{}'", staging_root.display()), e)
-        })?;
+        let entries = fs::read_dir(&staging_root)
+            .map_err(|e| StoreError::io(format!("read_dir '{}'", staging_root.display()), e))?;
         for entry in entries {
             let entry = entry.map_err(|e| {
                 StoreError::io(format!("read_dir entry '{}'", staging_root.display()), e)
@@ -644,11 +646,8 @@ impl StoreManager {
             .join(format!("stage-{}-{stage_id}", std::process::id()));
         let mut stage_guard = StagingGuard::new(stage_dir.clone());
 
-        let _extract_report = extract_tar_gz_confined(
-            archive_bytes,
-            &stage_dir,
-            self.extract_limits.clone(),
-        )?;
+        let _extract_report =
+            extract_tar_gz_confined(archive_bytes, &stage_dir, self.extract_limits.clone())?;
 
         // ── Step 6: Validate staged `oms-module.toml`, manifest SHA-256, & entrypoint ──
         let confined_stage = ConfinedRoot::open(&stage_dir)?;
@@ -686,7 +685,10 @@ impl StoreManager {
         let staged_entrypoint_path = stage_dir.join(target.entrypoint_rel_path.as_str());
         let entry_fs_meta = fs::symlink_metadata(&staged_entrypoint_path).map_err(|e| {
             StoreError::io(
-                format!("lstat staged entrypoint '{}'", staged_entrypoint_path.display()),
+                format!(
+                    "lstat staged entrypoint '{}'",
+                    staged_entrypoint_path.display()
+                ),
                 e,
             )
         })?;
@@ -752,7 +754,10 @@ impl StoreManager {
                     fs::set_permissions(&generation_dir, fs::Permissions::from_mode(0o500))
                         .map_err(|e| {
                             StoreError::io(
-                                format!("chmod generation dir 0o500 '{}'", generation_dir.display()),
+                                format!(
+                                    "chmod generation dir 0o500 '{}'",
+                                    generation_dir.display()
+                                ),
                                 e,
                             )
                         })?;
@@ -1100,9 +1105,14 @@ impl StoreManager {
         ensure_private_dir(&active_dir)?;
         let pointer_path = self.active_pointer_path(pointer.identity.module_id.as_str(), context);
         let previous_pointer_bytes = match fs::symlink_metadata(&pointer_path) {
-            Ok(meta) if !meta.file_type().is_symlink() => Some(fs::read(&pointer_path).map_err(
-                |e| StoreError::io(format!("read previous active pointer '{}'", pointer_path.display()), e),
-            )?),
+            Ok(meta) if !meta.file_type().is_symlink() => {
+                Some(fs::read(&pointer_path).map_err(|e| {
+                    StoreError::io(
+                        format!("read previous active pointer '{}'", pointer_path.display()),
+                        e,
+                    )
+                })?)
+            }
             Ok(_) => {
                 return Err(StoreError::TamperDetected {
                     module_id: pointer.identity.module_id.as_str().to_owned(),
@@ -1575,8 +1585,8 @@ fn load_json_no_symlink<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, 
             reason: format!("refusing symlink metadata file '{}'", path.display()),
         });
     }
-    let bytes = fs::read(path)
-        .map_err(|e| StoreError::io(format!("read '{}'", path.display()), e))?;
+    let bytes =
+        fs::read(path).map_err(|e| StoreError::io(format!("read '{}'", path.display()), e))?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 

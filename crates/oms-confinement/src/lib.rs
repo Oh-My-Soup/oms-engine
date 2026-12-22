@@ -34,17 +34,17 @@ mod rlimits;
 #[cfg(target_os = "linux")]
 mod seccomp;
 
-use std::ffi::OsStr;
-use std::io;
-use std::process::ExitStatus;
+use std::{ffi::OsStr, io, process::ExitStatus};
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
-pub use crate::error::ConfinementError;
-pub use crate::policy::{
-    AppliedConfinement, ConfinementCapabilities, ConfinementPolicy, ResourceLimits, StdioConfig,
-    StdioMode, DEFAULT_MAX_ADDRESS_SPACE_BYTES, DEFAULT_MAX_OPEN_FILES,
-    DEFAULT_WRITE_MAX_FILE_SIZE_BYTES, MIN_OPEN_FILES,
+pub use crate::{
+    error::ConfinementError,
+    policy::{
+        AppliedConfinement, ConfinementCapabilities, ConfinementPolicy,
+        DEFAULT_MAX_ADDRESS_SPACE_BYTES, DEFAULT_MAX_OPEN_FILES, DEFAULT_WRITE_MAX_FILE_SIZE_BYTES,
+        MIN_OPEN_FILES, ResourceLimits, StdioConfig, StdioMode,
+    },
 };
 
 /// Probe whether the running host kernel supports all mandatory fail-closed confinement primitives.

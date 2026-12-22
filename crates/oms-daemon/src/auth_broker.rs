@@ -7,13 +7,14 @@
 //!   secret-free [`RedactedCredentialEntry`] DTO so zero secret refresh bytes can ever
 //!   appear in serialized wire payloads.
 
-use crate::error::DaemonError;
+use std::{collections::BTreeMap, sync::Arc};
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use tokio::sync::Mutex;
+
+use crate::error::DaemonError;
 
 /// Canonical sensitive field names strictly stripped by [`redact_for_wire`].
 const FORBIDDEN_WIRE_KEYS: &[&str] = &[

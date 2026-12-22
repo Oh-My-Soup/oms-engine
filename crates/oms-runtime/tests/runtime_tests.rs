@@ -3,6 +3,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::VecDeque,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationDomain,
@@ -23,35 +34,32 @@ use oms_provider_openai::{
     OpenAiResponsesProvider,
 };
 use oms_runtime::{
-    canonical_resource_id, delegate_subagent_authority, delegate_subagent_layers,
-    delegate_subagent_strict_attenuate, readonly_workspace_authority_layers, ApprovalPolicyConfig,
-    AutoApproveTrustedChannel, CrashFaultPoint, RuntimeError, SessionCoordinator,
-    SessionCoordinatorConfig, ToolHost, ToolRegistry,
+    ApprovalPolicyConfig, AutoApproveTrustedChannel, CrashFaultPoint, RuntimeError,
+    SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry, canonical_resource_id,
+    delegate_subagent_authority, delegate_subagent_layers, delegate_subagent_strict_attenuate,
+    readonly_workspace_authority_layers,
 };
 use oms_sdk::{
     HostCapProxy, HostFsReadRequest, MemorySystem, Middleware, Provider, SdkError, SessionStore,
     Tool, ToolExecutionContext, TrustedApprovalChannel,
 };
 use oms_security_runtime::{
-    redact_whole, BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence,
-    ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+    BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, ProtectedSecret,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, redact_whole,
 };
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{
-    current_target_triple, package_module_tar_gz, project_context_scope, sign_local_store,
-    write_packaged_artifact_to_store, HostGrantStore, StoreError, StoreKeypair, StoreManager,
+    HostGrantStore, StoreError, StoreKeypair, StoreManager, current_target_triple,
+    package_module_tar_gz, project_context_scope, sign_local_store,
+    write_packaged_artifact_to_store,
 };
 use semver::{Version, VersionReq};
-use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::mpsc,
+};
 
 // ============================================================================
 // Reusable Test Helpers
@@ -115,7 +123,9 @@ impl Provider for ScriptedProvider {
                     .await;
             }
         }
-        let _ = event_tx.send(ProviderEvent::Completed(result.clone())).await;
+        let _ = event_tx
+            .send(ProviderEvent::Completed(result.clone()))
+            .await;
         Ok(result)
     }
 }
@@ -214,18 +224,13 @@ impl Tool for DelayedTool {
         self.completion_log.lock().unwrap().push(label.clone());
         Ok(ToolOutput::text(format!(
             "done:{}:{}",
-            self.id,
-            invocation.arguments_json
+            self.id, invocation.arguments_json
         )))
     }
 }
 
 fn make_tool_call_turn(resp_id: &str, calls: Vec<ToolCallSpec>) -> ProviderTurnResult {
-    let assistant_content = calls
-        .iter()
-        .cloned()
-        .map(ContentBlock::ToolCall)
-        .collect();
+    let assistant_content = calls.iter().cloned().map(ContentBlock::ToolCall).collect();
     ProviderTurnResult {
         response_id: Some(resp_id.to_owned()),
         assistant_content,
@@ -570,7 +575,12 @@ async fn scenario_01_reverse_order_tool_completion_and_scheduler_barriers() {
     ]));
 
     let mut barrier_coord = SessionCoordinator::builder(
-        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(2), BranchId::new(1), "gpt-5"),
+        SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(2),
+            BranchId::new(1),
+            "gpt-5",
+        ),
         SqliteSessionStore::open_in_memory().unwrap(),
         barrier_provider,
     )
@@ -628,7 +638,12 @@ async fn scenario_02_malformed_native_correlation_rejected_before_execution() {
     )]));
 
     let mut coord_dup = SessionCoordinator::builder(
-        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(20), BranchId::new(1), "gpt-5"),
+        SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(20),
+            BranchId::new(1),
+            "gpt-5",
+        ),
         SqliteSessionStore::open_in_memory().unwrap(),
         dup_provider,
     )
@@ -661,7 +676,12 @@ async fn scenario_02_malformed_native_correlation_rejected_before_execution() {
     )]));
 
     let mut coord_missing = SessionCoordinator::builder(
-        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(21), BranchId::new(1), "gpt-5"),
+        SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(21),
+            BranchId::new(1),
+            "gpt-5",
+        ),
         SqliteSessionStore::open_in_memory().unwrap(),
         missing_provider,
     )
@@ -735,16 +755,13 @@ async fn scenario_03_confined_plugin_crash_recovers_outcome_unknown() {
         BranchId::new(1),
         "gpt-5",
     );
-    let mut coord = SessionCoordinator::builder(
-        cfg,
-        SqliteSessionStore::open_in_memory().unwrap(),
-        provider,
-    )
-    .with_epochs(epochs)
-    .with_tools(registry)
-    .create_session()
-    .await
-    .unwrap();
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_epochs(epochs)
+            .with_tools(registry)
+            .create_session()
+            .await
+            .unwrap();
 
     let mut ev_rx = coord.subscribe_events();
     let summary = coord.run_turn("trigger plugin crash").await.unwrap();
@@ -815,8 +832,7 @@ async fn scenario_04_crash_at_may_have_dispatched_recovers_outcome_unknown_zero_
             }],
         )]));
 
-        let cfg =
-            SessionCoordinatorConfig::new(EngineId::new(1), session_id, branch_id, "gpt-5");
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(1), session_id, branch_id, "gpt-5");
         let mut coord = SessionCoordinator::builder(cfg, store.clone(), provider)
             .with_tools(registry.clone())
             .with_crash_hook(CrashFaultPoint::AfterDispatchCommitBeforeIo)
@@ -847,8 +863,7 @@ async fn scenario_04_crash_at_may_have_dispatched_recovers_outcome_unknown_zero_
             "Confirmed prior transfer is OutcomeUnknown and was not replayed.",
         )]));
 
-        let cfg =
-            SessionCoordinatorConfig::new(EngineId::new(2), session_id, branch_id, "gpt-5");
+        let cfg = SessionCoordinatorConfig::new(EngineId::new(2), session_id, branch_id, "gpt-5");
         let (mut recovered, report) =
             SessionCoordinator::builder(cfg, reopened_store.clone(), recovery_provider)
                 .with_tools(registry)
@@ -944,8 +959,12 @@ async fn scenario_05_post_approval_middleware_mutation_invalidates_approval() {
         make_text_turn("resp_s5_a2", "Command denied after approval invalidation."),
     ]));
 
-    let mut cfg_a =
-        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(50), BranchId::new(1), "gpt-5");
+    let mut cfg_a = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(50),
+        BranchId::new(1),
+        "gpt-5",
+    );
     cfg_a.approval_policy = ApprovalPolicyConfig {
         mode: ApprovalMode::PromptAll,
         reauthorize_on_invalidation: false,
@@ -1028,8 +1047,12 @@ async fn scenario_05_post_approval_middleware_mutation_invalidates_approval() {
         make_text_turn("resp_s5_b2", "Reauthorized and executed."),
     ]));
 
-    let mut cfg_b =
-        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(51), BranchId::new(1), "gpt-5");
+    let mut cfg_b = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(51),
+        BranchId::new(1),
+        "gpt-5",
+    );
     cfg_b.approval_policy = ApprovalPolicyConfig {
         mode: ApprovalMode::PromptAll,
         reauthorize_on_invalidation: true,
@@ -1092,8 +1115,12 @@ async fn scenario_05_post_approval_middleware_mutation_invalidates_approval() {
         make_text_turn("resp_s5_c2", "Rejected untrusted channel."),
     ]));
 
-    let mut cfg_c =
-        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(52), BranchId::new(1), "gpt-5");
+    let mut cfg_c = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(52),
+        BranchId::new(1),
+        "gpt-5",
+    );
     cfg_c.approval_policy = ApprovalPolicyConfig {
         mode: ApprovalMode::PromptAll,
         channel_kind: ApprovalChannel::FrontendExtension,
@@ -1239,7 +1266,12 @@ async fn scenario_06_delegation_non_amplification_enforced_by_kernel() {
     ]));
 
     let mut child_coord = SessionCoordinator::builder(
-        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(60), BranchId::new(1), "gpt-5"),
+        SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(60),
+            BranchId::new(1),
+            "gpt-5",
+        ),
         SqliteSessionStore::open_in_memory().unwrap(),
         child_provider,
     )
@@ -1609,8 +1641,7 @@ async fn scenario_11_12_15_e2e_openai_provider_memory_continuation_and_redactor(
         secret_literal.as_bytes().to_vec(),
         b"[REDACTED]".to_vec(),
     )];
-    let redactor =
-        StreamingLiteralRedactor::with_default_limit(protected_secrets.clone()).unwrap();
+    let redactor = StreamingLiteralRedactor::with_default_limit(protected_secrets.clone()).unwrap();
 
     let turn1_frozen_bytes: Vec<u8>;
 
@@ -1678,10 +1709,9 @@ async fn scenario_11_12_15_e2e_openai_provider_memory_continuation_and_redactor(
         }
         let combined_streamed = streamed_deltas.concat();
         let raw_full = format!("Answer=42 key={secret_literal} done!");
-        let expected_redacted = String::from_utf8(
-            redact_whole(&protected_secrets, raw_full.as_bytes()).unwrap(),
-        )
-        .unwrap();
+        let expected_redacted =
+            String::from_utf8(redact_whole(&protected_secrets, raw_full.as_bytes()).unwrap())
+                .unwrap();
         assert_eq!(combined_streamed, expected_redacted);
         assert_eq!(summary1.final_text, expected_redacted);
 
@@ -1693,8 +1723,10 @@ async fn scenario_11_12_15_e2e_openai_provider_memory_continuation_and_redactor(
         turn1_frozen_bytes = store
             .load_receipt_content(&adopted[0].injection_id, session_id)
             .unwrap();
-        assert!(String::from_utf8_lossy(&turn1_frozen_bytes)
-            .contains("Always preserve Verus invariants across restarts."));
+        assert!(
+            String::from_utf8_lossy(&turn1_frozen_bytes)
+                .contains("Always preserve Verus invariants across restarts.")
+        );
 
         // Verify retention outbox was delivered idempotently to `LocalMemorySystem`!
         let retained = memory.retained_records(session_id).unwrap();
@@ -1806,7 +1838,10 @@ async fn scenario_11_12_15_e2e_openai_provider_memory_continuation_and_redactor(
             "replayed frozen receipt bytes must match Turn 1 byte-for-byte despite memory mutation"
         );
 
-        let summary3 = resumed_coord.run_turn("Third turn on resumed session").await.unwrap();
+        let summary3 = resumed_coord
+            .run_turn("Third turn on resumed session")
+            .await
+            .unwrap();
         assert_eq!(summary3.final_text, "Resumed cleanly.");
         assert_eq!(
             retrieve_calls.load(Ordering::SeqCst),
@@ -1841,7 +1876,11 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
 
     std::fs::create_dir_all(&project_a_dir).unwrap();
     std::fs::create_dir_all(&project_b_dir).unwrap();
-    std::fs::write(project_a_dir.join("hello.txt"), "Hello from confined broker!").unwrap();
+    std::fs::write(
+        project_a_dir.join("hello.txt"),
+        "Hello from confined broker!",
+    )
+    .unwrap();
     std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE_WORKSPACE").unwrap();
     std::os::unix::fs::symlink(&outside_secret, project_a_dir.join("escape_link")).unwrap();
 
@@ -1930,8 +1969,7 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
     let epochs = LiveEpochFence::initial();
     let ws_handle = ResourceHandleId::new("workspace-root").unwrap();
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
-    fs_broker
-        .register_root(BrokeredRoot::open_default(ws_handle.clone(), &project_a_dir).unwrap());
+    fs_broker.register_root(BrokeredRoot::open_default(ws_handle.clone(), &project_a_dir).unwrap());
 
     let mut tool_host = ToolHost::new();
     let mut registry = ToolRegistry::new();
@@ -2031,17 +2069,14 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
     );
     cfg.authorization_domain = domain_a.clone();
 
-    let mut coord = SessionCoordinator::builder(
-        cfg,
-        SqliteSessionStore::open_in_memory().unwrap(),
-        provider,
-    )
-    .with_epochs(epochs)
-    .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
-    .with_tools(registry)
-    .create_session()
-    .await
-    .unwrap();
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_epochs(epochs)
+            .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
+            .with_tools(registry)
+            .create_session()
+            .await
+            .unwrap();
 
     let mut ev_rx = coord.subscribe_events();
     let summary = coord.run_turn("exercise confined RPC tool").await.unwrap();
@@ -2091,7 +2126,10 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
             saw_progress = true;
         }
     }
-    assert!(saw_progress, "RPC ToolProgress event must propagate to EngineEvent stream");
+    assert!(
+        saw_progress,
+        "RPC ToolProgress event must propagate to EngineEvent stream"
+    );
 
     // 6. Scenario 14: Attempting to load in ungranted Project B context fails closed!
     let mut reg_ungranted = ToolRegistry::new();
@@ -2136,7 +2174,9 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
     assert!(
         matches!(
             tamper_err,
-            RuntimeError::Store(StoreError::DigestMismatch { .. } | StoreError::TamperDetected { .. })
+            RuntimeError::Store(
+                StoreError::DigestMismatch { .. } | StoreError::TamperDetected { .. }
+            )
         ),
         "expected DigestMismatch/TamperDetected, got {tamper_err:?}"
     );
@@ -2584,8 +2624,14 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
             }
         })
         .expect("provider_turn effect_id recorded");
-    let receipts_t1 = store.load_receipts_for_effect(sid, provider_eid_t1).unwrap();
-    assert_eq!(receipts_t1.len(), 1, "H12: receipt bound to provider_effect_id");
+    let receipts_t1 = store
+        .load_receipts_for_effect(sid, provider_eid_t1)
+        .unwrap();
+    assert_eq!(
+        receipts_t1.len(),
+        1,
+        "H12: receipt bound to provider_effect_id"
+    );
     assert_eq!(
         receipts_t1[0].delivery_state,
         DeliveryState::Acknowledged,
@@ -2834,7 +2880,10 @@ async fn w2b_h9_h10_monotonic_ids_across_restarts_and_session_scoped_injection_i
             .unwrap();
         coord.run_turn("run 2").await.unwrap().run_id
     };
-    assert!(run2_id > run1_id, "H9: RunId must strictly increase after restart");
+    assert!(
+        run2_id > run1_id,
+        "H9: RunId must strictly increase after restart"
+    );
 
     let c_after_2 = store.load_session_id_counters(sid).unwrap();
     assert!(c_after_2.next_run_id > c_after_1.next_run_id);
@@ -2894,6 +2943,7 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
         fn module_identity(&self) -> &ModuleIdentity {
             self.0.module_identity()
         }
+
         async fn retrieve_contributions(
             &self,
             _: SessionId,
@@ -2903,9 +2953,13 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
         ) -> Result<Vec<PromptContribution>, SdkError> {
             Ok(Vec::new())
         }
+
         async fn retain_exchange(&self, _record: RetentionRecord) -> Result<(), SdkError> {
-            Err(SdkError::Internal("backend A temporarily offline".to_owned()))
+            Err(SdkError::Internal(
+                "backend A temporarily offline".to_owned(),
+            ))
         }
+
         async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
             self.0.delete_scope(scope).await
         }
@@ -2947,7 +3001,10 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
             .unwrap();
         let mut ev_rx = coord_b.subscribe_events();
         let acked = coord_b.drain_pending_retention().await.unwrap();
-        assert_eq!(acked, 0, "H14: wrong backend must NOT acknowledge another backend's records");
+        assert_eq!(
+            acked, 0,
+            "H14: wrong backend must NOT acknowledge another backend's records"
+        );
         assert!(mem_b.retained_records(sid).unwrap().is_empty());
 
         let mut saw_warn = false;
@@ -2957,7 +3014,10 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
                 saw_warn = true;
             }
         }
-        assert!(saw_warn, "H14: expected RETENTION_BACKEND_UNAVAILABLE warning");
+        assert!(
+            saw_warn,
+            "H14: expected RETENTION_BACKEND_UNAVAILABLE warning"
+        );
         assert_eq!(store.load_pending_retention(sid).unwrap().len(), 1);
     }
 
@@ -3065,12 +3125,18 @@ async fn w2b_h7_m7_h17_h19_reasoning_deltas_active_run_and_cooperative_cancel() 
         {
             assert_eq!(run_id, summary.run_id);
             assert_eq!(turn_id, summary.turn_id);
-            assert!(!delta.contains(secret), "M7: reasoning delta leaked secret!");
+            assert!(
+                !delta.contains(secret),
+                "M7: reasoning delta leaked secret!"
+            );
             assert!(delta.contains("[REDACTED]"));
             saw_redacted_reasoning = true;
         }
     }
-    assert!(saw_redacted_reasoning, "M7: expected AssistantReasoningDelta");
+    assert!(
+        saw_redacted_reasoning,
+        "M7: expected AssistantReasoningDelta"
+    );
 
     // 2. H17 + H19: Cooperative cancel mid-provider-stream observes active_run_tracker,
     //    emits TurnFailed { code: "CANCELLED" }, clears active_run, and keeps observed_rev exact!
@@ -3167,9 +3233,18 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
         .unwrap();
 
     // Seed 3 substantial turns so transcript exceeds a tight context limit.
-    coord.run_turn(&format!("prompt 1 {}", "x".repeat(300))).await.unwrap();
-    coord.run_turn(&format!("prompt 2 {}", "y".repeat(300))).await.unwrap();
-    coord.run_turn(&format!("prompt 3 {}", "z".repeat(120))).await.unwrap();
+    coord
+        .run_turn(&format!("prompt 1 {}", "x".repeat(300)))
+        .await
+        .unwrap();
+    coord
+        .run_turn(&format!("prompt 2 {}", "y".repeat(300)))
+        .await
+        .unwrap();
+    coord
+        .run_turn(&format!("prompt 3 {}", "z".repeat(120)))
+        .await
+        .unwrap();
 
     // Set a continuation to prove H27 invalidates it and H32 leaves it untouched!
     let dummy_cont = Continuation {
@@ -3193,7 +3268,10 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
         .run_side_question("Quick side question without mutating session?")
         .await
         .unwrap();
-    assert!(!btw_answer.contains(secret), "H32: side question leaked secret!");
+    assert!(
+        !btw_answer.contains(secret),
+        "H32: side question leaked secret!"
+    );
     assert!(btw_answer.contains("[REDACTED]"));
 
     assert_eq!(coord.observed_rev(), rev_before_btw);
@@ -3396,10 +3474,12 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
         let plans = provider.seen_plans();
         assert_eq!(plans.len(), 2);
         // Turn 1 had SessionStartMemory + PLAN middleware contribution.
-        assert!(plans[0]
-            .rendered_contributions
-            .iter()
-            .any(|r| r.ordering_key.contains("mode-gate-plan")));
+        assert!(
+            plans[0]
+                .rendered_contributions
+                .iter()
+                .any(|r| r.ordering_key.contains("mode-gate-plan"))
+        );
         // Turn 2 received fresh TurnLocalRecall AND kept SessionStartMemory!
         assert!(
             plans[1]
@@ -3408,10 +3488,12 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
                 .any(|r| r.placement == PromptRegion::TurnLocalRecall),
             "M11: live Turn 2 must include fresh TurnLocalRecall contributions"
         );
-        assert!(plans[1]
-            .rendered_contributions
-            .iter()
-            .any(|r| r.placement == PromptRegion::SessionStartMemory));
+        assert!(
+            plans[1]
+                .rendered_contributions
+                .iter()
+                .any(|r| r.placement == PromptRegion::SessionStartMemory)
+        );
     }
 
     // 2. M10: Switch mode `Plan -> Normal` and RECOVER session -> Turn 3 MUST NOT replay
@@ -3435,7 +3517,10 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
                 .await
                 .unwrap();
 
-        recovered.run_turn("third turn now in normal mode").await.unwrap();
+        recovered
+            .run_turn("third turn now in normal mode")
+            .await
+            .unwrap();
         let plans = provider.seen_plans();
         assert_eq!(plans.len(), 1);
         assert!(
@@ -3458,7 +3543,7 @@ async fn w2b_m10_m11_live_mode_middleware_and_turn_local_recall() {
 #[tokio::test]
 async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
     use oms_contracts::ConnectionEpoch;
-    use oms_sdk::{default_handshake_info, CancelSignal, RpcToolClient, RpcToolServer};
+    use oms_sdk::{CancelSignal, RpcToolClient, RpcToolServer, default_handshake_info};
     use oms_wire::{WireDeadlines, WireLimits};
 
     // 1. M19: Tool returning `SdkError::TimedOut` routes conservatively to `OutcomeUnknown`!
@@ -3478,12 +3563,15 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
                 required_capabilities: Vec::new(),
             }
         }
+
         async fn execute(
             &self,
             _inv: ToolInvocation,
             _ctx: ToolExecutionContext,
         ) -> Result<ToolOutput, SdkError> {
-            Err(SdkError::TimedOut("wasm component execution timed out after 50ms".to_owned()))
+            Err(SdkError::TimedOut(
+                "wasm component execution timed out after 50ms".to_owned(),
+            ))
         }
     }
 
@@ -3506,7 +3594,12 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
     ]));
 
     let mut coord = SessionCoordinator::builder(
-        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(9701), BranchId::new(1), "gpt-5"),
+        SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(9701),
+            BranchId::new(1),
+            "gpt-5",
+        ),
         SqliteSessionStore::open_in_memory().unwrap(),
         provider,
     )
@@ -3543,6 +3636,7 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
                 required_capabilities: Vec::new(),
             }
         }
+
         async fn execute(
             &self,
             _inv: ToolInvocation,
@@ -3608,7 +3702,10 @@ async fn w2b_m19_m20_tool_timeout_and_rpc_cancel_preservation() {
         binding: None,
         granted_capabilities: Vec::new(),
     };
-    let mut stream = client.invoke_tool_streaming(inv).await.expect("open stream");
+    let mut stream = client
+        .invoke_tool_streaming(inv)
+        .await
+        .expect("open stream");
     let (cancel_tx, mut cancel_sig) = CancelSignal::channel();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3694,13 +3791,17 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
     assert_eq!(store.load_pending_provider_outcomes(sid).unwrap().len(), 1);
 
     let recover_cfg = SessionCoordinatorConfig::new(EngineId::new(2), sid, bid, "gpt-5");
-    let (mut recovered, report) =
-        SessionCoordinator::builder(recover_cfg, store.clone(), provider)
-            .recover_session(true)
-            .await
-            .unwrap();
+    let (mut recovered, report) = SessionCoordinator::builder(recover_cfg, store.clone(), provider)
+        .recover_session(true)
+        .await
+        .unwrap();
     assert_eq!(report.recovered_provider_outcomes, 1);
-    assert!(store.load_pending_provider_outcomes(sid).unwrap().is_empty());
+    assert!(
+        store
+            .load_pending_provider_outcomes(sid)
+            .unwrap()
+            .is_empty()
+    );
 
     // Reconstructed assistant text MUST now be present in the canonical transcript!
     let transcript = store.load_transcript(sid, bid).await.unwrap();
@@ -3762,7 +3863,8 @@ async fn w2b_c2_pending_provider_outcome_recovery_and_m18_load_active_from_store
 
     let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).unwrap();
     let trust_root_id = StoreTrustRootId::new("local-m18-root").unwrap();
-    let target = write_packaged_artifact_to_store(&store_repo_dir, &trust_root_id, &packaged).unwrap();
+    let target =
+        write_packaged_artifact_to_store(&store_repo_dir, &trust_root_id, &packaged).unwrap();
     let keypair = StoreKeypair::generate();
     let (trusted_root, _, _) = sign_local_store(
         &store_repo_dir,

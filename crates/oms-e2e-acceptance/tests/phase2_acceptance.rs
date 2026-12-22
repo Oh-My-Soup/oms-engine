@@ -10,13 +10,22 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex, OnceLock, RwLock},
+    time::{Duration, Instant},
+};
+
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::{
     ApprovalSeverity, AuthorizationDomain, BlobRef, BranchId, CapabilitySpec, ContentBlock,
     DeliveryState, EngineId, ExecutionContextScope, ExecutionOwner, InjectionReceipt, LeaseEpoch,
-    LogicalCallId, MessageRole, MountMode, PromptRegion, ProjectionConstraints,
+    LogicalCallId, MessageRole, MountMode, ProjectionConstraints, PromptRegion,
     ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ProviderRequestPlan, ProviderTurnResult, ResourceHandleId, SchedulingClass, SecretHandleId,
     SessionId, SpeculationClass, TokenUsage, ToolCallSpec, ToolDescriptor, ToolInvocation,
@@ -24,26 +33,25 @@ use oms_contracts::{
 };
 use oms_daemon::{DaemonClient, DaemonServer, DaemonServices, LeaseHolder, StoredCredentialInput};
 use oms_frontend_acp::{
-    AcpServer, InMemoryAcpBackend, JsonRpcId, JsonRpcRequest, JsonRpcResponse, ACP_PROTOCOL_VERSION,
+    ACP_PROTOCOL_VERSION, AcpServer, InMemoryAcpBackend, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
 };
 use oms_frontend_tui::{
-    buffer_to_string, decode_tsp_frame, encode_tsp_frame, render_to_test_buffer,
     ApprovalChannelError, ApprovalChoice, SurfaceRegion, TrustedTuiApprovalChannel, TuiAppState,
-    UntrustedUiEvent,
+    UntrustedUiEvent, buffer_to_string, decode_tsp_frame, encode_tsp_frame, render_to_test_buffer,
 };
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
-use oms_memory_mnemopi::{scope_key, MnemopiMemorySystem, NewEpisodeInput};
+use oms_memory_mnemopi::{MnemopiMemorySystem, NewEpisodeInput, scope_key};
 use oms_middleware_core::{
-    fits_hysteresis_budget, AgentMode, ModeGateMiddleware, ProviderFamily, ShakeCompaction,
-    ShakeRequest, SnapShape, SnapcompactPlanner, MAX_FRAMES_DEFAULT,
+    AgentMode, MAX_FRAMES_DEFAULT, ModeGateMiddleware, ProviderFamily, ShakeCompaction,
+    ShakeRequest, SnapShape, SnapcompactPlanner, fits_hysteresis_budget,
 };
 use oms_observer_observational::{
-    ClientFrame, ItemKind, ObservationalObserver, ObserverConfig, ServerFrame, PROTOCOL_VERSION,
+    ClientFrame, ItemKind, ObservationalObserver, ObserverConfig, PROTOCOL_VERSION, ServerFrame,
 };
 use oms_provider_anthropic::{
     AnthropicMessagesConfig, AnthropicMessagesProvider, AnthropicThinkingConfig,
-    ContributionResolver as AnthropicContributionResolver,
-    EpochProvider as AnthropicEpochProvider, EpochSnapshot as AnthropicEpochSnapshot,
+    ContributionResolver as AnthropicContributionResolver, EpochProvider as AnthropicEpochProvider,
+    EpochSnapshot as AnthropicEpochSnapshot,
 };
 use oms_provider_google::{
     ContributionResolver as GoogleContributionResolver, EpochProvider as GoogleEpochProvider,
@@ -59,22 +67,18 @@ use oms_security_runtime::{
     BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence,
     ScopedHttpCredentialBroker,
 };
-use oms_storage_sqlite::{format_v3_title_slot, SqliteSessionStore, V3ImportReport};
+use oms_storage_sqlite::{SqliteSessionStore, V3ImportReport, format_v3_title_slot};
 use oms_tool_mcp_bridge::{
     McpBridgedTool, McpClientConfig, McpError, McpServerPrincipal, McpTransportClient,
     StdioMcpClient,
 };
-use oms_tool_shell::{analyze_shell_command, ShellRisk, ShellTool, ShellToolConfig};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use oms_tool_shell::{ShellRisk, ShellTool, ShellToolConfig, analyze_shell_command};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+    sync::{mpsc, watch},
+};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 // ============================================================================
@@ -195,8 +199,7 @@ fn compiled_wasm_guest_component_bytes() -> &'static [u8] {
                 String::from_utf8_lossy(&output.stderr)
             );
 
-            let wasm_path =
-                guest_target_dir.join("wasm32-wasip2/release/oms_wasm_guest_tool.wasm");
+            let wasm_path = guest_target_dir.join("wasm32-wasip2/release/oms_wasm_guest_tool.wasm");
             std::fs::read(&wasm_path).expect("read compiled oms_wasm_guest_tool.wasm")
         })
         .as_slice()
@@ -821,7 +824,10 @@ async fn phase2_02_wasm_confined_component_in_session_coordinator() {
                 execution_owner: ExecutionOwner::Host,
             }],
         ),
-        make_text_turn("resp_wasm_t1_s2", "Successfully read note via ConfinedWasm."),
+        make_text_turn(
+            "resp_wasm_t1_s2",
+            "Successfully read note via ConfinedWasm.",
+        ),
         make_tool_call_turn(
             "resp_wasm_t2_s1",
             vec![ToolCallSpec {
@@ -865,7 +871,12 @@ async fn phase2_02_wasm_confined_component_in_session_coordinator() {
     match &turn1.tool_results[0].outcome {
         ToolOutcome::Completed { output } => {
             assert!(!output.is_error);
-            assert_eq!(output.content_blocks, vec![ContentBlock::Text { text: expected_text.to_owned() }]);
+            assert_eq!(
+                output.content_blocks,
+                vec![ContentBlock::Text {
+                    text: expected_text.to_owned()
+                }]
+            );
             assert_eq!(output.details_json["bytes_read"], expected_text.len());
         }
         other => panic!("expected Completed outcome for wasm_read_file, got {other:?}"),
@@ -1112,7 +1123,14 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
         .insert_fact(&skey, &seeded_ep.id, "AURORA", "uses_port", "9443", 0.98)
         .expect("insert_fact");
     mnemopi
-        .insert_triple(&skey, &seeded_ep.id, "AURORA", "deployed_on", "port_9443", 1.0)
+        .insert_triple(
+            &skey,
+            &seeded_ep.id,
+            "AURORA",
+            "deployed_on",
+            "port_9443",
+            1.0,
+        )
         .expect("insert_triple");
     mnemopi
         .record_reward(&skey, &seeded_ep.id, true, Some(1_750_000_000_000))
@@ -1218,7 +1236,9 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
 
     // Run Anthropic session turn backed by Mnemopi + ObservationalObserver!
     let mut anth_tools = ToolRegistry::new();
-    anth_tools.register_static(Arc::new(LookupPortTool)).unwrap();
+    anth_tools
+        .register_static(Arc::new(LookupPortTool))
+        .unwrap();
 
     let mut anth_cfg = AnthropicMessagesConfig::new(
         &anth_endpoint,
@@ -1248,18 +1268,16 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
     );
     coord_anth_cfg.context_scope = shared_scope.clone();
 
-    let mut coord_anth = SessionCoordinator::builder(coord_anth_cfg, sqlite_store.clone(), anth_provider)
-        .with_epochs(epochs.clone())
-        .with_memory(
-            Arc::clone(&mnemopi) as _,
-            Some(Arc::clone(&mnemopi_loader)),
-        )
-        .with_observer(Arc::clone(&observer) as _)
-        .with_tools(anth_tools)
-        .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
-        .create_session()
-        .await
-        .expect("create Anthropic session");
+    let mut coord_anth =
+        SessionCoordinator::builder(coord_anth_cfg, sqlite_store.clone(), anth_provider)
+            .with_epochs(epochs.clone())
+            .with_memory(Arc::clone(&mnemopi) as _, Some(Arc::clone(&mnemopi_loader)))
+            .with_observer(Arc::clone(&observer) as _)
+            .with_tools(anth_tools)
+            .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
+            .create_session()
+            .await
+            .expect("create Anthropic session");
 
     let anth_summary = coord_anth
         .run_turn("What port does AURORA use for alice_dev?")
@@ -1275,7 +1293,11 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
         anth_summary.frozen_receipts[0].delivery_state,
         DeliveryState::CanonicallyAdopted
     );
-    assert!(anth_summary.frozen_receipts[0].delivered_at_unix_ms.is_some());
+    assert!(
+        anth_summary.frozen_receipts[0]
+            .delivered_at_unix_ms
+            .is_some()
+    );
 
     let _ = anth_server.await;
     let anth_reqs = anth_captured.lock().unwrap();
@@ -1303,7 +1325,9 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
 
     // Run Google Gemini session turn backed by Mnemopi + ObservationalObserver!
     let mut goog_tools = ToolRegistry::new();
-    goog_tools.register_static(Arc::new(LookupPortTool)).unwrap();
+    goog_tools
+        .register_static(Arc::new(LookupPortTool))
+        .unwrap();
 
     let mut goog_cfg = GoogleGeminiConfig::new(
         &goog_base_url,
@@ -1336,14 +1360,14 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
 
     let mut coord_goog =
         SessionCoordinator::builder(coord_goog_cfg, goog_sqlite_store, goog_provider)
-        .with_epochs(epochs)
-        .with_memory(Arc::clone(&mnemopi) as _, Some(mnemopi_loader))
-        .with_observer(Arc::clone(&observer) as _)
-        .with_tools(goog_tools)
-        .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
-        .create_session()
-        .await
-        .expect("create Google session");
+            .with_epochs(epochs)
+            .with_memory(Arc::clone(&mnemopi) as _, Some(mnemopi_loader))
+            .with_observer(Arc::clone(&observer) as _)
+            .with_tools(goog_tools)
+            .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
+            .create_session()
+            .await
+            .expect("create Google session");
 
     let goog_summary = coord_goog
         .run_turn("Confirm AURORA TLS port via Gemini for alice_dev")
@@ -1523,8 +1547,7 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
         .find(|t| t.name == "echo")
         .expect("echo tool in MCP server");
     let mcp_echo_tool = Arc::new(
-        McpBridgedTool::new(Arc::clone(&mcp_client) as _, echo_info)
-            .expect("wrap McpBridgedTool"),
+        McpBridgedTool::new(Arc::clone(&mcp_client) as _, echo_info).expect("wrap McpBridgedTool"),
     );
     assert_eq!(mcp_echo_tool.descriptor().tool_id, "mcp__mock__echo");
     assert_eq!(
@@ -1547,10 +1570,12 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
     let redirect_analysis = analyze_shell_command("echo data > out.txt");
     assert!(!redirect_analysis.is_blocked());
     assert_eq!(redirect_analysis.primary_risk, ShellRisk::OutputRedirection);
-    assert!(redirect_analysis
-        .derived_capabilities
-        .iter()
-        .any(|c| matches!(c, CapabilitySpec::FsWrite { .. })));
+    assert!(
+        redirect_analysis
+            .derived_capabilities
+            .iter()
+            .any(|c| matches!(c, CapabilitySpec::FsWrite { .. }))
+    );
 
     let shell_tool = Arc::new(ShellTool::new(ShellToolConfig::new(&workspace)));
     assert_eq!(
@@ -1599,7 +1624,9 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
         ),
         make_text_turn(
             "resp_p4_t1_s2",
-            "Plan mode permitted read-only MCP echo and blocked shell exec. ".repeat(12).as_str(),
+            "Plan mode permitted read-only MCP echo and blocked shell exec. "
+                .repeat(12)
+                .as_str(),
         ),
         // Turn 2 (`AgentMode::Normal`): `shell` (`Exec`) now permitted and executes!
         make_tool_call_turn(
@@ -1708,7 +1735,9 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
         .expect("revoke_parent must succeed");
     assert_eq!(killed.len(), 1);
     assert!(principal.is_revoked());
-    let post_revoke = mcp_client.call_tool("echo", json!({ "message": "late" })).await;
+    let post_revoke = mcp_client
+        .call_tool("echo", json!({ "message": "late" }))
+        .await;
     assert!(matches!(post_revoke, Err(McpError::Revoked { .. })));
 
     // 6. Run `ShakeCompaction` + `SnapcompactPlanner` over the resulting session transcript!
@@ -1827,9 +1856,12 @@ async fn phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip() {
     let data_dir_a = tmp.path().join("data-a");
     let data_dir_b = tmp.path().join("data-b");
 
-    let title_slot =
-        format_v3_title_slot("Phase 2 Legacy Migration", Some("user"), "2026-12-18T10:00:00Z")
-            .expect("256-byte v3 title slot");
+    let title_slot = format_v3_title_slot(
+        "Phase 2 Legacy Migration",
+        Some("user"),
+        "2026-12-18T10:00:00Z",
+    )
+    .expect("256-byte v3 title slot");
     assert_eq!(title_slot.len(), 256);
 
     let v3_lines = [
@@ -2011,7 +2043,9 @@ async fn phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip() {
     let ping_json: Value = serde_json::from_slice(&ping_cli.stdout).unwrap();
     assert_eq!(ping_json["status"], "pong");
 
-    let mut dclient = DaemonClient::connect(&sock_path).await.expect("connect UDS");
+    let mut dclient = DaemonClient::connect(&sock_path)
+        .await
+        .expect("connect UDS");
     let sid = SessionId::new(77);
     let lease1 = dclient
         .claim_lease(
@@ -2043,10 +2077,12 @@ async fn phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip() {
     assert_eq!(lease2.lease_epoch, LeaseEpoch::new(2));
 
     // Stale writer `(engine 10, epoch 1)` MUST be fenced out!
-    assert!(dclient
-        .validate_mutation(sid, EngineId::new(10), LeaseEpoch::new(1))
-        .await
-        .is_err());
+    assert!(
+        dclient
+            .validate_mutation(sid, EngineId::new(10), LeaseEpoch::new(1))
+            .await
+            .is_err()
+    );
     assert_eq!(
         dclient
             .validate_mutation(sid, EngineId::new(20), LeaseEpoch::new(2))
@@ -2311,7 +2347,10 @@ async fn phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip() {
     };
 
     assert!(prompt_resp.error.is_none());
-    assert_eq!(prompt_resp.result.as_ref().unwrap()["stopReason"], "end_turn");
+    assert_eq!(
+        prompt_resp.result.as_ref().unwrap()["stopReason"],
+        "end_turn"
+    );
     assert!(
         update_notifications.iter().any(|n| {
             n["params"]["update"]["sessionUpdate"] == "agent_message_chunk"

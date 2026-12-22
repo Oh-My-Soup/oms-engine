@@ -2,7 +2,9 @@ use vstd::prelude::*;
 
 use crate::multi::{LiteralRule, VerifiedMultiLiteralRedactor, redact_multi_whole_exec};
 #[cfg(verus_only)]
-use crate::multi::{rules_to_spec, spec_best_match, spec_best_match_prefix, spec_redact_multi_whole};
+use crate::multi::{
+    rules_to_spec, spec_best_match, spec_best_match_prefix, spec_redact_multi_whole,
+};
 #[cfg(verus_only)]
 use crate::single::{seq_is_prefix, seq_starts_with};
 

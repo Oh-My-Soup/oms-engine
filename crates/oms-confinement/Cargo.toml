@@ -2,6 +2,7 @@
 name = "oms-confinement"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.100.1"
 description = "Linux sandbox for OMS tool processes"
 license = "MIT"
 
@@ -22,3 +23,6 @@ tokio = { version = "1", features = [
 [[bin]]
 name = "confinement_probe"
 path = "src/bin/confinement_probe.rs"
+
+[lints]
+workspace = true

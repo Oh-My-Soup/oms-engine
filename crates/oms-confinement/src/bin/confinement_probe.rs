@@ -1,11 +1,13 @@
 //! Verification helper binary spawned under `oms-confinement` in integration tests.
 
-use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::net::{TcpStream, UdpSocket};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::Command;
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    net::{TcpStream, UdpSocket},
+    os::unix::net::{UnixListener, UnixStream},
+    process::Command,
+};
 
 fn format_io_err(e: &io::Error) -> String {
     format!("ERR:{:?}:{}", e.kind(), e.raw_os_error().unwrap_or(-1))
@@ -88,7 +90,8 @@ fn main() {
                 println!("UNSHARE={unshare_err}");
 
                 // io_uring_setup = 425 on x86_64 and aarch64
-                let uring_ret = unsafe { libc::syscall(425, 1u32, std::ptr::null_mut::<libc::c_void>()) };
+                let uring_ret =
+                    unsafe { libc::syscall(425, 1u32, std::ptr::null_mut::<libc::c_void>()) };
                 let uring_err = if uring_ret < 0 {
                     io::Error::last_os_error().raw_os_error().unwrap_or(-1)
                 } else {
@@ -182,9 +185,8 @@ fn main() {
                 .expect("spawn orphan grandchild");
             // Drop stdin pipe so grandchild sees EOF and enters its sleep loop (no /dev/null needed under Landlock).
             drop(grandchild.stdin.take());
-            let mut g_stdout = io::BufReader::new(
-                grandchild.stdout.take().expect("grandchild piped stdout"),
-            );
+            let mut g_stdout =
+                io::BufReader::new(grandchild.stdout.take().expect("grandchild piped stdout"));
             let mut ready_line = String::new();
             io::BufRead::read_line(&mut g_stdout, &mut ready_line)
                 .expect("read READY from grandchild");
@@ -213,9 +215,8 @@ fn main() {
             // Take ownership of stdin BEFORE `grandchild.wait()` because `std::process::Child::wait`
             // automatically drops `self.stdin`, which would immediately send EOF to `sleep-forever`!
             let _held_stdin = grandchild.stdin.take().expect("grandchild piped stdin");
-            let mut g_stdout = io::BufReader::new(
-                grandchild.stdout.take().expect("grandchild piped stdout"),
-            );
+            let mut g_stdout =
+                io::BufReader::new(grandchild.stdout.take().expect("grandchild piped stdout"));
             let mut ready_line = String::new();
             io::BufRead::read_line(&mut g_stdout, &mut ready_line)
                 .expect("read READY from grandchild");
@@ -354,9 +355,11 @@ fn main() {
                 .expect("tokio current_thread runtime must build inside confinement");
 
             rt.block_on(async {
-                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-                use tokio::sync::mpsc;
-                use tokio::time::{sleep, Duration};
+                use tokio::{
+                    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+                    sync::mpsc,
+                    time::{Duration, sleep},
+                };
 
                 let (tx, mut rx) = mpsc::channel::<u32>(4);
                 tx.send(7).await.expect("mpsc send");
