@@ -23,6 +23,7 @@ mod data_location;
 mod durable_files;
 pub mod error;
 pub mod grants;
+mod http_download;
 pub mod installer;
 pub mod lockfile;
 pub mod marketplace;
@@ -59,13 +60,9 @@ pub use multi_store::{
     store_cap_flags_from_specs,
 };
 pub use oci::{
-    ANNOTATION_OMS_MANIFEST_SHA256, ANNOTATION_OMS_MODULE_ID, ANNOTATION_OMS_MODULE_VERSION,
-    ANNOTATION_OMS_TARGET_TRIPLE, OCI_ATTESTATION_SCHEMA_VERSION, OCI_EMPTY_CONFIG_MEDIA_TYPE,
-    OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_MANIFEST_SCHEMA_VERSION,
-    OMS_MODULE_CONFIG_MEDIA_TYPE, OMS_MODULE_LAYER_MEDIA_TYPE, OMS_MODULE_MANIFEST_MEDIA_TYPE,
-    OciArtifactRef, OciAttestationEnvelope, OciAuthAnchor, OciDescriptor, OciHttpScheme,
-    OciImageManifest, OciModuleBundle, OciModuleConfig, OciStoreClient, OciTrustRoot,
-    VerifiedOciModuleArtifact, build_oci_module_bundle,
+    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OMS_MODULE_CONFIG_MEDIA_TYPE, OMS_MODULE_LAYER_MEDIA_TYPE,
+    OciArtifactRef, OciAttestationEnvelope, OciAuthAnchor, OciDescriptor, OciImageManifest,
+    OciModuleBundle, OciModuleConfig, OciStoreClient, OciTrustRoot, build_oci_module_bundle,
 };
 pub use oms_store_kernel::{
     ActivatedTarget, ArchiveBudget, CandidateOrigin, Digest256, ProjectModuleState, ScopeDecision,
@@ -74,18 +71,12 @@ pub use oms_store_kernel::{
 pub use trust::{
     PackagedModuleArtifact, STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION,
     STORE_INDEX_SIG_FILENAME, SignedTargetEntry, StoreConfig, StoreIndex, StoreKeypair, StoreKind,
-    TrustedStoreRoot, VerifiedStoreIndex, collect_manifest_capabilities, current_target_triple,
-    decode_verifying_key, is_remote_store_uri, manifest_for_publishing, package_module_tar_gz,
-    reject_remote_store_uri, sign_local_store, sign_store_index, verify_ed25519_signature,
-    write_packaged_artifact_to_store,
+    TrustedStoreRoot, VerifiedStoreIndex, current_target_triple, manifest_for_publishing,
+    package_module_tar_gz, sign_local_store, write_packaged_artifact_to_store,
 };
 pub use tuf::{
-    DEFAULT_TUF_MAX_ARCHIVE_BYTES, DEFAULT_TUF_MAX_METADATA_BYTES, DEFAULT_TUF_REQUEST_TIMEOUT_MS,
-    MAX_TUF_ROOT_ROTATIONS, PersistedTufRepoState, PublishedTufMetadata, SignedTufRole,
-    TUF_SCHEMA_VERSION, TufBootstrapRoot, TufRemoteClient, TufRemoteStoreConfig,
-    TufRepositoryPublisher, TufRoleKind, TufRootRole, TufSignature, TufSigningKey, TufSnapshotRole,
-    TufStateStore, TufTargetsRole, TufTimestampRole, VerifiedTufCatalog, VerifiedTufTargetArtifact,
-    artifact_digest_to_kernel, canonical_tuf_json_bytes, content_digest_to_kernel,
-    sha256_bytes_to_kernel_digest, validate_archive_with_kernel,
-    validate_relative_path_with_kernel,
+    PersistedTufRepoState, PublishedTufMetadata, SignedTufRole, TufBootstrapRoot, TufRemoteClient,
+    TufRemoteStoreConfig, TufRepositoryPublisher, TufRoleKind, TufRootRole, TufSignature,
+    TufSigningKey, TufSnapshotRole, TufStateStore, TufTargetsRole, TufTimestampRole,
+    VerifiedTufCatalog,
 };

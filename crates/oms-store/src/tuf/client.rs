@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use oms_contracts::{ArtifactDigest, ContentDigest, TargetTriple};
-use oms_platform_fs_safe::ExtractLimits;
 use oms_store_kernel::{Digest256, StoreKernelError, TargetsMeta, TufVerifierState};
 use url::Url;
 
@@ -17,13 +16,14 @@ use super::{
     signed_role::{SignedTufRole, TufRoleKind, parse_tuf_json},
     state_store::TufStateStore,
 };
-use crate::{clock::now_unix_secs, error::StoreError};
-
-/// Default maximum compressed `.tar.gz` artifact size fetched over TUF (`256 MiB`).
-pub const DEFAULT_TUF_MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+use crate::{
+    archive_limits::{MAX_ARCHIVE_BYTES, extract_limits},
+    error::StoreError,
+    http_download::{self, ARCHIVE_DOWNLOAD_TIMEOUT, with_causes},
+};
 
 /// Maximum sequential `N -> N+1` root rotations processed in a single sync cycle.
-pub const MAX_TUF_ROOT_ROTATIONS: usize = 64;
+const MAX_TUF_ROOT_ROTATIONS: usize = 64;
 
 /// Fail-closed HTTP(S) and offline TUF client wired directly to
 /// `oms_store_kernel::TufVerifierState` and [`TufStateStore`].
@@ -32,8 +32,6 @@ pub struct TufRemoteClient {
     config: TufRemoteStoreConfig,
     state_store: TufStateStore,
     http_client: reqwest::Client,
-    max_archive_bytes: usize,
-    extract_limits: ExtractLimits,
 }
 
 impl TufRemoteClient {
@@ -43,60 +41,16 @@ impl TufRemoteClient {
         state_store: TufStateStore,
     ) -> Result<Self, StoreError> {
         let _ = validate_tuf_http_repository_url(&config.repository_url)?;
-        let http_client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_millis(config.request_timeout_ms))
-            .build()
-            .map_err(|error| StoreError::TufTransport {
-                url: config.repository_url.clone(),
-                reason: format!("failed to build HTTP client: {error}"),
-            })?;
-
-        let extract_limits = ExtractLimits {
-            max_entries: 4096,
-            max_file_bytes: 128 * 1024 * 1024,
-            max_total_bytes: 256 * 1024 * 1024,
-            max_path_depth: 32,
-            max_path_bytes: 1024,
-            allow_executable_files: true,
-            extra_reserved_names: Vec::new(),
-        };
-
+        let http_client = http_download::client(Duration::from_millis(config.request_timeout_ms))
+            .map_err(|reason| StoreError::TufTransport {
+            url: config.repository_url.clone(),
+            reason,
+        })?;
         Ok(Self {
             config,
             state_store,
             http_client,
-            max_archive_bytes: DEFAULT_TUF_MAX_ARCHIVE_BYTES,
-            extract_limits,
         })
-    }
-
-    /// Override maximum allowed `.tar.gz` download size.
-    pub fn with_max_archive_bytes(mut self, max_archive_bytes: usize) -> Self {
-        self.max_archive_bytes = max_archive_bytes;
-        self
-    }
-
-    /// Override extraction budget limits verified via `oms_store_kernel::ArchiveBudget`.
-    pub fn with_extract_limits(mut self, limits: ExtractLimits) -> Self {
-        self.extract_limits = limits;
-        self
-    }
-
-    /// Reference to the underlying [`TufRemoteStoreConfig`].
-    pub fn config(&self) -> &TufRemoteStoreConfig {
-        &self.config
-    }
-
-    /// Reference to the backing [`TufStateStore`].
-    pub fn state_store(&self) -> &TufStateStore {
-        &self.state_store
-    }
-
-    /// Synchronize and verify the TUF metadata chain (`root -> timestamp -> snapshot -> targets`)
-    /// at current wall-clock time without downloading target archives.
-    pub async fn sync_verified_targets(&self) -> Result<VerifiedTufCatalog, StoreError> {
-        self.sync_verified_targets_at(now_unix_secs()).await
     }
 
     /// Synchronize and verify the TUF metadata chain (`root -> timestamp -> snapshot -> targets`)
@@ -115,20 +69,8 @@ impl TufRemoteClient {
     }
 
     /// Run the full TUF update + artifact download + digest + `ArchiveBudget` verification
-    /// pipeline at current wall-clock time.
-    pub async fn fetch_and_verify_target(
-        &self,
-        module_id: &str,
-        version: Option<&str>,
-        target_triple: &TargetTriple,
-    ) -> Result<VerifiedTufTargetArtifact, StoreError> {
-        self.fetch_and_verify_target_at(module_id, version, target_triple, now_unix_secs())
-            .await
-    }
-
-    /// Run the full TUF update + artifact download + digest + `ArchiveBudget` verification
     /// pipeline at an explicit `now_unix_secs` timestamp.
-    pub async fn fetch_and_verify_target_at(
+    pub(crate) async fn fetch_and_verify_target_at(
         &self,
         module_id: &str,
         version: Option<&str>,
@@ -160,7 +102,7 @@ impl TufRemoteClient {
                 })?
         } else {
             let artifact_url = self.config.endpoint_url(target.archive_rel_path.as_str())?;
-            self.http_get_bounded(&artifact_url, self.max_archive_bytes)
+            self.http_get(&artifact_url, ARCHIVE_DOWNLOAD_TIMEOUT, MAX_ARCHIVE_BYTES)
                 .await?
         };
 
@@ -172,7 +114,7 @@ impl TufRemoteClient {
             .to_kernel_targets_meta(&target.artifact_digest)?;
 
         // Authoritative Verus-verified TUF Targets + Artifact Digest activation check!
-        let activated_receipt = chain.verifier.verify_targets_and_activate(
+        let _ = chain.verifier.verify_targets_and_activate(
             targets_meta,
             computed_kernel_digest,
             chain.valid_targets_sigs,
@@ -180,7 +122,7 @@ impl TufRemoteClient {
         )?;
 
         // Pre-extraction Verus-verified lexical archive path & budget validation!
-        let archive_budget = validate_archive_with_kernel(&archive_bytes, &self.extract_limits)?;
+        validate_archive_with_kernel(&archive_bytes, &extract_limits())?;
 
         // Cache the artifact for offline mode. The metadata was recorded when it verified.
         if !self.config.offline {
@@ -195,9 +137,6 @@ impl TufRemoteClient {
         Ok(VerifiedTufTargetArtifact {
             target,
             archive_bytes,
-            activated_receipt,
-            archive_budget,
-            current_root_version: chain.current_root.signed.version,
         })
     }
 
@@ -249,10 +188,7 @@ impl TufRemoteClient {
                     )?;
                     let rel = format!("{next_version}.root.json");
                     let url = self.config.endpoint_url(&rel)?;
-                    let Some(raw_bytes) = self
-                        .http_get_optional_bounded(&url, self.config.max_metadata_bytes)
-                        .await?
-                    else {
+                    let Some(raw_bytes) = self.http_get_metadata_if_present(&url).await? else {
                         break;
                     };
 
@@ -269,6 +205,13 @@ impl TufRemoteClient {
                         .signed
                         .authorized_keys_for_role(TufRoleKind::Root)?;
                     let valid_old_sigs = candidate_root.count_valid_signatures(&old_root_keys)?;
+                    // Whoever serves the repository chooses the size of this document. It is only
+                    // checked further, which takes longer, if the known root vouches for it.
+                    if valid_old_sigs < current_root.signed.threshold {
+                        return Err(StoreError::StoreKernel(
+                            StoreKernelError::InsufficientOldRootSignatures,
+                        ));
+                    }
 
                     // Validate new root key material before counting new-root signatures; if key count
                     // or distinctness is malformed, feed into `apply_root_rotation` so `oms-store-kernel`
@@ -305,9 +248,7 @@ impl TufRemoteClient {
                 }
 
                 let ts_url = self.config.endpoint_url("timestamp.json")?;
-                let ts_bytes = self
-                    .http_get_bounded(&ts_url, self.config.max_metadata_bytes)
-                    .await?;
+                let ts_bytes = self.http_get_metadata(&ts_url).await?;
                 let ts_str = bytes_to_utf8(ts_bytes, "timestamp.json")?;
 
                 // Authenticate `timestamp.json` BEFORE fetching `snapshot.json` or `targets.json`!
@@ -326,15 +267,11 @@ impl TufRemoteClient {
                 )?;
 
                 let snap_url = self.config.endpoint_url("snapshot.json")?;
-                let snap_bytes = self
-                    .http_get_bounded(&snap_url, self.config.max_metadata_bytes)
-                    .await?;
+                let snap_bytes = self.http_get_metadata(&snap_url).await?;
                 let snap_str = bytes_to_utf8(snap_bytes, "snapshot.json")?;
 
                 let targets_url = self.config.endpoint_url("targets.json")?;
-                let targets_bytes = self
-                    .http_get_bounded(&targets_url, self.config.max_metadata_bytes)
-                    .await?;
+                let targets_bytes = self.http_get_metadata(&targets_url).await?;
                 let targets_str = bytes_to_utf8(targets_bytes, "targets.json")?;
 
                 (ts_str, snap_str, targets_str)
@@ -445,54 +382,63 @@ impl TufRemoteClient {
         })
     }
 
-    async fn http_get_optional_bounded(
-        &self,
-        url: &Url,
-        max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let resp = self
-            .http_client
-            .get(url.clone())
-            .send()
+    async fn http_get_metadata(&self, url: &Url) -> Result<Vec<u8>, StoreError> {
+        let deadline = Duration::from_millis(self.config.request_timeout_ms);
+        self.http_get(url, deadline, self.config.max_metadata_bytes)
             .await
-            .map_err(|error| StoreError::TufTransport {
-                url: url.to_string(),
-                reason: format!("HTTP GET failed: {error}"),
-            })?;
-
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !resp.status().is_success() {
-            return Err(StoreError::TufTransport {
-                url: url.to_string(),
-                reason: format!("unexpected HTTP status {}", resp.status()),
-            });
-        }
-
-        let bytes = read_response_bounded(resp, url, max_bytes).await?;
-        Ok(Some(bytes))
     }
 
-    async fn http_get_bounded(&self, url: &Url, max_bytes: usize) -> Result<Vec<u8>, StoreError> {
-        let resp = self
+    /// Like [`Self::http_get_metadata`], but `None` if the server does not have the file.
+    async fn http_get_metadata_if_present(&self, url: &Url) -> Result<Option<Vec<u8>>, StoreError> {
+        let deadline = Duration::from_millis(self.config.request_timeout_ms);
+        self.http_get_if_present(url, deadline, self.config.max_metadata_bytes)
+            .await
+    }
+
+    async fn http_get(
+        &self,
+        url: &Url,
+        deadline: Duration,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, StoreError> {
+        self.http_get_if_present(url, deadline, max_bytes)
+            .await?
+            .ok_or_else(|| StoreError::TufTransport {
+                url: url.to_string(),
+                reason: format!("unexpected HTTP status {}", reqwest::StatusCode::NOT_FOUND),
+            })
+    }
+
+    async fn http_get_if_present(
+        &self,
+        url: &Url,
+        deadline: Duration,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let failure = |reason: String| StoreError::TufTransport {
+            url: url.to_string(),
+            reason,
+        };
+        let response = self
             .http_client
             .get(url.clone())
+            .timeout(deadline)
             .send()
             .await
-            .map_err(|error| StoreError::TufTransport {
-                url: url.to_string(),
-                reason: format!("HTTP GET failed: {error}"),
-            })?;
-
-        if !resp.status().is_success() {
-            return Err(StoreError::TufTransport {
-                url: url.to_string(),
-                reason: format!("unexpected HTTP status {}", resp.status()),
-            });
+            .map_err(|error| failure(format!("HTTP GET failed: {}", with_causes(&error))))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
         }
-
-        read_response_bounded(resp, url, max_bytes).await
+        if !response.status().is_success() {
+            return Err(failure(format!(
+                "unexpected HTTP status {}",
+                response.status()
+            )));
+        }
+        http_download::read_bounded(response, max_bytes)
+            .await
+            .map(Some)
+            .map_err(failure)
     }
 }
 
@@ -506,46 +452,191 @@ struct VerifiedMetadataChain {
     checked_at_unix_secs: u64,
 }
 
-async fn read_response_bounded(
-    mut resp: reqwest::Response,
-    url: &Url,
-    max_bytes: usize,
-) -> Result<Vec<u8>, StoreError> {
-    if let Some(content_len) = resp.content_length() {
-        if content_len > max_bytes as u64 {
-            return Err(StoreError::TufTransport {
-                url: url.to_string(),
-                reason: format!(
-                    "Content-Length {content_len} exceeds maximum allowed {max_bytes} bytes"
-                ),
-            });
-        }
-    }
-
-    let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|error| StoreError::TufTransport {
-            url: url.to_string(),
-            reason: format!("error reading HTTP response stream: {error}"),
-        })?
-    {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(StoreError::TufTransport {
-                url: url.to_string(),
-                reason: format!("response body exceeds maximum allowed {max_bytes} bytes"),
-            });
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-
 fn bytes_to_utf8(bytes: Vec<u8>, label: &str) -> Result<String, StoreError> {
     String::from_utf8(bytes).map_err(|error| {
         StoreError::TufMetadataInvalid(format!(
             "TUF metadata '{label}' is not valid UTF-8: {error}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, path::PathBuf};
+
+    use oms_contracts::StoreTrustRootId;
+    use tempfile::TempDir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        task::JoinHandle,
+        time::sleep,
+    };
+
+    use super::*;
+    use crate::{
+        marketplace::import_legacy_marketplace_plugin,
+        trust::current_target_triple,
+        tuf::{TufBootstrapRoot, TufRepositoryPublisher, TufSigningKey},
+    };
+
+    const NOW: u64 = 1_800_000_000;
+    const EXPIRES_AT: u64 = NOW + 1000;
+    const MODULE_ID: &str = "notes";
+
+    /// Pauses during the download of an archive.
+    const PAUSES: u32 = 4;
+    const PAUSE: Duration = Duration::from_secs(1);
+
+    /// A repository with one module, a server for it, and a client that trusts its first root.
+    struct TestRepository {
+        client: TufRemoteClient,
+        repo_dir: PathBuf,
+        trust_root_id: StoreTrustRootId,
+        server: JoinHandle<()>,
+        /// Dropped last: Windows does not delete a database that is still open.
+        _root: TempDir,
+    }
+
+    impl TestRepository {
+        async fn start(request_timeout: Duration) -> Self {
+            let root = TempDir::new().unwrap();
+            let plugin_dir = root.path().join("plugin");
+            fs::create_dir(&plugin_dir).unwrap();
+            fs::write(
+                plugin_dir.join("oms-plugin.json"),
+                format!(r#"{{"name": "{MODULE_ID}", "version": "1.0.0"}}"#),
+            )
+            .unwrap();
+            let plugin = import_legacy_marketplace_plugin(&plugin_dir).unwrap();
+
+            let repo_dir = root.path().join("repo");
+            let trust_root_id = StoreTrustRootId::new("root").unwrap();
+            let key = TufSigningKey::generate(1);
+            let publisher = TufRepositoryPublisher::new(&repo_dir, trust_root_id.clone()).unwrap();
+            let first_root = publisher
+                .publish_initial_root(
+                    1,
+                    BTreeMap::from([key.public_key_entry()]),
+                    &[&key],
+                    EXPIRES_AT,
+                )
+                .unwrap();
+            let target = publisher
+                .add_packaged_artifact(&plugin.packaged_artifact)
+                .unwrap();
+            publisher
+                .publish_metadata(1, 1, 1, vec![target], &[&key], EXPIRES_AT)
+                .unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = TufRemoteStoreConfig::new(
+                trust_root_id.clone(),
+                format!("http://{}/", listener.local_addr().unwrap()),
+                TufBootstrapRoot::from_signed_root(trust_root_id.clone(), first_root, NOW).unwrap(),
+            )
+            .unwrap();
+            config.request_timeout_ms = u64::try_from(request_timeout.as_millis()).unwrap();
+            let state = TufStateStore::open(root.path().join("state/tuf_state.sqlite")).unwrap();
+            let served_dir = repo_dir.clone();
+            Self {
+                client: TufRemoteClient::new(config, state).unwrap(),
+                repo_dir,
+                trust_root_id,
+                server: tokio::spawn(async move {
+                    while let Ok((socket, _)) = listener.accept().await {
+                        serve_file(socket, &served_dir).await;
+                    }
+                }),
+                _root: root,
+            }
+        }
+    }
+
+    impl Drop for TestRepository {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// Answer one request. An archive is sent in parts with a pause before each of them.
+    async fn serve_file(mut socket: TcpStream, dir: &std::path::Path) {
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        let path = request.split(' ').nth(1).unwrap().trim_start_matches('/');
+        let Ok(body) = fs::read(dir.join(path)) else {
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            return;
+        };
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(header.as_bytes()).await.unwrap();
+        if path.starts_with("artifacts/") {
+            for part in body.chunks(body.len().div_ceil(PAUSES as usize)) {
+                sleep(PAUSE).await;
+                socket.write_all(part).await.unwrap();
+            }
+        } else {
+            socket.write_all(&body).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_archive_may_take_longer_than_the_deadline_for_metadata() {
+        let request_timeout = PAUSE.saturating_mul(3);
+        assert!(PAUSE.saturating_mul(PAUSES) > request_timeout);
+        let repository = TestRepository::start(request_timeout).await;
+        let artifact = repository
+            .client
+            .fetch_and_verify_target_at(MODULE_ID, None, &current_target_triple(), NOW)
+            .await
+            .unwrap();
+        assert_eq!(
+            ArtifactDigest::sha256_of(&artifact.archive_bytes),
+            artifact.target.artifact_digest
+        );
+    }
+
+    #[tokio::test]
+    async fn a_root_without_the_old_signatures_is_not_examined_further() {
+        let repository = TestRepository::start(Duration::from_secs(30)).await;
+        // The key list is malformed too. Checking a long one takes hours.
+        let stranger = TufSigningKey::generate(1);
+        let mut root = TufRootRole::new(
+            repository.trust_root_id.clone(),
+            2,
+            1,
+            EXPIRES_AT,
+            BTreeMap::from([stranger.public_key_entry()]),
+        );
+        root.role_keys.insert(TufRoleKind::Root, vec![1, 1]);
+        fs::write(
+            repository.repo_dir.join("2.root.json"),
+            SignedTufRole::sign(root, &[&stranger])
+                .unwrap()
+                .to_pretty_json_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        let result = repository.client.sync_verified_targets_at(NOW).await;
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::StoreKernel(
+                    StoreKernelError::InsufficientOldRootSignatures
+                ))
+            ),
+            "{result:?}"
+        );
+    }
 }

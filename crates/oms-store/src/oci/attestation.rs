@@ -7,15 +7,12 @@ use super::reference::{OciArtifactRef, validate_oci_repository_path};
 use crate::{
     clock::now_unix_secs,
     error::StoreError,
-    trust::{
-        SignedTargetEntry, StoreKeypair, TrustedStoreRoot, decode_verifying_key,
-        verify_ed25519_signature,
-    },
+    trust::{SignedTargetEntry, StoreKeypair, decode_verifying_key, verify_ed25519_signature},
     tuf::{VerifiedTufCatalog, canonical_tuf_json_bytes, validate_relative_path_with_kernel},
 };
 
 /// Schema version for [`OciAttestationEnvelope`].
-pub const OCI_ATTESTATION_SCHEMA_VERSION: u32 = 1;
+const OCI_ATTESTATION_SCHEMA_VERSION: u32 = 1;
 
 /// Independently bootstrapped Ed25519 trust root used to verify [`OciAttestationEnvelope`]s.
 ///
@@ -39,11 +36,6 @@ impl OciTrustRoot {
             trust_root_id,
             public_key_hex,
         })
-    }
-
-    /// Derive an [`OciTrustRoot`] from an existing [`TrustedStoreRoot`].
-    pub fn from_trusted_store_root(root: &TrustedStoreRoot) -> Result<Self, StoreError> {
-        Self::new(root.trust_root_id.clone(), root.public_key_hex.clone())
     }
 }
 
@@ -196,7 +188,7 @@ pub enum OciAuthAnchor {
 impl OciAuthAnchor {
     /// Authenticate the anchor for `oci_ref` at current wall-clock time and return the
     /// verified [`SignedTargetEntry`].
-    pub fn verify_for_ref(
+    pub(crate) fn verify_for_ref(
         &self,
         oci_ref: &OciArtifactRef,
     ) -> Result<SignedTargetEntry, StoreError> {

@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Schema version of OMS TUF role metadata JSON documents.
-pub const TUF_SCHEMA_VERSION: u32 = 1;
+const TUF_SCHEMA_VERSION: u32 = 1;
 
 /// TUF Root role metadata (`1.root.json`, `2.root.json`, ...) configuring threshold quorums
 /// and Ed25519 public keys (RFC-0001 §5.1, R20).
@@ -58,14 +58,8 @@ impl TufRootRole {
         }
     }
 
-    /// Attach explicit per-role authorized key ID sets (`root`, `timestamp`, `snapshot`, `targets`).
-    pub fn with_role_keys(mut self, role_keys: BTreeMap<TufRoleKind, Vec<u64>>) -> Self {
-        self.role_keys = role_keys;
-        self
-    }
-
     /// Project this root document into the Verus-verified [`oms_store_kernel::RootMeta`].
-    pub fn to_kernel_root_meta(&self) -> RootMeta {
+    pub(super) fn to_kernel_root_meta(&self) -> RootMeta {
         let key_ids = self
             .role_keys
             .get(&TufRoleKind::Root)
@@ -80,7 +74,7 @@ impl TufRootRole {
     }
 
     /// Resolve the map of authorized `(key_id -> public_key_hex)` for `role`.
-    pub fn authorized_keys_for_role(
+    pub(super) fn authorized_keys_for_role(
         &self,
         role: TufRoleKind,
     ) -> Result<BTreeMap<u64, String>, StoreError> {
@@ -197,7 +191,7 @@ impl TufTimestampRole {
         }
     }
 
-    pub fn to_kernel_timestamp_meta(&self) -> TimestampMeta {
+    pub(super) fn to_kernel_timestamp_meta(&self) -> TimestampMeta {
         TimestampMeta {
             version: self.version,
             snapshot_version: self.snapshot_version,
@@ -261,7 +255,7 @@ impl TufSnapshotRole {
         }
     }
 
-    pub fn to_kernel_snapshot_meta(&self) -> SnapshotMeta {
+    pub(super) fn to_kernel_snapshot_meta(&self) -> SnapshotMeta {
         SnapshotMeta {
             version: self.version,
             targets_version: self.targets_version,
@@ -338,7 +332,7 @@ impl TufTargetsRole {
     }
 
     /// Project this targets role + resolved target artifact digest into [`oms_store_kernel::TargetsMeta`].
-    pub fn to_kernel_targets_meta(
+    pub(super) fn to_kernel_targets_meta(
         &self,
         target_digest: &ArtifactDigest,
     ) -> Result<TargetsMeta, StoreError> {

@@ -192,7 +192,7 @@ pub fn import_legacy_marketplace_plugin_tar_gz(
         allow_executable_files: true,
         extra_reserved_names: Vec::new(),
     };
-    let _budget = validate_archive_with_kernel(archive_bytes, &limits)?;
+    validate_archive_with_kernel(archive_bytes, &limits)?;
 
     let seq = ARCHIVE_IMPORT_SEQ.fetch_add(1, Ordering::Relaxed);
     let stage_dir =
@@ -485,7 +485,7 @@ fn import_single_plugin_from_confined_subdir(
         allow_executable_files: true,
         extra_reserved_names: Vec::new(),
     };
-    let _ = validate_archive_with_kernel(&packaged_artifact.archive_bytes, &verify_limits)?;
+    validate_archive_with_kernel(&packaged_artifact.archive_bytes, &verify_limits)?;
 
     Ok(QuarantinedMarketplacePackage {
         source_format: format,
