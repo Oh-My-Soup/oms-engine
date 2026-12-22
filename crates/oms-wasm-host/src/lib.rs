@@ -18,11 +18,15 @@
 //!   - Per-invocation host-call quota (`max_host_calls` -> [`WasmHostError::HostCallQuotaExceeded`])
 //!   - Response byte cap (`max_output_bytes` -> [`WasmHostError::OutputLimitExceeded`])
 
+#![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
+
 mod bindings;
 mod config;
 mod epoch_ticker;
 mod error;
 mod host;
+mod host_state;
 mod limiter;
 mod tool_adapter;
 mod wasi_restricted;

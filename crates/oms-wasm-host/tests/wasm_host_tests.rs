@@ -739,7 +739,7 @@ async fn test_epoch_deadline_interrupts_stall() {
         "epoch deadline interruption should fire promptly (~60-120ms), took {elapsed:?}"
     );
 
-    // M19: WasmComponentTool::execute must preserve SdkError::TimedOut (NOT SdkError::Internal)!
+    // WasmComponentTool::execute must preserve SdkError::TimedOut (NOT SdkError::Internal)!
     let tools = host.load_tools().await.expect("load_tools");
     let loop_tool = tools
         .into_iter()
@@ -764,7 +764,7 @@ async fn test_epoch_deadline_interrupts_stall() {
         .expect_err("timed-out WasmComponentTool::execute must fail");
     assert!(
         matches!(tool_err, SdkError::TimedOut(_)),
-        "M19: expected SdkError::TimedOut, got {tool_err:?}"
+        "expected SdkError::TimedOut, got {tool_err:?}"
     );
 }
 
@@ -805,7 +805,7 @@ async fn test_cancel_signal_interrupts_spinning_guest() {
 }
 
 #[tokio::test]
-async fn test_t1_c1_missing_authorization_binding_fails_closed() {
+async fn test_missing_authorization_binding_fails_closed() {
     let (_dir, _epochs, broker, _root_handle) = setup_confined_broker();
     let host = shared_host_with_config(WasmComponentConfig::default());
     let spy = Arc::new(CountingHostCapProxy::new(broker));
@@ -868,7 +868,7 @@ async fn test_t1_c1_missing_authorization_binding_fails_closed() {
 }
 
 #[tokio::test]
-async fn test_t1_c1_ungranted_fs_read_fails_closed_before_broker() {
+async fn test_ungranted_fs_read_fails_closed_before_broker() {
     let (_dir, epochs, broker, root_handle) = setup_confined_broker();
     let host = shared_host_with_config(WasmComponentConfig::default());
     let live = epochs.current();
@@ -1012,7 +1012,7 @@ async fn test_t1_c1_ungranted_fs_read_fails_closed_before_broker() {
 }
 
 #[tokio::test]
-async fn test_t1_c1_stale_epoch_error_scrubs_live_epoch_digits() {
+async fn test_stale_epoch_error_scrubs_live_epoch_digits() {
     let (_dir, epochs, broker, _root_handle) = setup_confined_broker();
     let host = shared_host_with_config(WasmComponentConfig::default());
     let stale_live = epochs.current();
@@ -1061,7 +1061,7 @@ async fn test_t1_c1_stale_epoch_error_scrubs_live_epoch_digits() {
 }
 
 #[tokio::test]
-async fn test_t1_m3_oversized_guest_err_message_trips_output_limit_exceeded() {
+async fn test_oversized_guest_err_message_trips_output_limit_exceeded() {
     let (_dir, epochs, broker, _root_handle) = setup_confined_broker();
     let output_cap = 2048;
     let config = WasmComponentConfig::default().with_max_output_bytes(output_cap);

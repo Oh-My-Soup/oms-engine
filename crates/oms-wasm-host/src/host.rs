@@ -3,37 +3,25 @@
 //! zero ambient WASI authority, and capability-brokered `oms:plugin/host-caps`
 //! imports (RFC-0001 §4.3 `ConfinedComponent`, §7 Phase 2).
 
-#![forbid(unsafe_code)]
-
-use std::{
-    path::Path,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{path::Path, sync::Arc};
 
 use oms_contracts::{
-    CapabilityEpoch, CapabilitySpec, LeaseEpoch, MAX_TOOLS_PER_MODULE, PolicyEpoch,
-    RelativeResourcePath, ResourceHandleId, ToolInvocation,
+    CapabilityEpoch, CapabilitySpec, LeaseEpoch, MAX_TOOLS_PER_MODULE, PolicyEpoch, ToolInvocation,
 };
-use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, HostCapProxy, HostFsReadRequest, SdkError,
-    fs_grant::{authorize_fs_read, scrub_stale_epoch},
-};
+use oms_sdk::{CancelSignal, DenyAllHostCapProxy, HostCapProxy};
 use serde::{Deserialize, Serialize};
 use wasmtime::{
-    Config, Engine, Store, Trap, UpdateDeadline,
-    component::{Component, HasSelf, Linker, ResourceTable},
+    Config, Engine, Store, Trap,
+    component::{Component, HasSelf, Linker},
 };
-use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::{
-    bindings::{self, ToolPlugin, oms::plugin::host_caps},
+    bindings::{self, ToolPlugin},
     config::WasmComponentConfig,
     epoch_ticker::EpochTicker,
     error::WasmHostError,
-    limiter::TrackedStoreLimits,
+    host_state::HostState,
     tool_adapter::WasmComponentTool,
-    wasi_restricted::build_restricted_wasi_ctx,
 };
 
 /// Static tool descriptor returned by a component's exported `oms:plugin/tool.list-tools`.
@@ -123,164 +111,6 @@ impl WasmInvocationContext {
             granted_capabilities: invocation.granted_capabilities.clone(),
             cancel,
         })
-    }
-}
-
-/// Per-invocation isolated Wasmtime [`Store`] host state.
-///
-/// Created fresh for every invocation so untrusted components can never share
-/// mutable state across authorization domains (RFC-0001 §4.3 B5).
-struct HostState {
-    wasi: WasiCtx,
-    resource_table: ResourceTable,
-    limiter: TrackedStoreLimits,
-    host_caps: Arc<dyn HostCapProxy>,
-    lease_epoch: LeaseEpoch,
-    policy_epoch: PolicyEpoch,
-    capability_epoch: CapabilityEpoch,
-    granted_capabilities: Vec<CapabilitySpec>,
-    cancel: CancelSignal,
-    host_calls_made: u32,
-    max_host_calls: u32,
-    max_fs_read_bytes: u32,
-    host_call_quota_exceeded: bool,
-    last_broker_error: Option<SdkError>,
-    elapsed_epoch_ticks: u64,
-    epoch_deadline_exceeded: bool,
-    cancelled_via_epoch: bool,
-    started_at: Instant,
-    max_execution_duration: Duration,
-}
-
-impl HostState {
-    fn new(config: &WasmComponentConfig, ctx: WasmInvocationContext, max_host_calls: u32) -> Self {
-        Self {
-            wasi: build_restricted_wasi_ctx(),
-            resource_table: ResourceTable::new(),
-            limiter: TrackedStoreLimits::from_config(config),
-            host_caps: ctx.host_caps,
-            lease_epoch: ctx.lease_epoch,
-            policy_epoch: ctx.policy_epoch,
-            capability_epoch: ctx.capability_epoch,
-            granted_capabilities: ctx.granted_capabilities,
-            cancel: ctx.cancel,
-            host_calls_made: 0,
-            max_host_calls,
-            max_fs_read_bytes: config.max_fs_read_bytes,
-            host_call_quota_exceeded: false,
-            last_broker_error: None,
-            elapsed_epoch_ticks: 0,
-            epoch_deadline_exceeded: false,
-            cancelled_via_epoch: false,
-            started_at: Instant::now(),
-            max_execution_duration: config.max_execution_duration,
-        }
-    }
-}
-
-impl WasiView for HostState {
-    fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView {
-            ctx: &mut self.wasi,
-            table: &mut self.resource_table,
-        }
-    }
-}
-
-impl host_caps::Host for HostState {
-    async fn fs_read(
-        &mut self,
-        req: host_caps::FsReadRequest,
-    ) -> wasmtime::Result<Result<host_caps::FsReadResponse, String>> {
-        // 1. Check cancellation before doing host work.
-        if self.cancel.is_cancelled() {
-            self.cancelled_via_epoch = true;
-            return Err(wasmtime::format_err!("wasm component execution cancelled"));
-        }
-
-        // 2. Enforce strict per-invocation host-call quota. Exceeding quota
-        //    traps the component immediately so a hostile guest cannot ignore
-        //    returned errors and keep spamming the host boundary.
-        if self.host_calls_made >= self.max_host_calls {
-            self.host_call_quota_exceeded = true;
-            return Err(wasmtime::format_err!(
-                "host call quota exceeded ({} calls)",
-                self.max_host_calls
-            ));
-        }
-        self.host_calls_made = self.host_calls_made.saturating_add(1);
-
-        // 3. Lexically validate handle & relative path before invoking broker.
-        let root_handle = match ResourceHandleId::new(req.root_handle) {
-            Ok(handle) => handle,
-            Err(err) => {
-                let sdk_err = SdkError::Contract(err);
-                let msg = sdk_err.to_string();
-                self.last_broker_error = Some(sdk_err);
-                return Ok(Err(msg));
-            }
-        };
-
-        let relative_path = match RelativeResourcePath::parse(&req.rel_path) {
-            Ok(path) => path,
-            Err(err) => {
-                let sdk_err = SdkError::Contract(err);
-                let msg = sdk_err.to_string();
-                self.last_broker_error = Some(sdk_err);
-                return Ok(Err(msg));
-            }
-        };
-
-        if relative_path.is_root() {
-            let sdk_err = SdkError::InvalidArgument(
-                "fs-read requires a non-empty relative file path".to_owned(),
-            );
-            let msg = sdk_err.to_string();
-            self.last_broker_error = Some(sdk_err);
-            return Ok(Err(msg));
-        }
-
-        // 4. Enforce explicit granted_capabilities containment BEFORE calling the broker.
-        if !authorize_fs_read(
-            &self.granted_capabilities,
-            &root_handle,
-            &relative_path,
-            req.max_bytes,
-        ) {
-            let sdk_err = SdkError::CapabilityDenied("capability denied by host grant".to_owned());
-            let msg = sdk_err.to_string();
-            self.last_broker_error = Some(sdk_err);
-            return Ok(Err(msg));
-        }
-
-        // 5. Clamp requested bytes to host limit before calling broker.
-        let clamped_max_bytes = u32::try_from(req.max_bytes.min(u64::from(self.max_fs_read_bytes)))
-            .unwrap_or(self.max_fs_read_bytes);
-
-        let broker_req = HostFsReadRequest {
-            root_handle,
-            relative_path,
-            offset: req.offset,
-            max_bytes: clamped_max_bytes,
-            lease_epoch: self.lease_epoch,
-            policy_epoch: self.policy_epoch,
-            capability_epoch: self.capability_epoch,
-        };
-
-        // 6. Dispatch through capability broker with live epoch revalidation,
-        //    scrubbing live epoch numbers from any StaleEpoch error returned to the guest.
-        match self.host_caps.fs_read(broker_req).await {
-            Ok(resp) => Ok(Ok(host_caps::FsReadResponse {
-                bytes: resp.content,
-                total_size: resp.total_size,
-                truncated: !resp.eof,
-            })),
-            Err(sdk_err) => {
-                let (scrubbed_err, guest_msg) = scrub_stale_epoch(sdk_err);
-                self.last_broker_error = Some(scrubbed_err);
-                Ok(Err(guest_msg))
-            }
-        }
     }
 }
 
@@ -412,23 +242,8 @@ impl WasmComponentHost {
             WasmHostError::InstantiationFailed(format!("failed to set store fuel: {err}"))
         })?;
 
-        let deadline_ticks = config.epoch_deadline_ticks();
         store.set_epoch_deadline(1);
-        store.epoch_deadline_callback(move |mut hook| {
-            let data = hook.data_mut();
-            if data.cancel.is_cancelled() {
-                data.cancelled_via_epoch = true;
-                return Err(wasmtime::format_err!("wasm component execution cancelled"));
-            }
-            data.elapsed_epoch_ticks = data.elapsed_epoch_ticks.saturating_add(1);
-            if data.elapsed_epoch_ticks >= deadline_ticks
-                || data.started_at.elapsed() >= data.max_execution_duration
-            {
-                data.epoch_deadline_exceeded = true;
-                return Err(Trap::Interrupt.into());
-            }
-            Ok(UpdateDeadline::Yield(1))
-        });
+        store.epoch_deadline_callback(|mut hook| hook.data_mut().on_epoch());
 
         Ok(store)
     }
@@ -442,7 +257,7 @@ impl WasmComponentHost {
         is_instantiation: bool,
     ) -> WasmHostError {
         let data = store.data();
-        if data.cancelled_via_epoch || data.cancel.is_cancelled() {
+        if data.is_cancelled() {
             return WasmHostError::Cancelled;
         }
         if data.host_call_quota_exceeded {
@@ -461,7 +276,7 @@ impl WasmComponentHost {
                 limit_elements: data.limiter.max_table_elements(),
             };
         }
-        if data.epoch_deadline_exceeded {
+        if data.deadline_exceeded {
             return WasmHostError::ExecutionTimedOut {
                 timeout: self.inner.config.max_execution_duration,
             };

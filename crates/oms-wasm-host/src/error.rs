@@ -1,8 +1,6 @@
 //! Deterministic error taxonomy for the `ConfinedComponent` Wasmtime host
 //! (RFC-0001 §4.3, §7 Phase 2).
 
-#![forbid(unsafe_code)]
-
 use std::time::Duration;
 
 use oms_sdk::SdkError;

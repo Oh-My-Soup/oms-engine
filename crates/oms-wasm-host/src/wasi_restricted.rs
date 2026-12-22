@@ -11,8 +11,6 @@
 //!
 //! All real authority flows EXCLUSIVELY through `oms:plugin/host-caps`.
 
-#![forbid(unsafe_code)]
-
 use std::time::Duration;
 
 use wasmtime_wasi::{HostMonotonicClock, HostWallClock, WasiCtx, WasiCtxBuilder};
