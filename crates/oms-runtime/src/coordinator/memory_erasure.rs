@@ -62,8 +62,8 @@ impl SessionCoordinator {
     /// drops the continuation and the replay attachments, and bumps the prompt cache epoch
     /// (RFC-0001 §4.4 Slot 2). Returns the IDs of the erased receipts.
     ///
-    /// On an error, or if the returned future is dropped, call it again. This session does not use
-    /// the memory of the scope any more in either case.
+    /// On an error, or if the returned future is dropped, call it again. Until it succeeds, this
+    /// session can still use memory of the scope.
     pub async fn erase_memory_scope(
         &mut self,
         scope: &ExecutionContextScope,
