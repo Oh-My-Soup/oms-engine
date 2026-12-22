@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod archive_limits;
 mod clock;
 mod data_location;
 mod durable_files;
@@ -38,8 +39,8 @@ pub use grants::{
     limit_to_grant, project_context_scope, tools_exceeding_capabilities, with_workspace_handle,
 };
 pub use installer::{
-    ActiveModulePointer, GenerationReceipt, InstalledModule, LockfileAuditEntry,
-    ProfileModuleEntry, ProfileSummary, StoreManager, VerifyReport,
+    ActiveModulePointer, InstalledModule, LockfileAuditEntry, ProfileModuleEntry, ProfileSummary,
+    StoreManager, VerifyReport,
 };
 pub use lockfile::{LOCKFILE_SCHEMA_VERSION, LockedModuleEntry, ProjectLockfile};
 pub use marketplace::{

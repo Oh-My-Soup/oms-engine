@@ -1,9 +1,6 @@
 //! Extracts, checks and publishes a verified target archive as a generation.
 
-use std::{
-    fs,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fs, path::Path};
 
 use oms_contracts::{
     CapabilitySpec, ContentDigest, ContractSlot, ExecutionContextScope, ModuleIdentity,
@@ -15,16 +12,17 @@ use oms_platform_user::rename;
 use super::{
     component_check::discover_component_tools,
     executable_check::is_executable,
+    handshake::run_confined_handshake_smoke_test,
     integrity::{hash_confined_tree, verify_generation_integrity},
     layout::StoreManager,
     records::{GenerationReceipt, InstalledModule},
-    staging::StagingGuard,
+    staging::{StagingGuard, unique_dir_name},
 };
 use crate::{
+    archive_limits::extract_limits,
     clock::now_unix_secs,
     durable_files::{
-        atomic_write_file, ensure_trusted_dir, make_dir_readonly, make_tree_readonly, sync_dir,
-        sync_tree,
+        ensure_trusted_dir, make_children_readonly, make_dir_readonly, sync_dir, sync_tree,
     },
     error::StoreError,
     grants::{GrantCheck, execution_context_key, tools_exceeding_capabilities},
@@ -33,8 +31,6 @@ use crate::{
 
 /// Maximum accepted size of `oms-module.toml` inside an extracted archive (256 KiB).
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
-
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl StoreManager {
     pub(super) fn evaluate_context_grant_for_install(
@@ -104,14 +100,10 @@ impl StoreManager {
         // directory in the meantime.
         let _staging_lock = self.begin_staging()?;
 
-        let stage_id = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_dir = self
-            .staging_dir()
-            .join(format!("stage-{}-{stage_id}", std::process::id()));
+        let stage_dir = self.staging_dir().join(unique_dir_name("stage")?);
         let mut stage_guard = StagingGuard::new(stage_dir.clone());
 
-        let _extract_report =
-            extract_tar_gz_confined(archive_bytes, &stage_dir, self.extract_limits.clone())?;
+        let _extract_report = extract_tar_gz_confined(archive_bytes, &stage_dir, extract_limits())?;
 
         // ── Step 6: Validate staged `oms-module.toml`, manifest SHA-256, & entrypoint ──
         let confined_stage = ConfinedRoot::open(&stage_dir)?;
@@ -132,8 +124,10 @@ impl StoreManager {
             });
         }
 
-        let manifest_str = std::str::from_utf8(&manifest_read.bytes).map_err(|_| {
-            StoreError::InvalidStoreIndex("staged oms-module.toml is not valid UTF-8".to_owned())
+        let manifest_str = std::str::from_utf8(&manifest_read.bytes).map_err(|error| {
+            StoreError::InvalidStoreIndex(format!(
+                "staged oms-module.toml is not valid UTF-8: {error}"
+            ))
         })?;
         let manifest = ModuleManifest::from_toml_str(manifest_str)?;
         validate_manifest_against_target(&manifest, &target)?;
@@ -188,8 +182,7 @@ impl StoreManager {
 
         // ── Step 7: Confined zero-capability handshake smoke-test (ConfinedNative), or compile the component and list its tools ──
         let discovered_tools = if target.trust_class == TrustClass::ConfinedNative {
-            self.run_confined_handshake_smoke_test(&staged_entrypoint_path, &target)
-                .await?
+            run_confined_handshake_smoke_test(&staged_entrypoint_path, &target).await?
         } else {
             discover_component_tools(&staged_entrypoint_path, &target).await?
         };
@@ -212,53 +205,38 @@ impl StoreManager {
         };
 
         let generation_dir = self.generation_dir(&target.artifact_digest);
-        let receipt_path = self.receipt_path(&target.artifact_digest);
-
-        if generation_dir.exists() {
-            // Content-addressed generation already published: verify its on-disk integrity
-            // BEFORE trusting or reusing it!
+        let is_published = generation_dir.exists();
+        if is_published {
+            // Verify the files on disk BEFORE trusting or reusing them! The staging directory is
+            // no longer needed, and `stage_guard` removes it.
             verify_generation_integrity(&generation_dir, &receipt)?;
-            if !receipt_path.exists() {
-                let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
-                atomic_write_file(&receipt_path, &receipt_bytes)?;
-            }
-            // Staging directory is no longer needed; `stage_guard` drops and cleans it up.
-        } else {
+        }
+        // The receipt comes first, so a published generation always has one.
+        self.save_receipt(&receipt)?;
+        if !is_published {
             sync_tree(&stage_dir)?;
-            let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
-            atomic_write_file(&receipt_path, &receipt_bytes)?;
-            // Mark all children read-only prior to rename while leaving `stage_dir` itself
-            // `0o700` so Linux `rename(2)` across parent directories can update `..`.
-            make_tree_readonly(&stage_dir, false)?;
-
+            // `stage_dir` itself stays `0o700`, so that Linux `rename(2)` across parent
+            // directories can update `..`.
+            make_children_readonly(&stage_dir)?;
             match rename(&stage_dir, &generation_dir) {
-                Ok(()) => {
-                    stage_guard.disarm();
-                    make_dir_readonly(&generation_dir).map_err(|error| {
-                        StoreError::io(
-                            format!("chmod generation dir 0o500 '{}'", generation_dir.display()),
-                            error,
-                        )
-                    })?;
-                    sync_dir(&self.generations_dir())?;
+                Ok(()) => stage_guard.disarm(),
+                // Another install published the same archive in the meantime.
+                Err(_) if generation_dir.exists() => {
+                    verify_generation_integrity(&generation_dir, &receipt)?;
                 }
                 Err(rename_err) => {
-                    // Handle concurrent publish of the exact same content-addressed digest.
-                    if generation_dir.exists() {
-                        verify_generation_integrity(&generation_dir, &receipt)?;
-                    } else {
-                        return Err(StoreError::io(
-                            format!(
-                                "publish immutable generation '{}' -> '{}'",
-                                stage_dir.display(),
-                                generation_dir.display()
-                            ),
-                            rename_err,
-                        ));
-                    }
+                    return Err(StoreError::io(
+                        format!(
+                            "publish immutable generation '{}' -> '{}'",
+                            stage_dir.display(),
+                            generation_dir.display()
+                        ),
+                        rename_err,
+                    ));
                 }
             }
         }
+        self.seal_generation(&generation_dir)?;
 
         // Atomically update BOTH the single authoritative activation pointer AND the active
         // context's resolution-only `oms.lock` ONLY when activating (`should_activate == true`).
@@ -281,6 +259,18 @@ impl StoreManager {
             requested_capabilities: target.requested_capabilities,
             discovered_tools,
         })
+    }
+
+    /// Make a published generation read-only and its name durable. This is repeated for a
+    /// generation that exists already, because its install may have stopped before this step.
+    fn seal_generation(&self, generation_dir: &Path) -> Result<(), StoreError> {
+        make_dir_readonly(generation_dir).map_err(|error| {
+            StoreError::io(
+                format!("chmod generation dir 0o500 '{}'", generation_dir.display()),
+                error,
+            )
+        })?;
+        sync_dir(&self.generations_dir())
     }
 }
 

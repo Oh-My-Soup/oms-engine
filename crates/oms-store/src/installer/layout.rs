@@ -3,11 +3,9 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use oms_contracts::{ArtifactDigest, ContentDigest, ExecutionContextScope};
-use oms_platform_fs_safe::ExtractLimits;
 use oms_platform_user::TEMP_FILE_PREFIX;
 
 use super::{integrity::load_json_no_symlink, records::ActiveModulePointer};
@@ -18,65 +16,21 @@ use crate::{
     tuf::TufStateStore,
 };
 
-/// Default maximum compressed `.tar.gz` artifact size (256 MiB).
-const DEFAULT_MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
-
-/// Default end-to-end timeout for the confined handshake smoke-test.
-const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
 /// Transactional confined module installer and local store manager (RFC-0001 §5.3).
 #[derive(Debug, Clone)]
 pub struct StoreManager {
     pub(super) data_root: PathBuf,
     pub(super) grant_store: HostGrantStore,
-    pub(super) extract_limits: ExtractLimits,
-    pub(super) max_archive_bytes: usize,
-    pub(super) handshake_timeout: Duration,
 }
 
 impl StoreManager {
     /// Construct a new [`StoreManager`] storing generations, receipts, activation pointers,
     /// and resolution-only lockfiles beneath `data_root`, backed by `grant_store`.
     pub fn new(data_root: PathBuf, grant_store: HostGrantStore) -> Self {
-        let extract_limits = ExtractLimits {
-            max_entries: 4096,
-            max_file_bytes: 128 * 1024 * 1024,
-            max_total_bytes: 256 * 1024 * 1024,
-            max_path_depth: 32,
-            max_path_bytes: 1024,
-            allow_executable_files: true,
-            extra_reserved_names: Vec::new(),
-        };
         Self {
             data_root,
             grant_store,
-            extract_limits,
-            max_archive_bytes: DEFAULT_MAX_ARCHIVE_BYTES,
-            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
-    }
-
-    /// Override archive extraction limits enforced by `oms-platform-fs-safe`.
-    pub fn with_extract_limits(mut self, limits: ExtractLimits) -> Self {
-        self.extract_limits = limits;
-        self
-    }
-
-    /// Override the maximum `.tar.gz` compressed artifact byte size.
-    pub fn with_max_archive_bytes(mut self, max_archive_bytes: usize) -> Self {
-        self.max_archive_bytes = max_archive_bytes;
-        self
-    }
-
-    /// Override the timeout for the confined zero-capability handshake smoke-test.
-    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
-        self.handshake_timeout = timeout;
-        self
-    }
-
-    /// Root data directory managed by this [`StoreManager`].
-    pub fn data_root(&self) -> &Path {
-        &self.data_root
     }
 
     /// Reference to the backing context-bound [`HostGrantStore`].
@@ -85,7 +39,7 @@ impl StoreManager {
     }
 
     /// Directory holding immutable content-addressed generations (`generations/`).
-    pub fn generations_dir(&self) -> PathBuf {
+    pub(super) fn generations_dir(&self) -> PathBuf {
         self.data_root.join("generations")
     }
 
@@ -95,11 +49,12 @@ impl StoreManager {
     }
 
     /// Directory holding host-owned generation integrity receipts (`manifests/`).
-    pub fn manifests_dir(&self) -> PathBuf {
+    pub(super) fn manifests_dir(&self) -> PathBuf {
         self.data_root.join("manifests")
     }
 
-    /// Path to the host-owned integrity receipt for `digest`.
+    /// Path to the host-owned integrity receipt for `digest`. If the archive was installed from
+    /// several stores, this is the receipt of the first one.
     pub fn receipt_path(&self, digest: &ArtifactDigest) -> PathBuf {
         self.manifests_dir()
             .join(format!("{}.json", digest.as_hex()))
@@ -132,7 +87,7 @@ impl StoreManager {
     }
 
     /// Resolve the executable entrypoint path inside the immutable generation referenced by `pointer`.
-    pub fn entrypoint_path(&self, pointer: &ActiveModulePointer) -> PathBuf {
+    pub(super) fn entrypoint_path(&self, pointer: &ActiveModulePointer) -> PathBuf {
         self.generation_dir(&pointer.identity.artifact_digest)
             .join(pointer.entrypoint_rel_path.as_str())
     }
@@ -177,10 +132,9 @@ impl StoreManager {
         let Some(_staging_lock) = self.try_lock_staging()? else {
             return Ok(0);
         };
-        let mut removed = 0usize;
-        for path in dir_entries(&self.staging_dir())? {
-            remove_tree_best_effort(&path)?;
-            removed += 1;
+        let leftovers = dir_entries(&self.staging_dir())?;
+        for path in &leftovers {
+            remove_tree_best_effort(path)?;
         }
         remove_temp_files(&self.manifests_dir())?;
 
@@ -190,17 +144,12 @@ impl StoreManager {
                 remove_temp_files(&context_dir)?;
             }
         }
-        Ok(removed)
-    }
-
-    /// Path to the default SQLite WAL TUF state store (`tuf_state.sqlite`) under `data_root`.
-    pub fn tuf_state_path(&self) -> PathBuf {
-        self.data_root.join("tuf_state.sqlite")
+        Ok(leftovers.len())
     }
 
     /// Open or initialize the default [`TufStateStore`] at `<data_root>/tuf_state.sqlite`.
     pub fn open_tuf_state_store(&self) -> Result<TufStateStore, StoreError> {
-        TufStateStore::open(self.tuf_state_path())
+        TufStateStore::open(self.data_root.join("tuf_state.sqlite"))
     }
 
     /// Remove `data_root` cleanly even when immutable read-only generations (`0o500` / `0o400`)
@@ -211,7 +160,7 @@ impl StoreManager {
 }
 
 /// Paths inside `dir`, or nothing if it does not exist.
-fn dir_entries(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
+pub(super) fn dir_entries(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
     if !dir.exists() {
         return Ok(Vec::new());
     }
