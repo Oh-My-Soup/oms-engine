@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oms_compaction_kernel::{
-    ShakeSpanItem, ShakeStage, find_valid_middle_cut, fits_hysteresis_budget,
-    select_minimal_shake_stage, stage_cost, validate_span_items,
+    CompactionKernelError, ShakeSpanItem, ShakeStage, find_valid_middle_cut,
+    fits_hysteresis_budget, select_minimal_shake_stage, stage_cost, validate_span_items,
 };
 use oms_contracts::{
     BranchId, CanonicalMessage, ContentBlock, ContentDigest, EffectLifecycleState, EngineEvent,
@@ -34,7 +34,7 @@ use epoch::{
     EPOCH_ENTRY_ID_FIELD, EPOCH_KIND, PROJECTION_FIELD, describe_projection, rebuild_projection,
 };
 
-/// Verified compaction summary returned by [`SessionCoordinator::compact_session`] (`H27`).
+/// Verified compaction summary returned by [`SessionCoordinator::compact_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionResult {
     pub before_tokens: u64,
@@ -45,10 +45,25 @@ pub struct CompactionResult {
     pub continuation_invalidated: bool,
 }
 
+/// The messages at the stages that shorten single messages, and what each message costs at every
+/// stage.
+struct StagedMessages {
+    stage1: Vec<CanonicalMessage>,
+    stage2: Vec<CanonicalMessage>,
+    items: Vec<ShakeSpanItem>,
+}
+
+/// A projection that fits the budget.
+struct Compacted {
+    messages: Vec<CanonicalMessage>,
+    stage: ShakeStage,
+    tokens: u64,
+}
+
 impl SessionCoordinator {
     /// Perform coordinator-owned, Verus-verified compaction over the active transcript
     /// projection using `oms-compaction-kernel` (80% hysteresis + minimal 4-stage selection +
-    /// exchange-atomic cuts) and `oms-kernel::plan_compaction` (`H27`).
+    /// exchange-atomic cuts) and `oms-kernel::plan_compaction`.
     ///
     /// The provider constrains the projection first: `protected_spans` stay as they are,
     /// `atomic_exchange_groups` are never split, and a message outside of
@@ -68,7 +83,6 @@ impl SessionCoordinator {
             ));
         }
 
-        let source_rev = self.observed_rev;
         let source_messages: Vec<CanonicalMessage> = self
             .active_compacted_transcript
             .as_deref()
@@ -87,8 +101,8 @@ impl SessionCoordinator {
             });
         }
 
-        // 1. Identify atomic `ToolCall <-> ToolResult` exchange groups, the protected tail and what
-        //    the provider asks to keep.
+        // Identify atomic `ToolCall <-> ToolResult` exchange groups, the protected tail and what
+        // the provider asks to keep.
         let mut constraints_plan = self.compaction_constraints_plan(source_messages);
         let constraints = self
             .provider
@@ -107,72 +121,11 @@ impl SessionCoordinator {
             &mut protected_flags,
         );
 
-        // 2. Build progressive stage-1/2/3 candidate projections & verified `ShakeSpanItem`s.
-        let mut stage1_messages = Vec::with_capacity(messages_before);
-        let mut stage2_messages = Vec::with_capacity(messages_before);
-        let mut shake_items = Vec::with_capacity(messages_before);
-
-        for (idx, ((msg, &protected), &exchange_group_id)) in source_messages
-            .iter()
-            .zip(&protected_flags)
-            .zip(&group_ids)
-            .enumerate()
-        {
-            let base_tokens = estimate_message_tokens(msg);
-            let verbatim = protected || !may_rewrite(msg, &constraints);
-
-            let s1_msg = if verbatim {
-                msg.clone()
-            } else {
-                compact_stage1_prune_tool_outputs(msg)
-            };
-            let s1_tokens = if verbatim {
-                base_tokens
-            } else {
-                estimate_message_tokens(&s1_msg).min(base_tokens)
-            };
-
-            let s2_msg = if verbatim {
-                msg.clone()
-            } else {
-                compact_stage2_fold_reasoning(&s1_msg)
-            };
-            let s2_tokens = if verbatim {
-                base_tokens
-            } else {
-                estimate_message_tokens(&s2_msg).min(s1_tokens)
-            };
-
-            let s3_tokens = if protected {
-                base_tokens
-            } else {
-                (s2_tokens / 4).min(s2_tokens)
-            };
-
-            stage1_messages.push(s1_msg);
-            stage2_messages.push(s2_msg);
-            shake_items.push(ShakeSpanItem {
-                turn_idx: idx,
-                exchange_group_id,
-                protected,
-                base_tokens,
-                stage1_tokens: s1_tokens,
-                stage2_tokens: s2_tokens,
-                stage3_tokens: s3_tokens,
-            });
-        }
-
-        if !validate_span_items(&shake_items) {
-            return Err(RuntimeError::Internal(
-                "compaction span items failed ShakeSpanItem invariant validation".to_owned(),
-            ));
-        }
-
-        let before_tokens = stage_cost(&shake_items, ShakeStage::Stage0None).map_err(|error| {
+        let staged = stage_messages(&source_messages, &group_ids, &protected_flags, &constraints)?;
+        let before_tokens = stage_cost(&staged.items, ShakeStage::Stage0None).map_err(|error| {
             RuntimeError::Internal(format!("compaction stage0 cost error: {error:?}"))
         })?;
-
-        // Already within 80% hysteresis ceiling: no compaction mutation needed.
+        // Already within the 80% ceiling, so nothing has to change.
         if fits_hysteresis_budget(before_tokens, context_limit_tokens) {
             return Ok(CompactionResult {
                 before_tokens,
@@ -184,78 +137,36 @@ impl SessionCoordinator {
             });
         }
 
-        // 3. Select minimal stage via Verus-verified `oms_compaction_kernel::select_minimal_shake_stage`.
-        let (selected_stage, _) = select_minimal_shake_stage(&shake_items, context_limit_tokens)
-            .map_err(|_| RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible))?;
+        let compacted = compact_to_budget(
+            &source_messages,
+            &staged,
+            self.branch_id,
+            context_limit_tokens,
+        )?;
+        self.commit_compaction_epoch(
+            &source_messages,
+            before_tokens,
+            compacted,
+            context_limit_tokens,
+        )
+        .await
+    }
 
-        let (mut compacted_messages, mut applied_stage) = match selected_stage {
-            ShakeStage::Stage0None => (source_messages.clone(), ShakeStage::Stage0None),
-            ShakeStage::Stage1PruneOldToolOutputs => (
-                stage1_messages.clone(),
-                ShakeStage::Stage1PruneOldToolOutputs,
-            ),
-            ShakeStage::Stage2FoldThinkingTraces => (
-                stage2_messages.clone(),
-                ShakeStage::Stage2FoldThinkingTraces,
-            ),
-            ShakeStage::Stage3SummarizeMiddleSpan => {
-                let summarized = build_stage3_middle_span_projection(
-                    &stage2_messages,
-                    &shake_items,
-                    self.branch_id,
-                    context_limit_tokens,
-                )?;
-                (summarized, ShakeStage::Stage3SummarizeMiddleSpan)
-            }
-            ShakeStage::Stage4AggressiveTailOnly => {
-                let tail_only = build_stage4_tail_only_projection(
-                    &stage2_messages,
-                    &shake_items,
-                    context_limit_tokens,
-                );
-                (tail_only, ShakeStage::Stage4AggressiveTailOnly)
-            }
-        };
-
-        let mut after_tokens: u64 = compacted_messages.iter().map(estimate_message_tokens).sum();
-
-        // Escalate cleanly if realized summary wrapper tokens slightly exceed 80% budget.
-        if !fits_hysteresis_budget(after_tokens, context_limit_tokens)
-            && applied_stage.rank() < ShakeStage::Stage3SummarizeMiddleSpan.rank()
-        {
-            compacted_messages = build_stage3_middle_span_projection(
-                &stage2_messages,
-                &shake_items,
-                self.branch_id,
-                context_limit_tokens,
-            )?;
-            applied_stage = ShakeStage::Stage3SummarizeMiddleSpan;
-            after_tokens = compacted_messages.iter().map(estimate_message_tokens).sum();
-        }
-        if !fits_hysteresis_budget(after_tokens, context_limit_tokens)
-            && applied_stage.rank() < ShakeStage::Stage4AggressiveTailOnly.rank()
-        {
-            compacted_messages = build_stage4_tail_only_projection(
-                &stage2_messages,
-                &shake_items,
-                context_limit_tokens,
-            );
-            applied_stage = ShakeStage::Stage4AggressiveTailOnly;
-            after_tokens = compacted_messages.iter().map(estimate_message_tokens).sum();
-        }
-
-        // Hard mathematical invariant verification: `5 * after_tokens <= 4 * context_limit_tokens`.
-        if !fits_hysteresis_budget(after_tokens, context_limit_tokens) {
-            return Err(RuntimeError::Kernel(
-                KernelError::CompactionBudgetInfeasible,
-            ));
-        }
-
-        let messages_after = compacted_messages.len();
+    /// Persist the epoch, invalidate the persisted continuation, and use the projection from now
+    /// on.
+    async fn commit_compaction_epoch(
+        &mut self,
+        source_messages: &[CanonicalMessage],
+        before_tokens: u64,
+        compacted: Compacted,
+        context_limit_tokens: u64,
+    ) -> Result<CompactionResult, RuntimeError> {
+        let source_rev = self.observed_rev;
+        let messages_before = source_messages.len();
+        let messages_after = compacted.messages.len();
         let persisted_cont = self.store.load_continuation(self.session_id)?;
         let continuation_invalidated = self.continuation.is_some() || persisted_cont.is_some();
 
-        // 4. Persist the epoch atomically & invalidate the persisted continuation!
         let marker_turn_id = source_messages
             .last()
             .map_or(self.next_turn_id, |msg| msg.turn_id);
@@ -274,7 +185,7 @@ impl SessionCoordinator {
                     "[compaction epoch] entries {}..={} of revision {source_rev} compacted at stage {}, {messages_after} of {messages_before} messages kept",
                     source_span.0.unwrap_or_default(),
                     source_span.1.unwrap_or_default(),
-                    applied_stage.rank(),
+                    compacted.stage.rank(),
                 ),
             }],
             created_at_unix_ms: now_unix_ms(),
@@ -290,13 +201,13 @@ impl SessionCoordinator {
                 "source_revision": source_rev,
                 "source_span": { "start_entry": source_span.0, "end_entry": source_span.1 },
                 (EPOCH_ENTRY_ID_FIELD): epoch_entry_id,
-                (PROJECTION_FIELD): describe_projection(&compacted_messages, &self.transcript),
+                (PROJECTION_FIELD): describe_projection(&compacted.messages, &self.transcript),
                 "context_limit_tokens": context_limit_tokens,
                 "before_tokens": before_tokens,
-                "after_tokens": after_tokens,
+                "after_tokens": compacted.tokens,
                 "messages_before": messages_before,
                 "messages_after": messages_after,
-                "stage_applied": applied_stage.rank(),
+                "stage_applied": compacted.stage.rank(),
                 "continuation_invalidated": continuation_invalidated,
             }),
         )?;
@@ -319,7 +230,7 @@ impl SessionCoordinator {
         self.last_entry_id = Some(epoch_entry_id);
         self.transcript.push(epoch_message);
         self.continuation = None;
-        self.active_compacted_transcript = Some(compacted_messages);
+        self.active_compacted_transcript = Some(compacted.messages);
 
         let mut cfg = self.planner.config().clone();
         cfg.cache_epoch = cfg
@@ -330,10 +241,10 @@ impl SessionCoordinator {
 
         Ok(CompactionResult {
             before_tokens,
-            after_tokens,
+            after_tokens: compacted.tokens,
             messages_before,
             messages_after,
-            stage_applied: applied_stage.rank(),
+            stage_applied: compacted.stage.rank(),
             continuation_invalidated,
         })
     }
@@ -404,6 +315,118 @@ impl SessionCoordinator {
             authorization_domain: self.authorization_domain.clone(),
             plan_digest: ContentDigest::sha256_of(b"pending"),
         }
+    }
+}
+
+/// Build the messages of stages 1 and 2 and the verified [`ShakeSpanItem`]s.
+fn stage_messages(
+    source_messages: &[CanonicalMessage],
+    group_ids: &[u64],
+    protected_flags: &[bool],
+    constraints: &ProjectionConstraints,
+) -> Result<StagedMessages, RuntimeError> {
+    let mut result = StagedMessages {
+        stage1: Vec::with_capacity(source_messages.len()),
+        stage2: Vec::with_capacity(source_messages.len()),
+        items: Vec::with_capacity(source_messages.len()),
+    };
+    for (idx, ((msg, &protected), &exchange_group_id)) in source_messages
+        .iter()
+        .zip(protected_flags)
+        .zip(group_ids)
+        .enumerate()
+    {
+        let base_tokens = estimate_message_tokens(msg);
+        let (stage1, stage1_tokens, stage2, stage2_tokens) =
+            if protected || !may_rewrite(msg, constraints) {
+                (msg.clone(), base_tokens, msg.clone(), base_tokens)
+            } else {
+                let stage1 = compact_stage1_prune_tool_outputs(msg);
+                let stage1_tokens = estimate_message_tokens(&stage1).min(base_tokens);
+                let stage2 = compact_stage2_fold_reasoning(&stage1);
+                let stage2_tokens = estimate_message_tokens(&stage2).min(stage1_tokens);
+                (stage1, stage1_tokens, stage2, stage2_tokens)
+            };
+        result.stage1.push(stage1);
+        result.stage2.push(stage2);
+        result.items.push(ShakeSpanItem {
+            turn_idx: idx,
+            exchange_group_id,
+            protected,
+            base_tokens,
+            stage1_tokens,
+            stage2_tokens,
+            stage3_tokens: if protected {
+                base_tokens
+            } else {
+                stage2_tokens / 4
+            },
+        });
+    }
+
+    if !validate_span_items(&result.items) {
+        return Err(RuntimeError::Internal(
+            "compaction span items failed ShakeSpanItem invariant validation".to_owned(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Build the projection of the mildest stage that the verified `select_minimal_shake_stage` finds.
+/// Summaries take tokens too, so if the real projection is still too large, the next stronger
+/// kind of stage follows.
+fn compact_to_budget(
+    source_messages: &[CanonicalMessage],
+    staged: &StagedMessages,
+    branch_id: BranchId,
+    context_limit_tokens: u64,
+) -> Result<Compacted, RuntimeError> {
+    let (mut stage, _) = select_minimal_shake_stage(&staged.items, context_limit_tokens).map_err(
+        |error| match error {
+            CompactionKernelError::BudgetInfeasible => {
+                RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible)
+            }
+            other => {
+                RuntimeError::Internal(format!("compaction stage selection failed: {other:?}"))
+            }
+        },
+    )?;
+    loop {
+        let messages = match stage {
+            ShakeStage::Stage0None => source_messages.to_vec(),
+            ShakeStage::Stage1PruneOldToolOutputs => staged.stage1.clone(),
+            ShakeStage::Stage2FoldThinkingTraces => staged.stage2.clone(),
+            ShakeStage::Stage3SummarizeMiddleSpan => build_stage3_middle_span_projection(
+                &staged.stage2,
+                &staged.items,
+                branch_id,
+                context_limit_tokens,
+            )?,
+            ShakeStage::Stage4AggressiveTailOnly => build_stage4_tail_only_projection(
+                &staged.stage2,
+                &staged.items,
+                context_limit_tokens,
+            ),
+        };
+        let tokens = messages.iter().map(estimate_message_tokens).sum();
+        if fits_hysteresis_budget(tokens, context_limit_tokens) {
+            return Ok(Compacted {
+                messages,
+                stage,
+                tokens,
+            });
+        }
+        stage = match stage {
+            ShakeStage::Stage0None
+            | ShakeStage::Stage1PruneOldToolOutputs
+            | ShakeStage::Stage2FoldThinkingTraces => ShakeStage::Stage3SummarizeMiddleSpan,
+            ShakeStage::Stage3SummarizeMiddleSpan => ShakeStage::Stage4AggressiveTailOnly,
+            ShakeStage::Stage4AggressiveTailOnly => {
+                return Err(RuntimeError::Kernel(
+                    KernelError::CompactionBudgetInfeasible,
+                ));
+            }
+        };
     }
 }
 
