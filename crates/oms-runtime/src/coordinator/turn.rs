@@ -86,10 +86,10 @@ impl SessionCoordinator {
         // The IDs leave the process with the event below, so another process must not use them.
         self.persist_id_counters_best_effort().await;
 
-        self.set_active_run(Some(ActiveRunHandle {
+        let shown_run = self.show_active_run(ActiveRunHandle {
             run_id,
             turn_id: initial_turn_id,
-        }));
+        });
 
         publish_event(
             &self.event_tx,
@@ -105,7 +105,7 @@ impl SessionCoordinator {
             .run_turn_cancellable_inner(run_id, &mut current_turn_id, user_prompt, cancel)
             .await;
 
-        self.set_active_run(None);
+        drop(shown_run);
 
         if let Err(err) = &result {
             self.persist_id_counters_best_effort().await;
@@ -171,10 +171,10 @@ impl SessionCoordinator {
             } else {
                 let next_turn = self.allocate_turn_id()?;
                 *current_turn_id = next_turn;
-                self.set_active_run(Some(ActiveRunHandle {
+                self.set_active_run(ActiveRunHandle {
                     run_id,
                     turn_id: next_turn,
-                }));
+                });
                 self.refresh_run_contributions(&mut run.contributions)?;
                 self.allocate_effect_id()?
             };
@@ -208,7 +208,7 @@ impl SessionCoordinator {
                 )
                 .await?;
             response.effect.adopt_recorded()?;
-            self.finish_exchange(response.result.replay_attachments);
+            self.needs_reconciliation = false;
             self.journal_late_evidence().await?;
 
             run.approval_invalidations += batch_outcome.approval_invalidations;
@@ -527,7 +527,8 @@ impl SessionCoordinator {
         self.observed_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
         self.last_entry_id = Some(assistant_entry_id);
         self.continuation = result.continuation;
-        self.finish_exchange(result.replay_attachments);
+        self.note_adopted_exchange(result.replay_attachments);
+        self.needs_reconciliation = false;
         run.frozen_receipts.extend(adopted_receipts);
         self.push_transcript_message(assistant_msg.clone());
 
@@ -589,11 +590,10 @@ impl SessionCoordinator {
         })
     }
 
-    /// Note that an exchange is committed, with everything that its request delivered.
-    pub(super) fn finish_exchange(&mut self, attachments: Vec<ReplayAttachment>) {
+    /// Note that an exchange is part of the transcript, with everything that its request delivered.
+    pub(super) fn note_adopted_exchange(&mut self, attachments: Vec<ReplayAttachment>) {
         self.replay_attachments.extend(attachments);
         self.session_start_memory_retrieved = true;
-        self.needs_reconciliation = false;
     }
 }
 

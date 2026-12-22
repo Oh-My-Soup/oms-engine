@@ -28,7 +28,8 @@ use crate::{
         digest256_from_content_digest, non_empty_error_payload,
     },
     tool_host::{
-        CallError, GrantedHostCaps, LateReplySender, ProgressPublisher, RegisteredTool, ToolBackend,
+        CallError, FinishedCall, GrantedHostCaps, LateReplySender, ProgressPublisher,
+        RegisteredTool, ToolBackend,
     },
 };
 
@@ -132,7 +133,7 @@ impl SessionCoordinator {
         batch: &mut ToolBatch,
         cancel: &CancelSignal,
     ) -> Result<(), RuntimeError> {
-        let mut tasks: JoinSet<Result<ToolOutput, CallError>> = JoinSet::new();
+        let mut tasks: JoinSet<FinishedCall> = JoinSet::new();
         let mut running: HashMap<Id, usize> = HashMap::new();
         let (first_open_tx, first_open_rx) = watch::channel(first_open_call(batch));
         publish_ready_outcomes(batch);
@@ -174,7 +175,7 @@ impl SessionCoordinator {
                 continue;
             };
             let (task_id, result) = match joined {
-                Ok((task_id, result)) => (task_id, Some(result)),
+                Ok((task_id, finished)) => (task_id, finished.take_result()),
                 Err(error) => (error.id(), None),
             };
             let op_idx = running.remove(&task_id).ok_or_else(|| {
@@ -496,7 +497,7 @@ async fn run_tool(
     registered: RegisteredTool,
     invocation: ToolInvocation,
     environment: CallEnvironment,
-) -> Result<ToolOutput, CallError> {
+) -> FinishedCall {
     let logical_call_id = invocation.logical_call_id;
     let progress = Arc::new(ProgressPublisher::new(
         Some(environment.event_tx),
@@ -509,7 +510,7 @@ async fn run_tool(
                     invocation,
                     &progress,
                     environment.cancel,
-                    Some(environment.late_replies),
+                    environment.late_replies.clone(),
                 )
                 .await
         }
@@ -547,7 +548,7 @@ async fn run_tool(
         }
     };
     progress.finish(logical_call_id);
-    result
+    FinishedCall::new(logical_call_id, result, environment.late_replies)
 }
 
 fn in_process_context(

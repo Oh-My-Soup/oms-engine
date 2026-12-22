@@ -24,7 +24,7 @@ mod supervisor;
 
 pub(crate) use confined_process::CallError;
 pub use confined_process::ConfinedRpcToolHandle;
-pub(crate) use late_reply::{LateReply, LateReplySender};
+pub(crate) use late_reply::{FinishedCall, LateReply, LateReplySender};
 pub(crate) use module_grant::GrantedHostCaps;
 pub use module_grant::ModuleGrant;
 pub(crate) use progress::ProgressPublisher;

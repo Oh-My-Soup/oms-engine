@@ -14,6 +14,8 @@
 mod crashes;
 #[path = "turn_recovery/forgotten_memory.rs"]
 mod forgotten_memory;
+#[path = "turn_recovery/lost_answers.rs"]
+mod lost_answers;
 #[path = "turn_recovery/provider_calls.rs"]
 mod provider_calls;
 

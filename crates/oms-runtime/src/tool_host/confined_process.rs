@@ -158,7 +158,7 @@ impl ConfinedRpcToolHandle {
         invocation: ToolInvocation,
         progress: &ProgressPublisher,
         mut cancel: CancelSignal,
-        late_replies: Option<LateReplySender>,
+        late_replies: LateReplySender,
     ) -> Result<ToolOutput, CallError> {
         let logical_call_id = invocation.logical_call_id;
         if cancel.is_cancelled() {

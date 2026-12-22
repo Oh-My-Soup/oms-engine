@@ -82,6 +82,7 @@ impl SessionCoordinator {
                 "context_limit_tokens must be > 0".to_owned(),
             ));
         }
+        self.reconcile_interrupted_run().await?;
 
         let source_messages: Vec<CanonicalMessage> = self
             .active_compacted_transcript
@@ -249,16 +250,24 @@ impl SessionCoordinator {
         })
     }
 
-    /// Use the projection of the latest compaction epoch again after a resume. `journal` is the
-    /// journal as it was stored, and the transcript must already have every recovered message.
-    pub(super) fn restore_compaction_epoch(&mut self, journal: &[JournalEntry]) {
+    /// Use the projection of the latest compaction epoch again, if its entry in the transcript
+    /// comes after `known_entry_id`. `journal` is the journal as it was stored, and the transcript
+    /// must already have every recovered message.
+    pub(super) fn restore_compaction_epoch(
+        &mut self,
+        journal: &[JournalEntry],
+        known_entry_id: u64,
+    ) {
         let latest = journal
             .iter()
             .filter(|entry| {
+                let payload = &entry.payload_json;
+                let epoch_entry_id = payload.get(EPOCH_ENTRY_ID_FIELD).and_then(Value::as_u64);
+                // Older builds stored neither the entry nor the projection.
                 entry.branch_id == self.branch_id
-                    && entry.payload_json.get("kind").and_then(Value::as_str) == Some(EPOCH_KIND)
-                    // Older builds did not store the projection.
-                    && entry.payload_json.get(PROJECTION_FIELD).is_some()
+                    && payload.get("kind").and_then(Value::as_str) == Some(EPOCH_KIND)
+                    && payload.get(PROJECTION_FIELD).is_some()
+                    && epoch_entry_id.is_some_and(|entry_id| entry_id > known_entry_id)
             })
             .max_by_key(|entry| entry.journal_seq);
         let Some(entry) = latest else {

@@ -50,6 +50,17 @@ pub struct ActiveRunHandle {
     pub turn_id: TurnId,
 }
 
+/// Frontends see a run until this is dropped, which also happens if the caller drops the run.
+pub(super) struct ShownRun {
+    slot: Arc<Mutex<Option<ActiveRunHandle>>>,
+}
+
+impl Drop for ShownRun {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// Whether the user message of the latest run is part of the stored transcript.
 ///
 /// A frontend that put a steering note into the message may send the note again only if the message
@@ -117,7 +128,8 @@ pub struct SessionCoordinator {
     pub(super) historical_middleware_injection_ids: BTreeSet<String>,
     pub(super) active_run: Arc<Mutex<Option<ActiveRunHandle>>>,
     pub(super) user_message_state: UserMessageState,
-    /// Set while a provider call has no terminal state or its response is not in the transcript.
+    /// Set while the state here can lag behind the storage: a commit whose answer is not known, a
+    /// provider call without a terminal state, or a response that is not in the transcript.
     pub(super) needs_reconciliation: bool,
     pub(super) observer_losses: Mutex<ObserverLosses>,
     pub(super) retention: RetentionWorker,
@@ -264,11 +276,19 @@ impl SessionCoordinator {
         &self.observers
     }
 
-    pub(super) fn set_active_run(&self, handle: Option<ActiveRunHandle>) {
+    /// Show a new run to frontends until the returned guard is dropped.
+    pub(super) fn show_active_run(&self, handle: ActiveRunHandle) -> ShownRun {
+        self.set_active_run(handle);
+        ShownRun {
+            slot: Arc::clone(&self.active_run),
+        }
+    }
+
+    pub(super) fn set_active_run(&self, handle: ActiveRunHandle) {
         *self
             .active_run
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = handle;
+            .unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 
     pub(super) fn current_id_counters(&self) -> SessionIdCounters {

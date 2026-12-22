@@ -262,6 +262,8 @@ impl SessionCoordinator {
         active_frozen_contributions.clear();
         self.push_transcript_message(assistant_msg.clone());
         self.push_transcript_message(tool_msg);
+        // Before the first await, so that a run that is dropped at an observer loses nothing.
+        self.note_adopted_exchange(turn_result.replay_attachments.clone());
 
         // Nobody may hear of a result that the storage did not accept, so the events come after
         // the commit.

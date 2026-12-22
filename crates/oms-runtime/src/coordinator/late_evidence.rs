@@ -6,7 +6,7 @@ use std::{collections::HashMap, time::Duration};
 use oms_contracts::{EffectId, EffectLifecycleState, LogicalCallId, TurnId};
 use oms_kernel::{EffectCall, LateEvidenceDisposition};
 use serde_json::json;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::sync::mpsc;
 
 use super::session::SessionCoordinator;
 use crate::{
@@ -48,6 +48,11 @@ impl LateEvidence {
     pub(super) fn expect_reply(&mut self, logical_call_id: LogicalCallId, call: UnresolvedCall) {
         self.unresolved.insert(logical_call_id, call);
     }
+
+    /// Whether no call can send an answer any more. Every open call holds a sender.
+    fn is_every_call_closed(&self) -> bool {
+        self.sender.strong_count() == 1
+    }
 }
 
 impl SessionCoordinator {
@@ -57,8 +62,14 @@ impl SessionCoordinator {
     /// The calls of a dropped run are recorded first.
     pub async fn journal_late_evidence(&mut self) -> Result<(), RuntimeError> {
         self.reconcile_interrupted_run().await?;
+        // Asked first, because an answer is in the channel before its call closes.
+        let is_every_call_closed = self.late_evidence.is_every_call_closed();
         while let Ok(reply) = self.late_evidence.receiver.try_recv() {
             self.journal_late_reply(reply).await?;
+        }
+        if is_every_call_closed {
+            // The modules of the remaining calls are gone, so nothing will be heard of them.
+            self.late_evidence.unresolved.clear();
         }
         Ok(())
     }
@@ -75,11 +86,19 @@ impl SessionCoordinator {
         let (sender, receiver) = mpsc::unbounded_channel();
         self.late_evidence.sender = sender;
         let mut open_calls = std::mem::replace(&mut self.late_evidence.receiver, receiver);
-        let deadline = Instant::now() + limit;
-        while let Ok(Some(reply)) = tokio::time::timeout_at(deadline, open_calls.recv()).await {
+        let limit = tokio::time::sleep(limit);
+        tokio::pin!(limit);
+        loop {
+            let reply = tokio::select! {
+                biased;
+                reply = open_calls.recv() => reply,
+                () = &mut limit => None,
+            };
+            let Some(reply) = reply else {
+                return Ok(());
+            };
             self.journal_late_reply(reply).await?;
         }
-        Ok(())
     }
 
     async fn journal_late_reply(&mut self, late: LateReply) -> Result<(), RuntimeError> {
@@ -194,33 +213,66 @@ mod tests {
         call
     }
 
+    async fn session(store: &SqliteSessionStore) -> SessionCoordinator {
+        let config = SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(1),
+            BranchId::new(1),
+            "test-model",
+        );
+        SessionCoordinator::builder(config, store.clone(), Arc::new(AnsweringProvider))
+            .create_session()
+            .await
+            .unwrap()
+    }
+
+    fn unresolved_call(logical_call_id: LogicalCallId) -> UnresolvedCall {
+        let effect_id = EffectId::new(900);
+        UnresolvedCall {
+            kernel: recorded_unknown_call(logical_call_id, effect_id),
+            effect_id,
+            turn_id: TurnId::new(1),
+            tool_name: "wait".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_forgotten_when_its_module_can_no_longer_answer() {
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let mut coordinator = session(&store).await;
+        let logical_call_id = LogicalCallId::new(900);
+        let open_call = coordinator.late_evidence.sender();
+        coordinator
+            .late_evidence
+            .expect_reply(logical_call_id, unresolved_call(logical_call_id));
+
+        coordinator.journal_late_evidence().await.unwrap();
+        assert_eq!(coordinator.late_evidence.unresolved.len(), 1);
+        drop(open_call);
+        coordinator.journal_late_evidence().await.unwrap();
+        assert!(coordinator.late_evidence.unresolved.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_limit_beyond_the_clock_is_no_limit() {
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let mut coordinator = session(&store).await;
+        coordinator
+            .finish_late_evidence(Duration::MAX)
+            .await
+            .unwrap();
+    }
+
     /// The storage task commits the entry although nobody waits for it any more.
     #[tokio::test]
     async fn dropping_the_append_does_not_block_the_next_prompt() {
         let store = SqliteSessionStore::open_in_memory().unwrap();
         let session_id = SessionId::new(1);
-        let config = SessionCoordinatorConfig::new(
-            EngineId::new(1),
-            session_id,
-            BranchId::new(1),
-            "test-model",
-        );
-        let mut coordinator =
-            SessionCoordinator::builder(config, store.clone(), Arc::new(AnsweringProvider))
-                .create_session()
-                .await
-                .unwrap();
+        let mut coordinator = session(&store).await;
         let logical_call_id = LogicalCallId::new(900);
-        let effect_id = EffectId::new(900);
-        coordinator.late_evidence.expect_reply(
-            logical_call_id,
-            UnresolvedCall {
-                kernel: recorded_unknown_call(logical_call_id, effect_id),
-                effect_id,
-                turn_id: TurnId::new(1),
-                tool_name: "wait".to_owned(),
-            },
-        );
+        coordinator
+            .late_evidence
+            .expect_reply(logical_call_id, unresolved_call(logical_call_id));
         coordinator
             .late_evidence
             .sender()
