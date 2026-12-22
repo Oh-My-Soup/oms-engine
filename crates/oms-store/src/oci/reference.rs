@@ -13,39 +13,6 @@ use crate::{
     tuf::{VerifiedTufCatalog, validate_relative_path_with_kernel},
 };
 
-/// Transport scheme policy used by [`OciStoreClient`] when translating `oci://<host[:port]>/...`
-/// into OCI Distribution v2 HTTP(S) requests.
-///
-/// [`OciStoreClient`]: super::OciStoreClient
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OciHttpScheme {
-    /// Enforce `https://` for all remote registries while permitting `http://` on loopback
-    /// addresses (`127.0.0.0/8`, `localhost`, `[::1]`) for local registries and integration tests.
-    #[default]
-    HttpsWithLoopbackHttp,
-    /// Require `https://` unconditionally (even for loopback).
-    HttpsOnly,
-    /// Force `http://` (explicit local testing override only).
-    HttpOnly,
-}
-
-impl OciHttpScheme {
-    fn resolve_for_registry(self, registry_authority: &str) -> &'static str {
-        match self {
-            Self::HttpsOnly => "https",
-            Self::HttpOnly => "http",
-            Self::HttpsWithLoopbackHttp => {
-                if is_loopback_authority(registry_authority) {
-                    "http"
-                } else {
-                    "https"
-                }
-            }
-        }
-    }
-}
-
 /// Immutable, digest-pinned OCI module reference:
 /// `oci://<host[:port]>/<namespace>/<repo>@sha256:<64-lowercase-hex>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,30 +147,9 @@ impl OciArtifactRef {
         target_triple: &TargetTriple,
         manifest_digests_by_artifact: &BTreeMap<ArtifactDigest, ContentDigest>,
     ) -> Result<(Self, OciAuthAnchor), StoreError> {
-        Self::resolve_mutable_tag_via_tuf_at(
-            raw_tagged_uri,
-            catalog,
-            module_id,
-            target_triple,
-            manifest_digests_by_artifact,
-            now_unix_secs(),
-        )
-    }
-
-    /// Resolve a mutable OCI tag reference via a [`VerifiedTufCatalog`] evaluated at an
-    /// explicit `now_unix_secs` timestamp (enforcing full TUF role expiry and
-    /// `timestamp -> snapshot -> targets` SHA-256 linkage).
-    pub fn resolve_mutable_tag_via_tuf_at(
-        raw_tagged_uri: &str,
-        catalog: &VerifiedTufCatalog,
-        module_id: &str,
-        target_triple: &TargetTriple,
-        manifest_digests_by_artifact: &BTreeMap<ArtifactDigest, ContentDigest>,
-        now_unix_secs: u64,
-    ) -> Result<(Self, OciAuthAnchor), StoreError> {
         // Re-verify the TUF catalog's cryptographic quorum, role freshness, and digest chain
         // before trusting any target resolution.
-        catalog.verify_quorum_at(now_unix_secs)?;
+        catalog.verify_quorum_at(now_unix_secs())?;
 
         let trimmed = raw_tagged_uri.trim();
         if trimmed.contains('@') {
@@ -304,7 +250,7 @@ impl OciArtifactRef {
 
     /// OCI Distribution Spec v2 manifest endpoint path:
     /// `/v2/<repository>/manifests/sha256:<manifest_digest>`.
-    pub fn manifest_v2_path(&self) -> String {
+    fn manifest_v2_path(&self) -> String {
         format!(
             "/v2/{}/manifests/sha256:{}",
             self.repository,
@@ -314,37 +260,29 @@ impl OciArtifactRef {
 
     /// OCI Distribution Spec v2 blob endpoint path:
     /// `/v2/<repository>/blobs/sha256:<blob_digest_hex>`.
-    pub fn blob_v2_path(&self, blob_digest_hex: &str) -> String {
+    fn blob_v2_path(&self, blob_digest_hex: &str) -> String {
         format!("/v2/{}/blobs/sha256:{blob_digest_hex}", self.repository)
     }
 
-    pub(super) fn manifest_url(&self, scheme: OciHttpScheme) -> Result<Url, StoreError> {
-        let http_scheme = scheme.resolve_for_registry(&self.registry);
-        let raw = format!(
-            "{http_scheme}://{}{}",
-            self.registry,
-            self.manifest_v2_path()
-        );
-        Url::parse(&raw).map_err(|error| StoreError::OciTransport {
-            url: raw,
-            reason: format!("invalid OCI manifest URL: {error}"),
-        })
+    pub(super) fn manifest_url(&self) -> Result<Url, StoreError> {
+        self.endpoint_url(&self.manifest_v2_path())
     }
 
-    pub(super) fn blob_url(
-        &self,
-        scheme: OciHttpScheme,
-        blob_digest_hex: &str,
-    ) -> Result<Url, StoreError> {
-        let http_scheme = scheme.resolve_for_registry(&self.registry);
-        let raw = format!(
-            "{http_scheme}://{}{}",
-            self.registry,
-            self.blob_v2_path(blob_digest_hex)
-        );
+    pub(super) fn blob_url(&self, blob_digest_hex: &str) -> Result<Url, StoreError> {
+        self.endpoint_url(&self.blob_v2_path(blob_digest_hex))
+    }
+
+    /// `https://`, or `http://` for a registry on this machine.
+    fn endpoint_url(&self, path: &str) -> Result<Url, StoreError> {
+        let scheme = if is_loopback_authority(&self.registry) {
+            "http"
+        } else {
+            "https"
+        };
+        let raw = format!("{scheme}://{}{path}", self.registry);
         Url::parse(&raw).map_err(|error| StoreError::OciTransport {
             url: raw,
-            reason: format!("invalid OCI blob URL: {error}"),
+            reason: format!("invalid OCI registry URL: {error}"),
         })
     }
 }
@@ -393,9 +331,9 @@ fn validate_registry_authority(authority: &str, full_ref: &str) -> Result<(), St
         if !authority.ends_with(']') {
             let port: u16 = port_str
                 .parse()
-                .map_err(|_| StoreError::OciInvalidReference {
+                .map_err(|error| StoreError::OciInvalidReference {
                     reference: full_ref.to_owned(),
-                    reason: format!("invalid OCI registry port '{port_str}'"),
+                    reason: format!("invalid OCI registry port '{port_str}': {error}"),
                 })?;
             if port == 0 {
                 return Err(StoreError::OciInvalidReference {

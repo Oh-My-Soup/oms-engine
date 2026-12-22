@@ -35,7 +35,7 @@ pub struct PackagedModuleArtifact {
 
 /// Collect deduplicated requested capabilities declared across all `[[interfaces]]`
 /// entries in a [`ModuleManifest`].
-pub fn collect_manifest_capabilities(manifest: &ModuleManifest) -> Vec<CapabilitySpec> {
+pub(crate) fn collect_manifest_capabilities(manifest: &ModuleManifest) -> Vec<CapabilitySpec> {
     let mut caps = Vec::new();
     for iface in &manifest.interfaces {
         for cap in &iface.capabilities {
@@ -76,7 +76,8 @@ pub fn package_module_tar_gz(
 
     // Pre-validate all archive paths for lexical containment, reserved names, and case collisions.
     let mut tracker = CaseCollisionTracker::new();
-    let mut entries: Vec<(String, &[u8], u32)> = Vec::with_capacity(2 + extra_files.len());
+    let mut entries: Vec<(String, &[u8], u32)> =
+        Vec::with_capacity(extra_files.len().saturating_add(2));
 
     validate_and_track_archive_file(&mut tracker, "oms-module.toml")?;
     entries.push((

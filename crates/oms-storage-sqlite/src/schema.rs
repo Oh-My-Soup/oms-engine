@@ -46,7 +46,7 @@ impl MoveState {
         }
     }
 
-    pub fn from_db_str(raw: &str) -> Result<Self, SdkError> {
+    pub(crate) fn from_db_str(raw: &str) -> Result<Self, SdkError> {
         match raw {
             "Active" => Ok(Self::Active),
             "Frozen" => Ok(Self::Frozen),
@@ -65,7 +65,7 @@ impl MoveState {
     }
 
     /// Map [`MoveState`] onto the Verus-verified [`oms_move_kernel::NodeMoveMode`].
-    pub const fn to_kernel_node_mode(self) -> oms_move_kernel::NodeMoveMode {
+    pub(crate) const fn to_kernel_node_mode(self) -> oms_move_kernel::NodeMoveMode {
         match self {
             Self::Active => oms_move_kernel::NodeMoveMode::Active,
             Self::Frozen | Self::PreparingMove => oms_move_kernel::NodeMoveMode::PreparingMove,

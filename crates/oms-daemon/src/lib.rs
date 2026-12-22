@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
 //! OMS v2 Per-User Coordination Daemon (`oms-daemon`, RFC-0001 Phase 2, §3.2, R1, R14).
 //!
 //! Runs over a per-user Unix socket (`0o600`) or Windows named pipe, speaking length-prefixed JSON
@@ -25,16 +26,11 @@ pub mod slots;
 pub use auth_broker::{
     AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DefaultInProcessRefresher,
     RedactedAuthSnapshot, RedactedCredentialEntry, RefreshedTokenResult, StoredCredential,
-    StoredCredentialInput, redact_for_wire,
+    StoredCredentialInput, UnavailableRefresher, redact_for_wire,
 };
 pub use client::DaemonClient;
 pub use error::{DaemonError, DaemonErrorCode};
 pub use leases::{LeaseHolder, MoveState, SessionLeaseRecord, SessionLeaseService};
-pub use protocol::{
-    DaemonRequest, DaemonResponse, MAX_IPC_FRAME, decode_json_frame, encode_json_frame,
-    read_ipc_frame, write_ipc_frame,
-};
+pub use protocol::{DaemonRequest, DaemonResponse, MAX_IPC_FRAME, read_ipc_frame, write_ipc_frame};
 pub use server::{DaemonServer, DaemonServerHandle, DaemonServices};
-pub use slots::{
-    ProviderSlotBroker, SlotGrant, SlotLaneSnapshot, format_lane_key, validate_lane_key,
-};
+pub use slots::{ProviderSlotBroker, SlotGrant, SlotLaneSnapshot, format_lane_key};

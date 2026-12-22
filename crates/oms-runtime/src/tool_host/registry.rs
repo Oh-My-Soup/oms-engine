@@ -146,25 +146,15 @@ impl ToolRegistry {
             "build": self.build_identity.as_deref().unwrap_or(DEFAULT_BUILD_IDENTITY),
             "descriptor": serde_json::to_value(tool.descriptor())?,
         });
-        let digest = ArtifactDigest::sha256_of(&canonical_json_bytes(&identity));
-        self.register_static_with_digest(tool, digest)
-    }
-
-    /// Register a trusted in-process Rust tool with an explicit [`ArtifactDigest`].
-    pub fn register_static_with_digest(
-        &mut self,
-        tool: Arc<dyn Tool>,
-        module_digest: ArtifactDigest,
-    ) -> Result<(), RuntimeError> {
+        let module_digest = ArtifactDigest::sha256_of(&canonical_json_bytes(&identity));
         let descriptor = tool.descriptor();
         if descriptor.tool_id.trim().is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "tool_id must not be empty".to_owned(),
             ));
         }
-        let tool_id = descriptor.tool_id.clone();
         self.tools.insert(
-            tool_id,
+            descriptor.tool_id.clone(),
             RegisteredTool {
                 descriptor,
                 module_digest,
@@ -177,87 +167,87 @@ impl ToolRegistry {
         Ok(())
     }
 
-    /// Register a tool exposed by an active [`ConfinedRpcToolHandle`].
-    pub fn register_confined(
-        &mut self,
-        descriptor: ToolDescriptor,
-        handle: Arc<ConfinedRpcToolHandle>,
+    /// A module must not take over the name of a built-in tool, because the user could no longer
+    /// tell which code runs.
+    fn ensure_no_builtin_collision<'a>(
+        &self,
+        module: &str,
+        tool_ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), RuntimeError> {
-        if descriptor.tool_id.trim().is_empty() {
-            return Err(RuntimeError::InvalidArgument(
-                "confined tool_id must not be empty".to_owned(),
-            ));
+        for tool_id in tool_ids {
+            if self
+                .tools
+                .get(tool_id)
+                .is_some_and(|existing| existing.trust_class == TrustClass::TrustedStatic)
+            {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "module `{module}` has a tool `{tool_id}`, and a module cannot replace a built-in tool; remove the module or revoke its grant, or use a build without the built-in tool"
+                )));
+            }
         }
-        let tool_id = descriptor.tool_id.clone();
-        let module_digest = handle.module_identity().artifact_digest.clone();
-        let auth_domain = handle.authorization_domain().clone();
-        let grant = Arc::clone(handle.grant());
-        self.tools.insert(
-            tool_id,
-            RegisteredTool {
-                descriptor,
-                module_digest,
-                trust_class: TrustClass::ConfinedNative,
-                authorization_domain: Some(auth_domain),
-                grant: Some(grant),
-                backend: ToolBackend::ConfinedRpc(handle),
-            },
-        );
         Ok(())
     }
 
-    /// Register a Wasmtime Component Model tool (`TrustClass::ConfinedComponent`).
-    pub fn register_wasm(&mut self, tool: Arc<WasmComponentTool>) -> Result<(), RuntimeError> {
-        let descriptor = tool.descriptor();
-        let digest =
-            ArtifactDigest::sha256_of(format!("confined-wasm:{}", descriptor.tool_id).as_bytes());
-        self.register_wasm_with_digest(tool, digest)
-    }
-
-    /// Register a Wasmtime Component Model tool (`TrustClass::ConfinedComponent`) bound to an
-    /// explicit `.wasm` [`ArtifactDigest`].
-    pub fn register_wasm_with_digest(
+    /// Register all tools of a running module. Their names were checked when it was started, and
+    /// none may replace a built-in (`TrustedStatic`) tool.
+    pub(super) fn register_confined(
         &mut self,
-        tool: Arc<WasmComponentTool>,
-        module_digest: ArtifactDigest,
+        handle: &Arc<ConfinedRpcToolHandle>,
     ) -> Result<(), RuntimeError> {
-        self.insert_wasm(tool, module_digest, None)
-    }
-
-    /// Register a component tool that runs under a verified `grant`.
-    pub(super) fn register_granted_wasm(
-        &mut self,
-        tool: Arc<WasmComponentTool>,
-        module_digest: ArtifactDigest,
-        grant: Arc<ModuleGrant>,
-    ) -> Result<(), RuntimeError> {
-        self.insert_wasm(tool, module_digest, Some(grant))
-    }
-
-    fn insert_wasm(
-        &mut self,
-        tool: Arc<WasmComponentTool>,
-        module_digest: ArtifactDigest,
-        grant: Option<Arc<ModuleGrant>>,
-    ) -> Result<(), RuntimeError> {
-        let descriptor = tool.descriptor();
-        if descriptor.tool_id.trim().is_empty() {
-            return Err(RuntimeError::InvalidArgument(
-                "wasm tool_id must not be empty".to_owned(),
-            ));
+        let descriptors = handle.discovered_tools();
+        self.ensure_no_builtin_collision(
+            handle.module_identity().module_id.as_str(),
+            descriptors
+                .iter()
+                .map(|descriptor| descriptor.tool_id.as_str()),
+        )?;
+        for descriptor in descriptors {
+            self.tools.insert(
+                descriptor.tool_id.clone(),
+                RegisteredTool {
+                    descriptor: descriptor.clone(),
+                    module_digest: handle.module_identity().artifact_digest.clone(),
+                    trust_class: TrustClass::ConfinedNative,
+                    authorization_domain: Some(handle.authorization_domain().clone()),
+                    grant: Some(Arc::clone(handle.grant())),
+                    backend: ToolBackend::ConfinedRpc(Arc::clone(handle)),
+                },
+            );
         }
-        let tool_id = descriptor.tool_id.clone();
-        self.tools.insert(
-            tool_id,
-            RegisteredTool {
-                descriptor,
-                module_digest,
-                trust_class: TrustClass::ConfinedComponent,
-                authorization_domain: None,
-                grant,
-                backend: ToolBackend::ConfinedWasm(tool),
-            },
-        );
+        Ok(())
+    }
+
+    /// Register all tools of a WebAssembly component with the digest `module_digest`. Their names
+    /// were checked when the component was loaded, and none may replace a built-in
+    /// (`TrustedStatic`) tool. `module` names the component in errors. `grant` is the verified
+    /// grant of a component from a store.
+    pub(super) fn register_wasm_batch(
+        &mut self,
+        module: &str,
+        tools: &[Arc<WasmComponentTool>],
+        module_digest: &ArtifactDigest,
+        grant: Option<&Arc<ModuleGrant>>,
+    ) -> Result<(), RuntimeError> {
+        let descriptors: Vec<ToolDescriptor> = tools.iter().map(|tool| tool.descriptor()).collect();
+        self.ensure_no_builtin_collision(
+            module,
+            descriptors
+                .iter()
+                .map(|descriptor| descriptor.tool_id.as_str()),
+        )?;
+        for (tool, descriptor) in tools.iter().zip(descriptors) {
+            self.tools.insert(
+                descriptor.tool_id.clone(),
+                RegisteredTool {
+                    descriptor,
+                    module_digest: module_digest.clone(),
+                    trust_class: TrustClass::ConfinedComponent,
+                    authorization_domain: None,
+                    grant: grant.map(Arc::clone),
+                    backend: ToolBackend::ConfinedWasm(Arc::clone(tool)),
+                },
+            );
+        }
         Ok(())
     }
 
@@ -288,8 +278,8 @@ impl ToolRegistry {
 
     /// Shut down all unique [`ConfinedRpcToolHandle`] processes referenced by this registry.
     ///
-    /// Always attempts cleanup of EVERY unique handle even when an earlier handle returns an
-    /// error, returning the first error encountered after all handles have been shut down (`L5`).
+    /// Always attempts cleanup of every unique handle even when an earlier one returns an error,
+    /// and returns the first error after all handles have been shut down.
     pub async fn shutdown_confined_tools(&self) -> Result<(), RuntimeError> {
         let mut seen: Vec<Arc<ConfinedRpcToolHandle>> = Vec::new();
         for reg in self.tools.values() {
@@ -301,5 +291,64 @@ impl ToolRegistry {
         }
         shutdown_all_collect_first_error(seen, |handle| async move { handle.shutdown().await })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use oms_contracts::{
+        ApprovalSeverity, MountMode, SchedulingClass, SpeculationClass, ToolInvocation, ToolOutput,
+    };
+    use oms_sdk::ToolExecutionContext;
+
+    use super::*;
+
+    struct DummyBuiltinTool(&'static str);
+
+    #[async_trait]
+    impl Tool for DummyBuiltinTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                tool_id: self.0.to_owned(),
+                description: "built-in test tool".to_owned(),
+                input_schema_json: json!({"type": "object"}),
+                scheduling_class: SchedulingClass::Read,
+                conflict_footprint: None,
+                approval_severity: ApprovalSeverity::Low,
+                speculation_class: SpeculationClass::None,
+                mount_mode: MountMode::TopLevel,
+                required_capabilities: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _invocation: ToolInvocation,
+            _ctx: ToolExecutionContext,
+        ) -> Result<ToolOutput, SdkError> {
+            Ok(ToolOutput {
+                content_blocks: Vec::new(),
+                artifacts: Vec::new(),
+                details_json: json!({}),
+                is_error: false,
+            })
+        }
+    }
+
+    #[test]
+    fn module_tool_cannot_shadow_builtin_static_tool() {
+        let mut registry = ToolRegistry::new();
+        registry
+            .register_static(Arc::new(DummyBuiltinTool("read_file")))
+            .unwrap();
+        let err = registry
+            .ensure_no_builtin_collision("test/module", ["custom_tool", "read_file"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot replace a built-in tool"), "{err}");
+        registry
+            .ensure_no_builtin_collision("test/module", ["custom_tool", "other_tool"])
+            .unwrap();
     }
 }

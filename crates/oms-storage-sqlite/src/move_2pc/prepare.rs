@@ -14,7 +14,7 @@ use super::{
         parse_and_verify_declared_bundle_digest, verify_bundle_blob_integrity,
     },
     error::SessionMoveError,
-    kernel_view::{build_pending_p1_machine, ensure_machine_inv},
+    kernel_view::{build_pending_p1_machine, ensure_lease_epoch, ensure_machine_inv},
     node_state::{NodeRole, load_node_move_meta_conn, upsert_node_move_meta_tx},
     snapshot::{
         compute_session_snapshot_from_conn, export_session_move_bundle_conn,
@@ -167,7 +167,7 @@ pub fn prepare_source_move_out(
             )
         })?;
         ensure_machine_inv(&machine)?;
-        assert_eq!(idemp_epoch.as_u64(), observed_epoch);
+        ensure_lease_epoch(session_id, observed_epoch, idemp_epoch)?;
 
         let pre_prepare_epoch = observed_epoch.saturating_sub(1).max(1);
         let bundle = export_session_move_bundle_conn(
@@ -244,7 +244,9 @@ pub fn prepare_source_move_out(
                         Some(move_state),
                     )
                 })?;
-                assert_eq!(promoted.mode, NodeMoveMode::Active);
+                if promoted.mode != NodeMoveMode::Active {
+                    return Err(SessionMoveError::Kernel(MoveKernelError::SourceNotActive));
+                }
             }
         }
     }
@@ -456,6 +458,10 @@ pub fn prepare_dest_move_in(
                     });
                 }
                 let incoming_digest = bundle.compute_canonical_digest()?;
+                let source_epoch = bundle
+                    .source_pre_prepare_epoch
+                    .checked_add(1)
+                    .ok_or(SessionMoveError::Kernel(MoveKernelError::CounterOverflow))?;
 
                 let mut machine = Move2pcMachine {
                     tx_id,
@@ -468,9 +474,7 @@ pub fn prepare_dest_move_in(
                         rev: SessionRev::new(meta.snapshot_revision),
                         snapshot_digest: meta.snapshot_digest,
                         lease_holder: WriterId::new(bundle.header.lease_holder.as_u64()),
-                        lease_epoch: KernelLeaseEpoch::new(
-                            bundle.source_pre_prepare_epoch.saturating_add(1).max(1),
-                        ),
+                        lease_epoch: KernelLeaseEpoch::new(source_epoch),
                         lease_valid: false,
                         active_tx: Some(tx_id),
                         target_dest: Some(dest_node_id),
@@ -509,8 +513,14 @@ pub fn prepare_dest_move_in(
                         ),
                     })?;
                 ensure_machine_inv(&machine)?;
-                assert_eq!(idemp_dest_epoch.as_u64(), obs_epoch);
-                assert_eq!(staged_rev, obs_rev);
+                ensure_lease_epoch(session_id, obs_epoch, idemp_dest_epoch)?;
+                if staged_rev != obs_rev {
+                    return Err(SessionMoveError::RevisionMismatch {
+                        session_id,
+                        expected: obs_rev,
+                        observed: staged_rev,
+                    });
+                }
 
                 tx.commit().map_err(sqlite_err)?;
                 return Ok(PreparedDestMove {
@@ -669,7 +679,7 @@ pub fn prepare_dest_move_in(
             ),
         })?;
     ensure_machine_inv(&machine)?;
-    assert_eq!(dest_epoch.as_u64(), tentative_dest_epoch);
+    ensure_lease_epoch(session_id, tentative_dest_epoch, dest_epoch)?;
 
     let staged_digest_hex = hex::encode(staged_digest.as_bytes());
     upsert_node_move_meta_tx(

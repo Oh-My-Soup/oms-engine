@@ -95,7 +95,8 @@ impl SessionCoordinator {
     ) -> Result<BatchExecutionOutcome, RuntimeError> {
         let mut batch = self.propose_batch(turn_id, provider_effect_id, turn_result)?;
 
-        // `Proposed -> Prepared -> Authorized | Denied | Failed` for every host-owned call.
+        // `Proposed -> Prepared -> Authorized | Denied | Failed | Cancelled` for every host-owned
+        // call.
         for slot_idx in 0..batch.slots.len() {
             let is_host_call = batch
                 .kernel
@@ -105,8 +106,11 @@ impl SessionCoordinator {
             if !is_host_call {
                 continue;
             }
-            if let Some(prepared) = self.prepare_call(&mut batch, slot_idx).await? {
-                self.authorize_call(&mut batch, slot_idx, prepared).await?;
+            if cancel.is_cancelled() {
+                self.cancel_proposed(&mut batch, slot_idx).await?;
+            } else if let Some(prepared) = self.prepare_call(&mut batch, slot_idx).await? {
+                self.authorize_call(&mut batch, slot_idx, prepared, cancel.clone())
+                    .await?;
             }
         }
 

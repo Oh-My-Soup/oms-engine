@@ -1,3 +1,5 @@
+//! Tests of the daemon through its socket and its public services.
+
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::time::Duration;
@@ -5,8 +7,8 @@ use std::time::Duration;
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
 use oms_daemon::{
     AuthSnapshotResponse, DaemonClient, DaemonError, DaemonServer, DaemonServices, LeaseHolder,
-    MAX_IPC_FRAME, MoveState, SessionLeaseService, StoredCredentialInput, format_lane_key,
-    read_ipc_frame, redact_for_wire,
+    MAX_IPC_FRAME, MoveState, RedactedCredentialEntry, RefreshedTokenResult, SessionLeaseService,
+    StoredCredentialInput, format_lane_key, read_ipc_frame, redact_for_wire, write_ipc_frame,
 };
 use oms_platform_ipc::LocalStream;
 use serde_json::json;
@@ -463,7 +465,7 @@ async fn bind_errors_name_the_path_and_shutdown_frees_it() {
 }
 
 #[test]
-fn t1_l1_stored_credential_debug_redacts_all_secret_fields() {
+fn stored_credential_debug_redacts_all_secret_fields() {
     use oms_daemon::StoredCredential;
 
     let input = StoredCredentialInput {
@@ -523,10 +525,128 @@ fn t1_l1_stored_credential_debug_redacts_all_secret_fields() {
         );
     }
     assert!(stored_dbg.contains("<REDACTED>"));
+
+    let entry: RedactedCredentialEntry = serde_json::from_value(json!({
+        "credential_id": "cred-1",
+        "provider": "openai",
+        "access_token": "SECRET_ACCESS_TOKEN_111",
+        "has_refresh_credential": true,
+        "is_blocked": false,
+        "refresh_count": 1
+    }))
+    .unwrap();
+    let refreshed = RefreshedTokenResult {
+        new_access_token: "SECRET_ACCESS_TOKEN_111".to_owned(),
+        new_expires_at_unix_ms: None,
+        rotated_refresh_token: Some("SECRET_REFRESH_TOKEN_222".to_owned()),
+    };
+    let debug = format!("{entry:?} {refreshed:?}");
+    assert!(!debug.contains("SECRET"), "{debug}");
+}
+
+/// A made-up token would replace the real one, and no provider accepts it.
+#[tokio::test]
+async fn a_user_daemon_does_not_invent_access_tokens() {
+    let broker = DaemonServices::for_user().auth_broker;
+    broker
+        .upsert_credential(StoredCredentialInput {
+            credential_id: "cred-1".to_owned(),
+            provider: "openai".to_owned(),
+            account_label: None,
+            access_token: Some("real-token".to_owned()),
+            expires_at_unix_ms: None,
+            refresh_token: Some("refresh".to_owned()),
+            client_secret: None,
+            dpop_private_key: None,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+    let refused = broker.request_refresh("cred-1", 1).await;
+    assert!(
+        matches!(refused, Err(DaemonError::RefreshFailed(_))),
+        "{refused:?}"
+    );
+    let AuthSnapshotResponse::Snapshot(snapshot) = broker.snapshot(None, 1).await else {
+        panic!("a snapshot without an ETag is complete");
+    };
+    assert_eq!(
+        snapshot.credentials[0].access_token.as_deref(),
+        Some("real-token")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_handle_stops_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("dropped.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+    let mut client = DaemonClient::connect(&sock_path).await.unwrap();
+    client.ping().await.unwrap();
+    drop(handle);
+
+    // Without a server that accepts, clients can still connect until its queue is full.
+    let is_gone = async || {
+        LocalStream::connect(&sock_path)
+            .await
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !is_gone().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the server must remove its socket");
 }
 
 #[tokio::test]
-async fn h25_disconnecting_client_cancels_queued_slot_wait_and_releases_held_slot() {
+async fn a_request_with_a_huge_unknown_operation_is_answered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("huge.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+    let mut stream = LocalStream::connect(&sock_path).await.unwrap();
+    let prefix = r#"{"op":""#;
+    let suffix = r#""}"#;
+    let name = "x".repeat(MAX_IPC_FRAME - prefix.len() - suffix.len());
+    write_ipc_frame(&mut stream, format!("{prefix}{name}{suffix}").as_bytes())
+        .await
+        .unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(20), read_ipc_frame(&mut stream))
+        .await
+        .expect("the daemon must answer")
+        .unwrap()
+        .unwrap();
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(answer["code"], "malformed_frame");
+    handle.shutdown().await;
+}
+
+/// The answer to an abandoned request must not be taken for the answer to the next one.
+#[tokio::test]
+async fn a_client_refuses_requests_after_an_abandoned_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("abandoned.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+    let lane = format_lane_key("openai", b"abandoned").unwrap();
+    let mut client = DaemonClient::connect(&sock_path).await.unwrap();
+    client.acquire_slot(&lane, 1).await.unwrap();
+    // The lane is full, so this request waits until the time is over.
+    let waiting = tokio::time::timeout(Duration::from_millis(20), client.acquire_slot(&lane, 1));
+    assert!(waiting.await.is_err());
+    let error = client.ping().await.unwrap_err();
+    assert!(error.to_string().contains("connect again"), "{error}");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn disconnecting_client_cancels_queued_slot_wait_and_releases_held_slot() {
     use oms_daemon::ProviderSlotBroker;
     use tokio::sync::watch;
 
@@ -535,7 +655,7 @@ async fn h25_disconnecting_client_cancels_queued_slot_wait_and_releases_held_slo
     //    Err(DaemonError::Disconnected) is returned.
     {
         let broker = ProviderSlotBroker::new();
-        let lane = format_lane_key("anthropic", b"h25-direct-unit").unwrap();
+        let lane = format_lane_key("anthropic", b"direct-unit").unwrap();
         let g1 = broker.acquire(&lane, 1, 1).await.unwrap();
         assert_eq!(g1.active_count, 1);
 
@@ -572,12 +692,12 @@ async fn h25_disconnecting_client_cancels_queued_slot_wait_and_releases_held_slo
     //    Daemon MUST detect EOF immediately, cancel the queued waiter, release slot 1 via
     //    its RAII connection guard, and immediately unblock Client 2!
     let tmp = tempfile::tempdir().unwrap();
-    let sock_path = tmp.path().join("h25-slots.sock");
+    let sock_path = tmp.path().join("slots.sock");
     let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
         .unwrap()
         .spawn();
 
-    let lane = format_lane_key("openai", b"h25-same-lane-cap1").unwrap();
+    let lane = format_lane_key("openai", b"same-lane-cap1").unwrap();
     let mut observer = DaemonClient::connect(&sock_path).await.unwrap();
 
     let mut client1 = DaemonClient::connect(&sock_path).await.unwrap();
@@ -621,8 +741,8 @@ async fn h25_disconnecting_client_cancels_queued_slot_wait_and_releases_held_slo
     //    Client A holds lane_a (cap 1), Blocker holds lane_b (cap 1), Client A queues on
     //    lane_b (cap 1) and disconnects -> lane_b queued_waiters drops to 0 AND lane_a slot 1
     //    is immediately freed for Client C!
-    let lane_a = format_lane_key("openai", b"h25-lane-a").unwrap();
-    let lane_b = format_lane_key("anthropic", b"h25-lane-b").unwrap();
+    let lane_a = format_lane_key("openai", b"lane-a").unwrap();
+    let lane_b = format_lane_key("anthropic", b"lane-b").unwrap();
 
     let mut blocker_b = DaemonClient::connect(&sock_path).await.unwrap();
     let _grant_b = blocker_b.acquire_slot(&lane_b, 1).await.unwrap();

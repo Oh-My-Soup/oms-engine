@@ -1,6 +1,6 @@
 //! Checks for `unsafe` and the `unsafe_code` lint in tokenized source.
 
-use super::rust_lexer::{Token, group_body, tokenize};
+use super::rust_lexer::{Token, split_group, tokenize};
 
 /// Check whether a raw Rust expression string contains an `unsafe` token or `allow(unsafe_code)`,
 /// or cannot be split into tokens.
@@ -23,7 +23,7 @@ pub(super) fn contains_crate_forbid_unsafe(tokens: &[Token<'_>]) -> bool {
         tail @ ..,
     ] = rest
     {
-        let Some(attribute) = group_body(tail) else {
+        let Some((attribute, after)) = split_group(tail) else {
             return false;
         };
         if let [
@@ -48,7 +48,7 @@ pub(super) fn contains_crate_forbid_unsafe(tokens: &[Token<'_>]) -> bool {
                 return true;
             }
         }
-        rest = tail.get(attribute.len() + 1..).unwrap_or_default();
+        rest = after;
     }
     false
 }

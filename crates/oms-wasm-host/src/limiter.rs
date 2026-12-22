@@ -1,8 +1,6 @@
 //! Tracked `wasmtime::ResourceLimiter` wrapper over [`wasmtime::StoreLimitsBuilder`]
 //! for deterministic `MemoryLimitExceeded` and `TableLimitExceeded` classification.
 
-#![forbid(unsafe_code)]
-
 use wasmtime::{ResourceLimiter, StoreLimits, StoreLimitsBuilder};
 
 use crate::config::WasmComponentConfig;

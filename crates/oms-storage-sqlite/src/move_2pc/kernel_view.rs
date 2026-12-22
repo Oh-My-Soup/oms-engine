@@ -1,6 +1,6 @@
 //! Kernel state built from persisted rows, and the kernel checks on it.
 
-use oms_contracts::{EngineId, StorageFence};
+use oms_contracts::{EngineId, SessionId, StorageFence};
 use oms_move_kernel::{
     CoordinatorDecision, DestNodeState, LeaseEpoch as KernelLeaseEpoch, Move2pcMachine,
     MoveKernelError, MoveTxId, NodeId, NodeMoveMode, PayloadDigest256, SessionRev, SourceNodeState,
@@ -103,6 +103,22 @@ pub(super) fn ensure_machine_inv(machine: &Move2pcMachine) -> Result<(), Session
         return Err(SessionMoveError::InvalidBundle(
             "2PC kernel invariant violated on persisted state".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Check that the kernel arrived at the lease epoch that the stored rows imply.
+pub(super) const fn ensure_lease_epoch(
+    session_id: SessionId,
+    expected: u64,
+    found: KernelLeaseEpoch,
+) -> Result<(), SessionMoveError> {
+    if found.as_u64() != expected {
+        return Err(SessionMoveError::LeaseEpochMismatch {
+            session_id,
+            expected,
+            found: found.as_u64(),
+        });
     }
     Ok(())
 }

@@ -14,14 +14,19 @@
 //! - **Deterministic resource caps**:
 //!   - Fuel limits (`WasmComponentConfig::max_fuel` -> [`WasmHostError::FuelExhausted`])
 //!   - Linear memory & table caps (`StoreLimitsBuilder` -> [`WasmHostError::MemoryLimitExceeded`] / [`WasmHostError::TableLimitExceeded`])
-//!   - Epoch / wall-clock interruption (`tokio::time::interval` ticking `engine.increment_epoch()` -> [`WasmHostError::ExecutionTimedOut`])
+//!   - Epoch / wall-clock interruption (a thread that calls `engine.increment_epoch()` -> [`WasmHostError::ExecutionTimedOut`])
 //!   - Per-invocation host-call quota (`max_host_calls` -> [`WasmHostError::HostCallQuotaExceeded`])
 //!   - Response byte cap (`max_output_bytes` -> [`WasmHostError::OutputLimitExceeded`])
 
+#![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
+
 mod bindings;
 mod config;
+mod epoch_ticker;
 mod error;
 mod host;
+mod host_state;
 mod limiter;
 mod tool_adapter;
 mod wasi_restricted;

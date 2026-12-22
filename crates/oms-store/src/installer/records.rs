@@ -16,7 +16,7 @@ use crate::{
 /// Host-owned immutable generation metadata stored OUTSIDE `generations/<digest>/`
 /// so archive contents can never collide with or overwrite integrity receipts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GenerationReceipt {
+pub(super) struct GenerationReceipt {
     pub identity: ModuleIdentity,
     pub target: SignedTargetEntry,
     pub manifest: ModuleManifest,

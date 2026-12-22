@@ -401,7 +401,7 @@ async fn a_dropped_side_question_does_not_disturb_the_session() {
     assert_eq!(roles, [MessageRole::User, MessageRole::Assistant]);
 }
 
-fn attachment(payloads: &dyn ReplayPayloadStore, payload: &[u8]) -> ReplayAttachment {
+pub(super) fn attachment(payloads: &dyn ReplayPayloadStore, payload: &[u8]) -> ReplayAttachment {
     ReplayAttachment {
         owner: ModuleId::new("test-provider").unwrap(),
         format_version: Version::new(1, 0, 0),

@@ -35,6 +35,16 @@ pub enum SessionMoveError {
         observed: u64,
     },
 
+    /// The move kernel arrived at another lease epoch than the stored rows imply.
+    #[error(
+        "session {session_id} lease epoch mismatch: the database implies epoch {expected}, but the move protocol returned {found}; this step of the move was rolled back"
+    )]
+    LeaseEpochMismatch {
+        session_id: SessionId,
+        expected: u64,
+        found: u64,
+    },
+
     /// Snapshot or blob SHA-256 digest mismatch detected prior to destination activation.
     #[error(
         "2PC snapshot/blob SHA-256 digest mismatch ({context}): expected {expected}, computed {actual}"

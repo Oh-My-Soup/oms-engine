@@ -6,9 +6,9 @@ use std::{
 };
 
 use oms_contracts::{
-    ArtifactDigest, AuthorizationDomain, BatchId, BranchId, CapabilitySpec, EffectId, EngineEvent,
-    EngineId, ExecutionContextScope, LogicalCallId, RunId, SESSION_SCHEMA_VERSION, SessionHeader,
-    SessionId, TurnId,
+    AuthorizationDomain, BatchId, BranchId, CapabilitySpec, EffectId, EngineEvent, EngineId,
+    ExecutionContextScope, LogicalCallId, RunId, SESSION_SCHEMA_VERSION, SessionHeader, SessionId,
+    TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator,
@@ -38,10 +38,10 @@ use crate::{
 };
 
 /// Default prompt byte budget for [`PromptPlanner::plan`].
-pub const DEFAULT_PROMPT_BUDGET_BYTES: usize = 256 * 1024;
+const DEFAULT_PROMPT_BUDGET_BYTES: usize = 256 * 1024;
 
 /// Default maximum multi-turn provider/tool loop steps per [`SessionCoordinator::run_turn`].
-pub const DEFAULT_MAX_TURN_STEPS: usize = 16;
+const DEFAULT_MAX_TURN_STEPS: usize = 16;
 
 /// Default broadcast channel capacity for public [`EngineEvent`] subscribers.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -128,7 +128,6 @@ pub struct SessionCoordinatorBuilder {
     host_caps: Option<Arc<dyn HostCapProxy>>,
     crash_hook: Option<CrashFaultPoint>,
     pre_tool_io_hook: Option<PreToolIoHook>,
-    revoked_scopes: Vec<ExecutionContextScope>,
 }
 
 impl SessionCoordinatorBuilder {
@@ -158,7 +157,6 @@ impl SessionCoordinatorBuilder {
             host_caps: None,
             crash_hook: None,
             pre_tool_io_hook: None,
-            revoked_scopes: Vec::new(),
         }
     }
 
@@ -269,11 +267,6 @@ impl SessionCoordinatorBuilder {
         self
     }
 
-    pub fn with_revoked_scopes(mut self, scopes: Vec<ExecutionContextScope>) -> Self {
-        self.revoked_scopes = scopes;
-        self
-    }
-
     /// Create a brand-new durable session in SQLite WAL and return a ready [`SessionCoordinator`].
     #[expect(
         clippy::unused_async,
@@ -367,10 +360,9 @@ impl SessionCoordinatorBuilder {
             replay_attachments: Vec::new(),
             crash_hook: self.crash_hook,
             pre_tool_io_hook: self.pre_tool_io_hook,
-            revoked_scopes: self.revoked_scopes,
+            revoked_scopes: Vec::new(),
             transcript: Vec::new(),
             active_compacted_transcript: None,
-            last_replay: None,
             session_start_memory_retrieved: false,
             retrieve_memory_every_run: true,
             historical_middleware_injection_ids: BTreeSet::new(),
@@ -395,9 +387,4 @@ impl SessionCoordinatorBuilder {
             next_trajectory_event_id: AtomicU64::new(id_counters.next_trajectory_seq),
         }
     }
-}
-
-/// Convenience helper constructing an [`ArtifactDigest`] for custom in-process modules.
-pub fn static_module_digest(label: &str) -> ArtifactDigest {
-    ArtifactDigest::sha256_of(format!("oms-static-module:{label}").as_bytes())
 }

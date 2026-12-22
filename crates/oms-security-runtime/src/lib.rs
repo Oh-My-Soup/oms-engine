@@ -14,6 +14,7 @@
 //!   links.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
 
 pub mod account_tag;
 pub mod credential_bounds;

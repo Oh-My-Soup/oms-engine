@@ -151,7 +151,7 @@ impl SessionCoordinator {
 
     /// Commit the assistant tool-call message, the ordered tool results, the adopted
     /// contributions, the retention records, the continuation and the ID counters in ONE SINGLE
-    /// atomic transaction (`C1`, `H9`, `H12`, `H13`), then publish the results.
+    /// atomic transaction, then publish the results.
     pub(super) async fn record_exchange(
         &mut self,
         run_id: RunId,
@@ -163,7 +163,8 @@ impl SessionCoordinator {
     ) -> Result<Vec<ToolResultBlock>, RuntimeError> {
         let turn_id = batch.turn_id;
 
-        // Adopt ONLY this turn's exact acknowledged contributions in kernel records (`H12`).
+        // Adopt only the contributions that this request carried. Those of an earlier request that
+        // failed stay as they are.
         let mut adopted_receipts: Vec<InjectionReceipt> =
             Vec::with_capacity(active_frozen_contributions.len());
         for (receipt, record) in active_frozen_contributions.iter_mut() {
@@ -261,9 +262,11 @@ impl SessionCoordinator {
         active_frozen_contributions.clear();
         self.push_transcript_message(assistant_msg.clone());
         self.push_transcript_message(tool_msg);
+        // Before the first await, so that a run that is dropped at an observer loses nothing.
+        self.note_adopted_exchange(turn_result.replay_attachments.clone());
 
-        // Emit final public `EngineEvent::ToolCallFinished` completion events ONLY AFTER
-        // storage accepts the atomic grouped transaction (`C1`, `M22`)!
+        // Nobody may hear of a result that the storage did not accept, so the events come after
+        // the commit.
         for result in &ordered_results {
             publish_event(
                 &self.event_tx,

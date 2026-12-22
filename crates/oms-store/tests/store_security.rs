@@ -990,24 +990,24 @@ async fn test_5_deferred_activation_revocation_gc_and_trust_class_enforcement() 
 }
 
 // ============================================================================
-// Test 6 (H33): Staging a new ungranted version MUST NOT clobber the active
+// Test 6: Staging a new ungranted version MUST NOT clobber the active
 //               context lockfile, and `activate_installed` updates BOTH pointer
 //               and lockfile consistently.
 // ============================================================================
 
 #[tokio::test]
-async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_both() {
+async fn staging_new_version_preserves_active_lockfile_and_activate_updates_both() {
     if is_wine() {
         return;
     }
     let env = ManagedTestEnv::new();
     let keypair = StoreKeypair::generate();
-    let trust_root_id = StoreTrustRootId::new("oms-store-h33-test").unwrap();
+    let trust_root_id = StoreTrustRootId::new("oms-store-staging-test").unwrap();
     let bin_bytes = test_tool_binary_bytes();
     let caps = vec![sample_fs_read_capability()];
     let policy_epoch = PolicyEpoch::initial();
-    let ctx = project_context_scope("/tmp/oms-h33-active-workspace");
-    let fresh_ctx = project_context_scope("/tmp/oms-h33-fresh-workspace");
+    let ctx = project_context_scope("/tmp/oms-staging-active-workspace");
+    let fresh_ctx = project_context_scope("/tmp/oms-staging-fresh-workspace");
 
     // ------------------------------------------------------------------------
     // Part A: ConfinedNative module with two distinct signed generations
@@ -1226,7 +1226,7 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
     // ------------------------------------------------------------------------
     let build_wasm_manifest = |version: &str| {
         let mut manifest =
-            build_test_manifest("oms-wasm-h33-tool", "oms-dev", version, caps.clone());
+            build_test_manifest("oms-wasm-staged-tool", "oms-dev", version, caps.clone());
         manifest.transport = ModuleTransport::WasmComponent;
         manifest.trust_class = TrustClass::ConfinedComponent;
         manifest.entrypoint = Some(RelativeResourcePath::parse("component/tool.wasm").unwrap());
@@ -1268,7 +1268,7 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
     env.manager
         .install_from_local_store(
             &wasm_store_root,
-            "oms-wasm-h33-tool",
+            "oms-wasm-staged-tool",
             Some("0.1.0"),
             &ctx,
             policy_epoch,
@@ -1278,7 +1278,7 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
         .expect("install & activate wasm v1");
     assert_eq!(
         env.manager
-            .verify_installed("oms-wasm-h33-tool", &ctx)
+            .verify_installed("oms-wasm-staged-tool", &ctx)
             .expect("verify wasm v1")
             .identity
             .version
@@ -1291,7 +1291,7 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
         .manager
         .install_from_local_store(
             &wasm_store_root,
-            "oms-wasm-h33-tool",
+            "oms-wasm-staged-tool",
             Some("0.2.0"),
             &ctx,
             policy_epoch,
@@ -1302,7 +1302,7 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
     assert!(!wasm_staged_v2.activated);
     let wasm_v1_still_ok = env
         .manager
-        .verify_installed("oms-wasm-h33-tool", &ctx)
+        .verify_installed("oms-wasm-staged-tool", &ctx)
         .expect("verify wasm v1 STILL passes after staging v2");
     assert_eq!(wasm_v1_still_ok.identity.version.to_string(), "0.1.0");
     assert!(wasm_v1_still_ok.lockfile_verified);
@@ -1323,7 +1323,7 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
         .expect("activate wasm v2");
     let wasm_v2_verified = env
         .manager
-        .verify_installed("oms-wasm-h33-tool", &ctx)
+        .verify_installed("oms-wasm-staged-tool", &ctx)
         .expect("verify wasm v2 after activate");
     assert_eq!(wasm_v2_verified.identity.version.to_string(), "0.2.0");
     assert_eq!(

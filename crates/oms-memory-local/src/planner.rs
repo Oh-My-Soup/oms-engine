@@ -104,7 +104,7 @@ impl PromptPlannerConfig {
 }
 
 /// Canonical deterministic rank for every [`PromptRegion`].
-pub const fn placement_region_rank(region: PromptRegion) -> u8 {
+const fn placement_region_rank(region: PromptRegion) -> u8 {
     match region {
         PromptRegion::SystemInstructions => 0,
         PromptRegion::ToolDefs => 1,
@@ -132,7 +132,7 @@ const fn region_label(region: PromptRegion) -> &'static str {
 /// `(placement_region_rank, priority_desc, module_id, contribution_id)`.
 ///
 /// Sorting by this string ascending yields the EXACT same order in both Rust and SQLite.
-pub fn canonical_ordering_key(
+fn canonical_ordering_key(
     placement: PromptRegion,
     priority: i32,
     module_id: &ModuleId,
@@ -355,7 +355,7 @@ impl PromptPlanner {
 
     /// Session- and branch-scoped variant of [`Self::plan`] that namespaces every generated
     /// [`InjectionReceipt::injection_id`] to `(session_id, branch_id)` while keeping
-    /// `rendered_content_digest` purely content-addressed (Astra `H10`).
+    /// `rendered_content_digest` purely content-addressed.
     ///
     /// Guarantees two independent sessions or branches consuming identical memory or middleware
     /// contributions never collide on `injection_receipts.injection_id PRIMARY KEY`, while
@@ -487,7 +487,7 @@ impl PromptPlanner {
                             PromptRegion::SessionStartMemory
                         }
                         UnauthorizedSystemPlacementPolicy::Reject => {
-                            rejected_contributions.push(contribution.contribution_id.clone());
+                            rejected_contributions.push(contribution.contribution_id);
                             continue;
                         }
                     }
@@ -563,16 +563,14 @@ impl PromptPlanner {
                 &raw_bytes,
             );
 
-            let fits = used_contrib_bytes
+            let Some(used_with_this) = used_contrib_bytes
                 .checked_add(rendered_bytes.len())
-                .is_some_and(|next| next <= remaining_budget);
-
-            if !fits {
+                .filter(|&used| used <= remaining_budget)
+            else {
                 budget_omitted_contributions.push(contribution.contribution_id);
                 continue;
-            }
-
-            used_contrib_bytes += rendered_bytes.len();
+            };
+            used_contrib_bytes = used_with_this;
             let rendered_digest = ContentDigest::sha256_of(&rendered_bytes);
             let rendered_ref = BlobRef::new(format!("blob:sha256:{}", rendered_digest.as_hex()))?;
             let ordering_key = canonical_ordering_key(
@@ -793,11 +791,11 @@ impl PromptPlanner {
 }
 
 /// Compute a deterministic, session- and branch-scoped [`InjectionReceipt::injection_id`]
-/// while keeping `rendered_digest_hex` purely content-addressed (Astra `H10`).
+/// while keeping `rendered_digest_hex` purely content-addressed.
 ///
 /// Two independent sessions or branches rendering identical content produce disjoint
 /// `injection_id`s, while the same `(session_id, branch_id)` produces bit-for-bit identical IDs.
-pub fn compute_scoped_injection_id(
+fn compute_scoped_injection_id(
     session_id: SessionId,
     branch_id: BranchId,
     module_digest_hex: &str,

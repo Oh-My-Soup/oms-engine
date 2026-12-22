@@ -9,7 +9,7 @@ use oms_contracts::{CapabilitySpec, ResourceHandleId};
 const WORKSPACE_HANDLES: [&str; 2] = ["workspace", "workspace-root"];
 
 /// Whether `handle` names the workspace root.
-pub fn is_workspace_handle(handle: &ResourceHandleId) -> bool {
+fn is_workspace_handle(handle: &ResourceHandleId) -> bool {
     WORKSPACE_HANDLES.contains(&handle.as_str())
 }
 

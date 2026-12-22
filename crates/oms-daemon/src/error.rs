@@ -99,7 +99,7 @@ impl DaemonError {
     }
 
     /// Reconstruct a typed [`DaemonError`] from a wire `(code, message)` pair.
-    pub fn from_remote(code: DaemonErrorCode, message: String) -> Self {
+    pub(crate) fn from_remote(code: DaemonErrorCode, message: String) -> Self {
         match code {
             DaemonErrorCode::FrameTooLarge | DaemonErrorCode::MalformedFrame => {
                 Self::MalformedFrame(message)

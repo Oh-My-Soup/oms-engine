@@ -16,3 +16,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
 
 [lints.clippy]
 all = { level = "allow", priority = -1 }
+allow_attributes_without_reason = "warn"
+mod_module_files = "warn"

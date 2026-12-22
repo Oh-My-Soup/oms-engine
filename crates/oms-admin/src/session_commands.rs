@@ -1,10 +1,7 @@
 //! Session files: import JSONL v3, and export and import JSONL v4.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::{
     fmt::Display,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -15,7 +12,11 @@ use oms_store::execution_context_key;
 use serde::Serialize;
 
 use crate::{
-    AdminResult, input_file::read_text, json_output::print_json, private_file::write_private_file,
+    AdminResult,
+    input_file::read_text,
+    json_output::{print_json, print_line, write_stdout},
+    private_file::write_private_file,
+    terminal_text::escape_json_controls,
 };
 
 /// Lines in the text output of [`import_v3`]. The JSON output is always complete.
@@ -101,32 +102,34 @@ pub fn import_v3(
     if json_output {
         print_json(&report)?;
     } else {
-        print_v3_report(&report, summary);
+        print_v3_report(&report, summary)?;
     }
     Ok(())
 }
 
-fn print_v3_report(report: &V3ImportReport, summary: ImportV3Summary) {
+fn print_v3_report(report: &V3ImportReport, summary: ImportV3Summary) -> AdminResult<()> {
     let label_width = match summary {
         ImportV3Summary::Short => 17,
         ImportV3Summary::WithEntryCounts => 18,
     };
-    let print_line =
-        |label: &str, value: &dyn Display| println!("  {label:<label_width$} : {value}");
+    let print_field = |label: &str, value: &dyn Display| {
+        print_line(format_args!("  {label:<label_width$} : {value}"))
+    };
 
-    println!("Imported legacy JSONL v3 session:");
-    print_line("session_id", &report.header.session_id.as_u64());
-    print_line("legacy_session_id", &report.legacy_session_id);
-    print_line("legacy_cwd", &report.legacy_cwd);
+    print_line(format_args!("Imported legacy JSONL v3 session:"))?;
+    print_field("session_id", &report.header.session_id.as_u64())?;
+    print_field("legacy_session_id", &report.legacy_session_id)?;
+    print_field("legacy_cwd", &report.legacy_cwd)?;
     if let Some(title) = &report.title {
-        print_line("title", title);
+        print_field("title", title)?;
     }
     if summary == ImportV3Summary::WithEntryCounts {
-        print_line("total_v3_entries", &report.total_v3_entries);
-        print_line("active_branch_len", &report.active_branch_v3_entries);
+        print_field("total_v3_entries", &report.total_v3_entries)?;
+        print_field("active_branch_len", &report.active_branch_v3_entries)?;
     }
-    print_line("imported_messages", &report.imported_message_count);
-    print_line("paired_tool_calls", &report.paired_tool_call_count);
+    print_field("imported_messages", &report.imported_message_count)?;
+    print_field("paired_tool_calls", &report.paired_tool_call_count)?;
+    Ok(())
 }
 
 /// Export a session as JSONL v4 to `out_path` with mode 0600, or to stdout.
@@ -155,11 +158,11 @@ pub fn export_v4(
         if json_output {
             print_json(&out)?;
         } else {
-            println!("Exported OMS v2 JSONL v4 session:");
-            println!("  session_id    : {}", out.session_id);
-            println!("  out_path      : {}", path.display());
-            println!("  bytes_written : {}", out.bytes_written);
-            println!("  line_count    : {}", out.line_count);
+            print_line(format_args!("Exported OMS v2 JSONL v4 session:"))?;
+            print_line(format_args!("  session_id    : {}", out.session_id))?;
+            print_line(format_args!("  out_path      : {}", path.display()))?;
+            print_line(format_args!("  bytes_written : {}", out.bytes_written))?;
+            print_line(format_args!("  line_count    : {}", out.line_count))?;
         }
     } else if json_output {
         let out = SessionExportV4Output {
@@ -171,10 +174,7 @@ pub fn export_v4(
         };
         print_json(&out)?;
     } else {
-        print!("{exported}");
-        std::io::stdout()
-            .flush()
-            .map_err(|error| format!("failed to flush JSONL v4 export to stdout: {error}"))?;
+        write_stdout(&escape_json_controls(&exported))?;
     }
     Ok(())
 }
@@ -206,12 +206,15 @@ pub fn import_v4(data_dir: &Path, jsonl: &Path, json_output: bool) -> AdminResul
     if json_output {
         print_json(&out)?;
     } else {
-        println!("Imported OMS v2 JSONL v4 session:");
-        println!("  session_id       : {}", out.session_id);
-        println!("  active_branch_id : {}", out.active_branch_id);
-        println!("  revision         : {}", out.revision);
-        println!("  context_key      : {}", out.context_key);
-        println!("  schema_version   : {}", out.schema_version);
+        print_line(format_args!("Imported OMS v2 JSONL v4 session:"))?;
+        print_line(format_args!("  session_id       : {}", out.session_id))?;
+        print_line(format_args!(
+            "  active_branch_id : {}",
+            out.active_branch_id
+        ))?;
+        print_line(format_args!("  revision         : {}", out.revision))?;
+        print_line(format_args!("  context_key      : {}", out.context_key))?;
+        print_line(format_args!("  schema_version   : {}", out.schema_version))?;
     }
     Ok(())
 }

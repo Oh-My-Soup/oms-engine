@@ -18,11 +18,17 @@ use crate::{
     transcript_arena::{TranscriptArenaRow, collect_message_blob_refs},
 };
 
+/// Highest transcript `seq` and session ID that an import takes over. SQLite and `oms` give new
+/// rows higher numbers than all existing ones, so a file with a number near `i64::MAX` would leave
+/// none for the other sessions of the database.
+pub(crate) const MAX_IMPORTED_ROW_NUMBER: i64 = i64::MAX / 2;
+
 /// Writes the transcript rows of one session into `canonical_transcript`.
 ///
 /// Preserves exact `(seq, parent_seq)` whenever the destination arena has no colliding PKs
 /// (guaranteed on a fresh `SqliteSessionStore`), or cleanly remaps `(seq -> new_seq)` when
-/// importing alongside existing sessions whose rowids already overlap.
+/// importing alongside existing sessions whose rowids already overlap, or when a `seq` is above
+/// [`MAX_IMPORTED_ROW_NUMBER`].
 pub(crate) struct TranscriptWriter<'tx, 'conn> {
     tx: &'tx Transaction<'conn>,
     session_id_i64: i64,
@@ -44,9 +50,12 @@ impl<'tx, 'conn> TranscriptWriter<'tx, 'conn> {
                 |row| row.get(0),
             )
             .map_err(sqlite_err)?;
-        let preserve_exact_seq = match rows.first() {
-            Some(first) => u64_to_i64(first.seq, "seq")? > max_existing_seq,
-            None => true,
+        let preserve_exact_seq = match (rows.first(), rows.last()) {
+            (Some(first), Some(last)) => {
+                i64::try_from(first.seq).is_ok_and(|seq| seq > max_existing_seq)
+                    && i64::try_from(last.seq).is_ok_and(|seq| seq <= MAX_IMPORTED_ROW_NUMBER)
+            }
+            _ => true,
         };
 
         Ok(Self {

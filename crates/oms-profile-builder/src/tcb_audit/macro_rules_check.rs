@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use super::rust_lexer::{Token, group_body, has_word};
+use super::{
+    rust_lexer::{Token, group_body, has_word, split_group},
+    source_tree::is_skipped_root_dir,
+};
 
 /// Unstable features that let a macro create a word, or read items outside a macro call.
 const REFUSED_MACRO_FEATURES: &[&str] = &[
@@ -79,7 +82,11 @@ pub(super) fn find_macro_built_directive(
         }
     }
 
-    if root_file_loads && texts.iter().any(|text| text.can_emit("target")) {
+    if root_file_loads
+        && texts
+            .iter()
+            .any(|text| text.can_emit_any(is_skipped_root_dir))
+    {
         return Some(
             "the word `target` in a macro could load a module from `target/`, which the audit skips",
         );
@@ -113,8 +120,13 @@ impl MacroText<'_, '_> {
     ///
     /// rustc replaces a declared variable. It passes an undeclared `$path` on as `$` and `path`.
     fn can_emit(&self, word: &str) -> bool {
+        self.can_emit_any(|name| name == word)
+    }
+
+    /// Like [`Self::can_emit`], for any word that `wanted` accepts.
+    fn can_emit_any(&self, wanted: impl Fn(&str) -> bool) -> bool {
         self.tokens.iter().enumerate().any(|(index, token)| {
-            matches!(token, Token::Ident { name, .. } if *name == word)
+            matches!(token, Token::Ident { name, .. } if wanted(name))
                 && !self.is_declared_variable(index, *token)
         })
     }
@@ -243,12 +255,12 @@ fn collect_macro_texts<'tok, 'src>(
                 Token::Punct('(' | '[' | '{'),
                 body @ ..,
             ] => {
-                let definition = group_body(body).ok_or("unclosed `macro_rules!`")?;
+                let (definition, after) = split_group(body).ok_or("unclosed `macro_rules!`")?;
                 let rules =
                     split_macro_rules(definition).ok_or("unsupported rule in `macro_rules!`")?;
                 texts.extend(rules);
                 // Calls and definitions inside the output are part of the collected rules.
-                rest = body.get(definition.len()..).unwrap_or_default();
+                rest = after;
                 continue;
             }
             [
@@ -276,22 +288,22 @@ fn split_macro_rules<'tok, 'src>(body: &'tok [Token<'src>]) -> Option<Vec<MacroT
         let [Token::Punct('(' | '[' | '{'), tail @ ..] = rest else {
             return None;
         };
-        let matcher = group_body(tail)?;
+        let (matcher, after_matcher) = split_group(tail)?;
         let [
             Token::Punct('='),
             Token::Punct('>'),
             Token::Punct('(' | '[' | '{'),
             tail @ ..,
-        ] = tail.get(matcher.len() + 1..)?
+        ] = after_matcher
         else {
             return None;
         };
-        let tokens = group_body(tail)?;
+        let (tokens, after_rule) = split_group(tail)?;
         rules.push(MacroText {
             tokens,
             matcher: Some(matcher),
         });
-        rest = match tail.get(tokens.len() + 1..)? {
+        rest = match after_rule {
             [Token::Punct(';'), after @ ..] => after,
             [] => &[],
             _ => return None,

@@ -1324,13 +1324,12 @@ async fn test_7_multi_hop_2pc_chaining_node1_to_node2_to_node3_and_back() {
     assert_eq!(node1.load_transcript(sid, bid).await.unwrap().len(), 3);
 }
 
-/// Astra C3:
 /// Stale aborted move recovery for `tx_1` MUST be rejected (`TxMismatch`) when `source` has
 /// moved on to a newer prepared move `tx_2`, NEVER clobbering `tx_2`'s `PreparingMove` state or
 /// rewinding `lease_epoch`!
 #[tokio::test]
-async fn c3_stale_aborted_recovery_rejected_against_newer_prepared_move() {
-    let cluster = Temp2pcCluster::new("c3_stale_abort_vs_newer");
+async fn stale_aborted_recovery_rejected_against_newer_prepared_move() {
+    let cluster = Temp2pcCluster::new("stale_abort_vs_newer");
     let sid = SessionId::new(801);
     let bid = BranchId::new(1);
     let writer_src = EngineId::new(11);
@@ -1395,13 +1394,12 @@ async fn c3_stale_aborted_recovery_rejected_against_newer_prepared_move() {
     assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
 }
 
-/// Astra H15:
 /// `ack_retention_at` MUST fail closed with `SdkError::FenceConflict` while session `move_state`
 /// is `PreparingMove` or `MovedOut`, preventing mutation of frozen 2PC snapshots behind the
 /// snapshot digest's back.
 #[tokio::test]
-async fn h15_ack_retention_refused_during_preparing_move_and_moved_out() {
-    let cluster = Temp2pcCluster::new("h15_retention_ack_fenced");
+async fn ack_retention_refused_during_preparing_move_and_moved_out() {
+    let cluster = Temp2pcCluster::new("retention_ack_fenced");
     let sid = SessionId::new(802);
     let bid = BranchId::new(1);
     let writer_src = EngineId::new(11);
@@ -1479,14 +1477,13 @@ async fn h15_ack_retention_refused_during_preparing_move_and_moved_out() {
     );
 }
 
-/// Astra H16:
 /// `TwoPhaseMoveCoordinator::reserve_next_move_tx` atomically allocates strictly increasing
 /// transaction IDs inside `BEGIN IMMEDIATE` and inserts `Reserved` rows that upgrade cleanly on
 /// `register_pending_move` AND abort cleanly during crash recovery (both before and after
 /// `prepare_source_move_out`).
 #[tokio::test]
-async fn h16_atomic_reserve_next_move_tx_and_reserved_crash_recovery() {
-    let cluster = Temp2pcCluster::new("h16_reserve_move_tx");
+async fn atomic_reserve_next_move_tx_and_reserved_crash_recovery() {
+    let cluster = Temp2pcCluster::new("reserve_move_tx");
     let sid = SessionId::new(803);
     let bid = BranchId::new(1);
     let writer_src = EngineId::new(11);
@@ -1573,15 +1570,14 @@ async fn h16_atomic_reserve_next_move_tx_and_reserved_crash_recovery() {
     assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
 }
 
-/// Astra H13:
 /// Canonical message blobs persisted by `commit_grouped_exchange_atomic` survive end-to-end 2PC
 /// move AND JSONL v4 export/import cleanly, and missing mandatory retention blobs surface explicit
 /// errors rather than being silently dropped.
 #[tokio::test]
-async fn h13_grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed() {
+async fn grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed() {
     use oms_storage_sqlite::GroupedExchangeCommit;
 
-    let cluster = Temp2pcCluster::new("h13_retention_blobs");
+    let cluster = Temp2pcCluster::new("retention_blobs");
     let sid = SessionId::new(804);
     let bid = BranchId::new(1);
     let writer_src = EngineId::new(11);
@@ -1704,4 +1700,173 @@ async fn h13_grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed()
         prepare_source_move_out(&dest, tx_bad, sid, NodeId::new(2), NodeId::new(3)),
         Err(SessionMoveError::InvalidBundle(_))
     ));
+}
+
+/// Recovery can run while a move is between two of its steps. The abort is then recorded before the
+/// source is frozen, and a second recovery must still be able to unfreeze it.
+#[tokio::test]
+async fn a_source_frozen_after_the_recorded_abort_can_be_recovered() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(901);
+    let writer = EngineId::new(11);
+    let (node_1, node_2) = (NodeId::new(1), NodeId::new(2));
+    seed_rich_session(&source, sid, BranchId::new(1), writer, LeaseEpoch::new(1)).await;
+
+    let tx_id = coordinator
+        .reserve_next_move_tx(sid, node_1, node_2)
+        .unwrap();
+    recover_two_phase_session_move(&coordinator, &source, &dest, tx_id, writer).unwrap();
+    let prepared = prepare_source_move_out(&source, tx_id, sid, node_1, node_2).unwrap();
+    assert!(matches!(
+        coordinator.register_pending_move(&prepared),
+        Err(SessionMoveError::AbortAlreadyDecided { .. })
+    ));
+
+    recover_two_phase_session_move(&coordinator, &source, &dest, tx_id, writer).unwrap();
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
+    let header = source.load_header(sid).await.unwrap().unwrap();
+    assert!(header.lease_epoch > prepared.source_lease_epoch);
+
+    // Repeating the recovery changes nothing, and the session can move again.
+    recover_two_phase_session_move(&coordinator, &source, &dest, tx_id, writer).unwrap();
+    assert_eq!(source.load_header(sid).await.unwrap().unwrap(), header);
+    let next_tx = coordinator
+        .reserve_next_move_tx(sid, node_1, node_2)
+        .unwrap();
+    execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        next_tx,
+        sid,
+        node_1,
+        node_2,
+        EngineId::new(22),
+    )
+    .unwrap();
+}
+
+/// Recovery finds a session through the transaction ID. A move under the ID of another move would
+/// freeze a session that no recovery finds.
+#[tokio::test]
+async fn a_move_under_a_used_transaction_id_does_not_freeze_the_session() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let writer = EngineId::new(11);
+    let moved = SessionId::new(902);
+    let other = SessionId::new(903);
+    let aborted_tx = MoveTxId::new(7);
+    let committed_tx = MoveTxId::new(8);
+    let create = |sid: SessionId| {
+        let epoch = LeaseEpoch::new(1);
+        let header = sample_header(sid, BranchId::new(1), writer, epoch);
+        source.create_session(header, writer, epoch).unwrap();
+    };
+    create(moved);
+    create(other);
+    let execute = |tx_id, sid| {
+        execute_two_phase_session_move(
+            &coordinator,
+            &source,
+            &dest,
+            tx_id,
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            EngineId::new(22),
+        )
+    };
+
+    prepare_source_move_out(&source, aborted_tx, moved, NodeId::new(1), NodeId::new(2)).unwrap();
+    abort_two_phase_move(&coordinator, &source, &dest, aborted_tx, writer).unwrap();
+    assert!(matches!(
+        execute(aborted_tx, moved),
+        Err(SessionMoveError::AbortAlreadyDecided { tx_id: 7 })
+    ));
+    assert_eq!(source.move_state(moved).unwrap(), MoveState::Active);
+
+    execute(committed_tx, moved).unwrap();
+    for used_tx in [aborted_tx, committed_tx] {
+        assert!(matches!(
+            execute(used_tx, other),
+            Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch))
+        ));
+        assert_eq!(source.move_state(other).unwrap(), MoveState::Active);
+    }
+}
+
+/// The recorded commit of a finished move forbids an abort, so a session that a second move under
+/// the same ID froze could never be used again.
+#[tokio::test]
+async fn a_finished_move_cannot_be_repeated_after_the_session_came_back() {
+    let node_1 = SqliteSessionStore::open_in_memory().unwrap();
+    let node_2 = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(905);
+    let writer = EngineId::new(11);
+    seed_rich_session(&node_1, sid, BranchId::new(1), writer, LeaseEpoch::new(1)).await;
+    let execute = |tx_id, to_node_2: bool| {
+        let (source, dest, source_id, dest_id) = if to_node_2 {
+            (&node_1, &node_2, 1, 2)
+        } else {
+            (&node_2, &node_1, 2, 1)
+        };
+        execute_two_phase_session_move(
+            &coordinator,
+            source,
+            dest,
+            MoveTxId::new(tx_id),
+            sid,
+            NodeId::new(source_id),
+            NodeId::new(dest_id),
+            writer,
+        )
+    };
+    execute(1, true).unwrap();
+    let header = execute(2, false).unwrap().dest_header;
+    let fence = StorageFence {
+        session_id: sid,
+        branch_id: header.active_branch_id,
+        writer_id: header.lease_holder,
+        expected_rev: header.revision,
+        expected_lease_epoch: header.lease_epoch,
+    };
+    node_1.update_title(&fence, "changed").unwrap();
+
+    assert!(matches!(
+        execute(1, true),
+        Err(SessionMoveError::CommitAlreadyDecided { tx_id: 1 })
+    ));
+    assert_eq!(node_1.move_state(sid).unwrap(), MoveState::Active);
+    execute(3, true).unwrap();
+}
+
+/// The coordinator must not decide for nodes that it does not have on record: the decision could
+/// not be carried out, and it would also forbid the abort.
+#[tokio::test]
+async fn a_commit_for_other_nodes_is_refused_and_can_still_be_aborted() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(904);
+    let writer = EngineId::new(11);
+    seed_rich_session(&source, sid, BranchId::new(1), writer, LeaseEpoch::new(1)).await;
+
+    let tx_id = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    let prepared =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(3)).unwrap();
+    prepare_dest_move_in(&dest, tx_id, &prepared.bundle).unwrap();
+    assert!(matches!(
+        coordinator.record_commit_decision(&source, &dest, tx_id, sid, EngineId::new(22)),
+        Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch))
+    ));
+
+    abort_two_phase_move(&coordinator, &source, &dest, tx_id, writer).unwrap();
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::AbortedInbound);
 }

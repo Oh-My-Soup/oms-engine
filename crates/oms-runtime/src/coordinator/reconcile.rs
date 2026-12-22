@@ -55,7 +55,8 @@ impl SessionCoordinator {
     }
 
     /// Take over commits whose answer was lost, for example because the caller dropped the run
-    /// during a commit. As long as the lease is unchanged, nobody else has written to the session.
+    /// during a commit, with everything that the run would have noted after them. As long as the
+    /// lease is unchanged, nobody else has written to the session.
     async fn reload_own_commits(&mut self) -> Result<(), RuntimeError> {
         let header = self
             .store
@@ -70,10 +71,8 @@ impl SessionCoordinator {
         }
         self.observed_rev = header.revision;
 
-        let last_seq = self
-            .store
-            .load_journal(self.session_id)
-            .await?
+        let journal = self.store.load_journal(self.session_id).await?;
+        let last_seq = journal
             .iter()
             .map(|entry| entry.journal_seq)
             .max()
@@ -85,14 +84,27 @@ impl SessionCoordinator {
             .store
             .load_transcript(self.session_id, self.branch_id)
             .await?;
+        let attachments = self
+            .store
+            .load_replay_attachments(self.session_id, self.branch_id)?;
+        let mut has_new_exchange = false;
         for mut message in transcript {
             if message.entry_id > known {
+                has_new_exchange |= message.role == MessageRole::Assistant;
                 message.content = self.redact_content_blocks(message.content);
                 self.last_entry_id = Some(message.entry_id);
                 self.next_entry_id = self.next_entry_id.max(message.entry_id.saturating_add(1));
                 self.push_transcript_message(message);
             }
         }
+        if has_new_exchange {
+            let new_attachments = attachments
+                .into_iter()
+                .filter(|attachment| !self.replay_attachments.contains(attachment))
+                .collect();
+            self.note_adopted_exchange(new_attachments);
+        }
+        self.restore_compaction_epoch(&journal, known);
         Ok(())
     }
 
@@ -178,7 +190,6 @@ impl SessionCoordinator {
         };
         match self.restore_exchange(&exchange, &mut contributions).await {
             Ok(effects) => {
-                self.finish_exchange(turn_result.replay_attachments);
                 for effect in effects {
                     self.warn_outcome_unknown(format!(
                         "the engine stopped before it stored the result of {}; the call may have run and is not repeated",
@@ -292,7 +303,7 @@ impl SessionCoordinator {
         self.observed_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
         self.last_entry_id = Some(entry_id);
         self.push_transcript_message(message);
-        self.finish_exchange(turn_result.replay_attachments);
+        self.note_adopted_exchange(turn_result.replay_attachments);
         Ok(())
     }
 
@@ -445,7 +456,10 @@ impl SessionCoordinator {
                 DeliveryState::Frozen => {
                     &[DeliveryState::Submitted, DeliveryState::DeliveryUnknown]
                 }
-                _ => continue,
+                DeliveryState::Acknowledged
+                | DeliveryState::CanonicallyAdopted
+                | DeliveryState::NotDelivered
+                | DeliveryState::DeliveryUnknown => continue,
             };
             self.submitted_record(&receipt, effect_id)?
                 .mark_delivery_unknown()?;

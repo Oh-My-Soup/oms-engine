@@ -186,7 +186,7 @@ fn redact_json_value_recursive(value: Value, redactor: &StreamingLiteralRedactor
             }
             Value::Object(out)
         }
-        other => other,
+        other @ (Value::Null | Value::Bool(_) | Value::Number(_)) => other,
     }
 }
 

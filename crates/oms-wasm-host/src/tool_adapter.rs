@@ -1,8 +1,6 @@
 //! [`oms_sdk::Tool`] adapter wrapping a [`WasmComponentHost`] export
 //! (RFC-0001 §4.3 `ConfinedComponent`, §4.4 Slot 3).
 
-#![forbid(unsafe_code)]
-
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, CapabilitySpec, ContentBlock, MountMode, SchedulingClass, SpeculationClass,
@@ -30,30 +28,18 @@ impl WasmComponentTool {
     }
 
     /// Construct a [`WasmComponentTool`] from a guest-advertised [`WasmToolDescriptor`]
-    /// with default-deny empty `required_capabilities`.
-    ///
-    /// Parses `input_schema_json` fail-closed and applies conservative security defaults
-    /// (`SchedulingClass::Read`, `ApprovalSeverity::Medium`, `SpeculationClass::None`,
-    /// `MountMode::TopLevel`, empty `required_capabilities`). Prefer
-    /// [`Self::from_wit_descriptor_with_caps`] or [`Self::with_required_capabilities`]
-    /// to declare explicit host-owned capabilities.
-    pub fn from_wit_descriptor(
-        host: WasmComponentHost,
-        wit_desc: &WasmToolDescriptor,
-    ) -> Result<Self, WasmHostError> {
-        Self::from_wit_descriptor_with_caps(host, wit_desc, Vec::new())
-    }
-
-    /// Construct a [`WasmComponentTool`] from a guest-advertised [`WasmToolDescriptor`]
     /// and explicitly supplied host-owned `required_capabilities`.
+    ///
+    /// Parses `input_schema_json` fail-closed. What the guest does not say gets a cautious value:
+    /// `ApprovalSeverity::Medium` and `SpeculationClass::None`.
     pub fn from_wit_descriptor_with_caps(
         host: WasmComponentHost,
         wit_desc: &WasmToolDescriptor,
         required_capabilities: Vec<CapabilitySpec>,
     ) -> Result<Self, WasmHostError> {
-        if wit_desc.name.is_empty() {
+        if wit_desc.name.trim().is_empty() {
             return Err(WasmHostError::InvalidToolDescriptor {
-                tool_name: String::new(),
+                tool_name: wit_desc.name.clone(),
                 reason: "tool name must not be empty".to_owned(),
             });
         }
@@ -84,30 +70,6 @@ impl WasmComponentTool {
         };
 
         Ok(Self { host, descriptor })
-    }
-
-    /// Override the tool's [`SchedulingClass`].
-    pub fn with_scheduling_class(mut self, scheduling_class: SchedulingClass) -> Self {
-        self.descriptor.scheduling_class = scheduling_class;
-        self
-    }
-
-    /// Override the tool's [`ApprovalSeverity`].
-    pub fn with_approval_severity(mut self, approval_severity: ApprovalSeverity) -> Self {
-        self.descriptor.approval_severity = approval_severity;
-        self
-    }
-
-    /// Override the tool's [`MountMode`].
-    pub fn with_mount_mode(mut self, mount_mode: MountMode) -> Self {
-        self.descriptor.mount_mode = mount_mode;
-        self
-    }
-
-    /// Declare the tool's required host capabilities.
-    pub fn with_required_capabilities(mut self, capabilities: Vec<CapabilitySpec>) -> Self {
-        self.descriptor.required_capabilities = capabilities;
-        self
     }
 
     /// Borrow the underlying [`WasmComponentHost`].

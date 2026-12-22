@@ -1,8 +1,6 @@
 //! Resource-limit configuration for [`crate::WasmComponentHost`]
 //! (RFC-0001 §4.3 `ConfinedComponent`).
 
-#![forbid(unsafe_code)]
-
 use std::time::Duration;
 
 use crate::error::WasmHostError;
@@ -183,10 +181,9 @@ impl WasmComponentConfig {
     /// plus one alignment tick so shared-ticker phase offsets never prematurely interrupt fast calls.
     pub fn epoch_deadline_ticks(&self) -> u64 {
         let tick_nanos = self.epoch_tick_interval.as_nanos().max(1);
-        let dur_nanos = self.max_execution_duration.as_nanos();
-        let ceil_ticks = dur_nanos.saturating_add(tick_nanos.saturating_sub(1)) / tick_nanos;
-        u64::try_from(ceil_ticks)
-            .unwrap_or(u64::MAX - 1)
+        let ticks = self.max_execution_duration.as_nanos().div_ceil(tick_nanos);
+        u64::try_from(ticks)
+            .unwrap_or(u64::MAX)
             .max(1)
             .saturating_add(1)
     }

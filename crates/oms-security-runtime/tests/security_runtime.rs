@@ -25,12 +25,15 @@ use oms_contracts::{
     SecretHandleId,
 };
 use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
-use oms_sdk::{HostCapProxy, HostFsListRequest, HostFsReadRequest, HttpCredentialBroker, SdkError};
+use oms_sdk::{
+    HostCapProxy, HostFsListRequest, HostFsReadRequest, HostFsRemoveRequest, HostFsRenameRequest,
+    HostFsWriteRequest, HttpCredentialBroker, SdkError,
+};
 use oms_security_runtime::{
     BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES,
-    LiveEpochFence, LiveEpochs, ProtectedSecret, RedactorError, ScopedHttpCredentialBroker,
-    StreamingLiteralRedactor, canonical_origin, parse_canonical_origin, path_matches_prefixes,
-    redact_whole,
+    DEFAULT_MAX_WRITE_BYTES, LiveEpochFence, LiveEpochs, ProtectedSecret, RedactorError,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin, parse_canonical_origin,
+    path_matches_prefixes, redact_whole,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1472,8 +1475,7 @@ async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stal
 }
 
 #[tokio::test]
-async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mid_redirect_revocation()
- {
+async fn http_broker_rejects_smuggled_credential_and_caller_headers_and_mid_redirect_revocation() {
     // 1. Forbidden `credential_header` names (`host`, `cookie`, `content-length`,
     //    `transfer-encoding`, `connection`, `upgrade`, `te`) fail closed with 0 hits.
     let srv = MockHttpServer::start(|_req| MockHttpResponse::ok("ok")).await;
@@ -1753,6 +1755,50 @@ async fn redirect_that_changes_the_method_is_checked_against_the_allowed_methods
     assert_eq!(resp.redirect_count, 1);
 }
 
+/// The broker does not know such a credential, so it cannot check whether the other server may
+/// have it.
+#[tokio::test]
+async fn a_redirect_to_another_origin_drops_credentials_that_the_caller_has_set() {
+    let other = MockHttpServer::start(|_req| MockHttpResponse::ok("ok")).await;
+    let other_url = other.url("/next");
+    let first = MockHttpServer::start(move |req| match req.path.as_str() {
+        "/start" => MockHttpResponse::redirect(307, "/same-origin"),
+        _ => MockHttpResponse::redirect(307, other_url.as_str()),
+    })
+    .await;
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).unwrap();
+    let mut req = base_http_request(
+        first.url("/start"),
+        None,
+        RedirectPolicy::AllowListedOrigins {
+            origins: vec![first.origin.clone(), other.origin.clone()],
+        },
+        fence.current(),
+    );
+    let credentials = ["authorization", "x-amz-security-token", "cookie"];
+    for name in credentials.into_iter().chain(["x-trace"]) {
+        req.headers.insert(name.to_owned(), "value".to_owned());
+    }
+    broker.execute_http(req).await.unwrap();
+
+    let sent_to = |server: &MockHttpServer| -> Vec<Vec<String>> {
+        server
+            .recorded_requests()
+            .into_iter()
+            .map(|request| {
+                let names = request.headers.into_keys();
+                names
+                    .filter(|name| name == "x-trace" || credentials.contains(&name.as_str()))
+                    .collect()
+            })
+            .collect()
+    };
+    let all = ["authorization", "cookie", "x-amz-security-token", "x-trace"];
+    assert_eq!(sent_to(&first), [all, all]);
+    assert_eq!(sent_to(&other), [["x-trace"]]);
+}
+
 #[tokio::test]
 async fn dropping_the_stream_receiver_closes_the_connection_at_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1901,10 +1947,6 @@ fn an_encoded_slash_is_allowed_only_in_a_path_that_is_listed_exactly() {
 
 #[tokio::test]
 async fn fs_broker_write_remove_rename_enforces_readonly_default_epochs_and_caps() {
-    use oms_contracts::RelativeResourcePath;
-    use oms_sdk::{HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest};
-    use oms_security_runtime::DEFAULT_MAX_WRITE_BYTES;
-
     let tmp = std::env::temp_dir().join(format!(
         "oms-sec-rt-write-test-{}-{}",
         std::process::id(),
@@ -2022,4 +2064,55 @@ async fn fs_broker_write_remove_rename_enforces_readonly_default_epochs_and_caps
     assert!(!tmp.join("src/lib.rs").exists());
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// The threads for blocking calls can all be busy, so an accepted call can start much later.
+#[test]
+fn a_file_operation_that_waits_for_a_thread_is_stopped_by_a_revocation() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let fence = LiveEpochFence::initial();
+        let broker = ConfinedFsCapBroker::new(fence.clone());
+        let handle = ResourceHandleId::new("ws").unwrap();
+        broker.register_root(
+            BrokeredRoot::open_default(handle.clone(), dir.path())
+                .unwrap()
+                .with_write_enabled(64),
+        );
+
+        for (revoke_root, expected) in [(false, "stale epoch"), (true, "revoked")] {
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || blocked.recv().is_err());
+            let live = fence.current();
+            let request = HostFsWriteRequest {
+                root_handle: handle.clone(),
+                relative_path: RelativeResourcePath::parse("late.txt").unwrap(),
+                content: b"late".to_vec(),
+                create_parents: false,
+                overwrite: true,
+                lease_epoch: live.lease_epoch,
+                policy_epoch: live.policy_epoch,
+                capability_epoch: live.capability_epoch,
+            };
+            let writer = broker.clone();
+            let write = tokio::spawn(async move { writer.fs_write(request).await });
+            // Lets the write get as far as the queue of the thread pool.
+            tokio::task::yield_now().await;
+            if revoke_root {
+                assert!(broker.revoke_root(&handle));
+            } else {
+                fence.bump_lease().unwrap();
+            }
+            drop(release);
+            assert!(busy.await.unwrap());
+
+            let error = write.await.unwrap().unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:?}");
+            assert!(!dir.path().join("late.txt").exists());
+        }
+    });
 }

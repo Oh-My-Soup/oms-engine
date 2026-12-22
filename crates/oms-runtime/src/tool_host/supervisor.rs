@@ -18,7 +18,7 @@ use oms_store::{GrantCheck, HostGrantRecord, StoreError, StoreManager, execution
 use oms_wasm_host::{
     WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError, WasmToolDescriptor,
 };
-use oms_wire::{WireDeadlines, WireLimits};
+use oms_wire::WireDeadlines;
 
 use super::{
     confined_process::ConfinedRpcToolHandle,
@@ -28,8 +28,7 @@ use super::{
 };
 use crate::error::RuntimeError;
 
-/// Handle returned by [`ToolHost::load_active_from_store_any`] identifying the loaded
-/// confined backend (`ConfinedNative` RPC subprocess vs `ConfinedComponent` Wasm) (`M18`).
+/// The module that [`ToolHost::load_active_from_store_any`] loaded, by the kind of its confinement.
 #[derive(Clone)]
 pub enum LoadedStoreModule {
     /// OS-confined native Protobuf RPC subprocess (`TrustClass::ConfinedNative`).
@@ -76,13 +75,19 @@ struct ConfinedModule {
     host_caps: Arc<dyn HostCapProxy>,
 }
 
+/// A running process and how it was started.
+struct SupervisedProcess {
+    handle: Arc<ConfinedRpcToolHandle>,
+    policy: ConfinementPolicy,
+    args: Vec<OsString>,
+}
+
 /// Supervisor managing OS-confined Protobuf RPC tool subprocesses with strict
 /// authorization-domain isolation and pre-spawn store integrity verification.
 pub struct ToolHost {
-    limits: WireLimits,
     deadlines: WireDeadlines,
     next_instance_id: ModuleInstanceId,
-    processes: HashMap<DomainProcessKey, Arc<ConfinedRpcToolHandle>>,
+    processes: HashMap<DomainProcessKey, SupervisedProcess>,
 }
 
 #[expect(
@@ -105,20 +110,13 @@ impl Default for ToolHost {
 }
 
 impl ToolHost {
-    /// Construct a new [`ToolHost`] with default [`WireLimits`] and R17 [`WireDeadlines`].
+    /// Construct a new [`ToolHost`] with default R17 [`WireDeadlines`].
     pub fn new() -> Self {
         Self {
-            limits: WireLimits::default(),
             deadlines: WireDeadlines::default(),
             next_instance_id: ModuleInstanceId::initial(),
             processes: HashMap::new(),
         }
-    }
-
-    /// Override RPC framing, concurrency, and flow-control [`WireLimits`].
-    pub fn with_wire_limits(mut self, limits: WireLimits) -> Self {
-        self.limits = limits;
-        self
     }
 
     /// Override R17 stalled-peer [`WireDeadlines`].
@@ -236,9 +234,9 @@ impl ToolHost {
             .await
     }
 
-    /// Spawn (or reuse within the EXACT same `(module_id, artifact_digest, authorization_domain)`)
-    /// a `ConfinedNative` RPC tool binary with **zero direct filesystem paths**,
-    /// `allow_network = false`, `allow_subprocess = false`, and brokered `host_caps`.
+    /// Spawn a `ConfinedNative` RPC tool binary with **zero direct filesystem paths**,
+    /// `allow_network = false`, `allow_subprocess = false`, and brokered `host_caps`. Reuses a
+    /// running process under the same rules as [`Self::spawn_confined_binary_with_policy`].
     ///
     /// The binary runs without a host grant: calls of tools that need a capability are denied.
     pub async fn spawn_confined_binary(
@@ -265,10 +263,13 @@ impl ToolHost {
         .await
     }
 
-    /// Spawn (or reuse within the EXACT same `(module_id, artifact_digest, authorization_domain)`)
-    /// a `ConfinedNative` RPC tool binary under the mandatory sandbox of the operating
+    /// Spawn a `ConfinedNative` RPC tool binary under the mandatory sandbox of the operating
     /// system (`oms-confinement`) with `configure_policy` applied to the default-deny
     /// [`ConfinementPolicy`] (`allow_network = false`, `allow_subprocess = false`).
+    ///
+    /// A running process is reused only for the same module, artifact digest and authorization
+    /// domain, and only if its grant, policy and arguments are the same. If one of the latter
+    /// differs, the running process is stopped and replaced.
     ///
     /// The binary runs without a host grant: calls of tools that need a capability are denied.
     #[expect(
@@ -318,73 +319,64 @@ impl ToolHost {
             .map(|arg| arg.as_ref().to_os_string())
             .collect();
         let auth_domain = &module.authorization_domain;
+        let policy = configure_policy(base_policy(
+            &module.entrypoint_path,
+            &module.identity.artifact_digest,
+            auth_domain,
+        ));
         let pool_key = DomainProcessKey {
             module_id: module.identity.module_id.as_str().to_owned(),
             artifact_digest: module.identity.artifact_digest.as_hex().to_owned(),
             authorization_domain: auth_domain.as_str().to_owned(),
         };
 
-        // Reuse ONLY if the exact same `(module_id, artifact_digest, authorization_domain)`
-        // process is already running with an open connection and the same grant (strictly zero
-        // cross-domain reuse!).
-        if let Some(existing) = self.processes.get(&pool_key).cloned() {
-            if existing.matches_domain(auth_domain)
-                && existing.stop_reason().is_none()
-                && existing.grant().capabilities() == module.grant.capabilities()
-                && existing.is_alive().await
+        if let Some(existing) = self.processes.get(&pool_key) {
+            let handle = Arc::clone(&existing.handle);
+            if handle.stop_reason().is_none()
+                && handle.grant().capabilities() == module.grant.capabilities()
+                && existing.policy == policy
+                && existing.args == args
+                && handle.is_alive().await
             {
-                for desc in existing.discovered_tools() {
-                    registry.register_confined(desc.clone(), Arc::clone(&existing))?;
-                }
-                return Ok(existing);
+                registry.register_confined(&handle)?;
+                return Ok(handle);
             }
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort cleanup of a process that cannot be reused and is replaced below"
             )]
-            let _ = existing.shutdown().await;
+            let _ = handle.shutdown().await;
             self.processes.remove(&pool_key);
         }
 
         let launch = ModuleLaunch {
             instance_id: self.allocate_instance_id()?,
-            policy: configure_policy(base_policy(
-                &module.entrypoint_path,
-                &module.identity.artifact_digest,
-                auth_domain,
-            )),
+            policy: policy.clone(),
             identity: module.identity,
             authorization_domain: module.authorization_domain,
-            args,
+            args: args.clone(),
             host_caps: module.host_caps,
             grant: module.grant,
-            limits: self.limits.clone(),
             deadlines: self.deadlines.clone(),
         };
         let handle = Arc::new(launch.start().await?);
-
-        for desc in handle.discovered_tools() {
-            registry.register_confined(desc.clone(), Arc::clone(&handle))?;
+        if let Err(error) = registry.register_confined(&handle) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "returning the primary registration rejection error after stopping the child"
+            )]
+            let _ = handle.shutdown().await;
+            return Err(error);
         }
-
-        self.processes.insert(pool_key, Arc::clone(&handle));
+        self.processes.insert(
+            pool_key,
+            SupervisedProcess {
+                handle: Arc::clone(&handle),
+                policy,
+                args,
+            },
+        );
         Ok(handle)
-    }
-
-    /// Compile, validate, and discover all tools exported by a `wasm32-wasip2` WebAssembly
-    /// Component (`package oms:plugin@0.1.0`, `world tool-plugin`), registering each discovered
-    /// tool into `registry` as [`ToolBackend::ConfinedWasm`] (`TrustClass::ConfinedComponent`)
-    /// with default-deny empty `required_capabilities`.
-    ///
-    /// [`ToolBackend::ConfinedWasm`]: super::ToolBackend::ConfinedWasm
-    pub async fn load_wasm_component(
-        &self,
-        wasm_bytes: &[u8],
-        config: WasmComponentConfig,
-        registry: &mut ToolRegistry,
-    ) -> Result<Vec<Arc<WasmComponentTool>>, RuntimeError> {
-        self.load_wasm_component_with_caps(wasm_bytes, config, registry, |_| Vec::new())
-            .await
     }
 
     /// Compile, validate, and discover all tools exported by a `wasm32-wasip2` WebAssembly
@@ -403,18 +395,15 @@ impl ToolHost {
         let module_digest = ArtifactDigest::sha256_of(wasm_bytes);
         let host = WasmComponentHost::from_bytes(wasm_bytes, config)?;
         let tools = host.load_tools_with_caps(cap_resolver).await?;
-        let mut registered = Vec::with_capacity(tools.len());
-        for tool in tools {
-            let arc_tool = Arc::new(tool);
-            registry.register_wasm_with_digest(Arc::clone(&arc_tool), module_digest.clone())?;
-            registered.push(arc_tool);
-        }
+        let registered: Vec<Arc<WasmComponentTool>> = tools.into_iter().map(Arc::new).collect();
+        let module = format!("WebAssembly component {}", module_digest.as_hex());
+        registry.register_wasm_batch(&module, &registered, &module_digest, None)?;
         Ok(registered)
     }
 
     /// Verify an installed module in [`StoreManager`] at `policy_epoch`, enforce its
-    /// context-bound local grant, and dispatch seamlessly by verified [`TrustClass`] /
-    /// [`ModuleTransport`] (`M18`):
+    /// context-bound local grant, and load it by its verified [`TrustClass`] and
+    /// [`ModuleTransport`]:
     /// - `TrustClass::ConfinedNative` (`ModuleTransport::NativeRpcStdio`) -> spawns under
     ///   zero-FS fail-closed OS confinement (`oms-confinement`) via [`Self::spawn_confined_binary`].
     /// - `TrustClass::ConfinedComponent` (`ModuleTransport::WasmComponent`) -> compiles and
@@ -475,16 +464,14 @@ impl ToolHost {
                 let tools = host
                     .load_tools_with_caps(|_| grant.capabilities().to_vec())
                     .await?;
-                let mut registered = Vec::with_capacity(tools.len());
-                for tool in tools {
-                    let arc_tool = Arc::new(tool);
-                    registry.register_granted_wasm(
-                        Arc::clone(&arc_tool),
-                        report.identity.artifact_digest.clone(),
-                        Arc::clone(&grant),
-                    )?;
-                    registered.push(arc_tool);
-                }
+                let registered: Vec<Arc<WasmComponentTool>> =
+                    tools.into_iter().map(Arc::new).collect();
+                registry.register_wasm_batch(
+                    report.identity.module_id.as_str(),
+                    &registered,
+                    &report.identity.artifact_digest,
+                    Some(&grant),
+                )?;
                 Ok(LoadedStoreModule::ConfinedComponent {
                     identity: report.identity,
                     tools: registered,
@@ -503,18 +490,15 @@ impl ToolHost {
 
     /// Gracefully shut down and kill+reap all supervised confined tool subprocesses.
     ///
-    /// Always attempts cleanup of EVERY unique handle even when an earlier handle returns an
-    /// error, returning the first error encountered after all handles have been shut down (`L5`).
+    /// Always attempts cleanup of every handle even when an earlier one returns an error, and
+    /// returns the first error after all handles have been shut down.
     pub async fn shutdown_all(&mut self) -> Result<(), RuntimeError> {
-        let handles: Vec<Arc<ConfinedRpcToolHandle>> =
-            self.processes.drain().map(|(_, handle)| handle).collect();
-        let mut seen: Vec<Arc<ConfinedRpcToolHandle>> = Vec::with_capacity(handles.len());
-        for handle in handles {
-            if !seen.iter().any(|existing| Arc::ptr_eq(existing, &handle)) {
-                seen.push(handle);
-            }
-        }
-        shutdown_all_collect_first_error(seen, |handle| async move { handle.shutdown().await })
+        let handles: Vec<Arc<ConfinedRpcToolHandle>> = self
+            .processes
+            .drain()
+            .map(|(_, process)| process.handle)
+            .collect();
+        shutdown_all_collect_first_error(handles, |handle| async move { handle.shutdown().await })
             .await
     }
 }
@@ -604,7 +588,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn l5_shutdown_collects_first_error_and_cleans_up_all_remaining_handles() {
+    async fn shutdown_returns_the_first_error_and_still_cleans_up_every_handle() {
         let cleaned = Arc::new(StdMutex::new(Vec::<usize>::new()));
         let cleaned_ref = Arc::clone(&cleaned);
 
@@ -624,12 +608,12 @@ mod tests {
         assert_eq!(
             *cleaned.lock().unwrap(),
             vec![1, 2, 3, 4],
-            "L5: shutdown must attempt cleanup of EVERY remaining handle even after earlier errors"
+            "every handle is cleaned up, also after an error"
         );
         let err = res.expect_err("first error must be returned");
         assert!(
             err.to_string().contains("handle-1-failed"),
-            "L5: expected first error 'handle-1-failed', got: {err}"
+            "expected first error 'handle-1-failed', got: {err}"
         );
     }
 }

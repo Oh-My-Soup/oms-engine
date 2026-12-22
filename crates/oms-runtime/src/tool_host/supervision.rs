@@ -13,7 +13,7 @@ use oms_sdk::sanitize_terminal_text;
 use oms_wire::RpcEndpoint;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    sync::Mutex,
+    sync::{Mutex, watch},
 };
 
 use super::module_grant::ModuleGrant;
@@ -64,6 +64,8 @@ async fn check_grant_regularly(grant: &Arc<ModuleGrant>) {
 #[derive(Default)]
 pub(super) struct StderrTail {
     kept: StdMutex<KeptOutput>,
+    /// Becomes `true` when the output has ended.
+    ended: watch::Sender<bool>,
 }
 
 #[derive(Default)]
@@ -78,10 +80,22 @@ impl StderrTail {
         let mut buffer = [0u8; 4096];
         while let Ok(length) = stderr.read(&mut buffer).await {
             let Some(chunk) = buffer.get(..length).filter(|chunk| !chunk.is_empty()) else {
-                return;
+                break;
             };
             self.push(chunk);
         }
+        self.ended.send_replace(true);
+    }
+
+    /// Wait until the output has ended and everything is kept, but not longer than `limit`,
+    /// because a process that outlives the module can hold the pipe open.
+    pub(super) async fn wait_for_end(&self, limit: Duration) {
+        let mut ended = self.ended.subscribe();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "after the limit the caller takes what has been read so far"
+        )]
+        let _ = tokio::time::timeout(limit, ended.wait_for(|ended| *ended)).await;
     }
 
     fn push(&self, chunk: &[u8]) {
@@ -117,6 +131,8 @@ impl StderrTail {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
 
     #[tokio::test]
@@ -134,5 +150,22 @@ mod tests {
         let tail = Arc::new(StderrTail::default());
         Arc::clone(&tail).drain(b"one\ntwo\n".as_slice()).await;
         assert_eq!(tail.text(), "one\ntwo");
+    }
+
+    #[tokio::test]
+    async fn the_last_words_are_awaited() {
+        let (mut module, pipe) = tokio::io::duplex(64);
+        let tail = Arc::new(StderrTail::default());
+        tokio::spawn(Arc::clone(&tail).drain(pipe));
+        let last_words = async {
+            tail.wait_for_end(Duration::from_secs(60)).await;
+            tail.text()
+        };
+        let crash = async {
+            module.write_all(b"out of memory\n").await.unwrap();
+            drop(module);
+        };
+        let (text, ()) = tokio::join!(last_words, crash);
+        assert_eq!(text, "out of memory");
     }
 }

@@ -34,7 +34,11 @@ pub struct TurnSummary {
     pub replayed_receipt_ids: Vec<String>,
     pub approval_invalidations: usize,
     pub broker_stale_epoch_rejections: usize,
+    /// The sum over all provider requests of the turn.
     pub usage: TokenUsage,
+    /// Tokens of the last provider request and its answer. Every request holds the whole
+    /// conversation, so this is what the context takes up now.
+    pub context_tokens: u64,
 }
 
 /// What one run collects over its provider requests and tool batches.
@@ -46,6 +50,7 @@ struct RunState {
     approval_invalidations: usize,
     broker_stale_epoch_rejections: usize,
     usage: TokenUsage,
+    context_tokens: u64,
 }
 
 /// A provider response that is journaled but not part of the transcript yet.
@@ -64,8 +69,7 @@ impl SessionCoordinator {
             .await
     }
 
-    /// Cooperative-cancellable variant of [`Self::run_turn`] (`H7`, `H17`, `H19`, `C1`, `C2`,
-    /// `H9`, `H10`, `H11`, `H12`, `H13`, `M7`, `M10`, `M11`, `M19`, `M20`, `M22`).
+    /// Cooperative-cancellable variant of [`Self::run_turn`].
     ///
     /// - Tracks the live `(run_id, turn_id)` via [`Self::active_run`] and [`Self::active_run_tracker`].
     /// - Propagates `cancel` into provider streaming and tool execution (`TrustedStatic`,
@@ -87,10 +91,10 @@ impl SessionCoordinator {
         // The IDs leave the process with the event below, so another process must not use them.
         self.persist_id_counters_best_effort().await;
 
-        self.set_active_run(Some(ActiveRunHandle {
+        let shown_run = self.show_active_run(ActiveRunHandle {
             run_id,
             turn_id: initial_turn_id,
-        }));
+        });
 
         publish_event(
             &self.event_tx,
@@ -106,7 +110,7 @@ impl SessionCoordinator {
             .run_turn_cancellable_inner(run_id, &mut current_turn_id, user_prompt, cancel)
             .await;
 
-        self.set_active_run(None);
+        drop(shown_run);
 
         if let Err(err) = &result {
             self.persist_id_counters_best_effort().await;
@@ -147,7 +151,7 @@ impl SessionCoordinator {
             return Err(RuntimeError::Cancelled);
         }
 
-        // Newly frozen receipts are bound to the first provider effect of the run (`H12`).
+        // Newly frozen receipts are bound to the first provider effect of the run.
         let first_effect_id = self.allocate_effect_id()?;
         let contributions = self
             .plan_run_contributions(&user_prompt, first_effect_id)
@@ -160,6 +164,7 @@ impl SessionCoordinator {
             approval_invalidations: 0,
             broker_stale_epoch_rejections: 0,
             usage: TokenUsage::default(),
+            context_tokens: 0,
         };
 
         for step_idx in 0..self.max_turn_steps {
@@ -172,10 +177,10 @@ impl SessionCoordinator {
             } else {
                 let next_turn = self.allocate_turn_id()?;
                 *current_turn_id = next_turn;
-                self.set_active_run(Some(ActiveRunHandle {
+                self.set_active_run(ActiveRunHandle {
                     run_id,
                     turn_id: next_turn,
-                }));
+                });
                 self.refresh_run_contributions(&mut run.contributions)?;
                 self.allocate_effect_id()?
             };
@@ -183,7 +188,9 @@ impl SessionCoordinator {
             let mut response = self
                 .request_provider_turn(&mut run, *current_turn_id, effect_id, &cancel)
                 .await?;
-            accumulate_usage(&mut run.usage, response.result.usage);
+            let usage = response.result.usage;
+            accumulate_usage(&mut run.usage, usage);
+            run.context_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
 
             let has_host_calls = response
                 .result
@@ -209,7 +216,7 @@ impl SessionCoordinator {
                 )
                 .await?;
             response.effect.adopt_recorded()?;
-            self.finish_exchange(response.result.replay_attachments);
+            self.needs_reconciliation = false;
             self.journal_late_evidence().await?;
 
             run.approval_invalidations += batch_outcome.approval_invalidations;
@@ -227,7 +234,7 @@ impl SessionCoordinator {
     }
 
     /// Persist the canonical user message atomically under fenced CAS, without adopting any
-    /// receipt (`H12`, `H9`).
+    /// receipt.
     async fn commit_user_message(
         &mut self,
         run_id: RunId,
@@ -407,7 +414,7 @@ impl SessionCoordinator {
         call.effect.begin_dispatch()?;
 
         // Stream with bounded-literal secret redaction. An observed `RequestAcknowledged`
-        // timestamp is kept even if streaming fails (`H11`).
+        // timestamp is kept even if streaming fails.
         let (stream_res, observed_ack_ts) = self
             .execute_provider_stream(run.run_id, turn_id, plan, cancel.clone())
             .await;
@@ -457,7 +464,7 @@ impl SessionCoordinator {
     }
 
     /// Commit the final assistant text with this turn's exact receipts, its retention records,
-    /// replay attachments, continuation and ID counters in one transaction (`C2`, `H12`, `H13`).
+    /// replay attachments, continuation and ID counters in one transaction.
     async fn adopt_final_answer(
         &mut self,
         mut run: RunState,
@@ -528,7 +535,8 @@ impl SessionCoordinator {
         self.observed_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
         self.last_entry_id = Some(assistant_entry_id);
         self.continuation = result.continuation;
-        self.finish_exchange(result.replay_attachments);
+        self.note_adopted_exchange(result.replay_attachments);
+        self.needs_reconciliation = false;
         run.frozen_receipts.extend(adopted_receipts);
         self.push_transcript_message(assistant_msg.clone());
 
@@ -587,14 +595,14 @@ impl SessionCoordinator {
             approval_invalidations: run.approval_invalidations,
             broker_stale_epoch_rejections: run.broker_stale_epoch_rejections,
             usage: run.usage,
+            context_tokens: run.context_tokens,
         })
     }
 
-    /// Note that an exchange is committed, with everything that its request delivered.
-    pub(super) fn finish_exchange(&mut self, attachments: Vec<ReplayAttachment>) {
+    /// Note that an exchange is part of the transcript, with everything that its request delivered.
+    pub(super) fn note_adopted_exchange(&mut self, attachments: Vec<ReplayAttachment>) {
         self.replay_attachments.extend(attachments);
         self.session_start_memory_retrieved = true;
-        self.needs_reconciliation = false;
     }
 }
 

@@ -8,10 +8,10 @@ use super::{bootstrap::TufBootstrapRoot, kernel_checks::validate_relative_path_w
 use crate::error::StoreError;
 
 /// Default maximum byte size of any TUF JSON metadata file (`16 MiB`).
-pub const DEFAULT_TUF_MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_TUF_MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default HTTP request timeout for TUF remote fetches (`15s`).
-pub const DEFAULT_TUF_REQUEST_TIMEOUT_MS: u64 = 15_000;
+pub(crate) const DEFAULT_TUF_REQUEST_TIMEOUT_MS: u64 = 15_000;
 
 /// Phase 2 TUF Remote Store Configuration (RFC-0001 §5.1, R20).
 ///
@@ -24,7 +24,10 @@ pub struct TufRemoteStoreConfig {
     pub repository_url: String,
     pub bootstrap_root: TufBootstrapRoot,
     pub offline: bool,
+    /// Largest accepted TUF metadata file in bytes.
     pub max_metadata_bytes: usize,
+    /// Deadline for a metadata file. While an artifact is downloaded, this is how long the server
+    /// may send nothing.
     pub request_timeout_ms: u64,
 }
 
@@ -65,31 +68,28 @@ impl TufRemoteStoreConfig {
         self
     }
 
-    /// Override the maximum accepted byte length for any TUF JSON metadata file.
-    pub fn with_max_metadata_bytes(mut self, max_metadata_bytes: usize) -> Self {
-        self.max_metadata_bytes = max_metadata_bytes;
-        self
-    }
-
-    /// Override the per-request HTTP timeout in milliseconds.
-    pub fn with_request_timeout_ms(mut self, request_timeout_ms: u64) -> Self {
-        self.request_timeout_ms = request_timeout_ms;
-        self
-    }
-
     /// Join a relative TUF metadata or artifact path onto `self.repository_url`.
-    pub fn endpoint_url(&self, rel_path: &str) -> Result<Url, StoreError> {
+    pub(super) fn endpoint_url(&self, rel_path: &str) -> Result<Url, StoreError> {
         validate_relative_path_with_kernel(rel_path, &[])?;
         let base = Url::parse(&self.repository_url).map_err(|error| StoreError::TufTransport {
             url: self.repository_url.clone(),
             reason: format!("invalid repository URL: {error}"),
         })?;
-        base.join(rel_path)
-            .map_err(|error| StoreError::TufTransport {
-                url: format!("{}{rel_path}", self.repository_url),
-                reason: format!("failed to join relative TUF path '{rel_path}': {error}"),
-            })
+        append_path(base, rel_path).ok_or_else(|| StoreError::TufTransport {
+            url: self.repository_url.clone(),
+            reason: format!("cannot append '{rel_path}' to the repository URL"),
+        })
     }
+}
+
+/// Append `rel_path` to the directory `base`. The path is a file name and not a URL: a `#` or `%`
+/// in it, for example in the name of a module, is escaped, and a `:` does not start a new URL.
+fn append_path(mut base: Url, rel_path: &str) -> Option<Url> {
+    base.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(rel_path.split('/'));
+    Some(base)
 }
 
 pub(super) fn validate_tuf_http_repository_url(raw: &str) -> Result<String, StoreError> {
@@ -163,11 +163,36 @@ pub(super) fn validate_tuf_http_repository_url(raw: &str) -> Result<String, Stor
         });
     }
 
-    // Ensure trailing `/` on the base path so `Url::join("timestamp.json")` appends cleanly.
+    // The base path is a directory.
     if !parsed.path().ends_with('/') {
         let new_path = format!("{}/", parsed.path());
         parsed.set_path(&new_path);
     }
 
     Ok(parsed.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_path_stays_below_the_repository() {
+        let base = Url::parse("https://example.com/repo/").unwrap();
+        for (rel_path, expected) in [
+            ("2.root.json", "https://example.com/repo/2.root.json"),
+            (
+                "artifacts/c#-tools/1.0.0+a?b.tar.gz",
+                "https://example.com/repo/artifacts/c%23-tools/1.0.0+a%3Fb.tar.gz",
+            ),
+            ("%2e%2e/x", "https://example.com/repo/%252e%252e/x"),
+            (
+                "http:other.example/x",
+                "https://example.com/repo/http:other.example/x",
+            ),
+        ] {
+            let url = append_path(base.clone(), rel_path).unwrap();
+            assert_eq!(url.as_str(), expected);
+        }
+    }
 }

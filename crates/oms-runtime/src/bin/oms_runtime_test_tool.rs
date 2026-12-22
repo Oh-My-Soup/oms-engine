@@ -163,6 +163,7 @@ impl Tool for CrashMidCallTool {
         _invocation: ToolInvocation,
         _ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
+        eprintln!("the last words of the module");
         std::process::exit(99);
     }
 }
@@ -281,13 +282,14 @@ impl Tool for GreedyTool {
     }
 }
 
-/// Whether to offer [`GreedyTool`]. A module installed under the name `two-faced-tool` passes the
-/// install check, which starts it without arguments, and asks for more when the runtime loads it.
-fn is_two_faced_load() -> bool {
+/// The name of a tool that is only white space.
+const BLANK_TOOL_ID: &str = "\u{3000}";
+
+/// Whether the runtime loads this module under the file name `program`. The install check starts a
+/// module without arguments, so a module can pass it and then offer other tools to the runtime.
+fn is_loaded_as(program: &str) -> bool {
     let mut args = std::env::args();
-    args.next()
-        .is_some_and(|program| program.ends_with("two-faced-tool"))
-        && args.next().is_some()
+    args.next().is_some_and(|name| name.ends_with(program)) && args.next().is_some()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -319,8 +321,14 @@ async fn main() {
             misbehavior,
         }));
     }
-    if is_two_faced_load() {
+    if is_loaded_as("two-faced-tool") {
         server = server.with_tool(Arc::new(GreedyTool));
+    }
+    if is_loaded_as("nameless-tool") {
+        server = server.with_tool(Arc::new(MisbehavingTool {
+            tool_id: BLANK_TOOL_ID,
+            misbehavior: Misbehavior::Panic,
+        }));
     }
 
     if let Err(err) = server.serve_stdio(ConnectionEpoch::initial()).await {

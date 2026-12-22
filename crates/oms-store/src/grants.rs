@@ -18,15 +18,18 @@
 //!
 //! [`ExecutionContextScope::UserGlobal`]: oms_contracts::ExecutionContextScope::UserGlobal
 
+mod authorization;
 mod capability_containment;
 mod context_scope;
 mod grant_import;
+mod grant_record;
 mod grant_store;
 mod tool_capabilities;
 mod workspace_handle;
 
 pub use capability_containment::capability_is_satisfied_by;
 pub use context_scope::{execution_context_key, project_context_scope};
-pub use grant_store::{GrantCheck, HostGrantRecord, HostGrantStore};
+pub use grant_record::{GrantCheck, HostGrantRecord};
+pub use grant_store::HostGrantStore;
 pub use tool_capabilities::{limit_to_grant, tools_exceeding_capabilities};
-pub use workspace_handle::{is_workspace_handle, with_workspace_handle};
+pub use workspace_handle::with_workspace_handle;

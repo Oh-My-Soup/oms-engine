@@ -27,7 +27,7 @@ pub struct RecoveredEffect {
     pub final_state: EffectLifecycleState,
 }
 
-/// Result returned by [`SessionCoordinator::recover_session`].
+/// Result returned by [`SessionCoordinatorBuilder::recover_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryReport {
     pub session_id: SessionId,
@@ -101,7 +101,7 @@ impl SessionCoordinatorBuilder {
         let mut coordinator = self.into_coordinator(&header, &id_counters);
         coordinator.retrieve_memory_every_run = retrieve_memory_every_run;
         // Switching live middleware (e.g. `ModeGateMiddleware` Plan -> Normal) must never replay
-        // obsolete middleware instructions on recovery (`M10`).
+        // obsolete middleware instructions on recovery.
         coordinator.historical_middleware_injection_ids = journal
             .iter()
             .filter_map(|entry| entry.payload_json.get("middleware_injection_ids"))
@@ -133,11 +133,11 @@ impl SessionCoordinatorBuilder {
         // Exchanges of the interrupted run still belong to the old scope of the session.
         let reconciled = coordinator.reconcile_pending_work().await?;
         coordinator.store_context_scope().await?;
-        coordinator.restore_compaction_epoch(&journal);
+        coordinator.restore_compaction_epoch(&journal, 0);
 
-        // Replay frozen `CanonicallyAdopted` memory receipts (excluding live middleware receipts
-        // per `M10`, and recall that belonged to one turn) WITHOUT calling
-        // `MemorySystem::retrieve_contributions`!
+        // Replay frozen `CanonicallyAdopted` memory receipts WITHOUT calling
+        // `MemorySystem::retrieve_contributions`. Middleware adds its instructions anew in every
+        // run, and recall belonged to one turn, so neither is replayed.
         let adopted_receipts = coordinator.repeated_memory_receipts(&BTreeSet::new())?;
         let session_id = coordinator.session_id;
         let store = &coordinator.store;
@@ -159,7 +159,6 @@ impl SessionCoordinatorBuilder {
             cfg.cache_epoch = replayed.cache_epoch;
             coordinator.planner = PromptPlanner::new(cfg);
         }
-        coordinator.last_replay = Some(replayed.clone());
 
         // Per RFC-0001 v5 §3.2 & Scenario 11, provider `Continuation` (`previous_response_id`) is
         // strictly ephemeral within a live process and MUST NOT be restored across `recover_session`,

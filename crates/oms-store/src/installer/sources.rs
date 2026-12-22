@@ -7,49 +7,22 @@ use super::{
     layout::StoreManager, publication::enforce_store_trust_and_transport, records::InstalledModule,
 };
 use crate::{
-    clock::now_unix_secs,
+    archive_limits::{MAX_ARCHIVE_BYTES, extract_limits},
     error::StoreError,
     oci::{OciArtifactRef, OciAuthAnchor, OciStoreClient},
     trust::{StoreConfig, TrustedStoreRoot, current_target_triple},
-    tuf::{TufRemoteClient, TufRemoteStoreConfig, TufStateStore},
+    tuf::{TufRemoteClient, TufRemoteStoreConfig, TufStateStore, validate_archive_with_kernel},
 };
 
 impl StoreManager {
     /// Phase 2 Transactional Confined Installation from an HTTP(S) or offline TUF remote store
     /// backed by `oms_store_kernel::TufVerifierState`, `oms_store_kernel::ArchiveBudget`, and
     /// [`TufStateStore`] (RFC-0001 v5 §3.2, §5.1–§5.3, R20–R22, B5).
+    ///
+    /// The expiry of TUF metadata (`now < expires_at`) is evaluated at `now_unix_secs`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "public API signature must stay stable; each argument is a separate install input"
-    )]
-    pub async fn install_from_tuf_remote(
-        &self,
-        config: &TufRemoteStoreConfig,
-        tuf_state: &TufStateStore,
-        module_id: &str,
-        version: Option<&str>,
-        context: &ExecutionContextScope,
-        policy_epoch: PolicyEpoch,
-        allow_ungranted_install_without_activation: bool,
-    ) -> Result<InstalledModule, StoreError> {
-        self.install_from_tuf_remote_at(
-            config,
-            tuf_state,
-            module_id,
-            version,
-            context,
-            policy_epoch,
-            allow_ungranted_install_without_activation,
-            now_unix_secs(),
-        )
-        .await
-    }
-
-    /// Same as [`Self::install_from_tuf_remote`], evaluating TUF metadata expiry/freshness
-    /// (`now < expires_at`) against an explicit `now_unix_secs` timestamp.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "public signature used by other crates; adds an explicit clock to `install_from_tuf_remote`"
+        reason = "public signature used by other crates; each argument is a separate install input"
     )]
     pub async fn install_from_tuf_remote_at(
         &self,
@@ -64,9 +37,7 @@ impl StoreManager {
     ) -> Result<InstalledModule, StoreError> {
         // ── Step 1: Full Verus-verified TUF update chain + bounded download + digest + ArchiveBudget ──
         let host_target = current_target_triple();
-        let client = TufRemoteClient::new(config.clone(), tuf_state.clone())?
-            .with_max_archive_bytes(self.max_archive_bytes)
-            .with_extract_limits(self.extract_limits.clone());
+        let client = TufRemoteClient::new(config.clone(), tuf_state.clone())?;
 
         let verified_artifact = client
             .fetch_and_verify_target_at(module_id, version, &host_target, now_unix_secs)
@@ -109,11 +80,8 @@ impl StoreManager {
         policy_epoch: PolicyEpoch,
         allow_ungranted_install_without_activation: bool,
     ) -> Result<InstalledModule, StoreError> {
-        let client = OciStoreClient::new()
-            .with_max_blob_bytes(self.max_archive_bytes)
-            .with_extract_limits(self.extract_limits.clone());
         self.install_from_oci_with_client(
-            &client,
+            &OciStoreClient::new(),
             oci_uri,
             auth_anchor,
             context,
@@ -230,11 +198,11 @@ impl StoreManager {
         // ── Step 4: Read `.tar.gz` via ConfinedRoot & verify SHA-256 BEFORE extraction ──
         let confined_store = ConfinedRoot::open(&root.root_path)?;
         let archive_read = confined_store
-            .read_file_bounded(target.archive_rel_path.as_str(), self.max_archive_bytes)?;
+            .read_file_bounded(target.archive_rel_path.as_str(), MAX_ARCHIVE_BYTES)?;
         if archive_read.truncated {
             return Err(StoreError::InvalidStoreIndex(format!(
-                "artifact '{}' exceeds maximum allowed archive size of {} bytes",
-                target.archive_rel_path, self.max_archive_bytes
+                "artifact '{}' exceeds maximum allowed archive size of {MAX_ARCHIVE_BYTES} bytes",
+                target.archive_rel_path
             )));
         }
 
@@ -249,6 +217,7 @@ impl StoreManager {
                 actual: actual_digest.as_hex().to_owned(),
             });
         }
+        validate_archive_with_kernel(&archive_read.bytes, &extract_limits())?;
 
         self.install_verified_target_archive(
             target,

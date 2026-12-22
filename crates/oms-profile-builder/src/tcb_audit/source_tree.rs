@@ -2,29 +2,10 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+use oms_platform_fs_safe::names::{is_git_dir_name, may_be_same_name};
 use sha2::{Digest, Sha256};
 
 use crate::error::ProfileBuildError;
-
-/// Read a single regular file after verifying via `symlink_metadata` that it is not a symlink,
-/// returning `(sha256_hex, raw_bytes)`.
-pub fn read_regular_file_sha256(path: &Path) -> Result<(String, Vec<u8>), ProfileBuildError> {
-    let meta = fs::symlink_metadata(path).map_err(|error| ProfileBuildError::io(path, error))?;
-    if meta.file_type().is_symlink() {
-        return Err(ProfileBuildError::SymlinkRejected {
-            path: path.to_path_buf(),
-        });
-    }
-    if !meta.is_file() {
-        return Err(ProfileBuildError::Io {
-            path: path.to_path_buf(),
-            reason: "expected a regular file".to_owned(),
-        });
-    }
-    let bytes = fs::read(path).map_err(|error| ProfileBuildError::io(path, error))?;
-    let digest = sha256_hex(&bytes);
-    Ok((digest, bytes))
-}
 
 /// Compute lowercase 64-character hex SHA-256 of raw bytes.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -70,15 +51,32 @@ pub(super) fn collect_crate_files_recursive(
                 let bytes = fs::read(&path).map_err(|error| ProfileBuildError::io(&path, error))?;
                 slot.insert(bytes);
             }
+        } else {
+            // rustc would read a pipe or a device like a source file, and nothing would hash it.
+            return Err(ProfileBuildError::Io {
+                path,
+                reason: "expected a regular file or a directory".to_owned(),
+            });
         }
     }
     Ok(())
 }
 
-/// Returns `true` if the crate walk leaves out this path relative to the crate root.
+/// Returns `true` if this path relative to the crate root can name something that the crate walk
+/// leaves out.
 pub(super) fn is_skipped_path(rel: &str) -> bool {
-    rel.split('/').any(|segment| segment == ".DS_Store")
-        || matches!(rel.split('/').next(), Some("target" | ".git"))
+    rel.split('/').any(is_ds_store) || rel.split('/').next().is_some_and(is_skipped_root_dir)
+}
+
+/// Returns `true` if `name` can open a directory that the crate walk skips next to `Cargo.toml`.
+/// Many file systems of macOS and Windows ignore case, or take another spelling for the same name.
+pub(super) fn is_skipped_root_dir(name: &str) -> bool {
+    may_be_same_name(name, "target") || is_git_dir_name(name)
+}
+
+/// Returns `true` if `name` can open a `.DS_Store` file, which the crate walk skips.
+pub(super) fn is_ds_store(name: &str) -> bool {
+    may_be_same_name(name, ".DS_Store")
 }
 
 fn normalize_rel_path(rel: &Path) -> Result<String, ProfileBuildError> {

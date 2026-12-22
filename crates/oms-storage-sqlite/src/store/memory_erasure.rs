@@ -21,9 +21,17 @@ use crate::schema::{
     MoveState, i64_to_u64, now_unix_ms, session_blob_scope, sqlite_err, u64_to_i64,
 };
 
-/// Part of the ordering key of the mode instructions. Older versions did not journal which
-/// receipts belong to middleware, so this tells them apart from memory.
-pub const MODE_GATE_KEY_MARKER: &str = ":mode-gate-";
+/// Whether an ordering key belongs to a mode instruction of middleware. Older versions did not
+/// journal which receipts belong to middleware, so this tells them apart from memory.
+///
+/// The key is `rank:priority:module:contribution`, and only the contribution ID counts. A memory
+/// note can have the same words in its name, which must not protect it from being deleted.
+pub fn is_mode_gate_key(ordering_key: &str) -> bool {
+    ordering_key
+        .splitn(4, ':')
+        .nth(3)
+        .is_some_and(|contribution_id| contribution_id.starts_with("mode-gate-"))
+}
 
 /// What [`SqliteSessionStore::erase_memory_scope`] removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -170,7 +178,7 @@ fn receipts_in_scope_tx(
     while let Some(row) = rows.next().map_err(sqlite_err)? {
         let json: String = row.get(2).map_err(sqlite_err)?;
         let receipt: InjectionReceipt = parse_json(&json, "receipt_json")?;
-        let is_middleware = receipt.ordering_key.contains(MODE_GATE_KEY_MARKER)
+        let is_middleware = is_mode_gate_key(&receipt.ordering_key)
             || middleware_ids.contains(&receipt.injection_id);
         if !is_middleware && receipt.visibility_scope.scope_key() == scope_key {
             found.push((

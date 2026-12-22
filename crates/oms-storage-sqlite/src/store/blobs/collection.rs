@@ -7,7 +7,7 @@ use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{
-    schema::{MoveState, now_unix_ms, session_blob_scope, sqlite_err, u64_to_i64},
+    schema::{MoveState, i64_to_u64, now_unix_ms, session_blob_scope, sqlite_err, u64_to_i64},
     store::SqliteSessionStore,
 };
 
@@ -241,5 +241,7 @@ pub(in crate::store) fn release_blob_scope_tx(
         )
         .optional()
         .map_err(sqlite_err)?;
-    Ok(freed.map(|bytes| u64::try_from(bytes).unwrap_or(0)))
+    freed
+        .map(|bytes| i64_to_u64(bytes, "LENGTH(bytes)"))
+        .transpose()
 }

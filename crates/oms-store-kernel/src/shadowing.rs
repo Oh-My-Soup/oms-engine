@@ -259,7 +259,7 @@ pub open spec fn any_grant_admits_spec(
 
 /// Evaluate a single context-bound `HostGrant` against `req` (RFC-0001 §5.2, R21, B5).
 ///
-/// Proves exact equivalence with [`grant_admits_request_spec`]:
+/// Proves exact equivalence with `grant_admits_request_spec`:
 /// any mismatch on `store_trust_root_id`, `publisher_id`, `module_id`, `artifact_digest`,
 /// `execution_context_id`, `policy_epoch`, revocation, or `requested_caps ⊈ granted_caps`
 /// strictly returns [`ScopeDecision::Denied`].

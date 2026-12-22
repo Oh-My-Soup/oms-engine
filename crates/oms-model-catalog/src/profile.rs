@@ -157,9 +157,10 @@ impl LoadedLiveModelProfile {
     /// The key is then allowed for that URL only, and stays bound to the same provider and
     /// account.
     pub fn retarget_endpoint(&mut self, endpoint_url: &str) -> Result<(), OpenAiError> {
-        let api_key = String::from_utf8(self.protected_secret.literal.clone()).map_err(|_| {
-            OpenAiError::InvalidConfig("brokered API key is not valid UTF-8".to_owned())
-        })?;
+        let api_key =
+            String::from_utf8(self.protected_secret.literal.clone()).map_err(|error| {
+                OpenAiError::InvalidConfig(format!("brokered API key is not valid UTF-8: {error}"))
+            })?;
         self.http_broker.register_secret(bound_secret_entry(
             &self.profile,
             endpoint_url,

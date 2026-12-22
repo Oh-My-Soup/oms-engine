@@ -11,10 +11,19 @@ use oms_platform_user::home_dir;
 
 use crate::error::ProfileBuildError;
 
+/// The compiler that Cargo uses for the profile: `$RUSTC` wins over the `rustc` on the path.
+pub(super) fn resolve_rustc(rustc_override: Option<&Path>) -> PathBuf {
+    let from_env = env::var_os("RUSTC").filter(|value| !value.is_empty());
+    resolve_tool_binary(
+        rustc_override.or(from_env.as_deref().map(Path::new)),
+        "rustc",
+    )
+}
+
 pub(super) fn query_rustc_version(
     rustc_override: Option<&Path>,
 ) -> Result<String, ProfileBuildError> {
-    let rustc_bin = resolve_tool_binary(rustc_override, "rustc");
+    let rustc_bin = resolve_rustc(rustc_override);
     let output = Command::new(&rustc_bin)
         .env("PATH", augmented_toolchain_path())
         .arg("--version")
@@ -166,7 +175,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn l6_dynamic_toolchain_and_registry_cache_resolution_follows_cargo_home_home_path_order() {
+    fn dynamic_toolchain_and_registry_cache_resolution_follows_cargo_home_home_path_order() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let custom_cargo_home = tmp.path().join("custom-cargo");
         let fake_home = tmp.path().join("fake-home");

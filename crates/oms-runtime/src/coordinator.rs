@@ -26,13 +26,10 @@ mod side_question;
 mod tool_batch;
 mod turn;
 
-pub use approval::{
-    ApprovalPolicyConfig, AutoApproveTrustedChannel, DenyAllApprovalChannel, mint_kernel_approval,
-    revalidate_approval_for_args,
-};
+pub use approval::{ApprovalPolicyConfig, AutoApproveTrustedChannel, DenyAllApprovalChannel};
 pub use builder::{
-    DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_MAX_TURN_STEPS, DEFAULT_PROMPT_BUDGET_BYTES,
-    PreToolIoHook, SessionCoordinatorBuilder, SessionCoordinatorConfig, static_module_digest,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, PreToolIoHook, SessionCoordinatorBuilder,
+    SessionCoordinatorConfig,
 };
 pub use compaction::CompactionResult;
 pub use contribution_blobs::{ContributionBlobLoader, InMemoryBlobLoader};

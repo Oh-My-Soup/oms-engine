@@ -8,7 +8,10 @@
 //! - Two-phase session move `MoveState::{Active, Frozen}` blocking mutations AND daemon self-upgrade
 //! - Verification against `oms_kernel::LeaseState` and `oms_kernel::check_fenced_cas`!
 
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
 use oms_kernel::{
@@ -40,7 +43,7 @@ pub enum MoveState {
 
 impl MoveState {
     /// Project daemon [`MoveState`] into the Verus-verified [`oms_kernel::MoveState`].
-    pub const fn to_kernel_move_state(self) -> KernelMoveState {
+    const fn to_kernel_move_state(self) -> KernelMoveState {
         match self {
             Self::Active => KernelMoveState::Active,
             Self::Frozen => KernelMoveState::PreparingMove,
@@ -64,12 +67,12 @@ pub struct SessionLeaseRecord {
 
 impl SessionLeaseRecord {
     /// Returns `true` if a holder currently holds an unexpired lease at `now_unix_ms`.
-    pub fn is_held_and_valid(&self, now_unix_ms: u64) -> bool {
+    fn is_held_and_valid(&self, now_unix_ms: u64) -> bool {
         self.holder.is_some() && now_unix_ms < self.expires_at_unix_ms
     }
 
     /// Project this lease record into the Verus-verified [`oms_kernel::LeaseState`].
-    pub fn to_kernel_lease_state(&self, now_unix_ms: u64) -> KernelLeaseState {
+    fn to_kernel_lease_state(&self, now_unix_ms: u64) -> KernelLeaseState {
         let holder_id = self.holder.as_ref().map_or(KernelWriterId(0), |holder| {
             KernelWriterId(holder.engine_id.as_u64())
         });
@@ -84,6 +87,7 @@ impl SessionLeaseRecord {
 /// Machine-wide exclusive session lease coordinator.
 pub struct SessionLeaseService {
     leases: Mutex<BTreeMap<SessionId, SessionLeaseRecord>>,
+    first_epoch: LeaseEpoch,
 }
 
 impl Default for SessionLeaseService {
@@ -95,13 +99,28 @@ impl Default for SessionLeaseService {
 impl SessionLeaseService {
     /// Create an empty [`SessionLeaseService`].
     pub fn new() -> Self {
+        Self::with_first_epoch(LeaseEpoch::initial())
+    }
+
+    /// Create an empty [`SessionLeaseService`] whose sessions start at `first_epoch`.
+    ///
+    /// The service forgets its epochs when the daemon ends. A daemon that replaces another one
+    /// must start above them, or a writer from before could hold the epoch of a new lease.
+    pub fn with_first_epoch(first_epoch: LeaseEpoch) -> Self {
         Self {
             leases: Mutex::new(BTreeMap::new()),
+            first_epoch,
         }
     }
 
+    /// Every change below completes all of its checks before it writes, so a panic in another
+    /// thread leaves valid records behind.
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<SessionId, SessionLeaseRecord>> {
+        self.leases.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Canonical lease key `session:<id>`.
-    pub fn lease_key(session_id: SessionId) -> String {
+    fn lease_key(session_id: SessionId) -> String {
         format!("session:{}", session_id.as_u64())
     }
 
@@ -124,11 +143,8 @@ impl SessionLeaseService {
             ));
         }
 
-        let mut guard = self
-            .leases
-            .lock()
-            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
-        let expires_at = now_unix_ms.saturating_add(ttl_ms);
+        let mut guard = self.lock();
+        let expires_at = expiry(now_unix_ms, ttl_ms)?;
 
         if let Some(rec) = guard.get_mut(&session_id) {
             if rec.move_state == MoveState::Frozen {
@@ -165,7 +181,7 @@ impl SessionLeaseService {
                 lease_key: Self::lease_key(session_id),
                 session_id,
                 holder: Some(holder),
-                lease_epoch: LeaseEpoch::initial(),
+                lease_epoch: self.first_epoch,
                 expires_at_unix_ms: expires_at,
                 move_state: MoveState::Active,
                 freeze_tx_id: None,
@@ -190,10 +206,7 @@ impl SessionLeaseService {
             ));
         }
 
-        let mut guard = self
-            .leases
-            .lock()
-            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
+        let mut guard = self.lock();
         let rec = guard
             .get_mut(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -223,7 +236,7 @@ impl SessionLeaseService {
             )));
         }
 
-        rec.expires_at_unix_ms = now_unix_ms.saturating_add(ttl_ms);
+        rec.expires_at_unix_ms = expiry(now_unix_ms, ttl_ms)?;
         Ok(rec.clone())
     }
 
@@ -235,10 +248,7 @@ impl SessionLeaseService {
         lease_epoch: LeaseEpoch,
         now_unix_ms: u64,
     ) -> Result<(), DaemonError> {
-        let mut guard = self
-            .leases
-            .lock()
-            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
+        let mut guard = self.lock();
         let rec = guard
             .get_mut(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -283,11 +293,8 @@ impl SessionLeaseService {
             ));
         }
 
-        let mut guard = self
-            .leases
-            .lock()
-            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
-        let expires_at = now_unix_ms.saturating_add(ttl_ms);
+        let mut guard = self.lock();
+        let expires_at = expiry(now_unix_ms, ttl_ms)?;
 
         if let Some(rec) = guard.get_mut(&session_id) {
             if rec.move_state == MoveState::Frozen {
@@ -309,7 +316,7 @@ impl SessionLeaseService {
                 lease_key: Self::lease_key(session_id),
                 session_id,
                 holder: Some(new_holder),
-                lease_epoch: LeaseEpoch::initial(),
+                lease_epoch: self.first_epoch,
                 expires_at_unix_ms: expires_at,
                 move_state: MoveState::Active,
                 freeze_tx_id: None,
@@ -333,10 +340,7 @@ impl SessionLeaseService {
             ));
         }
 
-        let mut guard = self
-            .leases
-            .lock()
-            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
+        let mut guard = self.lock();
         let rec = guard
             .get_mut(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -363,10 +367,7 @@ impl SessionLeaseService {
     /// 2PC move phase 2 (`thaw`): unfreezes a frozen session for matching `tx_id`,
     /// re-enabling mutations and daemon self-upgrade.
     pub fn thaw(&self, session_id: SessionId, tx_id: &str) -> Result<MoveState, DaemonError> {
-        let mut guard = self
-            .leases
-            .lock()
-            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
+        let mut guard = self.lock();
         let rec = guard
             .get_mut(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -395,10 +396,7 @@ impl SessionLeaseService {
         lease_epoch: LeaseEpoch,
         now_unix_ms: u64,
     ) -> Result<LeaseEpoch, DaemonError> {
-        let guard = self
-            .leases
-            .lock()
-            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
+        let guard = self.lock();
         let rec = guard
             .get(&session_id)
             .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
@@ -431,16 +429,12 @@ impl SessionLeaseService {
 
     /// Inspect the current lease record for `session_id`, if any.
     pub fn inspect(&self, session_id: SessionId) -> Option<SessionLeaseRecord> {
-        let guard = self.leases.lock().ok()?;
-        guard.get(&session_id).cloned()
+        self.lock().get(&session_id).cloned()
     }
 
     /// Gate daemon self-upgrade: blocks while ANY session is in [`MoveState::Frozen`]!
     pub fn check_self_upgrade_allowed(&self) -> Result<(), DaemonError> {
-        let guard = self
-            .leases
-            .lock()
-            .map_err(|_| DaemonError::Internal("lease mutex poisoned".to_owned()))?;
+        let guard = self.lock();
         for rec in guard.values() {
             if rec.move_state == MoveState::Frozen {
                 return Err(DaemonError::UpgradeBlocked(format!(
@@ -450,5 +444,57 @@ impl SessionLeaseService {
             }
         }
         Ok(())
+    }
+}
+
+/// End of a lease that starts now. A lease that would never end is refused.
+fn expiry(now_unix_ms: u64, ttl_ms: u64) -> Result<u64, DaemonError> {
+    now_unix_ms
+        .checked_add(ttl_ms)
+        .ok_or_else(|| DaemonError::InvalidArgument(format!("lease ttl_ms {ttl_ms} is too large")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn holder(engine_id: u64, pid: u32) -> LeaseHolder {
+        LeaseHolder {
+            engine_id: EngineId::new(engine_id),
+            pid,
+            started_at_unix_ms: 1,
+        }
+    }
+
+    #[test]
+    fn a_lease_that_never_ends_is_refused() {
+        let service = SessionLeaseService::new();
+        let session = SessionId::new(1);
+        for result in [
+            service.claim(session, holder(1, 1), u64::MAX, 5),
+            service.takeover(session, holder(1, 1), u64::MAX, 5),
+        ] {
+            assert!(matches!(result, Err(DaemonError::InvalidArgument(_))));
+        }
+        assert_eq!(service.inspect(session), None);
+
+        let lease = service.claim(session, holder(1, 1), 10, 5).unwrap();
+        let renewal = service.heartbeat(session, EngineId::new(1), lease.lease_epoch, u64::MAX, 6);
+        assert!(matches!(renewal, Err(DaemonError::InvalidArgument(_))));
+        assert_eq!(service.inspect(session), Some(lease));
+    }
+
+    #[test]
+    fn a_writer_from_before_a_restart_is_fenced_out() {
+        let session = SessionId::new(1);
+        let before = SessionLeaseService::with_first_epoch(LeaseEpoch::new(1_000));
+        let old = before.claim(session, holder(1, 1), 100, 1_000).unwrap();
+        drop(before);
+
+        // The new process of the same engine ID claims the session after the restart.
+        let after = SessionLeaseService::with_first_epoch(LeaseEpoch::new(1_010));
+        after.claim(session, holder(1, 2), 100, 1_010).unwrap();
+        let stale = after.validate_mutation(session, EngineId::new(1), old.lease_epoch, 1_011);
+        assert!(matches!(stale, Err(DaemonError::StaleLeaseEpoch(_))));
     }
 }

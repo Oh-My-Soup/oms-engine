@@ -2,8 +2,17 @@
 
 use std::collections::BTreeMap;
 
-use super::rust_lexer::{Token, decode_string_literal, group_body};
+use oms_platform_fs_safe::names::may_be_same_name;
+
+use super::{
+    rust_lexer::{Token, decode_string_literal, group_body},
+    source_tree::{is_ds_store, is_skipped_root_dir},
+};
 use crate::error::ProfileBuildError;
+
+/// Deepest nesting of `cfg_attr`. Real code has one or two levels, and hostile code could use up
+/// the stack.
+const MAX_CFG_ATTR_DEPTH: usize = 16;
 
 /// Collect the decoded target of every `include!("...")` and `#[path = "..."]`, including
 /// `path` inside `cfg_attr`.
@@ -25,7 +34,7 @@ pub(super) fn extract_include_and_path_directives(
                 attribute @ ..,
             ] => {
                 let attribute = group_body(attribute).ok_or("unclosed attribute")?;
-                collect_path_attribute(attribute, &mut found)?;
+                collect_path_attribute(attribute, MAX_CFG_ATTR_DEPTH, &mut found)?;
             }
             [
                 Token::Ident {
@@ -81,9 +90,11 @@ pub(super) fn extract_include_and_path_directives(
     Ok(found)
 }
 
-/// Collect the target of a `path = "..."` attribute, also from inside `cfg_attr(predicate, ...)`.
+/// Collect the target of a `path = "..."` attribute, also from inside `cfg_attr(predicate, ...)`,
+/// which may be nested `levels_left` deep.
 fn collect_path_attribute(
     attribute: &[Token<'_>],
+    levels_left: usize,
     found: &mut Vec<String>,
 ) -> Result<(), &'static str> {
     match attribute {
@@ -104,11 +115,14 @@ fn collect_path_attribute(
             Token::Punct('(' | '[' | '{'),
             arguments @ ..,
         ] => {
+            let levels_left = levels_left
+                .checked_sub(1)
+                .ok_or("`cfg_attr` is nested too deeply")?;
             let arguments = group_body(arguments).ok_or("unclosed `cfg_attr`")?;
             let mut depth = 0usize;
             let items = arguments.split(|token| {
                 match token {
-                    Token::Punct('(' | '[' | '{') => depth += 1,
+                    Token::Punct('(' | '[' | '{') => depth = depth.saturating_add(1),
                     Token::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
                     _ => {}
                 }
@@ -116,7 +130,7 @@ fn collect_path_attribute(
             });
             // The first item is the predicate.
             for item in items.skip(1) {
-                collect_path_attribute(item, found)?;
+                collect_path_attribute(item, levels_left, found)?;
             }
         }
         _ => {}
@@ -131,15 +145,15 @@ fn decode_target(text: &str) -> Result<String, &'static str> {
 /// Returns `true` if the source declares a module named `target`.
 ///
 /// In a source file next to `Cargo.toml` such a module loads from the build output directory,
-/// which the crate walk skips.
+/// which the crate walk skips. Where the file system ignores case, `mod TARGET;` does the same.
 pub(super) fn declares_target_module(tokens: &[Token<'_>]) -> bool {
     tokens.windows(2).any(|pair| {
         matches!(
             pair,
             [
                 Token::Ident { name: "mod", .. },
-                Token::Ident { name: "target", .. },
-            ]
+                Token::Ident { name, .. },
+            ] if is_skipped_root_dir(name)
         )
     })
 }
@@ -149,14 +163,16 @@ pub(super) fn starts_in_skipped_dir(target_raw: &str) -> bool {
     let first = target_raw
         .split('/')
         .find(|segment| !segment.is_empty() && *segment != ".");
-    matches!(first, Some("target" | ".git"))
+    first.is_some_and(is_skipped_root_dir)
 }
 
 /// Validate a `#[path = "..."]` or `include!("...")` target against `..` / absolute escape,
 /// and return every audited file it can name.
 ///
 /// The base directory depends on inline modules and, inside a macro, on the calling file.
-/// Matching the end of each audited path covers every base directory.
+/// Matching the end of each audited path covers every base directory. Names match if some file
+/// system takes them for the same, for example without case, because the audit has to scan the file
+/// that rustc then opens.
 pub(super) fn resolve_and_validate_directive_target(
     source_rel: &str,
     target_raw: &str,
@@ -196,26 +212,29 @@ pub(super) fn resolve_and_validate_directive_target(
         return Ok(Vec::new());
     }
 
-    if clean_segments.contains(&".DS_Store") {
+    if clean_segments.iter().any(|segment| is_ds_store(segment)) {
         return Err(refuse("names a file that the audit skips"));
     }
-    let clean = clean_segments.join("/");
+    let may_name = |rel: &str| {
+        let mut found = rel.rsplit('/');
+        clean_segments.iter().rev().all(|wanted| {
+            found
+                .next()
+                .is_some_and(|name| may_be_same_name(name, wanted))
+        })
+    };
 
     let resolved: Vec<String> = merkle_files
         .keys()
-        .filter(|rel| {
-            rel.strip_suffix(clean.as_str())
-                .is_some_and(|base| base.is_empty() || base.ends_with('/'))
-        })
+        .filter(|rel| may_name(rel))
         .cloned()
         .collect();
     // On an inline module the path names a directory, whose `.rs` files are all scanned.
-    let directory = format!("/{clean}/");
-    if resolved.is_empty()
-        && !merkle_files
-            .keys()
-            .any(|rel| format!("/{rel}").contains(&directory))
-    {
+    let names_directory = |rel: &str| {
+        rel.match_indices('/')
+            .any(|(end, _)| rel.get(..end).is_some_and(may_name))
+    };
+    if resolved.is_empty() && !merkle_files.keys().any(|rel| names_directory(rel)) {
         return Err(refuse("does not name an audited file"));
     }
     Ok(resolved)

@@ -19,7 +19,7 @@
 //!     for the exact execution context.
 //! - **Strict Placeholder & Lexical Containment**: `${CLAUDE_PLUGIN_ROOT}` and
 //!   `${OMS_PLUGIN_ROOT}` substitutions are validated through `oms-store-kernel`'s Verus-verified
-//!   [`validate_relative_path_with_kernel`], rejecting `..` traversal, absolute escapes, symlinks
+//!   `validate_relative_components`, rejecting `..` traversal, absolute escapes, symlinks
 //!   (enforced by [`ConfinedRoot`]), dangerous env overrides, and shell
 //!   metacharacter injection.
 //!
@@ -27,7 +27,7 @@
 //! [`TrustClass::PrivilegedService`]: oms_contracts::TrustClass::PrivilegedService
 //! [`CapabilitySpec::ProcessSpawn`]: oms_contracts::CapabilitySpec::ProcessSpawn
 //! [`CapabilitySpec::NetworkConnect`]: oms_contracts::CapabilitySpec::NetworkConnect
-//! [`validate_relative_path_with_kernel`]: crate::tuf::validate_relative_path_with_kernel
+//! [`HostGrantStore`]: crate::grants::HostGrantStore
 //! [`ConfinedRoot`]: oms_platform_fs_safe::ConfinedRoot
 
 mod assets;
@@ -42,15 +42,13 @@ mod quarantine;
 mod registry;
 
 pub use import::{
-    import_all_from_marketplace_registry, import_legacy_marketplace_plugin,
-    import_legacy_marketplace_plugin_tar_gz, import_legacy_marketplace_plugin_with_options,
-    package_quarantined_plugin_to_store,
+    import_legacy_marketplace_plugin, import_legacy_marketplace_plugin_tar_gz,
+    import_legacy_marketplace_plugin_with_options, package_quarantined_plugin_to_store,
 };
-pub use plugin_root::substitute_plugin_root_in_text;
+pub(crate) use quarantine::QUARANTINE_BUNDLE_ENTRYPOINT;
 pub use quarantine::{
-    LegacyPluginFormat, QUARANTINE_BUNDLE_ENTRYPOINT, QuarantinedAssetFile,
-    QuarantinedBundleDocument, QuarantinedMarketplacePackage, QuarantinedMcpServer,
-    QuarantinedMcpTransport,
+    LegacyPluginFormat, QuarantinedAssetFile, QuarantinedBundleDocument,
+    QuarantinedMarketplacePackage, QuarantinedMcpServer, QuarantinedMcpTransport,
 };
 pub use registry::{
     MarketplaceRegistryPluginEntry, ParsedMarketplaceRegistry, parse_marketplace_registry_index,

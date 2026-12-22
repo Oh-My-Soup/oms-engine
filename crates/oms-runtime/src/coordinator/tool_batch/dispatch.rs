@@ -28,7 +28,8 @@ use crate::{
         digest256_from_content_digest, non_empty_error_payload,
     },
     tool_host::{
-        CallError, GrantedHostCaps, LateReplySender, ProgressPublisher, RegisteredTool, ToolBackend,
+        CallError, FinishedCall, GrantedHostCaps, LateReplySender, ProgressPublisher,
+        RegisteredTool, ToolBackend,
     },
 };
 
@@ -132,7 +133,7 @@ impl SessionCoordinator {
         batch: &mut ToolBatch,
         cancel: &CancelSignal,
     ) -> Result<(), RuntimeError> {
-        let mut tasks: JoinSet<Result<ToolOutput, CallError>> = JoinSet::new();
+        let mut tasks: JoinSet<FinishedCall> = JoinSet::new();
         let mut running: HashMap<Id, usize> = HashMap::new();
         let (first_open_tx, first_open_rx) = watch::channel(first_open_call(batch));
         publish_ready_outcomes(batch);
@@ -174,7 +175,7 @@ impl SessionCoordinator {
                 continue;
             };
             let (task_id, result) = match joined {
-                Ok((task_id, result)) => (task_id, Some(result)),
+                Ok((task_id, finished)) => (task_id, finished.take_result()),
                 Err(error) => (error.id(), None),
             };
             let op_idx = running.remove(&task_id).ok_or_else(|| {
@@ -393,14 +394,14 @@ impl SessionCoordinator {
                 mut reason,
                 cancelled,
             } => {
-                if let Some(output) = module_error_output(batch, slot_idx) {
+                if let Some(output) = module_error_output(batch, slot_idx).await {
                     reason.push_str("\nLast error output of the module:\n");
                     reason.push_str(&output);
                 }
                 let error = non_empty_error_payload(status, code, &reason);
                 if cancelled {
-                    // `M20`: Without verifiable non-execution proof after `Dispatched` ->
-                    // `resolve_cancel_ack_call(NoNonExecutionProof)` -> `OutcomeUnknown` (`B1` rule 4)!
+                    // The tool may have run before it saw the cancellation, and nothing proves
+                    // that it did not (`B1`), so the call ends as `OutcomeUnknown`.
                     batch.kernel.resolve_cancel_ack_call(
                         slot_idx,
                         NonExecutionProof::NoNonExecutionProof,
@@ -449,7 +450,8 @@ fn failure_before_send(error: SdkError) -> FailedCall {
 
 /// Classify an error of a call that the tool may have started. Only an answer of the tool itself
 /// is a definite failure. Everything that ended the connection or the wait leaves the outcome
-/// unknown (RFC-0001 §2.2 rule 3).
+/// unknown (RFC-0001 §2.2 rule 3). Every error is named here, so that a new one is not taken for
+/// a definite failure.
 fn failure_after_send(error: SdkError) -> FailedCall {
     let unknown = |status, code, reason| FailedCall::Unknown {
         status,
@@ -463,7 +465,7 @@ fn failure_after_send(error: SdkError) -> FailedCall {
         reason,
     };
     match error {
-        // `M19`: Execution timeout after `Dispatched` -> conservatively `OutcomeUnknown`!
+        // The tool was still running when its time was up.
         SdkError::TimedOut(reason) => unknown(504, "tool_execution_timed_out", reason),
         SdkError::Cancelled(reason) => FailedCall::Unknown {
             status: 499,
@@ -482,12 +484,18 @@ fn failure_after_send(error: SdkError) -> FailedCall {
                 ..
             },
         ) => unknown(503, "plugin_outcome_unknown", error.to_string()),
-        SdkError::Wire(error) if !matches!(error, WireError::RemoteFault { .. }) => {
-            unknown(503, "plugin_outcome_unknown", error.to_string())
+        SdkError::Wire(error @ WireError::RemoteFault { .. }) => {
+            failed(500, "tool_execution_failed", error.to_string())
         }
+        SdkError::Wire(error) => unknown(503, "plugin_outcome_unknown", error.to_string()),
         SdkError::CapabilityDenied(reason) => failed(403, "capability_denied", reason),
         SdkError::StaleEpoch(reason) => failed(409, "stale_epoch", reason),
-        error => failed(500, "tool_execution_failed", error.to_string()),
+        error @ (SdkError::NotFound(_)
+        | SdkError::InvalidArgument(_)
+        | SdkError::FenceConflict(_)
+        | SdkError::MemoryDeleted(_)
+        | SdkError::Contract(_)
+        | SdkError::Internal(_)) => failed(500, "tool_execution_failed", error.to_string()),
     }
 }
 
@@ -496,7 +504,7 @@ async fn run_tool(
     registered: RegisteredTool,
     invocation: ToolInvocation,
     environment: CallEnvironment,
-) -> Result<ToolOutput, CallError> {
+) -> FinishedCall {
     let logical_call_id = invocation.logical_call_id;
     let progress = Arc::new(ProgressPublisher::new(
         Some(environment.event_tx),
@@ -509,7 +517,7 @@ async fn run_tool(
                     invocation,
                     &progress,
                     environment.cancel,
-                    Some(environment.late_replies),
+                    environment.late_replies.clone(),
                 )
                 .await
         }
@@ -547,7 +555,7 @@ async fn run_tool(
         }
     };
     progress.finish(logical_call_id);
-    result
+    FinishedCall::new(logical_call_id, result, environment.late_replies)
 }
 
 fn in_process_context(
@@ -586,18 +594,18 @@ fn first_open_call(batch: &ToolBatch) -> usize {
 }
 
 /// Move ended calls to `Recorded` in the kernel, strictly in call order. Public
-/// `EngineEvent::ToolCallFinished` events follow only after the exchange was committed (`C1`).
+/// `EngineEvent::ToolCallFinished` events follow only after the exchange was committed.
 fn publish_ready_outcomes(batch: &mut ToolBatch) {
     let _published = batch.kernel.flush_canonical_publications();
 }
 
-/// The error output of the module behind a call, if it runs in its own process and wrote any.
-fn module_error_output(batch: &ToolBatch, slot_idx: usize) -> Option<String> {
+/// The last error output of the module behind a call, if it runs in its own process and wrote any.
+async fn module_error_output(batch: &ToolBatch, slot_idx: usize) -> Option<String> {
     let authorized = batch.slots.get(slot_idx)?.authorized.as_ref()?;
     let ToolBackend::ConfinedRpc(handle) = &authorized.registered.backend else {
         return None;
     };
-    Some(handle.stderr_tail()).filter(|output| !output.is_empty())
+    Some(handle.last_stderr().await).filter(|output| !output.is_empty())
 }
 
 /// Whether an earlier call that has not ended has a footprint that conflicts with the one of this

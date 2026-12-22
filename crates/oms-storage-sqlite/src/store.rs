@@ -46,7 +46,7 @@ pub(crate) use id_counters::{
     advance_id_counters_tx, load_stored_id_counters_conn, validate_id_counters,
 };
 use lease::check_and_bump_fence_tx;
-pub use memory_erasure::{MODE_GATE_KEY_MARKER, MemoryErasure};
+pub use memory_erasure::{MemoryErasure, is_mode_gate_key};
 pub use receipts::StoredInjectionReceipt;
 pub(crate) use receipts::insert_injection_receipt_for_effect_tx;
 pub use replay_attachments::StoredReplayAttachment;
@@ -55,7 +55,7 @@ pub(crate) use replay_attachments::{
 };
 pub use retention::ScopedRetentionRecord;
 
-/// Paginated session summary returned by [`SqliteSessionStore::list_sessions`] (Astra `L2`).
+/// Paginated session summary returned by [`SqliteSessionStore::list_sessions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListItem {
     pub session_id: SessionId,
@@ -126,7 +126,7 @@ impl SqliteSessionStore {
     }
 
     /// Paginated indexed listing of sessions ordered by `session_id ASC` with accurate
-    /// aggregated canonical message counts (works for sparse IDs and IDs `> 10_000`) (Astra `L2`).
+    /// aggregated canonical message counts (works for sparse IDs and IDs `> 10_000`).
     pub fn list_sessions(
         &self,
         limit: usize,

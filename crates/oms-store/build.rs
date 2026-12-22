@@ -1,3 +1,5 @@
+//! Tells the crate for which system it is built, so that it installs only archives for that system.
+
 fn main() {
     #[expect(
         clippy::expect_used,

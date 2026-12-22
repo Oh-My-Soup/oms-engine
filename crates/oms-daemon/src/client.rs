@@ -1,10 +1,11 @@
 //! Typed async IPC client (`DaemonClient`) speaking length-prefixed JSON frames to
 //! [`crate::server::DaemonServer`].
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
 use oms_platform_ipc::LocalStream;
+use tokio::time::timeout;
 
 use crate::{
     auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput},
@@ -17,9 +18,18 @@ use crate::{
     slots::{SlotGrant, SlotLaneSnapshot},
 };
 
+/// Longest wait for the answer to a request that the daemon answers at once.
+const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
+
 /// Typed async IPC client connected to the `oms-daemon` of the current user.
+///
+/// A request that failed on the way, or whose future was dropped, leaves its answer in the
+/// connection. Every later request then fails, because it would read that answer as its own.
+/// Connect again in that case.
 pub struct DaemonClient {
     stream: LocalStream,
+    /// The answer to a request has not been read completely.
+    answer_pending: bool,
 }
 
 impl DaemonClient {
@@ -33,19 +43,42 @@ impl DaemonClient {
                     socket_path.as_ref().display()
                 ))
             })?;
-        Ok(Self { stream })
+        Ok(Self {
+            stream,
+            answer_pending: false,
+        })
     }
 
     /// Send a raw [`DaemonRequest`] and return both the raw wire payload bytes and decoded response.
-    pub async fn call_raw(
+    async fn call_raw(
         &mut self,
         req: &DaemonRequest,
     ) -> Result<(Vec<u8>, DaemonResponse), DaemonError> {
         let encoded = encode_json_frame(req)?;
+        if self.answer_pending {
+            return Err(DaemonError::Io(
+                "an earlier request on this connection has no answer yet; connect again".to_owned(),
+            ));
+        }
+        self.answer_pending = true;
         write_ipc_frame(&mut self.stream, &encoded).await?;
-        let raw_resp = read_ipc_frame(&mut self.stream)
-            .await?
+        let answer = read_ipc_frame(&mut self.stream);
+        // A slot can take as long as another client needs it.
+        let answer = if matches!(req, DaemonRequest::SlotAcquire { .. }) {
+            answer.await
+        } else {
+            timeout(ANSWER_DEADLINE, answer)
+                .await
+                .unwrap_or_else(|_elapsed| {
+                    Err(DaemonError::Io(format!(
+                        "the daemon did not answer within {} seconds",
+                        ANSWER_DEADLINE.as_secs()
+                    )))
+                })
+        };
+        let raw_resp = answer?
             .ok_or_else(|| DaemonError::Io("daemon closed connection unexpectedly".to_owned()))?;
+        self.answer_pending = false;
         let decoded: DaemonResponse = decode_json_frame(&raw_resp)?;
         Ok((raw_resp, decoded))
     }

@@ -42,6 +42,4 @@ pub use spec::{
     ProfileKind, ProfileModuleSpec, ProfileSlotKind, ProfileSpec, ProfileTransport,
     RegistrationAdapterKind,
 };
-pub use tcb_audit::{
-    CrateTcbAudit, audit_crate_tcb, compute_crate_tcb_digest, read_regular_file_sha256, sha256_hex,
-};
+pub use tcb_audit::{CrateTcbAudit, audit_crate_tcb, compute_crate_tcb_digest, sha256_hex};

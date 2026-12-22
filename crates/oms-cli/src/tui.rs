@@ -3,11 +3,9 @@
 use std::{
     collections::BTreeSet,
     fs,
-    future::pending,
-    path::{Path, PathBuf},
-    pin::pin,
+    path::PathBuf,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -15,8 +13,7 @@ use std::{
 
 use oms_admin::git_status::detect_git_status;
 use oms_contracts::{
-    AuthorizationDomain, BranchId, EngineEvent, ExecutionContextScope, LeaseEpoch,
-    ResourceHandleId, RunId, SessionId,
+    AuthorizationDomain, BranchId, EngineEvent, LeaseEpoch, ResourceHandleId, SessionId,
 };
 use oms_frontend_tui::{
     ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, OmsTheme, ThinkingEffort,
@@ -29,29 +26,39 @@ use oms_model_catalog::{
 };
 use oms_platform_user::{home_dir, private::create_dir_all};
 use oms_runtime::{
-    ActiveRunHandle, AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY, RuntimeError,
-    SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry, WasmComponentConfig,
+    AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY, SessionCoordinator,
+    SessionCoordinatorConfig, ToolHost, ToolRegistry, WasmComponentConfig,
     readonly_workspace_authority_layers,
 };
-use oms_sdk::{CancelSignal, SessionStore, TrustedApprovalChannel};
-use oms_security_runtime::{
-    BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs, StreamingLiteralRedactor,
-};
+use oms_sdk::{SessionStore, TrustedApprovalChannel};
+use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs};
 use oms_storage_sqlite::SqliteSessionStore;
-use oms_store::{HostGrantStore, StoreManager, default_data_dir, project_context_scope};
+use oms_store::{HostGrantStore, StoreManager, default_data_dir};
+use tokio::sync::mpsc::Sender;
 
 use crate::{
-    CliResult, TuiArgs,
+    CliResult,
+    cli_args::TuiArgs,
+    interrupt::wait_for_interrupt,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
         provider_capabilities,
     },
-    redaction::scrub_text_with_optional_redactor,
+    prompt_worker::{run_tui_prompts, wait_for_shutdown},
     retention_flush::{
         LATE_ANSWER_LIMIT, RETENTION_FLUSH_LIMIT, flush_retention, record_late_answers,
     },
-    run::is_inside,
+    session_choice::next_unused_session_id,
+    workspace_policy::{
+        is_inside, reject_workspace_with_home, resolve_tui_workspace_policy, workspace_instructions,
+    },
 };
+
+/// Longest wait for the worker after the UI has ended: for the running turn, the late answers of
+/// tools and the memory backend.
+const WORKER_EXIT_LIMIT: Duration = Duration::from_secs(3)
+    .saturating_add(LATE_ANSWER_LIMIT)
+    .saturating_add(RETENTION_FLUSH_LIMIT);
 
 /// Directory name of the default data directory of `oms`.
 const DATA_DIR_NAME: &str = "oms-v2";
@@ -95,6 +102,16 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         Some(dir) => dir,
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
+    let home = home_dir();
+    let ws_canon = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
+    let running_in_home = home
+        .as_deref()
+        .is_some_and(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_owned()) == ws_canon);
+    // The home directory itself is opened without file tools. A directory around it cannot be.
+    if !running_in_home {
+        reject_workspace_with_home(&workspace, home.as_deref())?;
+    }
+
     let explicit_data_dir = args.data_dir.is_some();
     let data_dir = match args.data_dir {
         Some(dir) => dir,
@@ -122,11 +139,6 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let grant_store = HostGrantStore::open_for_data_dir(&data_dir)
         .map_err(|error| format!("failed to open grants.sqlite: {error}"))?;
 
-    let home = home_dir();
-    let ws_canon = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
-    let running_in_home = home
-        .as_deref()
-        .is_some_and(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_owned()) == ws_canon);
     let data_dir_inside_workspace =
         is_inside(&data_dir, &workspace) || grant_store.assert_outside_project(&workspace).is_err();
 
@@ -176,21 +188,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             .is_some();
         (sid, exists)
     } else {
-        let mut candidate = 1u64;
-        loop {
-            let sid = SessionId::new(candidate);
-            let exists = session_store
-                .load_header(sid)
-                .await
-                .map_err(|error| format!("failed checking session {candidate}: {error}"))?
-                .is_some();
-            if !exists {
-                break (sid, false);
-            }
-            candidate = candidate
-                .checked_add(1)
-                .ok_or_else(|| "exhausted session IDs".to_owned())?;
-        }
+        (next_unused_session_id(&session_store).await?, false)
     };
 
     // 5. Discover live model profile from `~/.oms/agent/{config.yml,models.yml}` or env fallback.
@@ -284,12 +282,17 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         // Collect explicit `--module` requests plus any authorized active modules from `data_dir`.
         let explicit_set: BTreeSet<String> = args.modules.iter().cloned().collect();
         let mut auto_modules: Vec<String> = Vec::new();
-        if let Ok(profile_summary) = store_mgr.show_profile(&context_scope) {
-            for active in profile_summary.active_modules {
-                let mid = active.identity.module_id.as_str().to_owned();
-                if active.grant_check.is_authorized() && !explicit_set.contains(&mid) {
-                    auto_modules.push(mid);
+        match store_mgr.show_profile(&context_scope) {
+            Ok(profile_summary) => {
+                for active in profile_summary.active_modules {
+                    let mid = active.identity.module_id.as_str().to_owned();
+                    if active.grant_check.is_authorized() && !explicit_set.contains(&mid) {
+                        auto_modules.push(mid);
+                    }
                 }
+            }
+            Err(err) => {
+                warn_about_modules(&update_tx, format!("no installed module was loaded: {err}"));
             }
         }
 
@@ -332,26 +335,17 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                 )
                 .await
             {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "advisory UI warning; dropped when the UI channel is full or gone"
-                )]
-                let _ =
-                    update_tx.try_send(InteractiveRuntimeUpdate::Engine(EngineEvent::Warning {
-                        code: "MODULE_SKIP".to_owned(),
-                        message: format!("skipped auto-loading module `{module_id}`: {err}"),
-                    }));
+                warn_about_modules(
+                    &update_tx,
+                    format!("skipped auto-loading module `{module_id}`: {err}"),
+                );
             }
         }
 
         let streamed_chars = Arc::new(AtomicU64::new(0));
 
         let ws_instructions = if expose_workspace_root {
-            format!(
-                "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
-                ws_handle.as_str(),
-                ws_handle.as_str()
-            )
+            workspace_instructions(&ws_handle)
         } else {
             "You are OMS v2, a formally verified modular Rust coding assistant. Direct filesystem tool roots are disabled while launched from $HOME to protect local OMS credentials and grant stores; launch `oms` inside a project directory to enable workspace file tools.".to_owned()
         };
@@ -482,7 +476,21 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                             break;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let warning = EngineEvent::Warning {
+                            code: "EVENTS_LOST".to_owned(),
+                            message: format!(
+                                "{skipped} updates were lost, so the text above can have gaps"
+                            ),
+                        };
+                        if update_tx_events
+                            .send(InteractiveRuntimeUpdate::Engine(warning))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -573,7 +581,15 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     // 9. Run the 60 FPS interactive `oh-my-soup` graphical terminal session.
     let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx)
         .with_turn_cancel_tx(turn_cancel_tx);
-    let run_res = tui_session.run_terminal().await;
+    // Ctrl-C is a key press here, so a signal comes from another process or from the end of the
+    // terminal. Dropping `run_terminal` restores the terminal.
+    let run_res = tokio::select! {
+        biased;
+        () = wait_for_interrupt() => Err("interrupted".to_owned()),
+        ended = tui_session.run_terminal() => {
+            ended.map_err(|error| format!("interactive TUI session error: {error}"))
+        }
+    };
 
     // Closing `tui_session` drops `prompt_tx`. `shutdown_tx` then cancels a running turn, which
     // records its outcome in the journal before the worker stops the tool processes. A worker
@@ -585,325 +601,24 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     )]
     let _ = shutdown_tx.send(true);
     let abort_handle = worker_handle.abort_handle();
-    let worker_limit = Duration::from_secs(3) + LATE_ANSWER_LIMIT + RETENTION_FLUSH_LIMIT;
-    if tokio::time::timeout(worker_limit, worker_handle)
+    if tokio::time::timeout(WORKER_EXIT_LIMIT, worker_handle)
         .await
         .is_err()
     {
         abort_handle.abort();
     }
 
-    run_res.map_err(|error| format!("interactive TUI session error: {error}"))
+    run_res
 }
 
-/// Run each prompt from the UI as one turn, until the UI closes or shutdown is signalled.
-async fn run_tui_prompts(
-    coordinator: &mut SessionCoordinator,
-    prompt_rx: &mut tokio::sync::mpsc::Receiver<String>,
-    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
-    turn_cancel_rx: &mut tokio::sync::watch::Receiver<Option<RunId>>,
-    update_tx: &tokio::sync::mpsc::Sender<InteractiveRuntimeUpdate>,
-    streamed_chars: &AtomicU64,
-    redactor: &StreamingLiteralRedactor,
-) {
-    loop {
-        let maybe_prompt = tokio::select! {
-            biased;
-            () = wait_for_shutdown(shutdown_rx) => None,
-            received = prompt_rx.recv() => received,
-        };
-        let Some(prompt) = maybe_prompt else {
-            return;
-        };
-        let started = Instant::now();
-        // Shutdown cancels the turn instead of dropping it. A dropped turn cannot write its
-        // outcome to the journal, and the next resume would treat it as a crash.
-        let (cancel_tx, cancel_signal) = CancelSignal::channel();
-        turn_cancel_rx.mark_unchanged();
-        let active_run = coordinator.active_run_tracker();
-        let mut turn = pin!(coordinator.run_turn_cancellable(&prompt, cancel_signal));
-        let turn_res = tokio::select! {
-            biased;
-            () = wait_for_shutdown(shutdown_rx) => {
-                cancel_tx.send_replace(true);
-                turn.await
-            }
-            () = wait_for_turn_cancel(turn_cancel_rx, &active_run) => {
-                cancel_tx.send_replace(true);
-                turn.await
-            }
-            finished = &mut turn => finished,
-        };
-        match turn_res {
-            Ok(summary) => {
-                let total_tokens = summary
-                    .usage
-                    .input_tokens
-                    .saturating_add(summary.usage.output_tokens);
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                let est_from_chars = streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
-                let out_tokens = summary.usage.output_tokens.max(est_from_chars);
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "approximate token rate for display only"
-                )]
-                let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the receiver is gone only when the TUI is shutting down"
-                )]
-                let _ = update_tx
-                    .send(InteractiveRuntimeUpdate::Telemetry {
-                        tok_per_sec: tps,
-                        context_used_tokens: (total_tokens > 0).then_some(total_tokens),
-                    })
-                    .await;
-            }
-            // The coordinator already reported the end of the turn.
-            Err(RuntimeError::Cancelled) => {}
-            Err(err) => {
-                let msg = scrub_text_with_optional_redactor(Some(redactor), &err.to_string());
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the receiver is gone only when the TUI is shutting down"
-                )]
-                let _ = update_tx
-                    .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
-                        code: "TURN_ERROR".to_owned(),
-                        message: msg,
-                    }))
-                    .await;
-            }
-        }
-    }
-}
-
-/// Wait until the user cancels the run that is active at that time.
-async fn wait_for_turn_cancel(
-    cancel_rx: &mut tokio::sync::watch::Receiver<Option<RunId>>,
-    active_run: &Mutex<Option<ActiveRunHandle>>,
-) {
-    while cancel_rx.changed().await.is_ok() {
-        let requested = *cancel_rx.borrow_and_update();
-        let active = active_run
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|run| run.run_id);
-        // A request can arrive after its run ended and the next one started.
-        if requested.is_some() && requested == active {
-            return;
-        }
-    }
-    pending::<()>().await;
-}
-
-async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
-    if *shutdown_rx.borrow() {
-        return;
-    }
-    while shutdown_rx.changed().await.is_ok() {
-        if *shutdown_rx.borrow() {
-            return;
-        }
-    }
-}
-
-fn resolve_tui_workspace_policy(
-    workspace: &Path,
-    data_dir: &Path,
-    explicit_data_dir: bool,
-    running_in_home: bool,
-    data_dir_inside_workspace: bool,
-) -> CliResult<(ExecutionContextScope, bool)> {
-    if explicit_data_dir && data_dir_inside_workspace {
-        return Err(format!(
-            "unsafe --data-dir `{}` resides inside workspace `{}`; choose a data directory outside the workspace",
-            data_dir.display(),
-            workspace.display()
-        ));
-    }
-    if running_in_home {
-        // Bare `oms` launched from $HOME runs cleanly in UserGlobal scope WITHOUT registering
-        // `$HOME` as an unrestricted BrokeredRoot (protecting grants.sqlite and ~/.oms/agent/models.yml).
-        return Ok((ExecutionContextScope::UserGlobal, false));
-    }
-    if data_dir_inside_workspace {
-        return Err(format!(
-            "OMS data directory `{}` resides inside workspace `{}`; pass --data-dir outside the workspace or launch `oms` inside a project directory",
-            data_dir.display(),
-            workspace.display()
-        ));
-    }
-    Ok((project_context_scope(workspace), true))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use oms_contracts::{EffectLifecycleState, EngineId, TurnId};
-
-    use super::*;
-
-    #[tokio::test]
-    async fn shutdown_during_a_turn_records_the_outcome() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("oms-cli-shutdown-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-        fs::write(
-            dir.join("config.yml"),
-            "modelRoles:\n  default: local/mock\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("models.yml"),
-            format!(
-                "providers:\n  local:\n    baseUrl: \"{base_url}\"\n    api: openai-completions\n    apiKey: \"sk-shutdown-test-key\"\n    models:\n      - id: mock\n        name: Mock\n        contextWindow: 131072\n        maxTokens: 1024\n"
-            ),
-        )
-        .unwrap();
-
-        let session_id = SessionId::new(1);
-        let epochs = LiveEpochFence::initial();
-        let store = SqliteSessionStore::open(dir.join("sessions.sqlite")).unwrap();
-        let loaded = load_live_model_from_agent_dir(&dir, None, Some(epochs.clone())).unwrap();
-        let provider = build_any_openai_provider_from_loaded(
-            &loaded,
-            epochs.clone(),
-            store.clone(),
-            session_id,
-            None,
-            None,
-        )
-        .unwrap();
-        let config = |engine_id: u64| {
-            SessionCoordinatorConfig::new(
-                EngineId::new(engine_id),
-                session_id,
-                BranchId::initial(),
-                "mock",
-            )
-        };
-        let mut coordinator =
-            SessionCoordinator::builder(config(1), store.clone(), Arc::clone(&provider))
-                .with_epochs(epochs.clone())
-                .create_session()
-                .await
-                .unwrap();
-
-        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel(1);
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-        let (_turn_cancel_tx, mut turn_cancel_rx) = tokio::sync::watch::channel(None);
-        let (update_tx, _update_rx) = tokio::sync::mpsc::channel(8);
-        prompt_tx.send("hello".to_owned()).await.unwrap();
-
-        // The server never answers, so the turn is still running when shutdown is signalled.
-        let shut_down_on_request = async {
-            let (stream, _) = listener.accept().await.unwrap();
-            stream.readable().await.unwrap();
-            shutdown_tx.send(true).unwrap();
-            stream
-        };
-        let streamed_chars = AtomicU64::new(0);
-        let worker = run_tui_prompts(
-            &mut coordinator,
-            &mut prompt_rx,
-            &mut shutdown_rx,
-            &mut turn_cancel_rx,
-            &update_tx,
-            &streamed_chars,
-            &loaded.redactor,
-        );
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            Box::pin(async { tokio::join!(shut_down_on_request, worker) }),
-        )
-        .await
-        .expect("the worker must stop after shutdown");
-        drop(coordinator);
-
-        let journal = store.load_journal(session_id).await.unwrap();
-        assert!(
-            journal
-                .iter()
-                .any(|entry| entry.state == EffectLifecycleState::OutcomeUnknown),
-            "the cancelled turn must write its outcome: {journal:?}"
-        );
-        let (_recovered, report) = SessionCoordinator::builder(config(2), store, provider)
-            .with_epochs(epochs)
-            .recover_session(true)
-            .await
-            .unwrap();
-        assert!(
-            report.recovered_effects.is_empty(),
-            "resume must not treat a clean exit as a crash: {report:?}"
-        );
-
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort cleanup of the test directory"
-        )]
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn only_a_request_for_the_active_run_cancels_it() {
-        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(None);
-        let active_run = Mutex::new(Some(ActiveRunHandle {
-            run_id: RunId::new(2),
-            turn_id: TurnId::new(5),
-        }));
-        cancel_tx.send(Some(RunId::new(1))).unwrap();
-        let stale = tokio::time::timeout(
-            Duration::from_millis(20),
-            wait_for_turn_cancel(&mut cancel_rx, &active_run),
-        );
-        assert!(stale.await.is_err(), "run 1 has already ended");
-
-        cancel_tx.send(Some(RunId::new(2))).unwrap();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            wait_for_turn_cancel(&mut cancel_rx, &active_run),
-        )
-        .await
-        .unwrap();
-    }
-
-    #[test]
-    fn t1_h4_tui_workspace_policy_protects_home_and_rejects_data_dir_inside_workspace() {
-        let ws = Path::new("/tmp/proj");
-        let data_inside = Path::new("/tmp/proj/data");
-        let data_outside = Path::new("/tmp/oms-data");
-
-        // Explicit --data-dir inside workspace MUST fail closed even in $HOME.
-        assert!(resolve_tui_workspace_policy(ws, data_inside, true, false, true).is_err());
-        assert!(resolve_tui_workspace_policy(ws, data_inside, true, true, true).is_err());
-
-        // Non-home workspace containing default data_dir MUST fail closed (no silent UserGlobal widening).
-        assert!(resolve_tui_workspace_policy(ws, data_inside, false, false, true).is_err());
-
-        // Bare `oms` launched from $HOME with default data_dir launches cleanly with expose_workspace_root = false!
-        let (home_scope, expose_home) =
-            resolve_tui_workspace_policy(ws, data_inside, false, true, true)
-                .expect("bare oms in $HOME must launch cleanly");
-        assert_eq!(home_scope, ExecutionContextScope::UserGlobal);
-        assert!(
-            !expose_home,
-            "$HOME must NEVER be registered as an unrestricted BrokeredRoot"
-        );
-
-        // Normal project workspace with external data_dir gets project scope + BrokeredRoot!
-        let (proj_scope, expose_proj) =
-            resolve_tui_workspace_policy(ws, data_outside, false, false, false)
-                .expect("normal project workspace must succeed");
-        assert!(matches!(proj_scope, ExecutionContextScope::Project { .. }));
-        assert!(expose_proj);
-    }
+/// Show a warning about modules in the UI, which has not started yet.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "advisory UI warning; dropped when the UI channel is full or gone"
+)]
+fn warn_about_modules(update_tx: &Sender<InteractiveRuntimeUpdate>, message: String) {
+    let _ = update_tx.try_send(InteractiveRuntimeUpdate::Engine(EngineEvent::Warning {
+        code: "MODULE_SKIP".to_owned(),
+        message,
+    }));
 }

@@ -1059,7 +1059,7 @@ async fn commit_exchange_atomic_rolls_back_completely_on_unacknowledged_receipt(
 
 #[cfg(unix)]
 #[test]
-fn t1_h4_sqlite_open_enforces_0700_private_parent_and_0600_db_file() {
+fn sqlite_open_enforces_0700_private_parent_and_0600_db_file() {
     use std::{
         os::unix::fs::PermissionsExt,
         time::{SystemTime, UNIX_EPOCH},
@@ -1128,7 +1128,6 @@ fn new_database_files_are_private_before_sqlite_sets_them_up() {
     }
 }
 
-/// Astra C1, C2, H12, H13:
 /// - `commit_grouped_exchange_atomic` commits multiple canonical messages + terminal journal
 ///   entries + continuation + counters atomically in one `BEGIN IMMEDIATE` transaction,
 /// - persists real scoped blobs for every canonical message matching `retention_records.payload_ref`
@@ -1139,7 +1138,7 @@ fn new_database_files_are_private_before_sqlite_sets_them_up() {
 ///   bind receipts to `provider_effect_id`,
 /// - `load_pending_provider_outcomes` recovers completed-but-unadopted provider turns cleanly.
 #[tokio::test]
-async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provider_outcomes() {
+async fn grouped_exchange_commit_targeted_adoption_blobs_and_provider_outcomes() {
     let store = SqliteSessionStore::open_in_memory().expect("open store");
     let sid = SessionId::new(201);
     let bid = BranchId::new(1);
@@ -1242,7 +1241,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         1
     );
 
-    // Simulate C2: provider response completed (effect 10) BEFORE canonical adoption.
+    // A provider response completed (effect 10) BEFORE canonical adoption.
     let prov_resp_payload = serde_json::json!({
         "kind": "provider_response_received",
         "response_id": "resp-10",
@@ -1284,7 +1283,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
     assert_eq!(pending_outcomes[0].effect_id, Some(EffectId::new(10)));
 
     // Build two paired canonical messages (assistant tool call + tool result) + matching retention records
-    // WITHOUT calling `store_blob` manually (H13: persisted atomically in the grouped commit!).
+    // WITHOUT calling `store_blob` manually (persisted atomically in the grouped commit!).
     let msg1 = sample_message(1, None, "Assistant tool call", vec![]);
     let msg2 = sample_message(2, Some(1), "Tool result", vec![]);
     let msg1_bytes = serde_json::to_vec(&msg1).unwrap();
@@ -1315,7 +1314,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         acknowledged_at_unix_ms: None,
     };
 
-    // First verify rollback on dangling retention payload_ref (H13 fail-closed!).
+    // First verify rollback on dangling retention payload_ref, which must fail closed.
     let dangling_ret = RetentionRecord {
         idempotency_key: IdempotencyKey::new("ret:201:dangling").unwrap(),
         payload_ref: blob_ref_for_digest(&ContentDigest::sha256_of(b"never-stored-bytes")).unwrap(),
@@ -1347,7 +1346,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         DeliveryState::Acknowledged
     );
 
-    // Verify rollback when requesting an unknown injection_id in `adopted_injection_ids` (H12).
+    // Verify rollback when requesting an unknown injection_id in `adopted_injection_ids`.
     let err_missing_inj = store
         .commit_grouped_exchange_atomic(GroupedExchangeCommit {
             fence: fence(rev),
@@ -1366,7 +1365,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         [] as [CanonicalMessage; 0]
     );
 
-    // Now perform the real atomic grouped commit (C1 + C2 + H12 + H13 + H9)!
+    // Now perform the real atomic grouped commit.
     let cont = Continuation {
         connection_epoch: ConnectionEpoch::new(1),
         remote_conversation_id: None,
@@ -1436,7 +1435,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
     );
     assert_eq!(store.load_pending_retention(sid).unwrap().len(), 2);
 
-    // 3. H12: ONLY `inj-target-10` promoted to CanonicallyAdopted; `inj-other-20` stayed Acknowledged!
+    // 3. ONLY `inj-target-10` promoted to CanonicallyAdopted; `inj-other-20` stayed Acknowledged!
     assert_eq!(
         store
             .load_injection_receipt("inj-target-10")
@@ -1454,7 +1453,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         DeliveryState::Acknowledged
     );
 
-    // 4. C2: Pending provider outcome for effect 10 is now resolved!
+    // 4. Pending provider outcome for effect 10 is now resolved!
     assert_eq!(
         store.load_pending_provider_outcomes(sid).unwrap(),
         [] as [JournalEntry; 0]
@@ -1492,12 +1491,11 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
     assert_eq!(store.load_continuation(sid).unwrap(), None);
 }
 
-/// Astra H9:
 /// Durable monotonic high-water ID counters survive restart, never regress, validate `StorageFence`
 /// without desyncing revision, and migrate cleanly on pre-existing legacy SQLite databases.
 #[tokio::test]
-async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
-    let tmp = TempDbPath::new("h9_legacy_counters");
+async fn durable_session_id_counters_monotonic_and_legacy_migration() {
+    let tmp = TempDbPath::new("legacy_counters");
     let sid = SessionId::new(909);
     let bid = BranchId::new(1);
     let writer = EngineId::new(1);
@@ -1681,11 +1679,10 @@ async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
     );
 }
 
-/// Astra H22:
 /// `fork_session` atomically creates an independent child session inheriting ordered canonical
 /// messages, scoped blobs, and adopted receipts with fresh child-scoped `injection_id`s.
 #[tokio::test]
-async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_receipts() {
+async fn fork_session_inherits_transcript_scoped_blobs_and_child_scoped_receipts() {
     let store = SqliteSessionStore::open_in_memory().expect("open store");
     let parent_sid = SessionId::new(301);
     let child_sid = SessionId::new(302);
@@ -1871,7 +1868,7 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
     assert_eq!(child_tx[0].entry_id, 1);
     assert_eq!(child_tx[1].entry_id, 2);
 
-    // Child inherited adopted receipts with FRESH child-scoped injection_id (no H10 collision!).
+    // Child inherited adopted receipts with FRESH child-scoped injection_id (no primary key collision).
     let child_adopted = store
         .load_adopted_receipts(child_sid, BranchId::initial())
         .unwrap();
@@ -1955,11 +1952,10 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
     ));
 }
 
-/// Astra L2:
 /// Paginated indexed `list_sessions(limit, offset)` works across sparse IDs (`> 10_000`, e.g.
 /// `99_999`) with exact ascending ordering and aggregated `message_count`.
 #[tokio::test]
-async fn l2_list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
+async fn list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
     let store = SqliteSessionStore::open_in_memory().expect("open store");
     let writer = EngineId::new(1);
     let epoch = LeaseEpoch::new(1);

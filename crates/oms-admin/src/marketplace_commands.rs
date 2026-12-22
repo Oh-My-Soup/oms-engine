@@ -1,7 +1,5 @@
 //! `store import-marketplace`: packages a legacy marketplace plugin into a local store.
 
-#![expect(clippy::print_stdout, reason = "command line output")]
-
 use std::{fs, path::Path};
 
 use oms_contracts::{ModuleTransport, PublisherId, StoreTrustRootId, TrustClass};
@@ -13,7 +11,7 @@ use serde::Serialize;
 
 use crate::{
     AdminResult,
-    json_output::print_json,
+    json_output::{print_json, print_line},
     signing_keys::load_store_keypair,
     store_access::{now_unix_secs, parse_trust_root_id},
 };
@@ -127,7 +125,7 @@ pub fn import_marketplace(
     if json_output {
         print_json(&out)?;
     } else {
-        print_import_summary(&out);
+        print_import_summary(&out)?;
     }
     Ok(())
 }
@@ -153,25 +151,34 @@ fn existing_or_default_trust_root(store_dir: &Path) -> AdminResult<StoreTrustRoo
     Ok(parsed_idx.store_trust_root_id)
 }
 
-fn print_import_summary(out: &ImportMarketplaceOutput<'_>) {
-    println!("Imported & quarantined legacy marketplace plugin:");
-    println!(
+fn print_import_summary(out: &ImportMarketplaceOutput<'_>) -> AdminResult<()> {
+    print_line(format_args!(
+        "Imported & quarantined legacy marketplace plugin:"
+    ))?;
+    print_line(format_args!(
         "  legacy_plugin    : {} ({:?})",
         out.legacy_plugin_name, out.source_format
-    );
-    println!("  module           : {}@{}", out.module_id, out.version);
-    println!("  publisher_id     : {}", out.publisher_id);
-    println!("  trust_class      : {:?}", out.trust_class);
-    println!("  trust_root       : {}", out.trust_root_id);
-    println!("  artifact_sha256  : {}", out.artifact_digest);
-    println!("  manifest_sha256  : {}", out.manifest_sha256);
-    println!(
+    ))?;
+    print_line(format_args!(
+        "  module           : {}@{}",
+        out.module_id, out.version
+    ))?;
+    print_line(format_args!("  publisher_id     : {}", out.publisher_id))?;
+    print_line(format_args!("  trust_class      : {:?}", out.trust_class))?;
+    print_line(format_args!("  trust_root       : {}", out.trust_root_id))?;
+    print_line(format_args!("  artifact_sha256  : {}", out.artifact_digest))?;
+    print_line(format_args!("  manifest_sha256  : {}", out.manifest_sha256))?;
+    print_line(format_args!(
         "  assets           : skills={}, commands={}, rules={}, prompts={}, mcp_servers={}",
         out.skills_count,
         out.commands_count,
         out.rules_count,
         out.prompts_count,
         out.mcp_servers_count
-    );
-    println!("  index_path       : {}", out.index_path.display());
+    ))?;
+    print_line(format_args!(
+        "  index_path       : {}",
+        out.index_path.display()
+    ))?;
+    Ok(())
 }

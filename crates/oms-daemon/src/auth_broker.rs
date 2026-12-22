@@ -159,7 +159,7 @@ impl StoredCredential {
     ///
     /// Guarantees `refresh_token`, `client_secret`, and `dpop_private_key` are NEVER present
     /// in the returned entry or its `metadata` JSON.
-    pub fn to_redacted_entry(&self, now_unix_ms: u64) -> RedactedCredentialEntry {
+    fn to_redacted_entry(&self, now_unix_ms: u64) -> RedactedCredentialEntry {
         let is_blocked = self
             .blocked_until_unix_ms
             .is_some_and(|until| now_unix_ms < until);
@@ -193,8 +193,9 @@ impl StoredCredential {
 
 /// Strictly redacted credential snapshot entry transmitted over IPC.
 ///
-/// Structurally omits `refresh_token`, `client_secret`, and `dpop_private_key`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Structurally omits `refresh_token`, `client_secret`, and `dpop_private_key`. Its
+/// [`std::fmt::Debug`] output also hides the access token.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RedactedCredentialEntry {
     pub credential_id: String,
     pub provider: String,
@@ -215,6 +216,27 @@ pub struct RedactedCredentialEntry {
     pub metadata: Value,
 }
 
+impl std::fmt::Debug for RedactedCredentialEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactedCredentialEntry")
+            .field("credential_id", &self.credential_id)
+            .field("provider", &self.provider)
+            .field("account_label", &self.account_label)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .field("has_refresh_credential", &self.has_refresh_credential)
+            .field("is_blocked", &self.is_blocked)
+            .field("blocked_until_unix_ms", &self.blocked_until_unix_ms)
+            .field("block_reason", &self.block_reason)
+            .field("refresh_count", &self.refresh_count)
+            .field("metadata", &redact_for_wire(&self.metadata))
+            .finish()
+    }
+}
+
 /// Versioned snapshot of all brokered credentials returned over IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RedactedAuthSnapshot {
@@ -232,12 +254,25 @@ pub enum AuthSnapshotResponse {
 }
 
 /// Result produced server-side by a [`CredentialRefresher`] inside the daemon.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RefreshedTokenResult {
     pub new_access_token: String,
     pub new_expires_at_unix_ms: Option<u64>,
     /// Optional rotated refresh token retained strictly inside the daemon.
     pub rotated_refresh_token: Option<String>,
+}
+
+impl std::fmt::Debug for RefreshedTokenResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshedTokenResult")
+            .field("new_access_token", &"<REDACTED>")
+            .field("new_expires_at_unix_ms", &self.new_expires_at_unix_ms)
+            .field(
+                "rotated_refresh_token",
+                &self.rotated_refresh_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .finish()
+    }
 }
 
 /// Pluggable server-side OAuth/DPoP credential refresher executed exclusively inside `oms-daemon`.
@@ -250,7 +285,8 @@ pub trait CredentialRefresher: Send + Sync {
     ) -> Result<RefreshedTokenResult, DaemonError>;
 }
 
-/// Default deterministic in-process refresher for local daemon operation and testing.
+/// Deterministic in-process refresher for tests. It asks no identity provider, so the access tokens
+/// that it returns are made up.
 pub struct DefaultInProcessRefresher;
 
 #[async_trait]
@@ -278,9 +314,33 @@ impl CredentialRefresher for DefaultInProcessRefresher {
     }
 }
 
+/// Refuses every refresh. For a daemon without a connection to an identity provider, so that a
+/// request to refresh a credential leaves its access token as it is.
+pub struct UnavailableRefresher;
+
+#[async_trait]
+impl CredentialRefresher for UnavailableRefresher {
+    async fn refresh(
+        &self,
+        cred: &StoredCredential,
+        _now_unix_ms: u64,
+    ) -> Result<RefreshedTokenResult, DaemonError> {
+        Err(DaemonError::RefreshFailed(format!(
+            "this daemon cannot refresh credential `{}`; sign in again",
+            cred.credential_id
+        )))
+    }
+}
+
 struct BrokerInner {
     etag: u64,
     credentials: BTreeMap<String, StoredCredential>,
+}
+
+/// The `ETag` after `etag`. Two versions must never share one, or a client keeps the old snapshot.
+fn next_etag(etag: u64) -> Result<u64, DaemonError> {
+    etag.checked_add(1)
+        .ok_or_else(|| DaemonError::Internal("credential versions are used up".to_owned()))
 }
 
 /// Centralized ETag-versioned auth broker hosting secret refresh material exclusively server-side.
@@ -306,11 +366,6 @@ impl AuthBrokerService {
         }
     }
 
-    /// Return current monotonic `ETag` version.
-    pub async fn current_etag(&self) -> u64 {
-        self.inner.lock().await.etag
-    }
-
     /// Insert or replace a credential in the daemon's internal store, incrementing `etag`.
     pub async fn upsert_credential(
         &self,
@@ -323,6 +378,7 @@ impl AuthBrokerService {
         }
 
         let mut guard = self.inner.lock().await;
+        let etag = next_etag(guard.etag)?;
         let existing_refresh_count = guard
             .credentials
             .get(&input.credential_id)
@@ -345,8 +401,8 @@ impl AuthBrokerService {
                 refresh_count: existing_refresh_count,
             },
         );
-        guard.etag = guard.etag.saturating_add(1);
-        Ok(guard.etag)
+        guard.etag = etag;
+        Ok(etag)
     }
 
     /// Return an ETag-conditional, strictly wire-redacted snapshot of all credentials.
@@ -382,15 +438,19 @@ impl AuthBrokerService {
         reason: impl Into<String>,
         now_unix_ms: u64,
     ) -> Result<u64, DaemonError> {
+        let blocked_until = now_unix_ms.checked_add(cooldown_ms).ok_or_else(|| {
+            DaemonError::InvalidArgument(format!("cooldown_ms {cooldown_ms} is too large"))
+        })?;
         let mut guard = self.inner.lock().await;
+        let etag = next_etag(guard.etag)?;
         let cred = guard
             .credentials
             .get_mut(credential_id)
             .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
-        cred.blocked_until_unix_ms = Some(now_unix_ms.saturating_add(cooldown_ms));
+        cred.blocked_until_unix_ms = Some(blocked_until);
         cred.block_reason = Some(reason.into());
-        guard.etag = guard.etag.saturating_add(1);
-        Ok(guard.etag)
+        guard.etag = etag;
+        Ok(etag)
     }
 
     /// Perform a server-side credential refresh inside the daemon using the stored secret
@@ -408,6 +468,7 @@ impl AuthBrokerService {
             .cloned()
             .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
 
+        let etag = next_etag(guard.etag)?;
         let refreshed = self.refresher.refresh(&cred_snapshot, now_unix_ms).await?;
 
         let cred = guard
@@ -423,7 +484,7 @@ impl AuthBrokerService {
         cred.blocked_until_unix_ms = None;
         cred.block_reason = None;
         let redacted = cred.to_redacted_entry(now_unix_ms);
-        guard.etag = guard.etag.saturating_add(1);
+        guard.etag = etag;
         Ok(redacted)
     }
 }

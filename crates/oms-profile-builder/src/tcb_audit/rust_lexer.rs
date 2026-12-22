@@ -70,10 +70,10 @@ fn skip_block_comment(mut body: &str) -> Result<&str, &'static str> {
     let mut depth = 1usize;
     while depth > 0 {
         if let Some(after) = body.strip_prefix("/*") {
-            depth += 1;
+            depth = depth.saturating_add(1);
             body = after;
         } else if let Some(after) = body.strip_prefix("*/") {
-            depth -= 1;
+            depth = depth.saturating_sub(1);
             body = after;
         } else {
             let mut chars = body.chars();
@@ -136,7 +136,7 @@ fn raw_token<'src>(
     after_prefix: &'src str,
 ) -> Result<(Token<'src>, &'src str), &'static str> {
     let unhashed = after_prefix.trim_start_matches('#');
-    let hashes = after_prefix.len() - unhashed.len();
+    let hashes = after_prefix.len().saturating_sub(unhashed.len());
     let Some(mut body) = unhashed.strip_prefix('"') else {
         let name = word_prefix(unhashed);
         if prefix == "r" && hashes == 1 && !name.is_empty() && !starts_with_digit(name) {
@@ -203,7 +203,11 @@ fn with_suffix<'src>(token: Token<'src>, after: &'src str) -> (Token<'src>, &'sr
 
 /// The part of `whole` before `rest`, which must be the end of `whole`.
 fn text_before<'src>(whole: &'src str, rest: &str) -> &'src str {
-    whole.get(..whole.len() - rest.len()).unwrap_or_default()
+    whole
+        .len()
+        .checked_sub(rest.len())
+        .and_then(|end| whole.get(..end))
+        .unwrap_or_default()
 }
 
 /// The longest start of `text` made of identifier characters or digits.
@@ -296,20 +300,24 @@ fn parse_hex_char(digits: &str) -> Option<char> {
 
 /// The tokens of a group whose opening delimiter was already read. `None` if it is not closed.
 pub(super) fn group_body<'tok, 'src>(tokens: &'tok [Token<'src>]) -> Option<&'tok [Token<'src>]> {
+    split_group(tokens).map(|(body, _)| body)
+}
+
+/// Like [`group_body`], but also returns the tokens after the closing delimiter.
+pub(super) fn split_group<'tok, 'src>(
+    tokens: &'tok [Token<'src>],
+) -> Option<(&'tok [Token<'src>], &'tok [Token<'src>])> {
     let mut depth = 1usize;
-    for (index, token) in tokens.iter().enumerate() {
+    let end = tokens.iter().position(|token| {
         match token {
-            Token::Punct('(' | '[' | '{') => depth += 1,
-            Token::Punct(')' | ']' | '}') => {
-                depth -= 1;
-                if depth == 0 {
-                    return tokens.get(..index);
-                }
-            }
+            Token::Punct('(' | '[' | '{') => depth = depth.saturating_add(1),
+            Token::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
             _ => {}
         }
-    }
-    None
+        depth == 0
+    })?;
+    let (body, rest) = tokens.split_at_checked(end)?;
+    Some((body, rest.split_first()?.1))
 }
 
 /// Returns `true` if `word` appears as an identifier or keyword.

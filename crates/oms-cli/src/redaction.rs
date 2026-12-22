@@ -44,7 +44,7 @@ mod tests {
     }
 
     #[test]
-    fn t1_h4_long_jwt_token_never_disables_cli_redactor() {
+    fn long_jwt_token_never_disables_cli_redactor() {
         let long_jwt = format!(
             "eyJ{}.eyJ{}.sig{}",
             "a".repeat(180),
