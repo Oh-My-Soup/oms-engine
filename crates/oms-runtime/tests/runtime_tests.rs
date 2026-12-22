@@ -233,7 +233,11 @@ fn make_tool_call_turn(resp_id: &str, calls: Vec<ToolCallSpec>) -> ProviderTurnR
         assistant_content,
         tool_calls: calls,
         finish_reason: ProviderFinishReason::ToolCalls,
-        usage: TokenUsage::default(),
+        usage: TokenUsage {
+            input_tokens: 7,
+            output_tokens: 2,
+            ..TokenUsage::default()
+        },
         replay_attachments: Vec::new(),
         continuation: None,
     }
@@ -373,6 +377,13 @@ async fn scenario_01_reverse_order_tool_completion_and_scheduler_barriers() {
         .run_turn("Run slow then fast concurrently")
         .await
         .expect("turn succeeds");
+
+    // The second request repeats the first one, so only its tokens are in the context.
+    assert_eq!(
+        (summary.usage.input_tokens, summary.usage.output_tokens),
+        (17, 7)
+    );
+    assert_eq!(summary.context_tokens, 15);
 
     // 1. Prove actual execution completed in REVERSE order (fast finished before slow)!
     assert_eq!(

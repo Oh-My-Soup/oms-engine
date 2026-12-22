@@ -34,7 +34,11 @@ pub struct TurnSummary {
     pub replayed_receipt_ids: Vec<String>,
     pub approval_invalidations: usize,
     pub broker_stale_epoch_rejections: usize,
+    /// The sum over all provider requests of the turn.
     pub usage: TokenUsage,
+    /// Tokens of the last provider request and its answer. Every request holds the whole
+    /// conversation, so this is what the context takes up now.
+    pub context_tokens: u64,
 }
 
 /// What one run collects over its provider requests and tool batches.
@@ -46,6 +50,7 @@ struct RunState {
     approval_invalidations: usize,
     broker_stale_epoch_rejections: usize,
     usage: TokenUsage,
+    context_tokens: u64,
 }
 
 /// A provider response that is journaled but not part of the transcript yet.
@@ -159,6 +164,7 @@ impl SessionCoordinator {
             approval_invalidations: 0,
             broker_stale_epoch_rejections: 0,
             usage: TokenUsage::default(),
+            context_tokens: 0,
         };
 
         for step_idx in 0..self.max_turn_steps {
@@ -182,7 +188,9 @@ impl SessionCoordinator {
             let mut response = self
                 .request_provider_turn(&mut run, *current_turn_id, effect_id, &cancel)
                 .await?;
-            accumulate_usage(&mut run.usage, response.result.usage);
+            let usage = response.result.usage;
+            accumulate_usage(&mut run.usage, usage);
+            run.context_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
 
             let has_host_calls = response
                 .result
@@ -587,6 +595,7 @@ impl SessionCoordinator {
             approval_invalidations: run.approval_invalidations,
             broker_stale_epoch_rejections: run.broker_stale_epoch_rejections,
             usage: run.usage,
+            context_tokens: run.context_tokens,
         })
     }
 
