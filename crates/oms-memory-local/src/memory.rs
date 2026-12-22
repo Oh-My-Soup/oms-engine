@@ -565,9 +565,11 @@ impl LocalMemorySystem {
             params![skey, scope_json, deleted_at_i64],
         )
         .map_err(sqlite_err)?;
+        // The clock can have been set back since the last deletion, which must stay in force.
         tx.execute(
             "INSERT INTO scope_erasures (scope_key, erased_at) VALUES (?1, ?2)
-             ON CONFLICT(scope_key) DO UPDATE SET erased_at = excluded.erased_at",
+             ON CONFLICT(scope_key) DO UPDATE
+                 SET erased_at = MAX(scope_erasures.erased_at, excluded.erased_at)",
             params![skey, deleted_at_i64],
         )
         .map_err(sqlite_err)?;

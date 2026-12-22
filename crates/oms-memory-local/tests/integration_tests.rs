@@ -1480,3 +1480,36 @@ fn a_contribution_cannot_leave_its_block() {
     let ordinary = "if a < b && c > d { print(\"<b>\") }";
     assert!(render("local", ordinary).contains(ordinary));
 }
+
+/// Deleting a scope again after the clock was set back does not let exchanges from before the first
+/// deletion in.
+#[tokio::test]
+async fn a_clock_that_was_set_back_does_not_undo_a_deletion() {
+    let tmp = TempDirGuard::new("clock_back");
+    let db_path = tmp.dir.join("memory.sqlite");
+    let memory = LocalMemorySystem::open(&db_path).unwrap();
+    let scope = project_scope("repo");
+    memory.delete_scope(&scope).await.unwrap();
+    // The first deletion happened while the clock was ahead.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let changed = conn
+        .execute("UPDATE scope_erasures SET erased_at = 9000000000000", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(conn);
+
+    memory.delete_scope(&scope).await.unwrap();
+
+    let mut record = retention_record(&memory, "ret:5:1:1:local", b"content");
+    record.created_at_unix_ms = 8_999_999_999_999;
+    let refused = memory
+        .retain_exchange(record.clone(), b"content", &scope)
+        .await
+        .expect_err("the exchange is older than the first deletion");
+    assert!(matches!(refused, SdkError::MemoryDeleted(_)), "{refused}");
+    record.created_at_unix_ms = 9_000_000_000_001;
+    memory
+        .retain_exchange(record, b"content", &scope)
+        .await
+        .unwrap();
+}
