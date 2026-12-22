@@ -93,24 +93,22 @@ pub(super) fn extract_manifest_target_paths(
     Ok(out)
 }
 
+/// The crate root of the library, or of the program if the crate has no library.
+///
+/// `None` if a `[lib]` section leads to another file than the usual one, as Cargo permits in
+/// edition 2015. An innocent `src/main.rs` must not stand in for that file.
 pub(super) fn resolve_crate_root_rel_path(
     cargo_doc: &toml::Value,
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Option<String> {
-    if let Some(custom) = cargo_doc
-        .get("lib")
-        .and_then(|lib| lib.get("path"))
-        .and_then(toml::Value::as_str)
-    {
-        if files.contains_key(custom) {
-            return Some(custom.to_owned());
-        }
-    }
-    if files.contains_key("src/lib.rs") {
-        return Some("src/lib.rs".to_owned());
-    }
-    if files.contains_key("src/main.rs") {
-        return Some("src/main.rs".to_owned());
-    }
-    None
+    let lib = cargo_doc.get("lib");
+    let candidates = match lib.and_then(|lib| lib.get("path")) {
+        Some(path) => vec![path.as_str()?],
+        None if lib.is_some() => vec!["src/lib.rs"],
+        None => vec!["src/lib.rs", "src/main.rs"],
+    };
+    candidates
+        .into_iter()
+        .find(|path| files.contains_key(*path))
+        .map(str::to_owned)
 }

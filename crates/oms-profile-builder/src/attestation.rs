@@ -104,7 +104,7 @@ pub struct TcbBuildAttestation {
 impl TcbBuildAttestation {
     /// Construct an attestation from `payload`, computing its canonical SHA-256 self-digest
     /// and optionally signing with `signing_key` (pure deterministic RFC 8032 Ed25519).
-    pub fn build_and_sign(
+    pub(crate) fn build_and_sign(
         mut payload: TcbBuildAttestationPayload,
         signing_key: Option<&SigningKey>,
     ) -> Result<Self, ProfileBuildError> {
@@ -157,7 +157,7 @@ impl TcbBuildAttestation {
     }
 
     /// Extract the unsigned payload view for canonical digesting and signature verification.
-    pub fn to_payload(&self) -> TcbBuildAttestationPayload {
+    fn to_payload(&self) -> TcbBuildAttestationPayload {
         TcbBuildAttestationPayload {
             attestation_schema_version: self.attestation_schema_version.clone(),
             profile_schema_version: self.profile_schema_version.clone(),
@@ -179,7 +179,7 @@ impl TcbBuildAttestation {
     }
 
     /// Render deterministic pretty JSON with a trailing newline.
-    pub fn to_deterministic_json_string(&self) -> Result<String, ProfileBuildError> {
+    pub(crate) fn to_deterministic_json_string(&self) -> Result<String, ProfileBuildError> {
         let mut json = serde_json::to_string_pretty(self)
             .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
         json.push('\n');
@@ -236,10 +236,11 @@ impl TcbBuildAttestation {
                         "invalid public_key_hex: {error}"
                     ))
                 })?;
-                let pk_bytes: [u8; 32] = pk_bytes_vec.try_into().map_err(|_| {
-                    ProfileBuildError::AttestationVerificationFailed(
-                        "Ed25519 public key must be 32 bytes".to_owned(),
-                    )
+                let pk_bytes: [u8; 32] = pk_bytes_vec.try_into().map_err(|bytes: Vec<u8>| {
+                    ProfileBuildError::AttestationVerificationFailed(format!(
+                        "Ed25519 public key must be 32 bytes, found {}",
+                        bytes.len()
+                    ))
                 })?;
                 let embedded_vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|error| {
                     ProfileBuildError::AttestationVerificationFailed(format!(
@@ -280,11 +281,7 @@ impl TcbBuildAttestation {
 }
 
 fn build_signing_message(canonical_payload_bytes: &[u8]) -> Vec<u8> {
-    let mut msg =
-        Vec::with_capacity(ATTESTATION_SIGNING_DOMAIN.len() + canonical_payload_bytes.len());
-    msg.extend_from_slice(ATTESTATION_SIGNING_DOMAIN);
-    msg.extend_from_slice(canonical_payload_bytes);
-    msg
+    [ATTESTATION_SIGNING_DOMAIN, canonical_payload_bytes].concat()
 }
 
 /// Serialize a [`serde_json::Value`] into deterministic compact canonical JSON bytes
@@ -319,10 +316,10 @@ fn write_canonical_json_value(
             out.push(b']');
         }
         serde_json::Value::Object(map) => {
-            let mut sorted_keys: Vec<&String> = map.keys().collect();
-            sorted_keys.sort();
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(key, _)| key.as_str());
             out.push(b'{');
-            for (idx, key) in sorted_keys.iter().enumerate() {
+            for (idx, (key, value)) in entries.into_iter().enumerate() {
                 if idx > 0 {
                     out.push(b',');
                 }
@@ -330,7 +327,7 @@ fn write_canonical_json_value(
                     .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
                 out.extend_from_slice(&key_bytes);
                 out.push(b':');
-                write_canonical_json_value(&map[*key], out)?;
+                write_canonical_json_value(value, out)?;
             }
             out.push(b'}');
         }

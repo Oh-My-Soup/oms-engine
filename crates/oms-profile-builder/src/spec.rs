@@ -89,7 +89,7 @@ impl ProfileTransport {
     }
 
     /// Map this profile transport onto its [`oms_contracts::ModuleTransport`].
-    pub const fn module_transport(self) -> ModuleTransport {
+    pub(crate) const fn module_transport(self) -> ModuleTransport {
         match self {
             Self::TrustedStatic => ModuleTransport::StaticRust,
             Self::ConfinedNative => ModuleTransport::NativeRpcStdio,
@@ -148,7 +148,7 @@ pub enum ProfileSlotKind {
 
 impl ProfileSlotKind {
     /// Underlying OMS v2 [`ContractSlot`] (note: `Observer` is the RFC-0001 §4.4 Slot 2 companion).
-    pub const fn contract_slot(self) -> ContractSlot {
+    pub(crate) const fn contract_slot(self) -> ContractSlot {
         match self {
             Self::Provider => ContractSlot::Provider,
             Self::Memory | Self::Observer => ContractSlot::Memory,
@@ -196,7 +196,7 @@ pub struct ProfileModuleSpec {
 impl ProfileModuleSpec {
     /// Convert `crate_name` (e.g. `"oms-provider-openai"`) into its valid Rust extern crate identifier
     /// (`"oms_provider_openai"`).
-    pub fn rust_crate_ident(&self) -> Result<String, ProfileBuildError> {
+    pub(crate) fn rust_crate_ident(&self) -> Result<String, ProfileBuildError> {
         let raw = self.crate_name.as_deref().ok_or_else(|| {
             ProfileBuildError::InvalidProfileSpec(format!(
                 "module `{}` with transport `{}` must specify `crate_name`",
@@ -291,7 +291,7 @@ impl ProfileSpec {
     }
 
     /// Return all `(ProfileSlotKind, &ProfileModuleSpec)` entries in canonical slot declaration order.
-    pub fn all_modules(&self) -> Vec<(ProfileSlotKind, &ProfileModuleSpec)> {
+    pub(crate) fn all_modules(&self) -> Vec<(ProfileSlotKind, &ProfileModuleSpec)> {
         let mut out = Vec::new();
         for module in &self.providers {
             out.push((ProfileSlotKind::Provider, module));

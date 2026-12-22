@@ -11,7 +11,9 @@ use ed25519_dalek::SigningKey;
 use super::{
     bundle::AssembleOptions,
     codegen::CodegenModuleEntry,
-    toolchain::{augmented_toolchain_path, cargo_registry_cache_dir, resolve_tool_binary},
+    toolchain::{
+        augmented_toolchain_path, cargo_registry_cache_dir, resolve_rustc, resolve_tool_binary,
+    },
 };
 use crate::{attestation::TcbBuildAttestation, error::ProfileBuildError, spec::ProfileSpec};
 
@@ -24,6 +26,7 @@ pub(super) fn compile_and_verify_profile_binary(
     options: &AssembleOptions,
 ) -> Result<PathBuf, ProfileBuildError> {
     let cargo_bin = resolve_tool_binary(options.cargo_bin.as_deref(), "cargo");
+    let rustc_bin = resolve_rustc(options.rustc_bin.as_deref());
     let target_dir = options
         .cargo_target_dir
         .clone()
@@ -34,6 +37,7 @@ pub(super) fn compile_and_verify_profile_binary(
     if has_local_cache {
         let offline_res = run_cargo_build(
             &cargo_bin,
+            &rustc_bin,
             cargo_toml_path,
             &target_dir,
             options.release_mode,
@@ -53,6 +57,7 @@ pub(super) fn compile_and_verify_profile_binary(
             if is_resolution_issue {
                 run_cargo_build(
                     &cargo_bin,
+                    &rustc_bin,
                     cargo_toml_path,
                     &target_dir,
                     options.release_mode,
@@ -65,6 +70,7 @@ pub(super) fn compile_and_verify_profile_binary(
     } else {
         run_cargo_build(
             &cargo_bin,
+            &rustc_bin,
             cargo_toml_path,
             &target_dir,
             options.release_mode,
@@ -232,6 +238,7 @@ pub(super) fn compile_and_verify_profile_binary(
 
 fn run_cargo_build(
     cargo_bin: &Path,
+    rustc_bin: &Path,
     cargo_toml_path: &Path,
     target_dir: &Path,
     release_mode: bool,
@@ -240,6 +247,8 @@ fn run_cargo_build(
     let mut cmd = Command::new(cargo_bin);
     cmd.env("PATH", augmented_toolchain_path());
     cmd.env("CARGO_TARGET_DIR", target_dir);
+    // The attestation names the version of this compiler.
+    cmd.env("RUSTC", rustc_bin);
     // Generated `src/main.rs` enforces `#![forbid(unsafe_code)]` and `#![deny(warnings)]`
     // directly at crate root without coupling to transient lints in sibling path crates.
     cmd.env_remove("RUSTFLAGS");

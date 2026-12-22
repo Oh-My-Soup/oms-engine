@@ -271,11 +271,7 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
     // Collect and validate any explicit `[lib] path = ...` and `[[bin]] path = ...` paths.
     let explicit_target_paths = extract_manifest_target_paths(&cargo_doc, &crate_name)?;
 
-    #[expect(
-        clippy::case_sensitive_file_extension_comparisons,
-        reason = "Rust module files use a lowercase `.rs` suffix; other target names come from the manifest"
-    )]
-    let has_any_rs = merkle_files.keys().any(|path| path.ends_with(".rs"))
+    let has_any_rs = merkle_files.keys().any(|path| has_extension(path, "rs"))
         || explicit_target_paths
             .iter()
             .any(|path| merkle_files.contains_key(path));
@@ -294,12 +290,8 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
     let mut scan_queue: VecDeque<String> = VecDeque::new();
     let mut scanned: BTreeSet<String> = BTreeSet::new();
 
-    #[expect(
-        clippy::case_sensitive_file_extension_comparisons,
-        reason = "Rust module files use a lowercase `.rs` suffix; `[lib]` and `[[bin]]` paths, build scripts and directives are queued below"
-    )]
     for rel in merkle_files.keys() {
-        if (rel.ends_with(".rs") || rel.ends_with(".inc")) && scanned.insert(rel.clone()) {
+        if (has_extension(rel, "rs") || has_extension(rel, "inc")) && scanned.insert(rel.clone()) {
             scan_queue.push_back(rel.clone());
         }
     }
@@ -409,6 +401,12 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         allows_unsafe_attr,
         has_unsafe_token,
     })
+}
+
+/// Compares without case: where the file system ignores it, `mod evil;` also loads `evil.RS`.
+fn has_extension(path: &str, extension: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, found)| found.eq_ignore_ascii_case(extension))
 }
 
 fn has_store_archive_suffix(path: &Path) -> bool {

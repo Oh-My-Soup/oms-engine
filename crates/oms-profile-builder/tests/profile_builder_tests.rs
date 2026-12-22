@@ -1155,10 +1155,10 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
 }
 
 // ============================================================================
-// Test 8 (T1-C2): `rust_constructor_expr` code injection and unapproved expr fail closed
+// Test 8: `rust_constructor_expr` code injection and unapproved expr fail closed
 // ============================================================================
 #[test]
-fn test_8_t1_c2_rust_constructor_expr_injection_and_unapproved_expr_fail_closed() {
+fn test_8_rust_constructor_expr_injection_and_unapproved_expr_fail_closed() {
     let scratch = TempDir::new().expect("temp scratch");
     let crate_dir = scratch.path().join("oms-ctor-safe");
     write_synthetic_crate(
@@ -1287,11 +1287,11 @@ fn test_8_t1_c2_rust_constructor_expr_injection_and_unapproved_expr_fail_closed(
 }
 
 // ============================================================================
-// Test 9 (T1-M4): Hidden `extra/evil.rs`, `include!("src/payload.inc")`, and
+// Test 9: Hidden `extra/evil.rs`, `include!("src/payload.inc")`, and
 //                 crate-escaping `#[path = ...]` / `include!(...)` are audited & bounded
 // ============================================================================
 #[test]
-fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
+fn test_9_full_crate_tree_merkle_and_include_path_audit() {
     let scratch = TempDir::new().expect("temp scratch");
 
     // 1. Extra file outside `src/` (`extra/evil.rs`) MUST change `tree_sha256` and trigger unsafe audit.
@@ -1409,11 +1409,11 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
 }
 
 // ============================================================================
-// Test 10 (L6 & L7): Zero hardcoded workstation paths in assembler & honest
+// Test 10: Zero hardcoded workstation paths in assembler & honest
 //                    `linkage_probe_attestation` + `RuntimeModuleInventory` metadata
 // ============================================================================
 #[test]
-fn l6_l7_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
+fn test_10_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
     let assembler_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/assembler");
     assert!(
         assembler_dir.join("toolchain.rs").is_file(),
@@ -1424,14 +1424,14 @@ fn l6_l7_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
         let source = fs::read_to_string(&path).expect("read assembler source");
         assert!(
             !source.contains("/home/oms"),
-            "L6 regression: `{}` must not hardcode workstation path `/home/oms`",
+            "`{}` must not hardcode workstation path `/home/oms`",
             path.display()
         );
     }
 
     let scratch = TempDir::new().expect("temp scratch");
     let openai_sha = compute_crate_tcb_digest(&provider_openai_path()).expect("hash openai");
-    let mut profile = base_profile("l7-honest-probe", "oms-l7-honest-probe");
+    let mut profile = base_profile("honest-probe", "oms-honest-probe");
     assert_eq!(profile.profile_kind(), ProfileKind::LinkageProbeAttestation);
     assert_eq!(
         profile.profile_kind_str(),
@@ -1450,7 +1450,7 @@ fn l6_l7_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
 
     let opt_in = TcbOptInManifest {
         opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
-        profile_name: "l7-honest-probe".to_owned(),
+        profile_name: "honest-probe".to_owned(),
         approved_by: "secops@oms.local".to_owned(),
         approved_modules: vec![make_approval(
             "oms/provider-openai",
@@ -1459,9 +1459,9 @@ fn l6_l7_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
         )],
     };
 
-    let out_dir = scratch.path().join("l7-out");
+    let out_dir = scratch.path().join("honest-out");
     let report = assemble_profile_bundle(&profile, &opt_in, &out_dir, &AssembleOptions::default())
-        .expect("assemble l7 bundle");
+        .expect("assemble the bundle");
 
     assert_eq!(
         report.attestation.profile_kind,
@@ -1943,4 +1943,83 @@ fn test_11_ordinary_macros_are_accepted() {
         )
         .expect(macros);
     }
+}
+
+/// A file system that ignores case opens these under another name than the audit reads.
+#[test]
+fn test_11_case_does_not_hide_a_file() {
+    let unsafe_code = "pub fn f() { unsafe {} }\n";
+    for (lib_rs, hidden) in [
+        ("#![forbid(unsafe_code)]\nmod evil;\n", "src/evil.RS"),
+        (
+            "#![forbid(unsafe_code)]\ninclude!(\"evil.txt\");\n",
+            "src/EVIL.txt",
+        ),
+    ] {
+        let audit = audit_synthetic("", lib_rs, &[(hidden, unsafe_code), ("other/evil.txt", "")])
+            .expect("audit crate");
+        assert!(audit.has_unsafe_token, "{hidden}");
+    }
+
+    let root_lib = "[lib]\npath = \"lib.rs\"";
+    let forbid = "#![forbid(unsafe_code)]\n";
+    let module = format!("{forbid}mod TARGET;\n");
+    assert!(refusal(root_lib, "", &[("lib.rs", &module)]).contains("target/"));
+    let directive = format!("{forbid}#[path = \"Target/x.rs\"]\nmod x;\n");
+    let refused = refusal(
+        root_lib,
+        "",
+        &[("lib.rs", &directive), ("other/Target/x.rs", "")],
+    );
+    assert!(refused.contains("target/"), "{refused}");
+    let ds_store = format!("{forbid}#[path = \".ds_store\"]\nmod x;\n");
+    let refused = refusal("", &ds_store, &[("other/.ds_store", "")]);
+    assert!(refused.contains("skips"), "{refused}");
+}
+
+/// In edition 2015 Cargo takes `src/<name>.rs` as the library if `src/lib.rs` is missing.
+#[test]
+fn test_11_a_program_does_not_vouch_for_the_library() {
+    let scratch = TempDir::new().expect("temp scratch");
+    let dir = scratch.path().join("legacy");
+    write_synthetic_crate(&dir, "legacy", "[lib]\nname = \"legacy\"", "", None);
+    fs::remove_file(dir.join("src/lib.rs")).expect("remove src/lib.rs");
+    fs::write(dir.join("src/legacy.rs"), "pub fn f() {}\n").expect("write src/legacy.rs");
+    fs::write(
+        dir.join("src/main.rs"),
+        "#![forbid(unsafe_code)]\nfn main() {}\n",
+    )
+    .expect("write src/main.rs");
+    assert!(!audit_crate_tcb(&dir).expect("audit crate").forbids_unsafe);
+}
+
+#[test]
+fn test_11_deeply_nested_cfg_attr_is_refused() {
+    let levels = 200_000;
+    let source = format!(
+        "#![forbid(unsafe_code)]\n#[{}inline{}]\nfn f() {{}}\n",
+        "cfg_attr(all(), ".repeat(levels),
+        ")".repeat(levels)
+    );
+    let refused = refusal("", &source, &[]);
+    assert!(refused.contains("nested too deeply"), "{refused}");
+}
+
+/// rustc reads a pipe like a source file, but the digest would not cover it.
+#[cfg(unix)]
+#[test]
+fn test_11_special_files_are_refused() {
+    let scratch = TempDir::new().expect("temp scratch");
+    let dir = scratch.path().join("special");
+    write_synthetic_crate(
+        &dir,
+        "special",
+        "",
+        "#![forbid(unsafe_code)]\nmod evil;\n",
+        None,
+    );
+    let _socket = std::os::unix::net::UnixListener::bind(dir.join("src/evil.rs"))
+        .expect("create a socket file");
+    let error = audit_crate_tcb(&dir).expect_err("a socket is not a source file");
+    assert!(error.to_string().contains("regular file"), "{error}");
 }
