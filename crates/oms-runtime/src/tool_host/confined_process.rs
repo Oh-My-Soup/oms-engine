@@ -39,7 +39,7 @@ impl CallError {
 
 /// Running OS-confined Protobuf RPC tool subprocess tagged with its [`AuthorizationDomain`].
 ///
-/// A supervisor task kills the entire confined process group (`-pgid`) when the RPC endpoint
+/// A supervisor task kills the entire confined process tree when the RPC endpoint
 /// closes or the host grant ends. Dropping the final `Arc<ConfinedRpcToolHandle>` closes the
 /// endpoint.
 pub struct ConfinedRpcToolHandle {
@@ -70,7 +70,6 @@ impl std::fmt::Debug for ConfinedRpcToolHandle {
             .field("artifact_digest", &self.identity.artifact_digest)
             .field("authorization_domain", &self.authorization_domain)
             .field("pid", &self.applied_confinement.pid)
-            .field("pgid", &self.applied_confinement.pgid)
             .field("tool_count", &self.discovered_tools.len())
             .finish()
     }
@@ -275,14 +274,14 @@ impl ConfinedRpcToolHandle {
         }
     }
 
-    /// Gracefully shut down the RPC transport and kill+reap the confined process group (`-pgid`).
+    /// Gracefully shut down the RPC transport and kill+reap the confined process tree.
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
         self.client.shutdown();
         let mut child = self.child.lock().await;
         child.kill_tree().await.map_err(|error| {
             RuntimeError::Internal(format!(
-                "failed to kill_tree confined module `{}` (pgid {}): {error}",
-                self.identity.module_id, self.applied_confinement.pgid
+                "failed to kill_tree confined module `{}` (pid {}): {error}",
+                self.identity.module_id, self.applied_confinement.pid
             ))
         })?;
         Ok(())

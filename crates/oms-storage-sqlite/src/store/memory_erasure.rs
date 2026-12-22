@@ -4,17 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use oms_contracts::{
-    ExecutionContextScope, InjectionReceipt, LeaseEpoch, ReplayAttachment, RetentionRecord,
-    SessionHeader, SessionId, StorageFence,
+    ExecutionContextScope, IdempotencyKey, InjectionReceipt, LeaseEpoch, ReplayAttachment,
+    RetentionRecord, SessionHeader, SessionId, StorageFence,
 };
 use oms_sdk::SdkError;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::de::DeserializeOwned;
 
 use super::{
     SqliteSessionStore,
     blobs::{referenced_blobs_tx, release_blob_scope_tx},
-    lease::check_and_bump_fence_tx,
+    lease::{check_and_bump_fence_tx, validate_lease_tx},
     receipts::erase_receipt_content_tx,
 };
 use crate::schema::{
@@ -102,6 +102,46 @@ impl SqliteSessionStore {
         tx.commit().map_err(sqlite_err)?;
         erasure.wal_truncated = truncate_wal(&conn)?;
         Ok(erasure)
+    }
+}
+
+impl SqliteSessionStore {
+    /// Delete a retention record that its backend refused with [`SdkError::MemoryDeleted`], and
+    /// its payload if nothing else refers to it. Returns `false` if the record does not exist.
+    ///
+    /// Like [`Self::ack_retention`] this needs the lease in `fence`, but not its revision.
+    pub fn discard_retention(
+        &self,
+        fence: &StorageFence,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<bool, SdkError> {
+        let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+        validate_lease_tx(&tx, fence)?;
+        let record_json: Option<String> = tx
+            .query_row(
+                "SELECT record_json FROM retention_outbox
+                 WHERE idempotency_key = ?1 AND session_id = ?2",
+                params![idempotency_key.as_str(), session_id_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let Some(json) = record_json else {
+            return Ok(false);
+        };
+        let record: RetentionRecord = parse_json(&json, "record_json")?;
+        erase_outbox_tx(
+            &tx,
+            session_id_i64,
+            &[record],
+            &mut MemoryErasure::default(),
+        )?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(true)
     }
 }
 

@@ -1,10 +1,11 @@
 //! Where the OMS programs keep their data by default, and which of them share a grant store.
 
 use std::{
-    ffi::OsString,
     fs,
     path::{Path, PathBuf},
 };
+
+use oms_platform_user::data_home;
 
 use crate::error::StoreError;
 
@@ -19,9 +20,9 @@ pub(crate) const SHARED_DIR_NAME: &str = "oms";
 pub(crate) const PROGRAM_DIR_NAMES: [&str; 2] = ["oms-v2", "oms-next"];
 
 /// Default data directory `dir_name` of a program: `$XDG_DATA_HOME/<dir_name>`, or
-/// `~/.local/share/<dir_name>`.
+/// `~/.local/share/<dir_name>`. On Windows `%LOCALAPPDATA%\<dir_name>`.
 ///
-/// Fails if neither variable holds an absolute path. A fixed name in the temporary directory
+/// Fails if the environment names no absolute path. A fixed name in the temporary directory
 /// would let another local user create the directory first.
 pub fn default_data_dir(dir_name: &str) -> Result<PathBuf, StoreError> {
     data_home()
@@ -33,18 +34,6 @@ pub fn default_data_dir(dir_name: &str) -> Result<PathBuf, StoreError> {
 /// store. Any other directory has its own grant store.
 pub(crate) fn shared_data_home(data_dir: &Path) -> Option<PathBuf> {
     data_home().filter(|home| uses_shared_store(data_dir, home))
-}
-
-fn data_home() -> Option<PathBuf> {
-    data_home_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
-}
-
-fn data_home_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    let absolute = |raw: OsString| Some(PathBuf::from(raw)).filter(|path| path.is_absolute());
-    xdg_data_home.and_then(absolute).or_else(|| {
-        home.and_then(absolute)
-            .map(|dir| dir.join(".local").join("share"))
-    })
 }
 
 fn uses_shared_store(data_dir: &Path, data_home: &Path) -> bool {
@@ -65,23 +54,6 @@ fn is_same_dir(left: &Path, right: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn data_home_needs_an_absolute_path() {
-        let os = |raw: &str| Some(OsString::from(raw));
-        assert_eq!(
-            data_home_from(os("/xdg"), os("/home/user")),
-            Some(PathBuf::from("/xdg"))
-        );
-        for ignored in [None, os(""), os("relative")] {
-            assert_eq!(
-                data_home_from(ignored, os("/home/user")),
-                Some(PathBuf::from("/home/user/.local/share"))
-            );
-        }
-        assert_eq!(data_home_from(None, None), None);
-        assert_eq!(data_home_from(os("relative"), os("")), None);
-    }
 
     #[test]
     fn only_default_data_directories_share_a_grant_store() {

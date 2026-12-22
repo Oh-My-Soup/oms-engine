@@ -14,7 +14,7 @@
 //!   authenticated [`OciAuthAnchor`] (`VerifiedTufTarget` or `SignedTargetAttestation`), and the
 //!   downloaded `/v2/<repo>/blobs/sha256:<layer_digest>` bytes are SHA-256 verified and checked
 //!   through `oms-store-kernel` (`ArchiveBudget` + `validate_relative_components`) prior to
-//!   confined `openat2` extraction.
+//!   confined extraction.
 //!
 //! [`StoreError::OciMutableTagRejected`]: crate::error::StoreError::OciMutableTagRejected
 

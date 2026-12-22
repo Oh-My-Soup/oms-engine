@@ -5,11 +5,11 @@
 
 use std::path::Path;
 
-use oms_contracts::{ModuleManifest, StoreTrustRootId};
+use oms_contracts::{ModuleManifest, StoreTrustRootId, TargetTriple};
 use oms_store::{
     STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME, SignedTargetEntry, StoreConfig, StoreKeypair,
-    StoreManager, TrustedStoreRoot, VerifyReport, execution_context_key, package_module_tar_gz,
-    sign_local_store, write_packaged_artifact_to_store,
+    StoreManager, TrustedStoreRoot, VerifyReport, execution_context_key, manifest_for_publishing,
+    package_module_tar_gz, sign_local_store, write_packaged_artifact_to_store,
 };
 use serde::Serialize;
 
@@ -40,6 +40,8 @@ pub struct PublishDevRequest<'a> {
     pub trust_root: &'a str,
     pub manifest: &'a Path,
     pub binary: &'a Path,
+    /// Target triple that a native `binary` was built for. `None` is the target of this program.
+    pub target: Option<&'a str>,
 }
 
 /// Options of `store install`.
@@ -128,8 +130,13 @@ pub fn init_dev(request: &InitDevRequest<'_>, json_output: bool) -> AdminResult<
         println!("  trust_root : {}", out.trust_root_id);
         println!("  store_dir  : {}", out.store_dir.display());
         println!(
-            "  secret_key : {} (mode 0600)",
-            out.secret_key_path.display()
+            "  secret_key : {} ({})",
+            out.secret_key_path.display(),
+            if cfg!(unix) {
+                "mode 0600"
+            } else {
+                "only you can read it"
+            }
         );
         println!("  public_key : {}", out.public_key_path.display());
         println!("  pubkey_hex : {}", out.public_key_hex);
@@ -143,7 +150,8 @@ pub fn init_dev(request: &InitDevRequest<'_>, json_output: bool) -> AdminResult<
 pub fn publish_dev(request: &PublishDevRequest<'_>, json_output: bool) -> AdminResult<()> {
     let trust_root_id = parse_trust_root_id("--trust-root", request.trust_root)?;
     let keypair = load_store_keypair("--key-file", request.key_file)?;
-    let (manifest, binary_bytes) = read_module_source(request.manifest, request.binary)?;
+    let (manifest, binary_bytes) =
+        read_module_source(request.manifest, request.binary, request.target)?;
     let mut targets = load_existing_targets(request.store_dir, &trust_root_id, &keypair)?;
 
     let packaged = package_module_tar_gz(&manifest, &binary_bytes, &[])
@@ -191,10 +199,11 @@ pub fn publish_dev(request: &PublishDevRequest<'_>, json_output: bool) -> AdminR
     Ok(())
 }
 
-/// Read the `--manifest` and `--binary` files of a module to publish.
+/// Read the `--manifest` and `--binary` files of a module to publish for `--target`.
 pub(crate) fn read_module_source(
     manifest_path: &Path,
     binary_path: &Path,
+    target: Option<&str>,
 ) -> AdminResult<(ModuleManifest, Vec<u8>)> {
     let manifest_toml = read_text("--manifest", manifest_path)?;
     let manifest = ModuleManifest::from_toml_str(&manifest_toml).map_err(|error| {
@@ -204,6 +213,12 @@ pub(crate) fn read_module_source(
         )
     })?;
     let binary_bytes = read_bytes("--binary", binary_path)?;
+    let target = target
+        .map(|raw| TargetTriple::new(raw.trim()))
+        .transpose()
+        .map_err(|error| format!("invalid --target: {error}"))?;
+    let manifest = manifest_for_publishing(manifest, &binary_bytes, target)
+        .map_err(|error| format!("cannot publish `{}`: {error}", binary_path.display()))?;
     Ok((manifest, binary_bytes))
 }
 

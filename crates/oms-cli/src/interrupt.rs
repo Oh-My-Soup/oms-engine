@@ -2,29 +2,14 @@
 
 use std::future::pending;
 
-use tokio::signal::{
-    ctrl_c,
-    unix::{SignalKind, signal},
-};
+use oms_platform_user::Termination;
 
-/// Resolve at the next Ctrl-C or SIGTERM. Never resolves if no handler can be installed; the
+/// Resolve at the next Ctrl-C, SIGTERM or SIGHUP, or on Windows when the console sends the event for
+/// Ctrl-C, Ctrl-Break or the end of the console. Never resolves if no handler can be installed; the
 /// signal then ends the process as usual.
 pub(crate) async fn wait_for_interrupt() {
-    let interrupted = async {
-        if ctrl_c().await.is_err() {
-            pending::<()>().await;
-        }
-    };
-    let terminated = async {
-        match signal(SignalKind::terminate()) {
-            Ok(mut stream) => {
-                stream.recv().await;
-            }
-            Err(_) => pending::<()>().await,
-        }
-    };
-    tokio::select! {
-        () = interrupted => {}
-        () = terminated => {}
+    match Termination::listen() {
+        Ok(mut termination) => termination.received().await,
+        Err(_) => pending().await,
     }
 }

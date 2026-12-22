@@ -432,7 +432,7 @@ SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assu
 - A filter on `arg0` of `prctl` that blocks `PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE` and `PR_SET_PTRACER`.
 - A filter on `arg0` of `prlimit64` that allows only pid 0, the calling process. A module cannot read or change the resource limits of another process.
 - Process groups. `ConfinedChild` tracks `pgid_killed` separately from reaping the leader, so `kill_tree(-pgid)` and `Drop` also end orphaned grandchildren.
-- File access through `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+- File access relative to an open folder, one path component at a time and without following links: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux, `openat(O_NOFOLLOW)` on macOS, `NtCreateFile` relative to the parent handle on Windows.
 
 `ToolHost` in `oms-runtime` supervises each module process:
 
@@ -611,7 +611,7 @@ A prompt is needed if the call can write, start a program, use the network or a 
 
 After dispatch, only an answer of the tool itself counts as a failure. A lost connection, a timeout, a cancellation, a panic or a result that cannot be sent ends that call as `OutcomeUnknown`, and the other calls go on. A module built for wire protocol version 1 reports a panic like a failure of the tool.
 
-If a run is dropped during a call, the host cancels the call and keeps listening until the cancel deadline. `observe_late_evidence` and the journal get the answer of the module, and the transcript keeps `OutcomeUnknown`.
+If a run is dropped during a call, the host cancels the call and keeps listening until the cancel deadline. `observe_late_evidence` and the journal get the answer of the module, and the transcript keeps `OutcomeUnknown`. At exit, a program waits for such answers for 2 seconds before it stops the tools.
 
 A provider error after dispatch never proves that the request was not sent, because a provider can fail after a redirect or a retry. The request becomes `OutcomeUnknown` and its contributions `DeliveryUnknown`, or `Acknowledged` if the provider had confirmed the request. Session memory that no completed exchange carried is sent again with the same frozen bytes under a new injection ID.
 
@@ -631,7 +631,7 @@ A provider response is journaled with the acknowledgement of its contributions b
 ### Signatures and archives
 
 - `SignedTufRole::count_valid_signatures` in `oms-store` counts each signer once, by `key_id` and by normalized 32-byte Ed25519 public key. Only then does it pass `valid_sigs` to `TufVerifierState`.
-- `validate_archive_with_kernel` passes each tar entry's path components, decompressed size and `normalized_path_hash` to `oms_store_kernel::ArchiveBudget::admit_entry`. This happens before extraction with `openat2`.
+- `validate_archive_with_kernel` passes each tar entry's path components, decompressed size and `normalized_path_hash` to `oms_store_kernel::ArchiveBudget::admit_entry`. This happens before the confined extraction.
 
 ### Memory deletion
 
@@ -639,7 +639,7 @@ A provider response is journaled with the acknowledgement of its contributions b
 
 - It advances the lease epoch of every session of the scope except the caller's own. An open session fails at its next write and must be resumed.
 - A retention record keeps the scope that its session had when the exchange was made. Resuming a session in another project does not move its old exchanges there.
-- A provider response that recovery adopts from the journal keeps the time of its journal entry in its retention records. The backends refuse records from before the last deletion of the scope.
+- A provider response that recovery adopts from the journal keeps the time of its journal entry in its retention records. The backends refuse records from before the last deletion of the scope, and the runtime then deletes the refused record.
 - Contributions of middleware are instructions and are not deleted.
 
 ### Session moves

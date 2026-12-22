@@ -2,7 +2,7 @@
 //! (RFC-0001 §4.2, §4.3, §5.3, Phases 1C & 1E, Scenarios 3, 7, 8, 9, 13, 14).
 //!
 //! Enforces:
-//! - Mandatory fail-closed Linux confinement (`oms-confinement`) with zero direct
+//! - Mandatory fail-closed OS confinement (`oms-confinement`) with zero direct
 //!   filesystem paths, `allow_network = false`, and `allow_subprocess = false`.
 //! - Strict authorization-domain isolation: confined processes are tagged with
 //!   `authorization_domain_id` and are NEVER reused across incompatible domains (`B5`).
@@ -11,7 +11,7 @@
 //! - The verified grant is the module authority layer: a tool that asks for more is refused at
 //!   load, every call is limited to the grant, and a grant that ends stops the module.
 //! - Every spawned process gets a fresh `ConnectionEpoch`, and a supervisor task kills its process
-//!   group (`kill_tree()`) when the RPC endpoint closes for any reason.
+//!   tree (`kill_tree()`) when the RPC endpoint closes for any reason.
 
 mod confined_process;
 mod late_reply;

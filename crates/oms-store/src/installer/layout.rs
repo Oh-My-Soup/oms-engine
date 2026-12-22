@@ -8,10 +8,11 @@ use std::{
 
 use oms_contracts::{ArtifactDigest, ContentDigest, ExecutionContextScope};
 use oms_platform_fs_safe::ExtractLimits;
+use oms_platform_user::TEMP_FILE_PREFIX;
 
 use super::{integrity::load_json_no_symlink, records::ActiveModulePointer};
 use crate::{
-    durable_files::{TEMP_FILE_PREFIX, remove_tree_best_effort},
+    durable_files::remove_tree_best_effort,
     error::StoreError,
     grants::{HostGrantStore, execution_context_key},
     tuf::TufStateStore,

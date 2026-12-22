@@ -24,7 +24,7 @@ const GRANT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Bytes of error output that are kept of each module.
 const STDERR_TAIL_BYTES: usize = 4 * 1024;
 
-/// Kill the process group of a module as soon as its connection is closed, for whatever reason,
+/// Kill the process tree of a module as soon as its connection is closed, for whatever reason,
 /// or its grant ends. The module does not have to cooperate.
 pub(super) async fn supervise(
     endpoint: Arc<RpcEndpoint>,

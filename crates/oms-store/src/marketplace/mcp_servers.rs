@@ -23,13 +23,12 @@ use super::{
 use crate::error::StoreError;
 
 /// Dangerous dynamic-linker / runtime-loader / proxy / shell-startup environment variable names
-/// forbidden in quarantined MCP `env`.
+/// forbidden in quarantined MCP `env`. The list is the same on every system, because a packaged
+/// plugin can be used on another one. Names are compared without case, as Windows does.
 const FORBIDDEN_MCP_ENV_KEYS: &[&str] = &[
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "LD_AUDIT",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
     "BASH_ENV",
     "ENV",
     "PROMPT_COMMAND",
@@ -50,7 +49,31 @@ const FORBIDDEN_MCP_ENV_KEYS: &[&str] = &[
     "SSL_CERT_FILE",
     "ZDOTDIR",
     "GCONV_PATH",
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "PSMODULEPATH",
+    "COR_ENABLE_PROFILING",
+    "COR_PROFILER",
+    "COR_PROFILER_PATH",
+    "CORECLR_ENABLE_PROFILING",
+    "CORECLR_PROFILER",
+    "CORECLR_PROFILER_PATH",
+    "DOTNET_STARTUP_HOOKS",
 ];
+
+/// Start of the names that the dynamic linker of macOS reads.
+const FORBIDDEN_MCP_ENV_PREFIX: &str = "DYLD_";
+
+fn is_forbidden_env_key(key: &str) -> bool {
+    FORBIDDEN_MCP_ENV_KEYS
+        .iter()
+        .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
+        || key
+            .get(..FORBIDDEN_MCP_ENV_PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(FORBIDDEN_MCP_ENV_PREFIX))
+}
 
 pub(super) fn load_quarantined_mcp_servers(
     confined: &ConfinedRoot,
@@ -508,10 +531,7 @@ fn parse_and_sanitize_mcp_env(
                 reason: format!("invalid MCP environment variable name '{key}'"),
             });
         }
-        if FORBIDDEN_MCP_ENV_KEYS
-            .iter()
-            .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
-        {
+        if is_forbidden_env_key(key) {
             return Err(StoreError::MarketplaceQuarantineViolation {
                 plugin: plugin_label.to_owned(),
                 reason: format!(

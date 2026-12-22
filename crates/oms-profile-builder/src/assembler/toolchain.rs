@@ -7,6 +7,8 @@ use std::{
     process::Command,
 };
 
+use oms_platform_user::home_dir;
+
 use crate::error::ProfileBuildError;
 
 pub(super) fn query_rustc_version(
@@ -43,19 +45,6 @@ fn resolve_cargo_home_from_values(
         .map(|dir| PathBuf::from(dir).join(".cargo"))
 }
 
-fn current_user_home_os() -> Option<OsString> {
-    #[cfg(windows)]
-    {
-        env::var_os("USERPROFILE")
-            .filter(|value| !value.is_empty())
-            .or_else(|| env::var_os("HOME").filter(|value| !value.is_empty()))
-    }
-    #[cfg(not(windows))]
-    {
-        env::var_os("HOME").filter(|value| !value.is_empty())
-    }
-}
-
 fn cargo_registry_cache_dir_from_values(
     cargo_home: Option<&OsStr>,
     home: Option<&OsStr>,
@@ -65,8 +54,11 @@ fn cargo_registry_cache_dir_from_values(
 
 pub(super) fn cargo_registry_cache_dir() -> Option<PathBuf> {
     let cargo_home = env::var_os("CARGO_HOME");
-    let home = current_user_home_os();
-    cargo_registry_cache_dir_from_values(cargo_home.as_deref(), home.as_deref())
+    let home = home_dir();
+    cargo_registry_cache_dir_from_values(
+        cargo_home.as_deref(),
+        home.as_deref().map(Path::as_os_str),
+    )
 }
 
 fn candidate_cargo_bin_dirs_from_values(
@@ -124,13 +116,13 @@ fn resolve_tool_binary_from_values(
 
 pub(super) fn resolve_tool_binary(override_path: Option<&Path>, tool_name: &str) -> PathBuf {
     let cargo_home = env::var_os("CARGO_HOME");
-    let home = current_user_home_os();
+    let home = home_dir();
     let path_env = env::var_os("PATH");
     resolve_tool_binary_from_values(
         override_path,
         tool_name,
         cargo_home.as_deref(),
-        home.as_deref(),
+        home.as_deref().map(Path::as_os_str),
         path_env.as_deref(),
     )
 }
@@ -158,11 +150,11 @@ fn augmented_toolchain_path_from_values(
 
 pub(super) fn augmented_toolchain_path() -> OsString {
     let cargo_home = env::var_os("CARGO_HOME");
-    let home = current_user_home_os();
+    let home = home_dir();
     let path_env = env::var_os("PATH");
     augmented_toolchain_path_from_values(
         cargo_home.as_deref(),
-        home.as_deref(),
+        home.as_deref().map(Path::as_os_str),
         path_env.as_deref(),
     )
 }

@@ -251,6 +251,50 @@ fn acknowledging_retention_requires_the_lease() {
     );
 }
 
+/// A record that the backend refused for good goes together with its copy of the message. A writer
+/// that lost its lease cannot discard it.
+#[test]
+fn discarding_retention_removes_the_record_and_its_payload() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let session_id = create_session(&store, 1, &project("a"));
+    let exchange = text_message(1, "hello");
+    let record = retention_record(session_id, &exchange);
+    let (payload_ref, key) = (record.payload_ref.clone(), record.idempotency_key.clone());
+    commit(
+        &store,
+        fence(session_id, 0),
+        vec![exchange],
+        Vec::new(),
+        vec![record],
+    )
+    .unwrap();
+
+    let stale = StorageFence {
+        writer_id: EngineId::new(8),
+        ..fence(session_id, 1)
+    };
+    store
+        .discard_retention(&stale, &key)
+        .expect_err("another writer must be refused");
+    assert!(has_blob(&store, session_id, &payload_ref));
+
+    assert!(
+        store
+            .discard_retention(&fence(session_id, 0), &key)
+            .unwrap()
+    );
+    assert_eq!(
+        store.load_all_retention(session_id).unwrap(),
+        [] as [RetentionRecord; 0]
+    );
+    assert!(!has_blob(&store, session_id, &payload_ref));
+    assert!(
+        !store
+            .discard_retention(&fence(session_id, 0), &key)
+            .unwrap()
+    );
+}
+
 /// A header is only replaced at exactly the revision that it names, and the revision advances.
 #[tokio::test]
 async fn a_header_is_replaced_only_at_its_own_revision() {

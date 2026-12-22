@@ -89,11 +89,13 @@ impl SessionCoordinator {
 
         // 1. Identify atomic `ToolCall <-> ToolResult` exchange groups, the protected tail and what
         //    the provider asks to keep.
-        let constraints_plan = self.compaction_constraints_plan(source_messages);
+        let mut constraints_plan = self.compaction_constraints_plan(source_messages);
         let constraints = self
             .provider
             .projection_constraints(&constraints_plan)
             .await?;
+        // The stand-in for the next prompt.
+        constraints_plan.messages.pop();
         let source_messages = constraints_plan.messages;
         let group_ids = exchange_group_ids(&source_messages, &constraints);
         let mut protected_flags =
@@ -309,7 +311,10 @@ impl SessionCoordinator {
             id_counters: Some(self.current_id_counters()),
             replay_attachments: Vec::new(),
         };
+        // If the caller drops this future now, the next run catches up with the commit.
+        self.needs_reconciliation = true;
         let new_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
+        self.needs_reconciliation = false;
         self.observed_rev = new_rev;
         self.last_entry_id = Some(epoch_entry_id);
         self.transcript.push(epoch_message);
@@ -362,7 +367,25 @@ impl SessionCoordinator {
 
     /// Request that is only used to ask the provider for its constraints. It is never sent, so it
     /// takes no IDs.
-    fn compaction_constraints_plan(&self, messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+    ///
+    /// The next request starts with a new prompt, so a stand-in for that prompt is added at the
+    /// end. Without it, a run that ended after a tool result would look unfinished, and the
+    /// provider would protect all of it.
+    fn compaction_constraints_plan(
+        &self,
+        mut messages: Vec<CanonicalMessage>,
+    ) -> ProviderRequestPlan {
+        messages.push(CanonicalMessage {
+            entry_id: self.next_entry_id,
+            parent_entry_id: self.last_entry_id,
+            turn_id: self.next_turn_id,
+            role: MessageRole::User,
+            content: vec![ContentBlock::Text {
+                text: "next prompt".to_owned(),
+            }],
+            created_at_unix_ms: now_unix_ms(),
+            injection_receipts: Vec::new(),
+        });
         ProviderRequestPlan {
             session_id: self.session_id,
             branch_id: self.branch_id,

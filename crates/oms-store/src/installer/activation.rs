@@ -12,11 +12,10 @@ use super::{
 };
 use crate::{
     clock::now_unix_secs,
-    durable_files::atomic_write_file,
+    durable_files::{atomic_write_file, ensure_trusted_dir},
     error::StoreError,
     grants::tools_exceeding_capabilities,
     lockfile::{LockedModuleEntry, ProjectLockfile},
-    private_dir::ensure_trusted_dir,
 };
 
 impl StoreManager {
@@ -141,12 +140,12 @@ impl StoreManager {
 
         let pending_path = self.pending_pointer_path(pointer.identity.module_id.as_str(), context);
         let pointer_bytes = serde_json::to_vec_pretty(&pointer)?;
-        atomic_write_file(&pending_path, &pointer_bytes, 0o600)?;
-        atomic_write_file(&pointer_path, &pointer_bytes, 0o600)?;
-        if let Err(lock_err) = atomic_write_file(&lockfile_path, lockfile_toml.as_bytes(), 0o600) {
+        atomic_write_file(&pending_path, &pointer_bytes)?;
+        atomic_write_file(&pointer_path, &pointer_bytes)?;
+        if let Err(lock_err) = atomic_write_file(&lockfile_path, lockfile_toml.as_bytes()) {
             // Best-effort rollback of the active pointer if persisting the lockfile fails.
             let rollback = match previous_pointer_bytes {
-                Some(prev) => atomic_write_file(&pointer_path, &prev, 0o600),
+                Some(prev) => atomic_write_file(&pointer_path, &prev),
                 None => fs::remove_file(&pointer_path).map_err(|error| {
                     StoreError::io(format!("remove '{}'", pointer_path.display()), error)
                 }),
@@ -182,7 +181,7 @@ impl StoreManager {
             let lockfile_path = self.lockfile_path_for_context(context);
             let mut lockfile = ProjectLockfile::load_or_new(&lockfile_path)?;
             lockfile.upsert_entry(LockedModuleEntry::from_signed_target(&receipt.target));
-            atomic_write_file(&lockfile_path, lockfile.to_toml_string()?.as_bytes(), 0o600)?;
+            atomic_write_file(&lockfile_path, lockfile.to_toml_string()?.as_bytes())?;
         }
         remove_if_exists(&pending_path)
     }

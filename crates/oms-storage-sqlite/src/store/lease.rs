@@ -460,6 +460,29 @@ pub(super) fn check_and_bump_fence_tx(
     Ok(new_rev)
 }
 
+/// Check that the writer in `fence` holds the lease, at whatever revision the session is now.
+pub(super) fn validate_lease_tx(
+    tx: &Transaction<'_>,
+    fence: &StorageFence,
+) -> Result<(), SdkError> {
+    let revision: i64 = tx
+        .query_row(
+            "SELECT revision FROM sessions WHERE session_id = ?1",
+            params![u64_to_i64(fence.session_id.as_u64(), "session_id")?],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(|| SdkError::NotFound(format!("session {} not found", fence.session_id)))?;
+    validate_fence_readonly_tx(
+        tx,
+        &StorageFence {
+            expected_rev: i64_to_u64(revision, "revision")?,
+            ..fence.clone()
+        },
+    )
+}
+
 pub(super) fn validate_fence_readonly_tx(
     tx: &Transaction<'_>,
     fence: &StorageFence,

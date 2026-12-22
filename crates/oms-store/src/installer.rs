@@ -20,6 +20,7 @@
 
 mod activation;
 mod component_check;
+mod executable_check;
 mod handshake;
 mod integrity;
 mod layout;

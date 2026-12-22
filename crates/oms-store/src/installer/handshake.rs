@@ -32,6 +32,7 @@ impl StoreManager {
         );
 
         let policy = ConfinementPolicy::new(staged_entrypoint, auth_domain)
+            .with_artifact_digest(target.artifact_digest.as_hex())
             .with_allow_network(false)
             .with_allow_subprocess(false);
 
@@ -59,10 +60,14 @@ impl StoreManager {
             &limits,
         );
 
+        let missing = |stream: &str| {
+            StoreError::ConfinementHandshakeFailed(format!("the module has no piped {stream}"))
+        };
         let smoke_result: Result<Vec<ToolDescriptor>, StoreError> =
             match tokio::time::timeout(self.handshake_timeout, async {
-                let client = RpcToolClient::from_child(
-                    child.inner_mut(),
+                let client = RpcToolClient::connect(
+                    child.take_stdout().ok_or_else(|| missing("stdout"))?,
+                    child.take_stdin().ok_or_else(|| missing("stdin"))?,
                     ConnectionEpoch::initial(),
                     host_info,
                     Arc::new(DenyAllHostCapProxy::new(
@@ -119,7 +124,7 @@ impl StoreManager {
                 ))),
             };
 
-        // Always terminate the entire confined process group and reap cleanly.
+        // Always terminate the entire confined process tree and reap cleanly.
         #[expect(
             clippy::let_underscore_must_use,
             reason = "best-effort teardown; the smoke-test result is what decides the install, and dropping `child` retries an unfinished kill"

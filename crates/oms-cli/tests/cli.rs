@@ -14,15 +14,10 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
     thread::{self, JoinHandle},
-    time::Duration,
 };
 
 use oms_contracts::{
@@ -57,12 +52,29 @@ impl Drop for TempDir {
     }
 }
 
-fn oms<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(home: &Path, args: I) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oms"))
+/// Where `oms` keeps its data for the user with this home directory.
+fn data_home(home: &Path) -> PathBuf {
+    home.join(if cfg!(windows) {
+        "AppData/Local"
+    } else {
+        ".local/share"
+    })
+}
+
+/// An `oms` command of a user with this home directory.
+fn oms_command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oms"));
+    command
         .env("HOME", home)
-        .args(args)
-        .output()
-        .expect("run oms")
+        .env_remove("XDG_DATA_HOME")
+        // Windows takes the folders from these.
+        .env("USERPROFILE", home)
+        .env("LOCALAPPDATA", data_home(home));
+    command
+}
+
+fn oms<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(home: &Path, args: I) -> Output {
+    oms_command(home).args(args).output().expect("run oms")
 }
 
 fn assert_success(output: &Output) {
@@ -182,6 +194,18 @@ fn run_turn(deltas: &[Value], json_output: bool) -> Output {
     output
 }
 
+/// Let every user of the computer write to `dir` and to what is created in it later, as folders in
+/// the root of a drive do.
+#[cfg(windows)]
+fn open_to_all_users(dir: &Path) {
+    let output = Command::new("icacls.exe")
+        .arg(dir)
+        .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 /// Without a catalog, the key comes from the environment and is bound to `--endpoint`.
 #[test]
 fn run_uses_an_explicit_endpoint() {
@@ -189,11 +213,13 @@ fn run_uses_an_explicit_endpoint() {
     let home = dir.path("home");
     let workspace = home.join("project");
     fs::create_dir_all(&workspace).unwrap();
+    // The new data directory must not take over these rules.
+    #[cfg(windows)]
+    open_to_all_users(&dir.0);
     let (base_url, server) =
         serve_one_completion(&[json!({ "role": "assistant", "content": "done" })]);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_oms"))
-        .env("HOME", &home)
+    let output = oms_command(&home)
         .env("OPENAI_API_KEY", API_KEY)
         .args(["run", "--json", "--prompt", "hello", "--model", "mock"])
         .args(["--api", "chat-completions", "--endpoint", &base_url])
@@ -335,7 +361,15 @@ negotiated_features = []
         ),
     )
     .unwrap();
-    fs::write(&binary, module_id).unwrap();
+    // The start of an executable of this system. It does not run, but its format is right.
+    let mut content = Vec::new();
+    fs::File::open(std::env::current_exe().unwrap())
+        .unwrap()
+        .take(4096)
+        .read_to_end(&mut content)
+        .unwrap();
+    content.extend_from_slice(module_id.as_bytes());
+    fs::write(&binary, content).unwrap();
     (manifest, binary)
 }
 
@@ -408,7 +442,7 @@ fn publish_dev_refuses_a_store_with_only_one_index_file() {
 #[test]
 fn store_revoke_ends_a_grant_of_the_other_program() {
     let dir = TempDir::new();
-    let data_home = dir.path(".local/share");
+    let data_home = data_home(&dir.0);
     let old_grants = HostGrantStore::open(data_home.join("oms-next/grants.sqlite")).unwrap();
     let identity = ModuleIdentity {
         store_trust_root_id: StoreTrustRootId::new("test-store").unwrap(),
@@ -430,9 +464,7 @@ fn store_revoke_ends_a_grant_of_the_other_program() {
         .unwrap();
 
     let revoke = || {
-        Command::new(env!("CARGO_BIN_EXE_oms"))
-            .env("HOME", &dir.0)
-            .env_remove("XDG_DATA_HOME")
+        oms_command(&dir.0)
             .args(["--json", "store", "revoke", "--module", "oms/tool"])
             .args(["--context", "user", "--data-dir"])
             .arg(data_home.join("oms-v2"))
@@ -582,65 +614,78 @@ fn publish_tuf_updates_a_rotated_repository_with_a_trusted_root_copy() {
 // `oms daemon`
 // ============================================================================
 
-struct KillOnDrop(Child);
+/// `ulimit` sets a limit that Windows does not have, and the clients connect to a Unix socket.
+#[cfg(unix)]
+mod daemon {
+    use std::{
+        os::unix::net::UnixStream,
+        process::{Child, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
 
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+    use super::*;
 
-#[test]
-fn daemon_accepts_clients_again_after_it_ran_out_of_file_descriptors() {
-    let dir = TempDir::new();
-    let socket = dir.path("run/daemon.sock");
-    let mut daemon = KillOnDrop(
-        Command::new("sh")
-            .args([
-                "-c",
-                "ulimit -n 32 && exec \"$0\" daemon serve --socket \"$1\"",
-            ])
-            .arg(env!("CARGO_BIN_EXE_oms"))
-            .arg(&socket)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+    struct KillOnDrop(Child);
 
-    let mut stdout = BufReader::new(daemon.0.stdout.take().unwrap());
-    let mut ready = String::new();
-    stdout.read_line(&mut ready).unwrap();
-    assert!(ready.contains("listening"), "daemon did not start: {ready}");
-
-    let stderr = BufReader::new(daemon.0.stderr.take().unwrap());
-    let (line_tx, line_rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in stderr.lines().map_while(Result::ok) {
-            if line_tx.send(line).is_err() {
-                break;
-            }
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-    });
+    }
 
-    let clients: Vec<UnixStream> = (0..64)
-        .map(|_| UnixStream::connect(&socket).expect("the daemon must keep listening"))
-        .collect();
-    let warning = line_rx
-        .recv_timeout(Duration::from_secs(30))
-        .expect("the daemon must report that it cannot accept");
-    assert!(warning.contains("cannot accept connections"), "{warning}");
-    drop(clients);
+    #[test]
+    fn daemon_accepts_clients_again_after_it_ran_out_of_file_descriptors() {
+        let dir = TempDir::new();
+        let socket = dir.path("run/daemon.sock");
+        let mut daemon = KillOnDrop(
+            Command::new("sh")
+                .args([
+                    "-c",
+                    "ulimit -n 32 && exec \"$0\" daemon serve --socket \"$1\"",
+                ])
+                .arg(env!("CARGO_BIN_EXE_oms"))
+                .arg(&socket)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
 
-    let ping = oms(
-        &dir.0,
-        [
-            OsStr::new("daemon"),
-            OsStr::new("ping"),
-            OsStr::new("--socket"),
-            socket.as_os_str(),
-        ],
-    );
-    assert_success(&ping);
+        let mut stdout = BufReader::new(daemon.0.stdout.take().unwrap());
+        let mut ready = String::new();
+        stdout.read_line(&mut ready).unwrap();
+        assert!(ready.contains("listening"), "daemon did not start: {ready}");
+
+        let stderr = BufReader::new(daemon.0.stderr.take().unwrap());
+        let (line_tx, line_rx) = mpsc::channel();
+        thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                if line_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let clients: Vec<UnixStream> = (0..64)
+            .map(|_| UnixStream::connect(&socket).expect("the daemon must keep listening"))
+            .collect();
+        let warning = line_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the daemon must report that it cannot accept");
+        assert!(warning.contains("cannot accept connections"), "{warning}");
+        drop(clients);
+
+        let ping = oms(
+            &dir.0,
+            [
+                OsStr::new("daemon"),
+                OsStr::new("ping"),
+                OsStr::new("--socket"),
+                socket.as_os_str(),
+            ],
+        );
+        assert_success(&ping);
+    }
 }

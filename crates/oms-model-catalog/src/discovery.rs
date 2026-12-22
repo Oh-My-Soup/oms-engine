@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use oms_platform_user::home_dir;
 use oms_provider_openai::{
     ChatCompletionsCompat, OpenAiApiKind, OpenAiError, resolve_chat_completions_endpoint,
     resolve_responses_endpoint,
@@ -36,7 +37,7 @@ pub const DEFAULT_ENV_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 /// Default model role spec used for environment-variable fallback when `OMS_MODEL` is unset.
 pub const DEFAULT_ENV_MODEL_SPEC: &str = "openai/gpt-5.4:high";
 
-/// Resolve the default user `~/.oms/agent` directory (`$OMS_AGENT_DIR` if set, otherwise `$HOME/.oms/agent`).
+/// Resolve the default user `~/.oms/agent` directory (`$OMS_AGENT_DIR` if set, otherwise `.oms/agent` in the home directory).
 pub fn default_oms_agent_dir() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var("OMS_AGENT_DIR") {
         let trimmed = custom.trim();
@@ -44,12 +45,7 @@ pub fn default_oms_agent_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
-    let home = std::env::var("HOME").ok()?;
-    let trimmed = home.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(trimmed).join(".oms").join("agent"))
+    home_dir().map(|home| home.join(".oms").join("agent"))
 }
 
 /// Discover and broker the user's default live model from `~/.oms/agent/{config.yml, models.yml}`,

@@ -178,7 +178,7 @@ pub fn import_all_from_marketplace_registry(
 }
 
 /// Safely extract a `.tar.gz` legacy plugin archive using `oms-store-kernel` archive budget
-/// validation + `openat2`-confined extraction and import it as a [`QuarantinedMarketplacePackage`].
+/// validation + confined extraction and import it as a [`QuarantinedMarketplacePackage`].
 pub fn import_legacy_marketplace_plugin_tar_gz(
     archive_bytes: &[u8],
     temp_staging_parent: &Path,

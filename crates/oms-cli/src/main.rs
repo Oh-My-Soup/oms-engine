@@ -179,6 +179,9 @@ struct PublishDevArgs {
     /// Path to the compiled module entrypoint binary.
     #[arg(long)]
     binary: PathBuf,
+    /// Target triple the binary was built for. Default: the target of this program.
+    #[arg(long, value_name = "TRIPLE")]
+    target: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -204,6 +207,9 @@ struct PublishTufArgs {
     /// Path to the compiled module entrypoint binary.
     #[arg(long)]
     binary: PathBuf,
+    /// Target triple the binary was built for. Default: the target of this program.
+    #[arg(long, value_name = "TRIPLE")]
+    target: Option<String>,
     /// Optional existing Ed25519 secret key hex file to reuse when updating an existing TUF repo.
     #[arg(long)]
     key_in: Option<PathBuf>,
@@ -706,6 +712,7 @@ async fn dispatch_store(command: &StoreCommands, json_output: bool) -> CliResult
                 trust_root: &args.trust_root,
                 manifest: &args.manifest,
                 binary: &args.binary,
+                target: args.target.as_deref(),
             };
             store_commands::publish_dev(&request, json_output)
         }
@@ -718,6 +725,7 @@ async fn dispatch_store(command: &StoreCommands, json_output: bool) -> CliResult
                 bootstrap_out: &args.bootstrap_out,
                 manifest: &args.manifest,
                 binary: &args.binary,
+                target: args.target.as_deref(),
                 key_in: args.key_in.as_deref(),
                 threshold: args.threshold,
                 expires_in_secs: args.expires_in_secs,

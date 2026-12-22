@@ -79,8 +79,9 @@ pub struct ApprovalPolicyConfig {
     /// Folders that ALWAYS force an uncacheable prompt (even under `Yolo`), relative to the
     /// workspace root or absolute. The paths that a tool reports in its capabilities are checked,
     /// and every string argument that is a path. A call of a sandboxed module that can use files
-    /// but names no path counts as restricted if this list is not empty. Symlinks are not followed, and the text of a
-    /// shell command is not searched for paths.
+    /// but names no path, or a folder with a restricted one below it, counts as restricted if this
+    /// list is not empty. Names are compared without case. Symlinks are not followed, and the text
+    /// of a shell command is not searched for paths.
     pub restricted_paths: Vec<String>,
     /// Absolute path of the workspace root. Needed to compare absolute paths with relative ones:
     /// without it, a relative entry of `restricted_paths` restricts every absolute path.

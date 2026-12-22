@@ -1397,6 +1397,7 @@ dependencies = [
  "oms-contracts",
  "oms-daemon",
  "oms-move-kernel",
+ "oms-platform-user",
  "oms-profile-builder",
  "oms-sdk",
  "oms-storage-sqlite",
@@ -1430,6 +1431,7 @@ dependencies = [
  "oms-frontend-tui",
  "oms-memory-local",
  "oms-model-catalog",
+ "oms-platform-user",
  "oms-provider-openai",
  "oms-runtime",
  "oms-sdk",
@@ -1454,8 +1456,11 @@ name = "oms-confinement"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "oms-platform-user",
  "serde",
+ "sha2",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1477,6 +1482,7 @@ dependencies = [
  "async-trait",
  "oms-contracts",
  "oms-kernel",
+ "oms-platform-ipc",
  "serde",
  "serde_json",
  "sha2",
@@ -1516,6 +1522,7 @@ dependencies = [
  "async-trait",
  "hex",
  "oms-contracts",
+ "oms-platform-user",
  "oms-sdk",
  "oms-storage-sqlite",
  "rusqlite",
@@ -1538,6 +1545,7 @@ name = "oms-model-catalog"
 version = "0.1.0"
 dependencies = [
  "oms-contracts",
+ "oms-platform-user",
  "oms-provider-openai",
  "oms-sdk",
  "oms-security-runtime",
@@ -1561,6 +1569,28 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "libc",
+ "oms-platform-user",
+ "unicode-normalization",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oms-platform-ipc"
+version = "0.1.0"
+dependencies = [
+ "oms-platform-user",
+ "sha2",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oms-platform-user"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1570,6 +1600,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "oms-contracts",
+ "oms-platform-user",
  "serde",
  "serde_json",
  "sha2",
@@ -1622,6 +1653,7 @@ dependencies = [
  "oms-contracts",
  "oms-kernel",
  "oms-memory-local",
+ "oms-platform-fs-safe",
  "oms-provider-support",
  "oms-sdk",
  "oms-security-runtime",
@@ -1676,6 +1708,7 @@ dependencies = [
  "hex",
  "oms-contracts",
  "oms-move-kernel",
+ "oms-platform-user",
  "oms-sdk",
  "rusqlite",
  "semver",
@@ -1697,6 +1730,7 @@ dependencies = [
  "oms-confinement",
  "oms-contracts",
  "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-sdk",
  "oms-store-kernel",
  "oms-wasm-host",
@@ -2904,6 +2938,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

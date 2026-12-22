@@ -2,6 +2,8 @@
 
 The runtime behind [OMS](https://github.com/Oh-My-Soup/oms-next). It runs sessions and tool calls, stores their history in SQLite, checks permissions, sandboxes tool processes and installs signed modules.
 
+It runs on Linux, macOS and Windows. The verification below needs Linux.
+
 The rules that decide what is allowed live in eight small kernel crates that are formally verified with [Verus](https://github.com/verus-lang/verus). The other crates do the I/O and call into them.
 
 ## Runtime crates
@@ -15,7 +17,7 @@ The rules that decide what is allowed live in eight small kernel crates that are
 | `oms-model-catalog` | Reads the user's model catalog and settings, and sets up the credential broker for the chosen model |
 | `oms-wasm-host` | Runs WebAssembly component tools with fuel, memory, time and output limits |
 | `oms-store` | Installs modules from signed local, TUF and OCI sources, and records and revokes permission grants |
-| `oms-daemon` | Per-user Unix socket service for session leases, provider concurrency slots and credentials |
+| `oms-daemon` | Per-user service, on a Unix socket or a Windows named pipe, for session leases, provider concurrency slots and credentials |
 | `oms-profile-builder` | Generates a custom binary crate from a profile, with a build attestation |
 | `oms-admin` | Store, session, daemon and build commands that the `oms` and `oms-next` command line tools share |
 | `oms-cli` | The `oms` command line tool |

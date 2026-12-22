@@ -35,6 +35,7 @@ use oms_contracts::{
     StoreTrustRootId, TargetTriple, TokenUsage, ToolCallSpec, ToolDescriptor, ToolInvocation,
     ToolOutcome, ToolOutput, TrustClass,
 };
+use oms_provider_support::ProjectionOutline;
 use oms_runtime::{
     InMemoryBlobLoader, SessionCoordinator, SessionCoordinatorBuilder, SessionCoordinatorConfig,
     ToolRegistry,
@@ -93,15 +94,18 @@ impl Provider for TestProvider {
         "test-provider"
     }
 
+    /// Built like the constraints of the real providers with signed reasoning.
     async fn projection_constraints(
         &self,
-        _plan: &ProviderRequestPlan,
+        plan: &ProviderRequestPlan,
     ) -> Result<ProjectionConstraints, SdkError> {
         if self.withholds_constraints.load(Ordering::SeqCst) {
             self.hanging.notify_one();
             std::future::pending::<()>().await;
         }
-        Ok(ProjectionConstraints::default())
+        let mut outline = ProjectionOutline::new(&plan.messages);
+        outline.protect_signed_reasoning();
+        Ok(outline.into_constraints(&[], 0))
     }
 
     async fn stream_turn(

@@ -15,9 +15,9 @@ use oms_sdk::{CancelSignal, SessionStore};
 use oms_security_runtime::{ProtectedSecret, StreamingLiteralRedactor};
 
 use super::{
-    ACKNOWLEDGED_AT, Arc, AtomicUsize, BRANCH, ContentDigest, ModuleId, Ordering, PromptRegion,
-    ProviderTurnResult, Reply, SESSION, SdkError, SqliteSessionStore, TestProvider, Version,
-    engine, memory_with, text_turn, tool_outcomes, touch_tools, touch_turn,
+    ACKNOWLEDGED_AT, Arc, AtomicUsize, BRANCH, ContentBlock, ContentDigest, ModuleId, Ordering,
+    PromptRegion, ProviderTurnResult, Reply, SESSION, SdkError, SqliteSessionStore, TestProvider,
+    Version, engine, memory_with, text_turn, tool_outcomes, touch_tools, touch_turn,
 };
 
 fn error(acknowledged: bool) -> Reply {
@@ -25,6 +25,40 @@ fn error(acknowledged: bool) -> Reply {
         acknowledged,
         error: SdkError::Internal("connection reset".to_owned()),
     }
+}
+
+/// A run that failed after a tool result is over. The next request starts with a new prompt, so the
+/// steps of that run may be dropped.
+#[tokio::test]
+async fn a_run_that_ended_after_a_tool_result_can_be_compacted() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let mut replies: Vec<Reply> = (0..8)
+        .map(|step| {
+            let mut turn = touch_turn(&[format!("call_{step}").as_str()]);
+            turn.assistant_content.insert(
+                0,
+                ContentBlock::Reasoning {
+                    text: "a long thought ".repeat(80),
+                    signature: Some(format!("signature {step}")),
+                },
+            );
+            Reply::Turn(turn)
+        })
+        .collect();
+    replies.push(error(true));
+    replies.push(Reply::Turn(text_turn("done")));
+    let provider = TestProvider::new(replies);
+    let mut session = engine(&store, &provider)
+        .with_tools(touch_tools(&Arc::new(AtomicUsize::new(0))))
+        .create_session()
+        .await
+        .unwrap();
+    session.run_turn("one").await.unwrap_err();
+    assert_eq!(session.transcript().last().unwrap().role, MessageRole::Tool);
+
+    let result = session.compact_session(1_000).await.unwrap();
+    assert!(result.messages_after < result.messages_before);
+    assert_eq!(session.run_turn("two").await.unwrap().final_text, "done");
 }
 
 fn continued(turn: ProviderTurnResult) -> ProviderTurnResult {

@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use oms_platform_user::canonicalize;
+
 use crate::{error::ProfileBuildError, spec::ProfileTransport};
 
 pub(super) fn canonicalize_rejecting_symlink(path: &Path) -> Result<PathBuf, ProfileBuildError> {
@@ -15,7 +17,8 @@ pub(super) fn canonicalize_rejecting_symlink(path: &Path) -> Result<PathBuf, Pro
             path: path.to_path_buf(),
         });
     }
-    fs::canonicalize(path).map_err(|error| ProfileBuildError::io(path, error))
+    // Cargo and build scripts do not all understand the `\\?\` prefix of Windows.
+    canonicalize(path).map_err(|error| ProfileBuildError::io(path, error))
 }
 
 pub(super) fn ensure_dir_not_symlink(dir: &Path) -> Result<(), ProfileBuildError> {

@@ -30,13 +30,24 @@ const SAFE_SETTINGS: [&str; 4] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
-    "core.hooksPath=/dev/null",
+    if cfg!(windows) {
+        // No file or directory can have this name. Another user could create `C:\dev`.
+        "core.hooksPath=?:/none"
+    } else {
+        "core.hooksPath=/dev/null"
+    },
 ];
+
+/// Keep git away from the console of a terminal interface.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Run git in `workspace`, or return `None` if it does not start or takes longer than
 /// [`GIT_COMMAND_TIMEOUT`].
 async fn run_git(workspace: &Path, args: &[&str]) -> Option<Output> {
     let mut command = Command::new("git");
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     command.env_clear();
     for name in PASSED_ENV {
         if let Some(value) = env::var_os(name) {
@@ -130,15 +141,15 @@ pub async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
 mod tests {
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
         path::PathBuf,
         process::Command as StdCommand,
-        time::{Instant, SystemTime, UNIX_EPOCH},
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     use super::*;
 
     /// Set in the child process of a test that needs its own environment.
+    #[cfg(unix)]
     const PROBE_ENV: &str = "OMS_ADMIN_TEST_GIT_PROBE";
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -156,7 +167,12 @@ mod tests {
 
     fn write_script(path: &Path, text: &str) {
         fs::write(path, text).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        // Git for Windows runs a script because of its first line.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     fn status_of(workspace: &Path) -> (Option<String>, bool) {
@@ -181,7 +197,8 @@ mod tests {
     }
 
     /// Run `test` again in a child process that finds the fake `git` in `dir` first, because
-    /// `PATH` applies to the whole process.
+    /// `PATH` applies to the whole process. Windows only finds `git.exe`, not a script.
+    #[cfg(unix)]
     fn run_with_fake_git(test: &str, dir: &Path) {
         let old_path = env::var_os("PATH").unwrap_or_default();
         let path =
@@ -203,10 +220,11 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_status_gives_up_on_a_hanging_git() {
         if env::var_os(PROBE_ENV).is_some() {
-            let started = Instant::now();
+            let started = std::time::Instant::now();
             assert_eq!(status_of(&env::temp_dir()), (None, false));
             let elapsed = started.elapsed();
             assert!(
@@ -223,6 +241,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn git_does_not_get_the_environment() {
         if env::var_os(PROBE_ENV).is_some() {
@@ -261,7 +280,10 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) {
         let status = StdCommand::new("git")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "nul" } else { "/dev/null" },
+            )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("-C")
             .arg(dir)
@@ -288,11 +310,13 @@ mod tests {
             repository(&dir);
             let marker = dir.join(".git/ran");
             let script = dir.join(".git/program");
+            // Git gives the program to a POSIX shell, also on Windows.
+            let shell_path = |path: &Path| path.to_str().unwrap().replace('\\', "/");
             write_script(
                 &script,
-                &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+                &format!("#!/bin/sh\ntouch '{}'\n", shell_path(&marker)),
             );
-            git(&dir, &["config", setting, script.to_str().unwrap()]);
+            git(&dir, &["config", setting, &shell_path(&script)]);
             fs::write(dir.join("file.txt"), "changed\n").unwrap();
 
             assert_status(&dir, dirty);

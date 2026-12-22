@@ -11,6 +11,8 @@
 //!   instance and account, methods, widest redirect policy and expiry.
 //! - Implicit redirects disabled (`reqwest::redirect::Policy::none()`) with explicit per-hop
 //!   [`RedirectPolicy`] enforcement and secret-scope reauthorization.
+//! - An error after a request may have reached the server is `TimedOut` or `ConnectionLost`, never
+//!   a definite failure. That includes a response over the size limit.
 //! - Diagnostic scrubbing through [`StreamingLiteralRedactor`] and registered secret literals so
 //!   credentials never leak in error strings.
 
@@ -734,25 +736,26 @@ impl ScopedHttpCredentialBroker {
                 tokio::time::timeout(timeout, builder.send())
                     .await
                     .map_err(|_| {
-                        SdkError::Internal(self.scrub_diagnostic(&format!(
+                        SdkError::TimedOut(self.scrub_diagnostic(&format!(
                             "HTTP broker timed out awaiting response headers from {}",
                             current_url.origin().ascii_serialization()
                         )))
                     })?
-                    .map_err(|err| {
-                        SdkError::Internal(self.scrub_diagnostic(&format!(
-                            "HTTP broker transport error for {}: {err}",
-                            current_url.origin().ascii_serialization()
-                        )))
-                    })?
             } else {
-                builder.send().await.map_err(|err| {
-                    SdkError::Internal(self.scrub_diagnostic(&format!(
-                        "HTTP broker transport error for {}: {err}",
-                        current_url.origin().ascii_serialization()
-                    )))
-                })?
-            };
+                builder.send().await
+            }
+            .map_err(|err| {
+                let message = self.scrub_diagnostic(&format!(
+                    "HTTP broker transport error for {}: {err}",
+                    current_url.origin().ascii_serialization()
+                ));
+                // After a redirect, the server has already handled the first request.
+                if redirect_count == 0 && (err.is_connect() || err.is_builder()) {
+                    SdkError::Internal(message)
+                } else {
+                    lost_response(&err, message)
+                }
+            })?;
 
             let status = response.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -877,6 +880,15 @@ impl ScopedHttpCredentialBroker {
     }
 }
 
+/// Error of a request that the server may have received and carried out (RFC-0001 §2.2 rule 3).
+fn lost_response(error: &reqwest::Error, message: String) -> SdkError {
+    if error.is_timeout() {
+        SdkError::TimedOut(message)
+    } else {
+        SdkError::connection_lost(message)
+    }
+}
+
 #[async_trait]
 impl HttpCredentialBroker for ScopedHttpCredentialBroker {
     async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
@@ -885,12 +897,12 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
 
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| {
-            SdkError::Internal(
-                self.scrub_diagnostic(&format!("HTTP broker failed reading response body: {err}")),
-            )
+            let message =
+                self.scrub_diagnostic(&format!("HTTP broker failed reading response body: {err}"));
+            lost_response(&err, message)
         })? {
             if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
-                return Err(SdkError::CapabilityDenied(format!(
+                return Err(SdkError::connection_lost(format!(
                     "HTTP response body exceeded broker limit of {} bytes",
                     self.max_response_bytes
                 )));
@@ -971,7 +983,7 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                                 reason = "send fails only when the stream consumer is gone, and the task ends right after"
                             )]
                             let _ = tx
-                                .send(Err(SdkError::CapabilityDenied(format!(
+                                .send(Err(SdkError::connection_lost(format!(
                                     "HTTP streaming response exceeded broker limit of {max_bytes} bytes"
                                 ))))
                                 .await;
@@ -988,9 +1000,12 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                             reason = "send fails only when the stream consumer is gone, and the task ends right after"
                         )]
                         let _ = tx
-                            .send(Err(SdkError::Internal(scrub(&format!(
-                                "HTTP broker failed reading streaming chunk: {err}"
-                            )))))
+                            .send(Err(lost_response(
+                                &err,
+                                scrub(&format!(
+                                    "HTTP broker failed reading streaming chunk: {err}"
+                                )),
+                            )))
                             .await;
                         break;
                     }
@@ -1000,7 +1015,7 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
                             reason = "send fails only when the stream consumer is gone, and the task ends right after"
                         )]
                         let _ = tx
-                            .send(Err(SdkError::Internal(format!(
+                            .send(Err(SdkError::TimedOut(format!(
                                 "HTTP broker stream idle timeout after {}ms",
                                 idle_timeout.as_millis()
                             ))))

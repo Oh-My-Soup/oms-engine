@@ -192,6 +192,7 @@ pub(super) fn hash_confined_tree(
     let mut pending_dirs = vec![String::new()];
 
     while let Some(dir_rel) = pending_dirs.pop() {
+        reject_alternate_streams(root, &dir_rel)?;
         let listing = root.list_dir_page_bounded(&dir_rel, MAX_GENERATION_DIR_ENTRIES)?;
         if listing.truncated {
             return Err(StoreError::InvalidStoreIndex(format!(
@@ -207,6 +208,7 @@ pub(super) fn hash_confined_tree(
             match entry.kind {
                 EntryKind::Directory => pending_dirs.push(child_rel),
                 EntryKind::File => {
+                    reject_alternate_streams(root, &child_rel)?;
                     let digest = sha256_confined_file(root, &child_rel)?;
                     hashes.insert(child_rel, digest);
                 }
@@ -224,6 +226,21 @@ pub(super) fn hash_confined_tree(
     }
 
     Ok(hashes)
+}
+
+/// Refuse data that a listing and a hash of `rel` do not show. Only Windows has such streams.
+fn reject_alternate_streams(root: &ConfinedRoot, rel: &str) -> Result<(), StoreError> {
+    let streams = root.alternate_streams(rel)?;
+    if streams.is_empty() {
+        return Ok(());
+    }
+    Err(StoreError::TamperDetected {
+        module_id: "<generation>".to_owned(),
+        reason: format!(
+            "unexpected alternate data stream at '{rel}' inside generation: {}",
+            streams.join(", ")
+        ),
+    })
 }
 
 fn sha256_confined_file(root: &ConfinedRoot, rel: &str) -> Result<ContentDigest, StoreError> {
@@ -327,4 +344,27 @@ pub(super) fn load_json_no_symlink<T: for<'de> Deserialize<'de>>(
     let bytes = fs::read(path)
         .map_err(|error| StoreError::io(format!("read '{}'", path.display()), error))?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn an_alternate_data_stream_is_refused() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir(root.path().join("bin")).unwrap();
+        fs::write(root.path().join("bin/tool.exe"), b"tool").unwrap();
+        let hashes = || hash_confined_tree(&ConfinedRoot::open(root.path()).unwrap());
+        assert_eq!(hashes().unwrap().len(), 1);
+
+        for name in ["bin/tool.exe:hidden", "bin:hidden"] {
+            fs::write(root.path().join(name), b"extra").unwrap();
+            // Wine makes a file with this name instead, which is refused as well.
+            assert!(hashes().is_err(), "{name}");
+            fs::remove_file(root.path().join(name)).unwrap();
+        }
+    }
 }

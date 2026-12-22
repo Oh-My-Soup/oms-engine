@@ -20,7 +20,7 @@
 //! - **Strict Placeholder & Lexical Containment**: `${CLAUDE_PLUGIN_ROOT}` and
 //!   `${OMS_PLUGIN_ROOT}` substitutions are validated through `oms-store-kernel`'s Verus-verified
 //!   [`validate_relative_path_with_kernel`], rejecting `..` traversal, absolute escapes, symlinks
-//!   (enforced via `openat2`-backed [`ConfinedRoot`]), dangerous env overrides, and shell
+//!   (enforced by [`ConfinedRoot`]), dangerous env overrides, and shell
 //!   metacharacter injection.
 //!
 //! [`TrustClass::TrustedStatic`]: oms_contracts::TrustClass::TrustedStatic

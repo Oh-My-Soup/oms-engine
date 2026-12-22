@@ -19,6 +19,7 @@ use oms_contracts::{
     ModuleIdentity, ModuleTransport, PromptContribution, PromptRegion, PublisherId,
     RetentionRecord, SessionId, StoreTrustRootId, TargetTriple, TrustClass,
 };
+use oms_platform_user::private;
 use oms_sdk::{MemorySystem, SdkError};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use semver::Version;
@@ -88,7 +89,7 @@ impl LocalMemorySystem {
 
     /// Open a file-backed `LocalMemorySystem` with an explicit [`ModuleIdentity`] and [`TrustClass`].
     ///
-    /// The database file has mode `0o600`, and a symlinked path is refused.
+    /// Only this user can open the database file, and a symlinked path is refused.
     pub fn open_with_identity(
         path: impl AsRef<Path>,
         identity: ModuleIdentity,
@@ -96,8 +97,8 @@ impl LocalMemorySystem {
     ) -> Result<Self, SdkError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|error| {
+            if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                private::create_dir_all(parent).map_err(|error| {
                     SdkError::Internal(format!(
                         "failed to create parent directory `{}`: {error}",
                         parent.display()

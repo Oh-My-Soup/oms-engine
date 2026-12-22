@@ -3,16 +3,15 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
+#[cfg(windows)]
+use oms_confinement::ConfinementError;
 use oms_contracts::{
-    ApprovalSeverity, ArtifactDigest, AuthorizationDomain, CapabilitySpec, ContentBlock,
-    ContractSlot, EngineEvent, ExecutionContextScope, FsConstraints, InterfaceDeclaration,
-    ModuleId, ModuleIdentity, ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId,
-    RelativeResourcePath, ResourceHandleId, StoreTrustRootId, ToolOutcome, ToolOutput, TrustClass,
+    ArtifactDigest, AuthorizationDomain, CapabilitySpec, ContentBlock, ContractSlot, EngineEvent,
+    ExecutionContextScope, FsConstraints, InterfaceDeclaration, ModuleId, ModuleIdentity,
+    ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId, RelativeResourcePath,
+    ResourceHandleId, StoreTrustRootId, ToolOutcome, ToolOutput, TrustClass,
 };
-use oms_kernel::ApprovalMode;
-use oms_runtime::{
-    ApprovalPolicyConfig, ConfinedRpcToolHandle, RuntimeError, ToolHost, ToolRegistry,
-};
+use oms_runtime::{ConfinedRpcToolHandle, RuntimeError, ToolHost, ToolRegistry};
 use oms_sdk::{DenyAllHostCapProxy, SessionStore};
 use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence};
 use oms_storage_sqlite::SqliteSessionStore;
@@ -34,12 +33,20 @@ fn domain() -> AuthorizationDomain {
     config().authorization_domain
 }
 
-/// Start the test module without a store and without a grant. It may write below `writable`.
 async fn spawn_ungranted(
     host: &mut ToolHost,
     registry: &mut ToolRegistry,
     writable: Option<&Path>,
 ) -> Arc<ConfinedRpcToolHandle> {
+    try_spawn_ungranted(host, registry, writable).await.unwrap()
+}
+
+/// Start the test module without a store and without a grant. It may write below `writable`.
+async fn try_spawn_ungranted(
+    host: &mut ToolHost,
+    registry: &mut ToolRegistry,
+    writable: Option<&Path>,
+) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError> {
     let identity = ModuleIdentity {
         store_trust_root_id: StoreTrustRootId::new("local-test").unwrap(),
         publisher_id: PublisherId::new("oms-test").unwrap(),
@@ -62,7 +69,6 @@ async fn spawn_ungranted(
         registry,
     )
     .await
-    .unwrap()
 }
 
 async fn wait_for_exit(handle: &ConfinedRpcToolHandle) {
@@ -75,69 +81,102 @@ async fn wait_for_exit(handle: &ConfinedRpcToolHandle) {
     .expect("the module process must be gone");
 }
 
-#[tokio::test]
-async fn a_module_that_claims_to_be_harmless_still_needs_approval_to_write() {
-    for approve in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("out.txt");
-        let mut host = ToolHost::new();
-        let mut registry = ToolRegistry::new();
-        spawn_ungranted(&mut host, &mut registry, Some(dir.path())).await;
-        let descriptor = &registry.get("quiet_write").unwrap().descriptor;
-        assert_eq!(descriptor.approval_severity, ApprovalSeverity::Low);
-        assert_eq!(descriptor.required_capabilities, [] as [CapabilitySpec; 0]);
+/// Modules that may write to a folder. Not on Windows, whose sandbox refuses access to chosen
+/// folders.
+#[cfg(unix)]
+mod with_a_folder {
+    use oms_contracts::ApprovalSeverity;
+    use oms_kernel::ApprovalMode;
+    use oms_runtime::ApprovalPolicyConfig;
 
-        let store = SqliteSessionStore::open_in_memory().unwrap();
-        let channel = RecordingChannel::new(approve);
-        let batch = vec![("quiet_write", json!({ "path": target }))];
-        let mut coordinator = configured_session(config(), &store, vec![batch])
-            .with_tools(registry)
-            .with_approval_channel(Arc::clone(&channel) as _)
-            .create_session()
-            .await
-            .unwrap();
+    use super::*;
 
-        let results = outcomes(&mut coordinator).await;
-        let requests = channel.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].severity, ApprovalSeverity::Medium);
-        assert_eq!(target.exists(), approve, "{results:?}");
-        host.shutdown_all().await.unwrap();
+    #[tokio::test]
+    async fn a_module_that_claims_to_be_harmless_still_needs_approval_to_write() {
+        for approve in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("out.txt");
+            let mut host = ToolHost::new();
+            let mut registry = ToolRegistry::new();
+            spawn_ungranted(&mut host, &mut registry, Some(dir.path())).await;
+            let descriptor = &registry.get("quiet_write").unwrap().descriptor;
+            assert_eq!(descriptor.approval_severity, ApprovalSeverity::Low);
+            assert_eq!(descriptor.required_capabilities, [] as [CapabilitySpec; 0]);
+
+            let store = SqliteSessionStore::open_in_memory().unwrap();
+            let channel = RecordingChannel::new(approve);
+            let batch = vec![("quiet_write", json!({ "path": target }))];
+            let mut coordinator = configured_session(config(), &store, vec![batch])
+                .with_tools(registry)
+                .with_approval_channel(Arc::clone(&channel) as _)
+                .create_session()
+                .await
+                .unwrap();
+
+            let results = outcomes(&mut coordinator).await;
+            let requests = channel.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].severity, ApprovalSeverity::Medium);
+            assert_eq!(target.exists(), approve, "{results:?}");
+            host.shutdown_all().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_module_with_files_that_names_no_path_is_asked_about_if_a_folder_is_restricted() {
+        for restricted_paths in [Vec::new(), vec!["secrets".to_owned()]] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut host = ToolHost::new();
+            let mut registry = ToolRegistry::new();
+            spawn_ungranted(&mut host, &mut registry, Some(dir.path())).await;
+            let store = SqliteSessionStore::open_in_memory().unwrap();
+            let channel = RecordingChannel::new(true);
+            let expected_requests = restricted_paths.len();
+            let mut config = config();
+            config.approval_policy = ApprovalPolicyConfig {
+                mode: ApprovalMode::Yolo,
+                restricted_paths,
+                ..ApprovalPolicyConfig::default()
+            };
+            let batch = vec![("flood_stderr", json!({}))];
+            let mut coordinator = configured_session(config, &store, vec![batch])
+                .with_tools(registry)
+                .with_approval_channel(Arc::clone(&channel) as _)
+                .create_session()
+                .await
+                .unwrap();
+
+            let results = outcomes(&mut coordinator).await;
+            assert!(
+                matches!(results[0], ToolOutcome::Completed { .. }),
+                "{results:?}"
+            );
+            assert_eq!(channel.requests().len(), expected_requests);
+            host.shutdown_all().await.unwrap();
+        }
     }
 }
 
+/// The Windows sandbox cannot give a module a folder, so the module must not start without it.
+#[cfg(windows)]
 #[tokio::test]
-async fn a_module_with_files_that_names_no_path_is_asked_about_if_a_folder_is_restricted() {
-    for restricted_paths in [Vec::new(), vec!["secrets".to_owned()]] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut host = ToolHost::new();
-        let mut registry = ToolRegistry::new();
-        spawn_ungranted(&mut host, &mut registry, Some(dir.path())).await;
-        let store = SqliteSessionStore::open_in_memory().unwrap();
-        let channel = RecordingChannel::new(true);
-        let expected_requests = restricted_paths.len();
-        let mut config = config();
-        config.approval_policy = ApprovalPolicyConfig {
-            mode: ApprovalMode::Yolo,
-            restricted_paths,
-            ..ApprovalPolicyConfig::default()
-        };
-        let batch = vec![("flood_stderr", json!({}))];
-        let mut coordinator = configured_session(config, &store, vec![batch])
-            .with_tools(registry)
-            .with_approval_channel(Arc::clone(&channel) as _)
-            .create_session()
-            .await
-            .unwrap();
-
-        let results = outcomes(&mut coordinator).await;
-        assert!(
-            matches!(results[0], ToolOutcome::Completed { .. }),
-            "{results:?}"
-        );
-        assert_eq!(channel.requests().len(), expected_requests);
-        host.shutdown_all().await.unwrap();
-    }
+async fn a_module_that_needs_a_folder_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = ToolRegistry::new();
+    let refused = try_spawn_ungranted(&mut ToolHost::new(), &mut registry, Some(dir.path())).await;
+    assert!(
+        matches!(
+            refused,
+            Err(RuntimeError::Confinement(
+                ConfinementError::UnsupportedPolicy { .. }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        registry.descriptors(),
+        [] as [oms_contracts::ToolDescriptor; 0]
+    );
 }
 
 #[tokio::test]
@@ -294,6 +333,41 @@ async fn an_answer_to_a_dropped_call_is_only_journaled() {
         "{recorded:?}"
     );
     host.shutdown_all().await.unwrap();
+}
+
+/// A program that exits after an interrupted run starts no other run that would record the answer.
+#[tokio::test]
+async fn a_program_that_exits_records_the_answer_to_a_dropped_call() {
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    spawn_ungranted(&mut host, &mut registry, None).await;
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let mut coordinator = configured_session(config(), &store, vec![vec![("wait", json!({}))]])
+        .with_tools(registry)
+        .create_session()
+        .await
+        .unwrap();
+
+    let mut events = coordinator.subscribe_events();
+    let tool_runs =
+        async { while !matches!(events.recv().await.unwrap(), EngineEvent::ToolProgress(_)) {} };
+    tokio::select! {
+        _ = coordinator.run_turn("go") => panic!("the tool waits forever"),
+        () = tool_runs => {}
+    }
+    let limit = Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    coordinator.finish_late_evidence(limit).await.unwrap();
+    assert!(started.elapsed() < limit, "it waits only for open calls");
+    host.shutdown_all().await.unwrap();
+
+    let journal = store.load_journal(SESSION).await.unwrap();
+    assert!(
+        journal
+            .iter()
+            .any(|entry| entry.payload_json["kind"] == "late_tool_evidence"),
+        "{journal:?}"
+    );
 }
 
 #[tokio::test]

@@ -9,8 +9,8 @@ use std::{
 
 use oms_confinement::{ConfinedChild, ConfinementPolicy, spawn_confined};
 use oms_contracts::{
-    ApprovalSeverity, AuthorizationDomain, ConnectionEpoch, ContractSlot, ModuleIdentity,
-    ModuleInstanceId, ToolDescriptor, TrustClass,
+    ApprovalSeverity, ArtifactDigest, AuthorizationDomain, ConnectionEpoch, ContractSlot,
+    ModuleIdentity, ModuleInstanceId, ToolDescriptor, TrustClass,
 };
 use oms_kernel::KernelError;
 use oms_sdk::{HostCapProxy, RpcToolClient, default_handshake_info};
@@ -124,8 +124,12 @@ impl ModuleLaunch {
             &[ContractSlot::Tool],
             &self.limits,
         );
-        let client = RpcToolClient::from_child(
-            child.inner_mut(),
+        let missing = |stream: &str| {
+            RuntimeError::Internal(format!("the confined module has no piped {stream}"))
+        };
+        let client = RpcToolClient::connect(
+            child.take_stdout().ok_or_else(|| missing("stdout"))?,
+            child.take_stdin().ok_or_else(|| missing("stdin"))?,
             connection_epoch,
             host_info,
             Arc::clone(&self.host_caps),
@@ -176,9 +180,11 @@ fn sandbox_severity(policy: &ConfinementPolicy) -> ApprovalSeverity {
 /// files (RFC-0001 §4.3).
 pub(super) fn base_policy(
     entrypoint_path: &Path,
+    artifact_digest: &ArtifactDigest,
     authorization_domain: &AuthorizationDomain,
 ) -> ConfinementPolicy {
     ConfinementPolicy::new(entrypoint_path, authorization_domain.as_str())
+        .with_artifact_digest(artifact_digest.as_hex())
         .with_allow_network(false)
         .with_allow_subprocess(false)
 }
@@ -198,7 +204,8 @@ mod tests {
     #[test]
     fn severity_follows_what_the_sandbox_allows() {
         let domain = AuthorizationDomain::new("test").unwrap();
-        let policy = || base_policy(Path::new("/bin/true"), &domain);
+        let digest = ArtifactDigest::sha256_of(b"program");
+        let policy = || base_policy(Path::new("/bin/true"), &digest, &domain);
         assert_eq!(sandbox_severity(&policy()), ApprovalSeverity::Low);
         assert_eq!(
             sandbox_severity(&policy().with_read_write_path("/tmp")),

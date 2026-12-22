@@ -120,12 +120,8 @@ impl TufRepositoryPublisher {
 
         let signed = SignedTufRole::sign(root_role, signers)?;
         let bytes = signed.to_pretty_json_bytes()?;
-        atomic_write_file(
-            &self.repo_dir.join(format!("{version}.root.json")),
-            &bytes,
-            0o600,
-        )?;
-        atomic_write_file(&self.repo_dir.join("root.json"), &bytes, 0o600)?;
+        atomic_write_file(&self.repo_dir.join(format!("{version}.root.json")), &bytes)?;
+        atomic_write_file(&self.repo_dir.join("root.json"), &bytes)?;
         Ok(signed)
     }
 
@@ -194,11 +190,10 @@ impl TufRepositoryPublisher {
         let signed = SignedTufRole::sign(role, signers)?;
         let bytes = signed.to_pretty_json_bytes()?;
         let sha256 = ContentDigest::sha256_of(&bytes);
-        atomic_write_file(&self.repo_dir.join("targets.json"), &bytes, 0o600)?;
+        atomic_write_file(&self.repo_dir.join("targets.json"), &bytes)?;
         atomic_write_file(
             &self.repo_dir.join(format!("{version}.targets.json")),
             &bytes,
-            0o600,
         )?;
         Ok((signed, sha256))
     }
@@ -224,11 +219,10 @@ impl TufRepositoryPublisher {
         let signed = SignedTufRole::sign(role, signers)?;
         let bytes = signed.to_pretty_json_bytes()?;
         let sha256 = ContentDigest::sha256_of(&bytes);
-        atomic_write_file(&self.repo_dir.join("snapshot.json"), &bytes, 0o600)?;
+        atomic_write_file(&self.repo_dir.join("snapshot.json"), &bytes)?;
         atomic_write_file(
             &self.repo_dir.join(format!("{version}.snapshot.json")),
             &bytes,
-            0o600,
         )?;
         Ok((signed, sha256))
     }
@@ -253,7 +247,7 @@ impl TufRepositoryPublisher {
         let signed = SignedTufRole::sign(role, signers)?;
         let bytes = signed.to_pretty_json_bytes()?;
         let sha256 = ContentDigest::sha256_of(&bytes);
-        atomic_write_file(&self.repo_dir.join("timestamp.json"), &bytes, 0o600)?;
+        atomic_write_file(&self.repo_dir.join("timestamp.json"), &bytes)?;
         Ok((signed, sha256))
     }
 

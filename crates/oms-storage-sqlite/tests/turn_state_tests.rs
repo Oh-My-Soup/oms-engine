@@ -8,7 +8,10 @@
     reason = "test code"
 )]
 
-use std::path::{Path, PathBuf};
+use std::{
+    ops::Deref,
+    path::{Path, PathBuf},
+};
 
 use oms_contracts::{
     ArtifactDigest, BlobRef, BranchId, CanonicalMessage, ConnectionEpoch, ContentBlock,
@@ -383,7 +386,6 @@ fn attachments_follow_a_session_into_forks_exports_and_moves() {
     );
     assert_has_attachment(&dest, SESSION, BRANCH, &attachment);
     assert_eq!(dest.load_session_id_counters(SESSION).unwrap(), counters());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn move_to(source: &SqliteSessionStore, dest: &Path, moves: &Path) -> SqliteSessionStore {
@@ -459,7 +461,6 @@ async fn an_old_database_opens_continues_and_moves() {
     );
     let moved = dest.load_session_id_counters(SESSION).unwrap();
     assert!(moved.next_effect_id >= derived.next_effect_id);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Commit a user message with a record for the memory backend.
@@ -551,7 +552,6 @@ async fn retention_records_keep_their_scope() {
         .unwrap();
     assert_eq!(erasure.removed_outbox_records, 1);
     assert_eq!(pending_scopes(&dest), [project]);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -571,15 +571,31 @@ fn engines_and_connections_never_share_an_id() {
     let third = store.allocate_engine_id().unwrap();
     assert!(first < second && second < third);
     assert!(other.allocate_connection_epoch().unwrap() > first_connection);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// An empty directory that belongs to one test of this process.
-fn test_dir(name: &str) -> PathBuf {
+/// An empty directory that belongs to one test of this process. Removed when dropped, which has to
+/// be after the stores in it: Windows does not delete an open file.
+struct TestDir(PathBuf);
+
+impl Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+fn test_dir(name: &str) -> TestDir {
     let dir = std::env::temp_dir().join(format!("oms_turn_state_{name}_{}", std::process::id()));
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TestDir(dir)
 }

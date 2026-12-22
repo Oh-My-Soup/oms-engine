@@ -5,6 +5,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+use oms_platform_user::{canonicalize, home_dir, private};
 use oms_sdk::SdkError;
 
 pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
@@ -30,7 +31,7 @@ pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
                     true
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir_all(parent).map_err(|err| {
+                    private::create_dir_all(parent).map_err(|err| {
                         SdkError::Internal(format!(
                             "failed to create parent directory `{}`: {err}",
                             parent.display()
@@ -46,29 +47,8 @@ pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
                 }
             };
 
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-                let is_shared_dir =
-                    matches!(canon.to_str(), Some("/" | "/tmp" | "/var/tmp" | "/dev/shm"))
-                        || std::env::var_os("HOME")
-                            .is_some_and(|home| Path::new(&home) == canon.as_path());
-
-                let owned_by_self = std::fs::metadata("/proc/self")
-                    .ok()
-                    .zip(std::fs::metadata(parent).ok())
-                    .is_some_and(|(self_meta, dir_meta)| self_meta.uid() == dir_meta.uid());
-
-                if (!existed || owned_by_self) && !is_shared_dir {
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|error| {
-                            SdkError::Internal(format!(
-                                "failed to set 0o700 on SQLite parent directory `{}`: {error}",
-                                parent.display()
-                            ))
-                        })?;
-                }
+            if existed && !is_shared_dir(parent) {
+                restrict_own_dir(parent)?;
             }
         }
     }
@@ -76,24 +56,51 @@ pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
     create_private_sqlite_file(path)
 }
 
+/// Whether other programs also use this directory, so that its permissions must stay.
+fn is_shared_dir(dir: &Path) -> bool {
+    const SHARED_DIRS: [&str; 6] = [
+        "/",
+        "/tmp",
+        "/var/tmp",
+        "/dev/shm",
+        // `/tmp` and `/var` are symlinks on macOS.
+        "/private/tmp",
+        "/private/var/tmp",
+    ];
+    let resolved = canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    resolved
+        .to_str()
+        .is_some_and(|path| SHARED_DIRS.contains(&path))
+        || home_dir().is_some_and(|home| home == resolved)
+}
+
+/// Close an existing directory of this user to everyone else.
+///
+/// Windows would also change the files in it, which can belong to other programs. There only the
+/// database files are restricted.
+fn restrict_own_dir(dir: &Path) -> Result<(), SdkError> {
+    if cfg!(windows) || !private::is_owned_by_user(dir).unwrap_or(false) {
+        return Ok(());
+    }
+    private::restrict_existing(dir).map_err(|error| {
+        SdkError::Internal(format!(
+            "failed to set 0o700 on SQLite parent directory `{}`: {error}",
+            dir.display()
+        ))
+    })
+}
+
 /// Held while [`create_private_sqlite_file`] has a database file open. Closing any descriptor of a
 /// file drops all POSIX locks that the process holds on it, including those of a SQLite connection
 /// that another thread opened in the meantime.
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Create a missing database file with mode `0o600` before SQLite opens it. SQLite itself would
-/// create it with the umask permissions, and another user could open it before the later chmod.
+/// Create a missing database file for this user alone before SQLite opens it. SQLite itself would
+/// create it with the default permissions, and another user could open it before the later chmod.
 fn create_private_sqlite_file(path: &Path) -> Result<(), SdkError> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     // Close the file here, before the guard is released.
-    let created = options.open(path).map(drop);
+    let created = private::create_new_file(path).map(drop);
     match created {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -105,39 +112,24 @@ fn create_private_sqlite_file(path: &Path) -> Result<(), SdkError> {
 }
 
 pub(crate) fn harden_sqlite_db_files(path: &Path) -> Result<(), SdkError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |error| {
-                SdkError::Internal(format!(
-                    "failed to set 0o600 on SQLite database `{}`: {error}",
-                    path.display()
-                ))
-            },
-        )?;
-        // Best-effort restrict WAL/SHM sidecar files if SQLite created them.
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            let sidecar_path = Path::new(&sidecar);
-            if let Ok(meta) = std::fs::symlink_metadata(sidecar_path) {
-                if !meta.file_type().is_symlink() && meta.is_file() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best effort: SQLite may remove a sidecar between the stat and the chmod"
-                    )]
-                    let _ = std::fs::set_permissions(
-                        sidecar_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
-                }
-            }
+    private::restrict_existing(path).map_err(|error| {
+        SdkError::Internal(format!(
+            "failed to set 0o600 on SQLite database `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    // Best-effort restrict WAL/SHM sidecar files if SQLite created them.
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = Path::new(&sidecar);
+        if std::fs::symlink_metadata(sidecar_path).is_ok_and(|meta| meta.is_file()) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best effort: SQLite may remove a sidecar between the stat and the chmod"
+            )]
+            let _ = private::restrict_existing(sidecar_path);
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
     }
     Ok(())
 }

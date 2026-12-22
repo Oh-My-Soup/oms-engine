@@ -11,7 +11,7 @@
 //!   [`HostGrantStore`] enforces exact `(identity, execution_context_scope, policy_epoch)`
 //!   matching with zero cross-project or cross-artifact grant inheritance.
 //! - **Transactional Confined Installation (`R18`, `R22`, Scenario 13)**: Ed25519 signature
-//!   check -> pre-extraction SHA-256 digest verification -> `openat2` confined extraction ->
+//!   check -> pre-extraction SHA-256 digest verification -> confined extraction ->
 //!   manifest verification -> OS-confined zero-capability Protobuf RPC handshake smoke-test ->
 //!   immutable read-only generation publication -> atomic activation pointer flip.
 
@@ -27,7 +27,6 @@ pub mod lockfile;
 pub mod marketplace;
 pub mod multi_store;
 pub mod oci;
-mod private_dir;
 pub mod trust;
 pub mod tuf;
 
@@ -75,8 +74,9 @@ pub use trust::{
     PackagedModuleArtifact, STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION,
     STORE_INDEX_SIG_FILENAME, SignedTargetEntry, StoreConfig, StoreIndex, StoreKeypair, StoreKind,
     TrustedStoreRoot, VerifiedStoreIndex, collect_manifest_capabilities, current_target_triple,
-    decode_verifying_key, is_remote_store_uri, package_module_tar_gz, reject_remote_store_uri,
-    sign_local_store, sign_store_index, verify_ed25519_signature, write_packaged_artifact_to_store,
+    decode_verifying_key, is_remote_store_uri, manifest_for_publishing, package_module_tar_gz,
+    reject_remote_store_uri, sign_local_store, sign_store_index, verify_ed25519_signature,
+    write_packaged_artifact_to_store,
 };
 pub use tuf::{
     DEFAULT_TUF_MAX_ARCHIVE_BYTES, DEFAULT_TUF_MAX_METADATA_BYTES, DEFAULT_TUF_REQUEST_TIMEOUT_MS,

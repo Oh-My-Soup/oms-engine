@@ -5,8 +5,8 @@
 use std::{io::Write, path::Path};
 
 use oms_daemon::{DaemonClient, DaemonServer, DaemonServices};
+use oms_platform_user::Termination;
 use serde::Serialize;
-use tokio::signal::unix::{SignalKind, signal};
 
 use crate::{AdminResult, json_output::print_json};
 
@@ -17,7 +17,7 @@ struct DaemonStatusOutput<'a> {
     daemon_pid: u32,
 }
 
-/// Serve the daemon on `socket` until SIGTERM or SIGINT.
+/// Serve the daemon on `socket` until the user or the system ends the program.
 pub async fn serve(socket: &Path, json_output: bool) -> AdminResult<()> {
     let server = DaemonServer::bind(socket, DaemonServices::new()).map_err(|error| {
         format!(
@@ -25,6 +25,8 @@ pub async fn serve(socket: &Path, json_output: bool) -> AdminResult<()> {
             socket.display()
         )
     })?;
+    let mut termination = Termination::listen()
+        .map_err(|error| format!("failed to install the termination handler: {error}"))?;
     let handle = server.spawn();
 
     let ready = DaemonStatusOutput {
@@ -36,9 +38,14 @@ pub async fn serve(socket: &Path, json_output: bool) -> AdminResult<()> {
         print_json(&ready)?;
     } else {
         println!(
-            "OMS coordination daemon listening on {} (pid={}, mode=0600)",
+            "OMS coordination daemon listening on {} (pid={}, {})",
             ready.socket.display(),
-            ready.daemon_pid
+            ready.daemon_pid,
+            if cfg!(unix) {
+                "mode=0600"
+            } else {
+                "only for you"
+            }
         );
     }
     #[expect(
@@ -47,16 +54,7 @@ pub async fn serve(socket: &Path, json_output: bool) -> AdminResult<()> {
     )]
     let _ = std::io::stdout().flush();
 
-    let mut sigterm = signal(SignalKind::terminate())
-        .map_err(|error| format!("failed to install SIGTERM handler: {error}"))?;
-    let mut sigint = signal(SignalKind::interrupt())
-        .map_err(|error| format!("failed to install SIGINT handler: {error}"))?;
-
-    tokio::select! {
-        _ = sigterm.recv() => {}
-        _ = sigint.recv() => {}
-    }
-
+    termination.received().await;
     handle.shutdown().await;
     Ok(())
 }

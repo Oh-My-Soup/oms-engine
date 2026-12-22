@@ -3,10 +3,9 @@
 //! The operating system releases a lock when its process ends, so a crash leaves none behind. A
 //! caller that needs both locks takes the staging lock first.
 
-use std::{
-    fs::{File, OpenOptions, TryLockError},
-    os::unix::fs::OpenOptionsExt,
-};
+use std::fs::{File, TryLockError};
+
+use oms_platform_user::private;
 
 use super::layout::StoreManager;
 use crate::error::StoreError;
@@ -48,12 +47,7 @@ impl StoreManager {
 
     fn open_lock_file(&self, name: &str) -> Result<File, StoreError> {
         let path = self.data_root.join(name);
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
+        private::open_or_create_file(&path)
             .map_err(|error| StoreError::io(format!("open '{}'", path.display()), error))
     }
 }

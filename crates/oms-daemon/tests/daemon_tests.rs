@@ -1,6 +1,6 @@
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
-use std::{os::unix::fs::PermissionsExt, time::Duration};
+use std::time::Duration;
 
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
 use oms_daemon::{
@@ -8,8 +8,9 @@ use oms_daemon::{
     MAX_IPC_FRAME, MoveState, SessionLeaseService, StoredCredentialInput, format_lane_key,
     read_ipc_frame, redact_for_wire,
 };
+use oms_platform_ipc::LocalStream;
 use serde_json::json;
-use tokio::{io::AsyncWriteExt, net::UnixStream};
+use tokio::io::AsyncWriteExt;
 
 fn holder(engine_id: u64, pid: u32) -> LeaseHolder {
     LeaseHolder {
@@ -20,15 +21,11 @@ fn holder(engine_id: u64, pid: u32) -> LeaseHolder {
 }
 
 #[tokio::test]
-async fn uds_socket_enforces_0600_permissions_and_rejects_oversized_frame_before_allocation() {
+async fn an_oversized_frame_is_rejected_before_allocation() {
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("oms-daemon.sock");
 
     let server = DaemonServer::bind(&sock_path, DaemonServices::new()).unwrap();
-    // Verify socket file mode is strictly 0o600
-    let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "socket permissions must be strictly 0o600");
-
     let handle = server.spawn();
 
     // Normal ping succeeds
@@ -38,7 +35,7 @@ async fn uds_socket_enforces_0600_permissions_and_rejects_oversized_frame_before
 
     // Hostile peer advertises a 500 MiB uint32_be length header without sending payload;
     // daemon MUST reject BEFORE allocation and reply with FrameTooLarge error!
-    let mut raw_stream = UnixStream::connect(&sock_path).await.unwrap();
+    let mut raw_stream = LocalStream::connect(&sock_path).await.unwrap();
     let oversized_len = u32::try_from(MAX_IPC_FRAME).unwrap() + 1;
     raw_stream
         .write_all(&oversized_len.to_be_bytes())
@@ -435,69 +432,34 @@ async fn provider_slot_broker_preserves_fifo_fairness_among_equal_limit_waiters(
     assert_eq!(broker.lane_status(&lane).unwrap().active_count, 0);
 }
 
+/// The connection crate tests which paths it refuses, and that the socket and its directory are
+/// private.
 #[tokio::test]
-async fn t1_h3_daemon_bind_hardens_parent_dir_and_rejects_symlinks_and_non_sockets() {
+async fn bind_errors_name_the_path_and_shutdown_frees_it() {
     let tmp = tempfile::tempdir().unwrap();
-
-    // 1. Loose parent directory permissions (0o755) are tightened to 0o700 on bind.
-    let run_dir = tmp.path().join("daemon-run");
-    std::fs::create_dir_all(&run_dir).unwrap();
-    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let sock_path = run_dir.join("oms.sock");
-
-    let server = DaemonServer::bind(&sock_path, DaemonServices::new()).unwrap();
-    let dir_mode = std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
-    assert_eq!(
-        dir_mode, 0o700,
-        "socket parent dir must be tightened to 0o700"
-    );
-    let handle = server.spawn();
-
-    // Verify same-UID peer connects and succeeds under SO_PEERCRED enforcement.
-    let mut client = DaemonClient::connect(&sock_path).await.unwrap();
-    assert_eq!(client.ping().await.unwrap(), std::process::id());
-    handle.shutdown().await;
-
-    // 2. Pre-existing regular file at socket path MUST fail closed and MUST NOT be deleted!
-    let regular_file = run_dir.join("important.txt");
-    std::fs::write(&regular_file, b"do-not-delete").unwrap();
-    let err_regular = DaemonServer::bind(&regular_file, DaemonServices::new())
+    let file = tmp.path().join("important.txt");
+    std::fs::write(&file, b"do-not-delete").unwrap();
+    let error = DaemonServer::bind(&file, DaemonServices::new())
         .err()
         .expect("binding over regular file must fail closed");
-    assert!(matches!(err_regular, DaemonError::Io(_)));
-    assert_eq!(
-        std::fs::read(&regular_file).unwrap(),
-        b"do-not-delete",
-        "non-socket file must NEVER be unlinked"
+    assert!(
+        matches!(&error, DaemonError::Io(message) if message.contains("important.txt")),
+        "{error}"
     );
+    assert_eq!(std::fs::read(&file).unwrap(), b"do-not-delete");
 
-    // 3. Symlink at socket path MUST fail closed without unlinking target!
-    let sym_sock = run_dir.join("sym.sock");
-    std::os::unix::fs::symlink(&regular_file, &sym_sock).unwrap();
-    let err_sym = DaemonServer::bind(&sym_sock, DaemonServices::new())
-        .err()
-        .expect("binding over symlink must fail closed");
-    assert!(matches!(err_sym, DaemonError::Io(_)));
-    assert!(std::fs::symlink_metadata(&sym_sock).is_ok());
-    assert_eq!(std::fs::read(&regular_file).unwrap(), b"do-not-delete");
-
-    // 4. Symlinked parent directory MUST fail closed!
-    let sym_parent = tmp.path().join("sym-parent");
-    std::os::unix::fs::symlink(&run_dir, &sym_parent).unwrap();
-    let err_sym_dir = DaemonServer::bind(sym_parent.join("oms2.sock"), DaemonServices::new())
-        .err()
-        .expect("symlinked parent directory must fail closed");
-    assert!(matches!(err_sym_dir, DaemonError::Io(_)));
-
-    // 5. Genuine stale Unix domain socket IS cleaned up and rebound cleanly.
-    let stale_sock = run_dir.join("stale.sock");
-    {
-        let _listener = std::os::unix::net::UnixListener::bind(&stale_sock).unwrap();
+    let sock_path = tmp.path().join("run").join("oms.sock");
+    for _ in 0..2 {
+        let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+            .unwrap()
+            .spawn();
+        assert_eq!(handle.socket_path(), sock_path);
+        let mut client = DaemonClient::connect(&sock_path).await.unwrap();
+        assert_eq!(client.ping().await.unwrap(), std::process::id());
+        drop(client);
+        handle.shutdown().await;
+        assert!(DaemonClient::connect(&sock_path).await.is_err());
     }
-    assert!(std::fs::symlink_metadata(&stale_sock).is_ok());
-    let rebound = DaemonServer::bind(&stale_sock, DaemonServices::new())
-        .expect("stale Unix socket must be safely replaced");
-    rebound.spawn().shutdown().await;
 }
 
 #[test]

@@ -261,7 +261,7 @@ impl ProjectLockfile {
     /// Atomically persist this resolution-only lockfile (temp file + fsync + rename).
     pub fn save_atomic(&self, path: &Path) -> Result<(), StoreError> {
         let toml_text = self.to_toml_string()?;
-        atomic_write_file(path, toml_text.as_bytes(), 0o600)
+        atomic_write_file(path, toml_text.as_bytes())
     }
 }
 

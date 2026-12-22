@@ -1410,7 +1410,7 @@ async fn deleting_a_project_scope_leaves_no_retained_bytes() {
         .retain_exchange(record.clone(), SECRET, &scope)
         .await
         .expect_err("an exchange from before the deletion must stay deleted");
-    assert!(matches!(late, SdkError::CapabilityDenied(_)), "{late}");
+    assert!(matches!(late, SdkError::MemoryDeleted(_)), "{late}");
 
     let mut new_record = retention_record(&memory, "ret:7:1:1:local", b"new");
     new_record.created_at_unix_ms = 9_000_000_000_000;

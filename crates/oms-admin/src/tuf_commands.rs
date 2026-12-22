@@ -16,7 +16,7 @@ use crate::{
     context_scope::parse_context_scope,
     installed_module::InstallOutput,
     json_output::print_json,
-    private_file::write_file_atomic_mode,
+    private_file::write_public_file,
     signing_keys::{load_store_keypair, write_store_keypair},
     store_access::{current_policy_epoch, now_unix_secs, open_grant_store, parse_trust_root_id},
     store_commands::{read_module_source, replace_target},
@@ -32,6 +32,8 @@ pub struct PublishTufRequest<'a> {
     pub bootstrap_out: &'a Path,
     pub manifest: &'a Path,
     pub binary: &'a Path,
+    /// Target triple that a native `binary` was built for. `None` is the target of this program.
+    pub target: Option<&'a str>,
     /// Key of an existing repository. Without it a new key and a new root are created.
     pub key_in: Option<&'a Path>,
     pub threshold: u64,
@@ -255,7 +257,8 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
         None => TufSigningKey::generate(1),
     };
     write_store_keypair(&signer.keypair, request.key_out, request.pubkey_out)?;
-    let (manifest, binary_bytes) = read_module_source(request.manifest, request.binary)?;
+    let (manifest, binary_bytes) =
+        read_module_source(request.manifest, request.binary, request.target)?;
 
     let now = now_unix_secs();
     let expires_at = now.saturating_add(request.expires_in_secs.max(60));
@@ -281,7 +284,7 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
         now,
         expires_at,
     )?;
-    write_file_atomic_mode(request.bootstrap_out, &bootstrap_bytes, 0o644)?;
+    write_public_file(request.bootstrap_out, &bootstrap_bytes)?;
 
     let meta_version = request.metadata_version.unwrap_or(auto_version);
     if meta_version == 0 {

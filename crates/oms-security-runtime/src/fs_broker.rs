@@ -6,8 +6,8 @@
 //!    **before** touching the filesystem (`SdkError::StaleEpoch` on mismatch).
 //! 2. Resolves the opaque [`ResourceHandleId`] against the broker's registered open
 //!    [`ConfinedRoot`] handles (`SdkError::CapabilityDenied` on unknown or revoked handles).
-//! 3. Delegates directly to [`ConfinedRoot`] (`openat2` `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
-//!    RESOLVE_NO_MAGICLINKS`), clamping `max_bytes` and `max_entries` to broker limits.
+//! 3. Delegates directly to [`ConfinedRoot`], which stays below the open root directory and follows
+//!    no links, on Linux, macOS and Windows, clamping `max_bytes` and `max_entries` to broker limits.
 
 use std::{
     collections::HashMap,
@@ -34,7 +34,7 @@ pub const DEFAULT_MAX_LIST_ENTRIES: usize = 1024;
 
 /// An authorized confined root directory registered with [`ConfinedFsCapBroker`].
 ///
-/// Holds an open [`ConfinedRoot`] `OwnedFd` directory handle plus broker-side byte/entry caps.
+/// Holds an open [`ConfinedRoot`] plus broker-side byte/entry caps.
 #[derive(Debug)]
 pub struct BrokeredRoot {
     pub handle: ResourceHandleId,
@@ -163,7 +163,7 @@ impl HostCapProxy for ConfinedFsCapBroker {
         let rel_path = req.relative_path.as_str().to_owned();
         let offset = req.offset;
 
-        // 4. Execute confined read on blocking threadpool via openat2 ConfinedRoot.
+        // 4. Execute confined read on blocking threadpool via ConfinedRoot.
         tokio::task::spawn_blocking(move || {
             if offset == 0 {
                 let bounded = root
@@ -241,7 +241,7 @@ impl HostCapProxy for ConfinedFsCapBroker {
         let effective_max_entries = (req.max_entries as usize).min(root.max_list_entries);
         let rel_path = req.relative_path.as_str().to_owned();
 
-        // 4. Execute confined directory listing on blocking threadpool via openat2 ConfinedRoot.
+        // 4. Execute confined directory listing on blocking threadpool via ConfinedRoot.
         tokio::task::spawn_blocking(move || {
             let listing = root
                 .confined_root

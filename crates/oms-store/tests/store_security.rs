@@ -10,9 +10,11 @@
     reason = "test code"
 )]
 
+#[path = "support/wine.rs"]
+mod wine;
+
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -30,15 +32,17 @@ use oms_store::{
     project_context_scope, sign_local_store, write_packaged_artifact_to_store,
 };
 use tempfile::TempDir;
+use wine::is_wine;
 
 /// Guard that cleans up read-only immutable generations (`0o500` / `0o400`) inside a
 /// `StoreManager` before the backing `TempDir` drops so `/tmp` stays spotless.
 struct ManagedTestEnv {
-    _root: TempDir,
     store_dir: PathBuf,
     data_root: PathBuf,
     grant_db_path: PathBuf,
     manager: StoreManager,
+    /// Dropped last: Windows does not delete a database that is still open.
+    _root: TempDir,
 }
 
 impl ManagedTestEnv {
@@ -51,11 +55,11 @@ impl ManagedTestEnv {
         let grant_store = HostGrantStore::open(&grant_db_path).expect("open HostGrantStore");
         let manager = StoreManager::new(data_root.clone(), grant_store);
         Self {
-            _root: root,
             store_dir,
             data_root,
             grant_db_path,
             manager,
+            _root: root,
         }
     }
 }
@@ -136,6 +140,33 @@ fn build_test_manifest(
     }
 }
 
+#[cfg(unix)]
+fn assert_mode(path: &Path, expected: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, expected, "{}", path.display());
+}
+
+/// Undo the protection of an installed file or directory, as another program could.
+fn lift_readonly(path: &Path) {
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(0o700)
+    };
+    #[cfg(windows)]
+    let permissions = {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "only on Unix does this make the file writable for everyone"
+        )]
+        permissions.set_readonly(false);
+        permissions
+    };
+    fs::set_permissions(path, permissions).unwrap();
+}
+
 fn flip_one_byte(path: &Path) {
     let mut bytes = fs::read(path).expect("read file to tamper");
     assert!(!bytes.is_empty(), "cannot flip byte in empty file");
@@ -150,6 +181,9 @@ fn flip_one_byte(path: &Path) {
 
 #[tokio::test]
 async fn test_1_scenario_13_tampering_rejected_and_active_generation_untouched() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let keypair = StoreKeypair::generate();
     let trust_root_id = StoreTrustRootId::new("oms-store-dev-test").unwrap();
@@ -304,13 +338,9 @@ async fn test_1_scenario_13_tampering_rejected_and_active_generation_untouched()
     let gen_bin_dir = installed_v1.generation_dir.join("bin");
     let gen_bin_path = installed_v1.entrypoint_path.clone();
     // Temporarily lift read-only bits to simulate an external disk tamper attack.
-    fs::set_permissions(
-        &installed_v1.generation_dir,
-        fs::Permissions::from_mode(0o700),
-    )
-    .unwrap();
-    fs::set_permissions(&gen_bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::set_permissions(&gen_bin_path, fs::Permissions::from_mode(0o700)).unwrap();
+    lift_readonly(&installed_v1.generation_dir);
+    lift_readonly(&gen_bin_dir);
+    lift_readonly(&gen_bin_path);
     flip_one_byte(&gen_bin_path);
 
     let tamper_err = env
@@ -329,6 +359,9 @@ async fn test_1_scenario_13_tampering_rejected_and_active_generation_untouched()
 
 #[tokio::test]
 async fn test_2_scenario_14_untrusted_lockfile_and_cross_context_grant_denied() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let keypair = StoreKeypair::generate();
     let trust_root_id = StoreTrustRootId::new("oms-store-dev-test").unwrap();
@@ -654,6 +687,9 @@ async fn test_3_remote_mutable_stores_disabled_until_tuf() {
 
 #[tokio::test]
 async fn test_4_end_to_end_package_sign_install_confined_handshake_activate_verify() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let keypair = StoreKeypair::generate();
     let trust_root_id = StoreTrustRootId::new("oms-store-dev-e2e").unwrap();
@@ -718,33 +754,18 @@ async fn test_4_end_to_end_package_sign_install_confined_handshake_activate_veri
     assert!(installed.entrypoint_path.exists());
 
     // Verify published generation directory & files are strictly read-only (no write bits).
-    let gen_dir_mode = fs::metadata(&installed.generation_dir)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        gen_dir_mode, 0o500,
-        "generation dir must be 0o500 read-only"
-    );
-    let bin_mode = fs::metadata(&installed.entrypoint_path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        bin_mode, 0o500,
-        "generation executable must be 0o500 read-only"
-    );
-    let manifest_mode = fs::metadata(installed.generation_dir.join("oms-module.toml"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        manifest_mode, 0o400,
-        "generation manifest must be 0o400 read-only"
-    );
+    #[cfg(unix)]
+    assert_mode(&installed.generation_dir, 0o500);
+    #[cfg(unix)]
+    assert_mode(&installed.entrypoint_path, 0o500);
+    #[cfg(unix)]
+    assert_mode(&installed.generation_dir.join("oms-module.toml"), 0o400);
+    for file in [
+        &installed.entrypoint_path,
+        &installed.generation_dir.join("oms-module.toml"),
+    ] {
+        assert!(fs::metadata(file).unwrap().permissions().readonly());
+    }
 
     // Verify resolution-only oms.lock was written cleanly and parses with zero authority fields.
     let lock_path = env.manager.lockfile_path_for_context(&project_ctx);
@@ -848,6 +869,9 @@ async fn test_4_end_to_end_package_sign_install_confined_handshake_activate_veri
 
 #[tokio::test]
 async fn test_5_deferred_activation_revocation_gc_and_trust_class_enforcement() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let keypair = StoreKeypair::generate();
     let trust_root_id = StoreTrustRootId::new("oms-store-dev-t5").unwrap();
@@ -973,6 +997,9 @@ async fn test_5_deferred_activation_revocation_gc_and_trust_class_enforcement() 
 
 #[tokio::test]
 async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_both() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let keypair = StoreKeypair::generate();
     let trust_root_id = StoreTrustRootId::new("oms-store-h33-test").unwrap();
@@ -1354,6 +1381,9 @@ async fn grant_and_install(
 
 #[tokio::test]
 async fn install_refuses_a_tool_that_asks_for_more_than_the_grant() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let binary = test_tool_binary_bytes();
     let greedy = |capabilities: Vec<CapabilitySpec>| {
@@ -1391,6 +1421,9 @@ async fn install_refuses_a_tool_that_asks_for_more_than_the_grant() {
 
 #[tokio::test]
 async fn error_output_does_not_block_the_install_check_and_is_part_of_its_error() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let binary = test_tool_binary_bytes();
     let named = |entrypoint: &str| {
@@ -1432,6 +1465,9 @@ async fn install_refuses_a_module_for_other_interface_versions() {
 
 #[tokio::test]
 async fn components_are_checked_at_install_and_found_by_their_portable_target() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let component_manifest = |version: &str| {
         let mut manifest = build_test_manifest("oms-wasm-tool", "oms-dev", version, Vec::new());
@@ -1471,6 +1507,9 @@ async fn components_are_checked_at_install_and_found_by_their_portable_target() 
 
 #[tokio::test]
 async fn an_interrupted_activation_is_completed_but_a_changed_lockfile_is_refused() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let context = ExecutionContextScope::UserGlobal;
     let module_id = "oms-store-test-tool";
@@ -1517,6 +1556,9 @@ async fn an_interrupted_activation_is_completed_but_a_changed_lockfile_is_refuse
 
 #[tokio::test]
 async fn an_install_collects_leftovers_but_not_those_of_a_running_install() {
+    if is_wine() {
+        return;
+    }
     let env = ManagedTestEnv::new();
     let leftover = env.manager.staging_dir().join("stage-crashed-1");
     fs::create_dir_all(&leftover).unwrap();

@@ -1,13 +1,22 @@
 //! Finds out whether a call touches a folder that the user restricted. Works on text alone.
 //!
 //! Tools report their paths in their capabilities. A module in a sandbox cannot do that for a
-//! single call, so the string arguments of every call are checked too, and a call of a module that
-//! can use files but names no path counts as restricted.
+//! single call, so the string arguments of every call are checked too. A call of a module that can
+//! use files counts as restricted if it names no path, or a folder with a restricted one below it.
+//!
+//! Names are compared without case and in every spelling that the system accepts for one file. On
+//! Linux two folders whose names differ only in case are then both restricted. A path in a form
+//! that hides which file it means, such as a Windows device path, counts as restricted.
+
+mod path_forms;
 
 use std::{borrow::Cow, path::Path};
 
 use oms_contracts::{RelativeResourcePath, ResourceHandleId};
+use oms_platform_fs_safe::names::may_be_same_name;
 use serde_json::Value;
+
+use self::path_forms::{PathForm, SEPARATORS, plain_forms};
 
 /// Arguments that always hold a path or a list of paths. A value here that cannot be judged counts
 /// as restricted. Other arguments can hold any text, so they count only if they lie in a folder.
@@ -37,7 +46,7 @@ pub(super) struct RestrictedPaths<'a> {
 impl RestrictedPaths<'_> {
     /// Whether a call with these resource handles, capability subpaths and arguments touches one
     /// of the folders. `must_name_path` is set for a call that can use files but cannot report
-    /// which ones.
+    /// which ones: such a call can also read everything below a folder that it names.
     pub(super) fn restrict(
         &self,
         handles: &[ResourceHandleId],
@@ -58,12 +67,16 @@ impl RestrictedPaths<'_> {
         let root = self
             .workspace_root
             .and_then(Path::to_str)
-            .filter(|root| root.starts_with('/'));
-        let folders: Option<Vec<LexicalPath>> = self
-            .folders
-            .iter()
-            .map(|path| LexicalPath::parse(path, root))
-            .collect();
+            .and_then(path_forms::workspace_root);
+        let root = root.as_deref();
+        let mut folders = Vec::with_capacity(self.folders.len());
+        let mut are_folders_known = true;
+        for path in self.folders {
+            match LexicalPath::parse(path, root) {
+                Some(forms) => folders.extend(forms),
+                None => are_folders_known = false,
+            }
+        }
         let named = || {
             subpaths
                 .iter()
@@ -73,16 +86,20 @@ impl RestrictedPaths<'_> {
         if must_name_path && named().next().is_none() {
             return true;
         }
-        let Some(folders) = folders else {
+        if !are_folders_known {
             return named().next().is_some()
-                || any_string(arguments, &mut |text| text.contains('/'));
-        };
+                || any_string(arguments, &mut |text| text.contains(SEPARATORS));
+        }
 
+        let touches = |target: &LexicalPath| {
+            folders.iter().any(|folder| {
+                folder.may_contain(target) || (must_name_path && target.may_contain(folder))
+            })
+        };
         named().any(|path| {
-            LexicalPath::parse(path, root)
-                .is_none_or(|target| folders.iter().any(|folder| folder.may_contain(&target)))
+            LexicalPath::parse(path, root).is_none_or(|targets| targets.iter().any(touches))
         }) || any_string(arguments, &mut |text| {
-            is_path_in_folder(text, &folders, root)
+            is_path_in_folder(text, &folders, root, must_name_path)
         })
     }
 }
@@ -111,9 +128,18 @@ fn any_string(value: &Value, matches: &mut impl FnMut(&str) -> bool) -> bool {
     }
 }
 
-/// Whether `text`, which can be anything, is a path or a `file://` URI in one of the `folders`.
-fn is_path_in_folder(text: &str, folders: &[LexicalPath], root: Option<&str>) -> bool {
+/// Whether `text`, which can be anything, is a path or a `file://` URI in one of the `folders`, or
+/// with `or_around` of a folder that contains one of them.
+fn is_path_in_folder(
+    text: &str,
+    folders: &[LexicalPath],
+    root: Option<&str>,
+    or_around: bool,
+) -> bool {
     let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
     let is_uri = text
         .get(..FILE_SCHEME.len())
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case(FILE_SCHEME));
@@ -125,13 +151,17 @@ fn is_path_in_folder(text: &str, folders: &[LexicalPath], root: Option<&str>) ->
     } else {
         Cow::Borrowed(text)
     };
-    let Some(target) = LexicalPath::parse_with_parents(&path, root) else {
-        return false;
+    let targets = match LexicalPath::parse_with_parents(&path, root) {
+        Parsed::Paths(targets) => targets,
+        Parsed::Unclear => return true,
+        Parsed::NoPath => return false,
     };
     folders.iter().any(|folder| {
         // In a restricted workspace every word would be a path.
-        let is_path = path.contains('/') || !folder.contains_root(root);
-        is_path && folder.contains(&target)
+        let is_path = path.contains(SEPARATORS) || !folder.contains_root(root);
+        targets.iter().any(|target| {
+            (is_path && folder.contains(target)) || (or_around && target.contains(folder))
+        })
     })
 }
 
@@ -156,6 +186,16 @@ fn file_uri_path(uri: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+/// What a text means as a path.
+enum Parsed {
+    /// The path, or several if the text can mean different files.
+    Paths(Vec<LexicalPath>),
+    /// A path of which the text does not say where it leads.
+    Unclear,
+    /// No file can have this path.
+    NoPath,
+}
+
 /// A path without empty and `.` segments. Absolute if the workspace root is known.
 struct LexicalPath {
     absolute: bool,
@@ -163,18 +203,41 @@ struct LexicalPath {
 }
 
 impl LexicalPath {
-    /// `None` for a path with `..`, NUL, a backslash or a drive letter.
-    fn parse(raw: &str, root: Option<&str>) -> Option<Self> {
-        let is_drive = matches!(raw.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
-        if is_drive || raw.contains(['\0', '\\']) || raw.split('/').any(|part| part == "..") {
+    /// `None` for a path with `..` or NUL, and for one that does not say where it leads. On Unix
+    /// that includes a backslash and a drive letter.
+    fn parse(raw: &str, root: Option<&str>) -> Option<Vec<Self>> {
+        if raw.contains('\0') || raw.split(SEPARATORS).any(|part| part == "..") {
             return None;
         }
-        Self::parse_with_parents(raw, root)
+        if cfg!(unix) && (raw.contains('\\') || path_forms::has_drive(raw)) {
+            return None;
+        }
+        match Self::parse_with_parents(raw, root) {
+            Parsed::Paths(paths) => Some(paths),
+            Parsed::Unclear | Parsed::NoPath => None,
+        }
     }
 
-    /// Like [`Self::parse`], but resolves `..`. `None` if the text cannot be a path or if the path
-    /// leaves a root that is not known.
-    fn parse_with_parents(raw: &str, root: Option<&str>) -> Option<Self> {
+    /// Like [`Self::parse`], but resolves `..`.
+    fn parse_with_parents(raw: &str, root: Option<&str>) -> Parsed {
+        let forms = match plain_forms(raw, root) {
+            PathForm::Plain(forms) => forms,
+            PathForm::Unclear => return Parsed::Unclear,
+            PathForm::NoPath => return Parsed::NoPath,
+        };
+        let paths: Vec<Self> = forms
+            .iter()
+            .filter_map(|form| Self::resolve(form, root))
+            .collect();
+        if paths.is_empty() {
+            Parsed::NoPath
+        } else {
+            Parsed::Paths(paths)
+        }
+    }
+
+    /// `None` if the text cannot be a path or if the path leaves a root that is not known.
+    fn resolve(raw: &str, root: Option<&str>) -> Option<Self> {
         let is_absolute = raw.starts_with('/');
         let base = root.filter(|_| !is_absolute);
         let absolute = is_absolute || base.is_some();
@@ -190,19 +253,27 @@ impl LexicalPath {
                 name => segments.push(name),
             }
         }
-        let clean = segments.join("/");
+        let clean = if absolute {
+            path_forms::without_system_links(&segments).join("/")
+        } else {
+            segments.join("/")
+        };
         // No file has a longer path, and no path contains NUL.
         (clean.len() <= RelativeResourcePath::MAX_LEN && !clean.contains('\0'))
             .then_some(Self { absolute, clean })
     }
 
     fn contains(&self, target: &Self) -> bool {
-        self.absolute == target.absolute
-            && (self.clean.is_empty()
-                || target
-                    .clean
-                    .strip_prefix(&self.clean)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+        if self.absolute != target.absolute {
+            return false;
+        }
+        let mut names = target.clean.split('/');
+        self.clean.is_empty()
+            || self.clean.split('/').all(|folder| {
+                names
+                    .next()
+                    .is_some_and(|name| may_be_same_name(folder, name))
+            })
     }
 
     /// Like [`Self::contains`], but `true` for an absolute target and a folder of a workspace whose
@@ -212,7 +283,7 @@ impl LexicalPath {
     }
 
     fn contains_root(&self, root: Option<&str>) -> bool {
-        Self::parse_with_parents("", root).is_some_and(|root| self.contains(&root))
+        Self::resolve("", root).is_some_and(|root| self.contains(&root))
     }
 }
 
@@ -222,11 +293,19 @@ mod tests {
 
     use super::*;
 
+    /// A Unix root is on the drive `C:` on Windows.
     fn is_restricted_in(root: Option<&str>, folders: &[&str], arguments: &Value) -> bool {
+        let root = root.map(|root| {
+            if cfg!(windows) && root.starts_with('/') {
+                format!("C:{root}")
+            } else {
+                root.to_owned()
+            }
+        });
         let folders: Vec<String> = folders.iter().map(|path| (*path).to_owned()).collect();
         RestrictedPaths {
             folders: &folders,
-            workspace_root: root.map(Path::new),
+            workspace_root: root.as_deref().map(Path::new),
         }
         .restrict(&[], &[], arguments, false)
     }
@@ -346,19 +425,62 @@ mod tests {
         };
         assert!(restricted(&folders, json!({ "query": "x" })));
         assert!(!restricted(&folders, json!({ "path": "src/a" })));
+        assert!(!restricted(
+            &folders,
+            json!({ "path": "src/a", "query": "" })
+        ));
         assert!(!restricted(&[], json!({ "query": "x" })));
     }
 
     #[test]
+    fn a_module_with_files_must_not_name_a_folder_around_a_restricted_one() {
+        let folders = ["src/secrets".to_owned()];
+        let root = if cfg!(windows) { "C:/ws" } else { "/ws" };
+        for workspace_root in [None, Some(Path::new(root))] {
+            let restricted = RestrictedPaths {
+                folders: &folders,
+                workspace_root,
+            };
+            for path in [".", "", "src", "./src/", "lib/..", "SRC"] {
+                let arguments = json!({ "query": "x", "path": path });
+                assert!(
+                    path == "lib/.." || !restricted.restrict(&[], &[], &arguments, false),
+                    "{path}"
+                );
+                assert!(restricted.restrict(&[], &[], &arguments, true), "{path}");
+            }
+            for arguments in [
+                json!({ "path": root }),
+                json!({ "path": "lib", "options": { "extra_dir": "src" } }),
+                json!({ "path": "lib", "extra_dir": "." }),
+            ] {
+                assert!(
+                    restricted.restrict(&[], &[], &arguments, true),
+                    "{arguments}"
+                );
+            }
+            for path in ["lib", "src/a.rs", "src/secret"] {
+                let arguments = json!({ "query": "x", "path": path });
+                assert!(!restricted.restrict(&[], &[], &arguments, true), "{path}");
+            }
+
+            let around = RelativeResourcePath::parse("src").unwrap();
+            let arguments = json!({ "path": "src/a.rs" });
+            assert!(restricted.restrict(&[], &[around], &arguments, true));
+        }
+    }
+
+    #[test]
     fn an_absolute_folder_restricts_absolute_paths_below_it() {
-        let restricted = ["/etc/ssh"];
+        let drive = if cfg!(windows) { "C:" } else { "" };
+        let restricted = [&*format!("{drive}/etc/ssh")];
         assert!(is_restricted(
             &restricted,
-            &json!({ "path": "/etc/ssh/key" })
+            &json!({ "path": format!("{drive}/etc/ssh/key") })
         ));
         assert!(!is_restricted(
             &restricted,
-            &json!({ "path": "/etc/hosts" })
+            &json!({ "path": format!("{drive}/etc/hosts") })
         ));
         assert!(!is_restricted(&restricted, &json!({ "path": "etc/ssh" })));
     }
@@ -367,6 +489,122 @@ mod tests {
     fn a_folder_that_cannot_be_parsed_restricts_every_path() {
         for arguments in [json!({ "path": "a" }), json!({ "output_db": "out/a" })] {
             assert!(is_restricted(&["../other"], &arguments), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn a_restricted_folder_is_found_in_every_spelling() {
+        for (folder, path) in [
+            ("secrets", "SECRETS/key"),
+            ("Secrets", "secrets"),
+            ("caf\u{e9}", "cafe\u{301}/key"),
+            ("stra\u{df}e", "STRASSE/key"),
+        ] {
+            for arguments in [json!({ "path": path }), json!({ "output_db": path })] {
+                assert!(
+                    is_restricted_in(Some("/ws"), &[folder], &arguments),
+                    "{folder} {arguments}"
+                );
+            }
+        }
+        assert!(is_restricted_in(
+            Some("/WS"),
+            &["secrets"],
+            &json!({ "path": "/ws/Secrets/key" })
+        ));
+        assert!(!is_restricted(&["secrets"], &json!({ "path": "secret" })));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_links_of_macos_do_not_hide_a_folder() {
+        for (folder, path) in [
+            ("/etc/ssh", "/private/etc/ssh/key"),
+            ("/private/var/x", "/var/x/key"),
+            ("/Users/me/x", "/System/Volumes/Data/Users/me/x/key"),
+            ("/Users/me/x", "/.vol/1/2"),
+            ("/Users/me/x", "/.nofollow/Users/me/x"),
+            ("/Users/me/x", "/Volumes/Macintosh HD/Users/me/x/key"),
+            ("/Users/me/x", "/tmp/../volumes/Macintosh HD/Users/me/x"),
+            (
+                "/Users/me/x",
+                "/System/Volumes/Data/Volumes/Macintosh HD/Users",
+            ),
+        ] {
+            assert!(
+                is_restricted(&[folder], &json!({ "output_db": path })),
+                "{path}"
+            );
+        }
+
+        // The paths of a workspace on another volume are still compared.
+        for (path, restricted) in [
+            ("src/a.rs", false),
+            ("secrets/key", true),
+            ("../../Macintosh HD/Users", true),
+        ] {
+            assert_eq!(
+                is_restricted_in(
+                    Some("/Volumes/Work/ws"),
+                    &["secrets"],
+                    &json!({ "output_db": path })
+                ),
+                restricted,
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_restricted_folder_is_found_in_every_windows_form() {
+        let is_restricted = |arguments: &Value| {
+            is_restricted_in(Some(r"C:\Users\me\ws"), &["secrets", r"D:\keys"], arguments)
+        };
+        for path in [
+            r"secrets\key",
+            r".\src\..\secrets\key",
+            "secrets./key",
+            "secrets /key",
+            r"secrets::$INDEX_ALLOCATION\key",
+            r"SECRET~1\key",
+            r"c:\users\ME\ws\secrets\key",
+            "C:/Users/me/ws/secrets",
+            r"\\?\C:\Users\me\ws\secrets\key",
+            r"\Users\me\ws\secrets\key",
+            "/c/Users/me/ws/secrets/key",
+            "C:secrets/key",
+            r"\\localhost\c$\Users\me\ws\secrets",
+            r"\\?\Volume{0}\Users",
+            r"\\.\PhysicalDrive0",
+            "file:///C:/Users/me/ws/secrets/key",
+            "file:///c%3A/Users/me/ws/secrets/key",
+            r"d:\Keys\a",
+            "/d/keys/a",
+        ] {
+            for arguments in [json!({ "path": path }), json!({ "output_db": path })] {
+                assert!(is_restricted(&arguments), "{arguments}");
+            }
+        }
+        for path in [
+            r"src\key",
+            r"C:\Users\me\ws\src",
+            r"D:\other",
+            "/d/other",
+            "/c/Users/me/ws/src",
+        ] {
+            for arguments in [json!({ "path": path }), json!({ "output_db": path })] {
+                assert!(!is_restricted(&arguments), "{arguments}");
+            }
+        }
+        for text in [
+            "// see secrets/key",
+            "a\nb/c",
+            "what? secrets/key",
+            "x: y/z",
+            "<a href=\"/b\">",
+        ] {
+            assert!(!is_restricted(&json!({ "text": text })), "{text}");
         }
     }
 }

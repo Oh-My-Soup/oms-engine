@@ -11,6 +11,7 @@ oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-wire = { path = "../../../oms-contracts/crates/oms-wire" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
+oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-confinement = { path = "../../../oms-platform/crates/oms-confinement" }
 oms-store-kernel = { path = "../oms-store-kernel" }
 oms-wasm-host = { path = "../oms-wasm-host" }

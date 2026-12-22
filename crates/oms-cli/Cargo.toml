@@ -21,6 +21,7 @@ oms-security-runtime = { path = "../oms-security-runtime" }
 oms-store = { path = "../oms-store" }
 oms-runtime = { path = "../oms-runtime" }
 oms-provider-openai = { path = "../../../oms-provider-openai" }
+oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-frontend-tui = { path = "../../../oms-frontend-tui" }
 
 clap = { version = "4", features = ["derive"] }
@@ -34,7 +35,6 @@ tokio = { version = "1", features = [
     "process",
     "rt",
     "rt-multi-thread",
-    "signal",
     "sync",
     "time",
 ] }

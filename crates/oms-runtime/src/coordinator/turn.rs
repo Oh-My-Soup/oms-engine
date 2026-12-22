@@ -137,7 +137,6 @@ impl SessionCoordinator {
         if cancel.is_cancelled() {
             return Err(RuntimeError::Cancelled);
         }
-        self.reconcile_interrupted_run().await?;
         self.journal_late_evidence().await?;
 
         // Everything below stores, sends or emits the prompt, so only the redacted text is used.

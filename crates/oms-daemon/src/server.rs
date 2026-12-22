@@ -1,8 +1,7 @@
-//! Per-user Unix Domain Socket (`0o600`) IPC server (`DaemonServer`, RFC-0001 Phase 2).
+//! Per-user IPC server (`DaemonServer`, RFC-0001 Phase 2) on a Unix socket or a Windows named pipe.
 
 use std::{
     io::Write,
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -11,8 +10,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use oms_platform_ipc::{LocalListener, LocalStream};
 use tokio::{
-    net::{UnixListener, UnixStream},
     sync::{mpsc, watch},
     task::JoinHandle,
 };
@@ -55,7 +54,7 @@ impl DaemonServices {
     }
 }
 
-/// Handle to a running background [`DaemonServer`] over a Unix domain socket.
+/// Handle to a running background [`DaemonServer`].
 pub struct DaemonServerHandle {
     socket_path: PathBuf,
     services: DaemonServices,
@@ -64,7 +63,7 @@ pub struct DaemonServerHandle {
 }
 
 impl DaemonServerHandle {
-    /// Path to the bound Unix domain socket (`0o600`).
+    /// Path that clients pass to [`crate::client::DaemonClient::connect`].
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -74,164 +73,42 @@ impl DaemonServerHandle {
         &self.services
     }
 
-    /// Gracefully stop the server and clean up the socket file.
+    /// Gracefully stop the server. The listener removes its socket file when the accept loop ends.
     #[expect(
         clippy::let_underscore_must_use,
-        reason = "best-effort cleanup: the accept loop may already have ended, and bind removes a leftover socket"
+        reason = "the accept loop may already have ended"
     )]
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.accept_task.await;
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
-/// Per-user Unix Domain Socket IPC daemon server enforcing `0o700` parent directory
-/// permissions, `0o600` socket permissions, `SO_PEERCRED` same-UID client verification,
-/// and `MAX_IPC_FRAME` bounds.
+/// Per-user IPC daemon server that only accepts clients of the current user and enforces
+/// `MAX_IPC_FRAME` bounds.
 pub struct DaemonServer {
     socket_path: PathBuf,
-    listener: UnixListener,
+    listener: LocalListener,
     services: DaemonServices,
-    expected_uid: u32,
-}
-
-fn current_process_uid() -> Result<u32, DaemonError> {
-    let meta = std::fs::metadata("/proc/self").map_err(|error| {
-        DaemonError::Io(format!(
-            "failed to read /proc/self metadata for UID: {error}"
-        ))
-    })?;
-    Ok(meta.uid())
 }
 
 impl DaemonServer {
-    /// Bind a Unix domain socket at `socket_path`, enforcing `0o700` on its non-symlink
-    /// parent directory, rejecting non-socket/symlink paths before stale cleanup, and
-    /// enforcing `0o600` socket permissions + `SO_PEERCRED` same-UID verification.
+    /// Listen at `socket_path` with [`LocalListener::bind`], which only admits the current user.
+    ///
+    /// The parent directory is created if it is missing. On Unix it gets mode `0o700`, the socket
+    /// gets mode `0o600`, and a stale socket is replaced. On Windows the path names a pipe. A
+    /// symlinked parent directory and any other file at the path are refused.
     pub fn bind(
         socket_path: impl AsRef<Path>,
         services: DaemonServices,
     ) -> Result<Self, DaemonError> {
-        let path = socket_path.as_ref().to_path_buf();
-        let expected_uid = current_process_uid()?;
-
-        // 1. Validate & secure parent directory (`0o700`, rejecting symlinks).
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                match std::fs::symlink_metadata(parent) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(DaemonError::Io(format!(
-                                "refusing symlinked socket parent directory `{}`",
-                                parent.display()
-                            )));
-                        }
-                        if !meta.is_dir() {
-                            return Err(DaemonError::Io(format!(
-                                "socket parent path `{}` is not a directory",
-                                parent.display()
-                            )));
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        std::fs::create_dir_all(parent).map_err(|err| {
-                            DaemonError::Io(format!(
-                                "failed to create socket parent dir `{}`: {err}",
-                                parent.display()
-                            ))
-                        })?;
-                    }
-                    Err(error) => {
-                        return Err(DaemonError::Io(format!(
-                            "failed to stat socket parent dir `{}`: {error}",
-                            parent.display()
-                        )));
-                    }
-                }
-
-                // Re-check symlink_metadata after creation and enforce strict 0o700 mode.
-                let parent_meta = std::fs::symlink_metadata(parent).map_err(|error| {
-                    DaemonError::Io(format!(
-                        "failed to stat socket parent dir `{}`: {error}",
-                        parent.display()
-                    ))
-                })?;
-                if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-                    return Err(DaemonError::Io(format!(
-                        "refusing unsafe socket parent directory `{}`",
-                        parent.display()
-                    )));
-                }
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |error| {
-                        DaemonError::Io(format!(
-                            "failed to chmod 0o700 on socket parent dir `{}`: {error}",
-                            parent.display()
-                        ))
-                    },
-                )?;
-            }
-        }
-
-        // 2. Inspect existing path via symlink_metadata; ONLY unlink a genuine stale Unix socket!
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(DaemonError::Io(format!(
-                        "refusing to bind over symlink at socket path `{}`",
-                        path.display()
-                    )));
-                }
-                if !meta.file_type().is_socket() {
-                    return Err(DaemonError::Io(format!(
-                        "refusing to remove non-socket file at `{}`",
-                        path.display()
-                    )));
-                }
-                std::fs::remove_file(&path).map_err(|error| {
-                    DaemonError::Io(format!(
-                        "failed to remove stale socket `{}`: {error}",
-                        path.display()
-                    ))
-                })?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(DaemonError::Io(format!(
-                    "failed to stat socket path `{}`: {error}",
-                    path.display()
-                )));
-            }
-        }
-
-        let listener = UnixListener::bind(&path).map_err(|error| {
-            DaemonError::Io(format!(
-                "failed to bind UnixListener at `{}`: {error}",
-                path.display()
-            ))
-        })?;
-
-        // Restrict socket file strictly to the owning user (`0o600`).
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(
-            |error| {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort cleanup: the chmod failure is the error to report"
-                )]
-                let _ = std::fs::remove_file(&path);
-                DaemonError::Io(format!(
-                    "failed to chmod 0o600 on socket `{}`: {error}",
-                    path.display()
-                ))
-            },
-        )?;
-
+        let path = socket_path.as_ref();
+        let listener =
+            LocalListener::bind(path).map_err(|error| DaemonError::Io(error.to_string()))?;
         Ok(Self {
-            socket_path: path,
+            socket_path: path.to_path_buf(),
             listener,
             services,
-            expected_uid,
         })
     }
 
@@ -239,11 +116,10 @@ impl DaemonServer {
     ///
     /// A failed accept is reported on stderr and retried, so the daemon accepts clients again
     /// once, for example, file descriptors are free.
-    pub fn spawn(self) -> DaemonServerHandle {
+    pub fn spawn(mut self) -> DaemonServerHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let socket_path = self.socket_path.clone();
         let services = self.services.clone();
-        let expected_uid = self.expected_uid;
         let next_conn_id = Arc::new(AtomicU64::new(1));
 
         let accept_task = tokio::spawn(async move {
@@ -258,13 +134,13 @@ impl DaemonServer {
                     }
                     accepted = self.listener.accept() => {
                         match accepted {
-                            Ok((stream, _addr)) => {
+                            Ok((stream, _peer)) => {
                                 accept_failing = false;
                                 let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                                 let svc = self.services.clone();
                                 let conn_shutdown = shutdown_rx.clone();
                                 tokio::spawn(async move {
-                                    handle_connection(stream, conn_id, expected_uid, svc, conn_shutdown).await;
+                                    handle_connection(stream, conn_id, svc, conn_shutdown).await;
                                 });
                             }
                             Err(error) => {
@@ -339,27 +215,20 @@ async fn wait_for_watch_true(rx: &mut watch::Receiver<bool>) {
 }
 
 async fn handle_connection(
-    stream: UnixStream,
+    stream: LocalStream,
     conn_id: u64,
-    expected_uid: u32,
     services: DaemonServices,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    // Enforce kernel SO_PEERCRED same-UID authentication before reading a single byte.
-    match stream.peer_cred() {
-        Ok(cred) if cred.uid() == expected_uid => {}
-        _ => return,
-    }
-
     let _slot_guard = ConnectionSlotGuard {
         conn_id,
         slots: Arc::clone(&services.slots),
     };
 
-    // Split the Unix domain socket into independent read and write halves so a lightweight
+    // Split the connection into independent read and write halves so a lightweight
     // reader task continuously detects peer EOF/disconnect even while the handler is blocked
     // awaiting a queued `SlotAcquire` grant!
-    let (mut read_half, mut write_half) = stream.into_split();
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
     let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let (frame_tx, mut frame_rx) =
         mpsc::channel::<Result<Vec<u8>, DaemonError>>(MAX_BUFFERED_CONNECTION_FRAMES);

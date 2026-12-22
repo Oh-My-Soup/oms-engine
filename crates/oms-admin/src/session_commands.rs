@@ -4,19 +4,18 @@
 
 use std::{
     fmt::Display,
-    fs,
     io::Write,
     path::{Path, PathBuf},
 };
 
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
+use oms_platform_user::private;
 use oms_storage_sqlite::{SqliteSessionStore, V3ImportReport};
 use oms_store::execution_context_key;
 use serde::Serialize;
 
 use crate::{
-    AdminResult, input_file::read_text, json_output::print_json,
-    private_file::write_file_atomic_mode,
+    AdminResult, input_file::read_text, json_output::print_json, private_file::write_private_file,
 };
 
 /// Lines in the text output of [`import_v3`]. The JSON output is always complete.
@@ -64,7 +63,7 @@ pub(crate) fn require_session_id(session_id: u64) -> AdminResult<SessionId> {
 }
 
 fn create_data_dir(data_dir: &Path) -> AdminResult<()> {
-    fs::create_dir_all(data_dir).map_err(|error| {
+    private::create_dir_all(data_dir).map_err(|error| {
         format!(
             "failed to create --data-dir `{}`: {error}",
             data_dir.display()
@@ -145,7 +144,7 @@ pub fn export_v4(
     let line_count = exported.lines().count();
 
     if let Some(path) = out_path {
-        write_file_atomic_mode(path, exported.as_bytes(), 0o600)?;
+        write_private_file(path, exported.as_bytes())?;
         let out = SessionExportV4Output {
             session_id,
             out_path: Some(path.to_path_buf()),

@@ -190,6 +190,9 @@ impl RetentionDelivery {
     /// Hand the verified payload to the backend, and acknowledge the record only after the backend
     /// has stored it. A crash in between delivers the record again, which backends ignore by its
     /// idempotency key. `scope` is the one that the exchange was made in.
+    ///
+    /// A record from before the deletion of its scope is discarded. Kept, it would become memory
+    /// again as soon as the backend forgets the deletion.
     async fn deliver(
         &self,
         record: RetentionRecord,
@@ -212,7 +215,7 @@ impl RetentionDelivery {
             })
             .await?;
 
-        tokio::time::timeout(
+        let retained = tokio::time::timeout(
             RETAIN_TIMEOUT,
             self.memory.retain_exchange(record, &payload, scope),
         )
@@ -222,9 +225,15 @@ impl RetentionDelivery {
                 "no answer within {} seconds",
                 RETAIN_TIMEOUT.as_secs()
             ))
-        })??;
+        })?;
 
         let fence = self.fence.clone();
+        if let Err(SdkError::MemoryDeleted(_)) = retained {
+            self.with_store(move |store| store.discard_retention(&fence, &key))
+                .await?;
+            return Ok(false);
+        }
+        retained?;
         self.with_store(move |store| store.ack_retention(&fence, &key))
             .await
     }

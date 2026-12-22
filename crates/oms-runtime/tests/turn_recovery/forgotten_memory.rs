@@ -133,6 +133,11 @@ async fn a_response_from_before_a_deletion_does_not_become_memory() {
             memory.retained_records(SESSION).unwrap(),
             [] as [RetentionRecord; 0]
         );
+        // The refused records are not offered to the backend again.
+        assert_eq!(
+            store.load_all_retention(SESSION).unwrap(),
+            [] as [RetentionRecord; 0]
+        );
     }
 }
 

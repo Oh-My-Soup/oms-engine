@@ -1,10 +1,10 @@
-//! Typed async Unix Domain Socket IPC client (`DaemonClient`) speaking length-prefixed JSON
-//! frames to [`crate::server::DaemonServer`].
+//! Typed async IPC client (`DaemonClient`) speaking length-prefixed JSON frames to
+//! [`crate::server::DaemonServer`].
 
 use std::path::Path;
 
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
-use tokio::net::UnixStream;
+use oms_platform_ipc::LocalStream;
 
 use crate::{
     auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput},
@@ -17,15 +17,15 @@ use crate::{
     slots::{SlotGrant, SlotLaneSnapshot},
 };
 
-/// Typed async IPC client connected to a per-user `oms-daemon` Unix domain socket.
+/// Typed async IPC client connected to the `oms-daemon` of the current user.
 pub struct DaemonClient {
-    stream: UnixStream,
+    stream: LocalStream,
 }
 
 impl DaemonClient {
-    /// Connect to a running `oms-daemon` listening at `socket_path`.
+    /// Connect to a running `oms-daemon` listening at `socket_path`. Fails if another user runs it.
     pub async fn connect(socket_path: impl AsRef<Path>) -> Result<Self, DaemonError> {
-        let stream = UnixStream::connect(socket_path.as_ref())
+        let stream = LocalStream::connect(socket_path.as_ref())
             .await
             .map_err(|error| {
                 DaemonError::Io(format!(

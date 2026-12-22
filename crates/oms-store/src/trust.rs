@@ -2,12 +2,16 @@
 //! `store-index.json` + detached `store-index.sig`, and deterministic `.tar.gz` module
 //! packaging helpers (RFC-0001 §5.1–§5.2, Scenario 13).
 
+mod native_target;
 mod package;
 mod publish;
 mod signed_index;
 mod signing;
 mod store_source;
 
+#[cfg(windows)]
+pub(crate) use native_target::check_native_executable;
+pub use native_target::manifest_for_publishing;
 pub use package::{
     PackagedModuleArtifact, collect_manifest_capabilities, current_target_triple,
     package_module_tar_gz,

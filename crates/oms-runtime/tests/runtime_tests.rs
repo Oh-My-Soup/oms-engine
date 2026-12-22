@@ -11,8 +11,7 @@
 
 use std::{
     collections::VecDeque,
-    os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -21,6 +20,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use oms_confinement::Guarantee;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationDomain,
     BranchId, CapabilitySpec, ContentBlock, ContractSlot, DeliveryState, EffectLifecycleState,
@@ -1390,6 +1390,33 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 // Scenarios 7, 9, 13, 14 + ToolHost::load_active_from_store + Domain Isolation
 // ============================================================================
 
+#[cfg(unix)]
+fn link_to_file(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_to_file(target: &Path, link: &Path) {
+    std::os::windows::fs::symlink_file(target, link).unwrap();
+}
+
+/// Undo the write protection of an installed file or directory, as somebody who tampers would.
+fn make_writable(path: &Path) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(
+        &mut permissions,
+        if path.is_dir() { 0o700 } else { 0o600 },
+    );
+    #[cfg(windows)]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "on Windows this only clears the read-only attribute"
+    )]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
 #[tokio::test]
 async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejection() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1408,7 +1435,7 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
     )
     .unwrap();
     std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE_WORKSPACE").unwrap();
-    std::os::unix::fs::symlink(&outside_secret, project_a_dir.join("escape_link")).unwrap();
+    link_to_file(&outside_secret, &project_a_dir.join("escape_link"));
 
     // 1. Package `oms-runtime-test-tool` into a signed local Ed25519 store.
     let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_oms-runtime-test-tool"));
@@ -1516,7 +1543,11 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
 
     assert!(!handle_a.applied_confinement().allow_network);
     assert!(!handle_a.applied_confinement().allow_subprocess);
-    assert!(handle_a.applied_confinement().seccomp_installed);
+    assert!(
+        handle_a
+            .applied_confinement()
+            .is_enforced(Guarantee::FileAccess)
+    );
     assert!(registry.get("broker_read").is_some());
 
     // 4. Authorization-domain isolation (`B5`): loading in a DIFFERENT domain spawns a distinct PID!
@@ -1680,8 +1711,8 @@ async fn scenario_07_09_13_14_store_loaded_confined_rpc_tool_and_tamper_rejectio
     tool_host.shutdown_all().await.unwrap();
     let gen_dir = installed.generation_dir;
     let manifest_file = gen_dir.join("oms-module.toml");
-    std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::set_permissions(&manifest_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    make_writable(&gen_dir);
+    make_writable(&manifest_file);
     std::fs::write(&manifest_file, b"# tampered manifest bytes\n").unwrap();
 
     let mut reg_tampered = ToolRegistry::new();

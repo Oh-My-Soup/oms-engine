@@ -5,7 +5,11 @@ use std::{fs, path::Path};
 use ed25519_dalek::SigningKey;
 use oms_store::StoreKeypair;
 
-use crate::{AdminResult, input_file::read_text, private_file::write_file_atomic_mode};
+use crate::{
+    AdminResult,
+    input_file::read_text,
+    private_file::{write_private_file, write_public_file},
+};
 
 /// Load the store keypair from the file that the command line option `flag` names.
 pub(crate) fn load_store_keypair(flag: &str, path: &Path) -> AdminResult<StoreKeypair> {
@@ -18,21 +22,19 @@ pub(crate) fn load_store_keypair(flag: &str, path: &Path) -> AdminResult<StoreKe
     })
 }
 
-/// Write the secret key with mode 0600 and the public key with mode 0644, both as hex.
+/// Write the secret key for this user alone and the public key for everyone, both as hex.
 pub(crate) fn write_store_keypair(
     keypair: &StoreKeypair,
     key_out: &Path,
     pubkey_out: &Path,
 ) -> AdminResult<()> {
-    write_file_atomic_mode(
+    write_private_file(
         key_out,
         format!("{}\n", keypair.secret_key_hex()).as_bytes(),
-        0o600,
     )?;
-    write_file_atomic_mode(
+    write_public_file(
         pubkey_out,
         format!("{}\n", keypair.public_key_hex()).as_bytes(),
-        0o644,
     )
 }
 

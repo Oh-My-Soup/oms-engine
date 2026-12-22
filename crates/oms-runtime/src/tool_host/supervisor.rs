@@ -186,7 +186,7 @@ impl ToolHost {
 
     /// Same pre-spawn cryptographic generation hash verification + context-bound local grant
     /// verification as [`Self::load_active_from_store`], while allowing the caller to configure
-    /// scoped OS confinement rules (e.g. workspace-bound Landlock paths) and explicit CLI flags
+    /// scoped OS confinement rules (e.g. workspace-bound paths) and explicit CLI flags
     /// for Phase 3 confined tool packs (`oms/tool-re-disasm`, `oms/tool-board`, etc.).
     #[expect(
         clippy::too_many_arguments,
@@ -266,8 +266,8 @@ impl ToolHost {
     }
 
     /// Spawn (or reuse within the EXACT same `(module_id, artifact_digest, authorization_domain)`)
-    /// a `ConfinedNative` RPC tool binary under mandatory Linux Landlock + seccomp-BPF OS
-    /// confinement (`oms-confinement`) with `configure_policy` applied to the default-deny
+    /// a `ConfinedNative` RPC tool binary under the mandatory sandbox of the operating
+    /// system (`oms-confinement`) with `configure_policy` applied to the default-deny
     /// [`ConfinementPolicy`] (`allow_network = false`, `allow_subprocess = false`).
     ///
     /// The binary runs without a host grant: calls of tools that need a capability are denied.
@@ -348,7 +348,11 @@ impl ToolHost {
 
         let launch = ModuleLaunch {
             instance_id: self.allocate_instance_id()?,
-            policy: configure_policy(base_policy(&module.entrypoint_path, auth_domain)),
+            policy: configure_policy(base_policy(
+                &module.entrypoint_path,
+                &module.identity.artifact_digest,
+                auth_domain,
+            )),
             identity: module.identity,
             authorization_domain: module.authorization_domain,
             args,
@@ -412,7 +416,7 @@ impl ToolHost {
     /// context-bound local grant, and dispatch seamlessly by verified [`TrustClass`] /
     /// [`ModuleTransport`] (`M18`):
     /// - `TrustClass::ConfinedNative` (`ModuleTransport::NativeRpcStdio`) -> spawns under
-    ///   zero-FS fail-closed Linux confinement (`oms-confinement`) via [`Self::spawn_confined_binary`].
+    ///   zero-FS fail-closed OS confinement (`oms-confinement`) via [`Self::spawn_confined_binary`].
     /// - `TrustClass::ConfinedComponent` (`ModuleTransport::WasmComponent`) -> compiles and
     ///   registers its exported WIT tools under [`WasmComponentHost`] (`wasm_config`) bound to
     ///   the granted host capabilities.

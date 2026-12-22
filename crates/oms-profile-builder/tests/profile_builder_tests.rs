@@ -179,14 +179,14 @@ fn test_1_missing_tcb_opt_in_fails_closed() {
 profile_schema_version = "0.1.0"
 profile_name = "strict-openai"
 binary_name = "oms-strict-openai"
-engine_workspace_path = "{}"
-contracts_workspace_path = "{}"
+engine_workspace_path = '{}'
+contracts_workspace_path = '{}'
 
 [[providers]]
 module_id = "oms/provider-openai"
 crate_name = "oms-provider-openai"
 registration_adapter = "provider_trait"
-source_path = "{}"
+source_path = '{}'
 transport = "trusted_static"
 expected_tree_sha256 = "{openai_sha}"
 "#,

@@ -10,6 +10,7 @@ description = "Session runtime for OMS"
 oms-kernel = { path = "../oms-kernel" }
 oms-compaction-kernel = { path = "../oms-compaction-kernel" }
 oms-confinement = { path = "../../../oms-platform/crates/oms-confinement" }
+oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }
 oms-security-runtime = { path = "../oms-security-runtime" }

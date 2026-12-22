@@ -27,6 +27,7 @@ use oms_model_catalog::{
     LoadedLiveModelProfile, default_oms_agent_dir, load_default_oms_live_model,
     load_live_model_from_agent_dir,
 };
+use oms_platform_user::{home_dir, private::create_dir_all};
 use oms_runtime::{
     ActiveRunHandle, AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY, RuntimeError,
     SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry, WasmComponentConfig,
@@ -46,7 +47,9 @@ use crate::{
         provider_capabilities,
     },
     redaction::scrub_text_with_optional_redactor,
-    retention_flush::{RETENTION_FLUSH_LIMIT, flush_retention},
+    retention_flush::{
+        LATE_ANSWER_LIMIT, RETENTION_FLUSH_LIMIT, flush_retention, record_late_answers,
+    },
     run::is_inside,
 };
 
@@ -98,12 +101,16 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         None => default_data_dir(DATA_DIR_NAME).map_err(|error| error.to_string())?,
     };
 
-    fs::create_dir_all(&data_dir).map_err(|error| {
-        format!(
-            "failed to create data directory `{}`: {error}",
-            data_dir.display()
-        )
-    })?;
+    // A new folder must not inherit rules that let other users write to it. An existing one may be
+    // a link.
+    if !data_dir.is_dir() {
+        create_dir_all(&data_dir).map_err(|error| {
+            format!(
+                "failed to create data directory `{}`: {error}",
+                data_dir.display()
+            )
+        })?;
+    }
 
     // 2. Open durable SQLite stores and compute execution context scope cleanly.
     let session_store = SqliteSessionStore::open(data_dir.join("sessions.sqlite"))
@@ -115,12 +122,11 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let grant_store = HostGrantStore::open_for_data_dir(&data_dir)
         .map_err(|error| format!("failed to open grants.sqlite: {error}"))?;
 
-    let home_dir_env = std::env::var("HOME").ok();
+    let home = home_dir();
     let ws_canon = fs::canonicalize(&workspace).unwrap_or_else(|_| workspace.clone());
-    let home_canon = home_dir_env
+    let running_in_home = home
         .as_deref()
-        .map(|home| fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home)));
-    let running_in_home = home_canon.as_ref().is_some_and(|home| home == &ws_canon);
+        .is_some_and(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_owned()) == ws_canon);
     let data_dir_inside_workspace =
         is_inside(&data_dir, &workspace) || grant_store.assert_outside_project(&workspace).is_err();
 
@@ -244,7 +250,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         model_label,
         thinking_effort,
         cwd_display: workspace.to_string_lossy().into_owned(),
-        home_dir: home_dir_env,
+        home_dir: home.and_then(|dir| dir.into_os_string().into_string().ok()),
         git_branch,
         git_dirty,
         context_window_tokens,
@@ -495,6 +501,8 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                 &redactor_for_worker,
             )
             .await;
+            let evidence_warning =
+                record_late_answers(&mut coordinator, Some(&redactor_for_worker)).await;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort teardown after the TUI has stopped listening"
@@ -506,9 +514,8 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             )]
             let _ = tool_host.shutdown_all().await;
             // The terminal UI has ended, so stderr is free.
-            if let Some(warning) =
-                flush_retention(&mut coordinator, Some(&redactor_for_worker)).await
-            {
+            let retention_warning = flush_retention(&coordinator, Some(&redactor_for_worker)).await;
+            for warning in evidence_warning.iter().chain(&retention_warning) {
                 eprintln!("warning: {warning}");
             }
             drop(coordinator);
@@ -578,7 +585,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     )]
     let _ = shutdown_tx.send(true);
     let abort_handle = worker_handle.abort_handle();
-    let worker_limit = Duration::from_secs(3) + RETENTION_FLUSH_LIMIT;
+    let worker_limit = Duration::from_secs(3) + LATE_ANSWER_LIMIT + RETENTION_FLUSH_LIMIT;
     if tokio::time::timeout(worker_limit, worker_handle)
         .await
         .is_err()

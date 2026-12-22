@@ -2,12 +2,13 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use oms_contracts::{ArtifactDigest, StoreTrustRootId};
+use oms_platform_fs_safe::names::is_git_dir_name;
+use oms_platform_user::{canonicalize, private};
 use oms_store_kernel::{
     Digest256, SnapshotMeta, StoreKernelError, TargetsMeta, TimestampMeta, TufVerifierState,
 };
@@ -15,8 +16,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{bootstrap::TufBootstrapRoot, roles::TufRootRole, signed_role::SignedTufRole};
 use crate::{
+    durable_files::{check_trusted, ensure_trusted_dir},
     error::StoreError,
-    private_dir::{check_trusted, ensure_trusted_dir},
 };
 
 /// Snapshot of persisted TUF trust state, monotonic high-water marks, and offline metadata cache
@@ -67,7 +68,7 @@ impl TufStateStore {
         }
 
         for comp in db_path.components() {
-            if comp.as_os_str() == ".git" {
+            if comp.as_os_str().to_str().is_some_and(is_git_dir_name) {
                 return Err(StoreError::GrantStorePathUnsafe(format!(
                     "refusing TUF state store inside .git directory: '{}'",
                     db_path.display()
@@ -82,7 +83,7 @@ impl TufStateStore {
                     db_path.display()
                 )));
             }
-            check_trusted(&db_path, &meta)?;
+            check_trusted(&db_path)?;
         }
 
         if let Some(parent) = db_path.parent() {
@@ -96,6 +97,8 @@ impl TufStateStore {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
+            PRAGMA fullfsync = ON;
+            PRAGMA checkpoint_fullfsync = ON;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA secure_delete = ON;
@@ -126,7 +129,7 @@ impl TufStateStore {
         )?;
         add_trusted_time_column(&mut conn)?;
 
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+        private::restrict_existing(&db_path).map_err(|error| {
             StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), error)
         })?;
 
@@ -143,9 +146,8 @@ impl TufStateStore {
 
     /// Verify that `tuf_state.sqlite` resides strictly outside `project_root`.
     pub fn assert_outside_project(&self, project_root: &Path) -> Result<(), StoreError> {
-        let db_canon = fs::canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
-        let proj_canon =
-            fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let db_canon = canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
+        let proj_canon = canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         if db_canon.starts_with(&proj_canon) {
             return Err(StoreError::GrantStorePathUnsafe(format!(
                 "TUF state store '{}' must not reside inside project directory '{}'",

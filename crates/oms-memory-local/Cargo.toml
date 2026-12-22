@@ -8,6 +8,7 @@ description = "Local SQLite note memory and prompt planner for OMS"
 
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 async-trait = "0.1"
 hex = "0.4"

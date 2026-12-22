@@ -78,7 +78,8 @@ pub enum StoreError {
 
     /// No default data directory, because the environment names no home directory.
     #[error(
-        "no default data directory: set HOME or XDG_DATA_HOME to an absolute path, or choose the data directory explicitly"
+        "no default data directory: set {} to an absolute path, or choose the data directory explicitly",
+        if cfg!(windows) { "LOCALAPPDATA" } else { "HOME or XDG_DATA_HOME" }
     )]
     DataHomeUnknown,
 
@@ -93,6 +94,13 @@ pub enum StoreError {
         field: &'static str,
         expected: String,
         actual: String,
+    },
+
+    /// The binary of a native module does not fit the target that it is published for.
+    #[error("the module cannot be published for target '{target_triple}': {reason}")]
+    InvalidExecutable {
+        target_triple: String,
+        reason: String,
     },
 
     /// Trust class is not permitted for untrusted store installation in Phase 1 (RFC-0001 §4.3).

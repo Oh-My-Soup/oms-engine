@@ -11,7 +11,7 @@
 
 use std::{
     collections::BTreeMap,
-    os::unix::fs::symlink,
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -1172,6 +1172,56 @@ async fn http_broker_rejects_stale_epochs_header_smuggling_and_bad_urls_before_i
 // Scenarios 7 & 10: Confined Filesystem Capability Broker Tests
 // ============================================================================
 
+/// Creates `link` to a file. Returns `false` if this computer does not allow that.
+#[cfg(unix)]
+fn link_file(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).unwrap();
+    true
+}
+
+/// Creates `link` to a directory. Returns `false` if this computer does not allow that.
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    link_file(target, link)
+}
+
+/// Wine has no links.
+#[cfg(windows)]
+fn is_wine() -> bool {
+    Path::new(r"C:\windows\system32\winecfg.exe").exists()
+}
+
+#[cfg(windows)]
+fn link_file(target: &Path, link: &Path) -> bool {
+    /// Only administrators and developer mode may create symlinks.
+    const PRIVILEGE_NOT_HELD: i32 = 1314;
+    if is_wine() {
+        return false;
+    }
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(error) => {
+            assert_eq!(error.raw_os_error(), Some(PRIVILEGE_NOT_HELD), "{error}");
+            false
+        }
+    }
+}
+
+/// Creates a junction, which needs no privilege.
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    if is_wine() {
+        return false;
+    }
+    let made = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/j"])
+        .args([link, target])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    true
+}
+
 #[tokio::test]
 async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stale_epoch() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1185,9 +1235,12 @@ async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stal
     std::fs::write(root_path.join("b.txt"), b"b").unwrap();
     std::fs::write(root_path.join("c.txt"), b"c").unwrap();
 
-    // Plant symlinks attempting escape to host /etc/hostname and /etc!
-    symlink("/etc/hostname", root_path.join("hostname_link")).unwrap();
-    symlink("/etc", root_path.join("etc_link")).unwrap();
+    // Plant links that lead out of the workspace!
+    let outside = tempfile::tempdir().expect("tempdir");
+    let outside_file = outside.path().join("hostname");
+    std::fs::write(&outside_file, b"outside").unwrap();
+    let has_file_link = link_file(&outside_file, &root_path.join("hostname_link"));
+    let has_dir_link = link_dir(outside.path(), &root_path.join("etc_link"));
 
     let fence = LiveEpochFence::initial();
     let broker = ConfinedFsCapBroker::new(fence.clone());
@@ -1311,56 +1364,48 @@ async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stal
         Err(FsSafeError::PathTraversal { .. })
     ));
 
-    // 7. Scenario 7: Symlink to /etc/hostname and symlink dir to /etc fail closed via openat2!
-    let err = broker
-        .fs_read(HostFsReadRequest {
+    // 7. Scenario 7: Links to a file and a directory outside fail closed!
+    let read = |path: &str| {
+        broker.fs_read(HostFsReadRequest {
             root_handle: workspace_handle.clone(),
-            relative_path: RelativeResourcePath::parse("hostname_link").unwrap(),
+            relative_path: RelativeResourcePath::parse(path).unwrap(),
             offset: 0,
             max_bytes: 64,
             lease_epoch: epochs.lease_epoch,
             policy_epoch: epochs.policy_epoch,
             capability_epoch: epochs.capability_epoch,
         })
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, SdkError::CapabilityDenied(_)),
-        "symlink to /etc/hostname must fail closed with CapabilityDenied, got {err:?}"
-    );
+    };
+    if has_file_link {
+        let err = read("hostname_link").await.unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "link to a file outside must fail closed with CapabilityDenied, got {err:?}"
+        );
+    }
+    if has_dir_link {
+        let err = read("etc_link/hostname").await.unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "link to a directory outside must fail closed with CapabilityDenied, got {err:?}"
+        );
 
-    let err = broker
-        .fs_read(HostFsReadRequest {
-            root_handle: workspace_handle.clone(),
-            relative_path: RelativeResourcePath::parse("etc_link/hostname").unwrap(),
-            offset: 0,
-            max_bytes: 64,
-            lease_epoch: epochs.lease_epoch,
-            policy_epoch: epochs.policy_epoch,
-            capability_epoch: epochs.capability_epoch,
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, SdkError::CapabilityDenied(_)),
-        "symlink directory escape must fail closed with CapabilityDenied, got {err:?}"
-    );
-
-    let err = broker
-        .fs_list(HostFsListRequest {
-            root_handle: workspace_handle.clone(),
-            relative_path: RelativeResourcePath::parse("etc_link").unwrap(),
-            max_entries: 10,
-            lease_epoch: epochs.lease_epoch,
-            policy_epoch: epochs.policy_epoch,
-            capability_epoch: epochs.capability_epoch,
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, SdkError::CapabilityDenied(_)),
-        "fs_list across symlink directory must fail closed with CapabilityDenied, got {err:?}"
-    );
+        let err = broker
+            .fs_list(HostFsListRequest {
+                root_handle: workspace_handle.clone(),
+                relative_path: RelativeResourcePath::parse("etc_link").unwrap(),
+                max_entries: 10,
+                lease_epoch: epochs.lease_epoch,
+                policy_epoch: epochs.policy_epoch,
+                capability_epoch: epochs.capability_epoch,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "fs_list across a linked directory must fail closed with CapabilityDenied, got {err:?}"
+        );
+    }
 
     // 8. Scenario 10: Stale lease_epoch rejected BEFORE touching filesystem!
     fence.advance_lease(LeaseEpoch::new(2));
@@ -1735,6 +1780,101 @@ async fn dropping_the_stream_receiver_closes_the_connection_at_once() {
         .await
         .expect("the connection must not wait for the idle timeout")
         .unwrap();
+}
+
+/// What a server does after it has read a request.
+#[derive(Clone, Copy, Debug)]
+enum AfterRequest {
+    Close,
+    Stall,
+    CloseInBody,
+    StallInBody,
+    SendTooMuch,
+}
+
+/// A server that reads one request of the broker, and URL of it.
+async fn server_that_fails(after_request: AfterRequest) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        let answer: &[u8] = match after_request {
+            AfterRequest::Close | AfterRequest::Stall => b"",
+            AfterRequest::CloseInBody | AfterRequest::StallInBody => {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfirst"
+            }
+            AfterRequest::SendTooMuch => b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\ntoo large",
+        };
+        socket.write_all(answer).await.unwrap();
+        if matches!(
+            after_request,
+            AfterRequest::Stall | AfterRequest::StallInBody
+        ) {
+            // Ends when the broker closes the connection.
+            drop(socket.read(&mut request).await);
+        }
+    });
+    url
+}
+
+/// The server may have carried out a request whose answer did not arrive, so the error must not
+/// look like a definite failure. Only a connection that was never made proves that.
+#[tokio::test]
+async fn an_error_after_sending_leaves_the_outcome_unknown() {
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone())
+        .unwrap()
+        .with_max_response_bytes(8);
+    let request = |url: String| {
+        let mut req = base_http_request(url, None, RedirectPolicy::DenyAll, fence.current());
+        req.timeout_ms = 300;
+        req
+    };
+
+    for after_request in [
+        AfterRequest::Close,
+        AfterRequest::Stall,
+        AfterRequest::CloseInBody,
+        AfterRequest::StallInBody,
+        AfterRequest::SendTooMuch,
+    ] {
+        let whole = broker
+            .execute_http(request(server_that_fails(after_request).await))
+            .await
+            .expect_err("there is no usable answer");
+        let streamed = match broker
+            .execute_http_stream(request(server_that_fails(after_request).await))
+            .await
+        {
+            Err(error) => error,
+            Ok(mut response) => loop {
+                match response.chunks.recv().await {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => break error,
+                    None => panic!("{after_request:?} must be reported"),
+                }
+            },
+        };
+        for error in [whole, streamed] {
+            let is_right_kind = match after_request {
+                AfterRequest::Stall | AfterRequest::StallInBody => {
+                    matches!(error, SdkError::TimedOut(_))
+                }
+                AfterRequest::Close | AfterRequest::CloseInBody | AfterRequest::SendTooMuch => {
+                    matches!(error, SdkError::ConnectionLost(_))
+                }
+            };
+            assert!(is_right_kind, "{after_request:?}: {error:?}");
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused = format!("http://{}/v1", listener.local_addr().unwrap());
+    drop(listener);
+    let refused = broker.execute_http(request(unused)).await.unwrap_err();
+    assert!(matches!(refused, SdkError::Internal(_)), "{refused:?}");
 }
 
 #[test]

@@ -76,7 +76,8 @@ impl MoveState {
     }
 }
 
-/// Apply mandatory SQLite durability & referential integrity pragmas.
+/// Apply mandatory SQLite durability & referential integrity pragmas. On macOS a normal `fsync`
+/// leaves data in the cache of the drive, so `fullfsync` is needed there. Other systems ignore it.
 pub(crate) fn configure_pragmas(conn: &Connection, expect_wal: bool) -> Result<(), SdkError> {
     let journal_mode: String = conn
         .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
@@ -90,6 +91,8 @@ pub(crate) fn configure_pragmas(conn: &Connection, expect_wal: bool) -> Result<(
 
     conn.execute_batch(
         "PRAGMA synchronous = FULL;
+         PRAGMA fullfsync = ON;
+         PRAGMA checkpoint_fullfsync = ON;
          PRAGMA foreign_keys = ON;
          PRAGMA secure_delete = ON;
          PRAGMA busy_timeout = 5000;",

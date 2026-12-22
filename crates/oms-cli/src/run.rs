@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::Path,
     pin::pin,
     sync::{Arc, Mutex},
 };
@@ -21,6 +21,7 @@ use oms_memory_local::LocalMemorySystem;
 use oms_model_catalog::{
     default_oms_agent_dir, load_default_oms_live_model, load_live_model_from_agent_dir,
 };
+use oms_platform_user::{home_dir, private::create_dir_all};
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, DEFAULT_OPENAI_RESPONSES_ENDPOINT, OpenAiApiKind,
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiResponsesConfig,
@@ -52,7 +53,7 @@ use crate::{
         provider_capabilities,
     },
     redaction::{build_cli_api_key_redactor, scrub_text_with_optional_redactor},
-    retention_flush::flush_retention,
+    retention_flush::{flush_retention, record_late_answers},
 };
 
 #[derive(Debug, Serialize)]
@@ -100,15 +101,18 @@ fn reject_workspace_with_home(workspace: &Path, home: Option<&Path>) -> CliResul
 }
 
 pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    reject_workspace_with_home(&args.workspace, home_dir.as_deref())?;
+    reject_workspace_with_home(&args.workspace, home_dir().as_deref())?;
 
-    fs::create_dir_all(&args.data_dir).map_err(|error| {
-        format!(
-            "failed to create --data-dir `{}`: {error}",
-            args.data_dir.display()
-        )
-    })?;
+    // A new folder must not inherit rules that let other users write to it. An existing one may be
+    // a link.
+    if !args.data_dir.is_dir() {
+        create_dir_all(&args.data_dir).map_err(|error| {
+            format!(
+                "failed to create --data-dir `{}`: {error}",
+                args.data_dir.display()
+            )
+        })?;
+    }
 
     let (context_scope, project_path) = match &args.context {
         Some(raw) => parse_context_scope(raw)?,
@@ -631,17 +635,20 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
 
     // 10. Execute turn & ALWAYS shut down confined tool processes cleanly.
     let turn_res = run_turn_until_interrupted(&mut coordinator, &args.prompt).await;
+    let evidence_warning = record_late_answers(&mut coordinator, output_redactor.as_ref()).await;
     let shutdown_tools_res = coordinator.tools().shutdown_confined_tools().await;
     let shutdown_host_res = tool_host.shutdown_all().await;
-    let retention_warning = flush_retention(&mut coordinator, output_redactor.as_ref()).await;
+    let retention_warning = flush_retention(&coordinator, output_redactor.as_ref()).await;
     drop(coordinator);
     #[expect(
         clippy::let_underscore_must_use,
         reason = "a printer task panic is already reported; the turn result takes priority"
     )]
     let _ = event_task.await;
-    if let Some(warning) = retention_warning.filter(|_| stream_human_stdout) {
-        eprintln!("warning: {warning}");
+    if stream_human_stdout {
+        for warning in evidence_warning.iter().chain(&retention_warning) {
+            eprintln!("warning: {warning}");
+        }
     }
 
     let summary = turn_res.map_err(|error| {

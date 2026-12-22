@@ -45,7 +45,7 @@ pub fn write_packaged_artifact_to_store(
     if let Some(parent) = dest.parent() {
         ensure_private_dir(parent)?;
     }
-    atomic_write_file(&dest, &packaged.archive_bytes, 0o600)?;
+    atomic_write_file(&dest, &packaged.archive_bytes)?;
 
     Ok(SignedTargetEntry {
         store_trust_root_id: trust_root_id.clone(),
@@ -119,16 +119,11 @@ pub fn sign_local_store(
 
     let (canonical_bytes, sig_hex) = sign_store_index(&index, keypair)?;
 
-    atomic_write_file(
-        &store_root_dir.join(STORE_INDEX_FILENAME),
-        &canonical_bytes,
-        0o600,
-    )?;
+    atomic_write_file(&store_root_dir.join(STORE_INDEX_FILENAME), &canonical_bytes)?;
     let sig_file_content = format!("{sig_hex}\n");
     atomic_write_file(
         &store_root_dir.join(STORE_INDEX_SIG_FILENAME),
         sig_file_content.as_bytes(),
-        0o600,
     )?;
 
     let trusted_root = TrustedStoreRoot::new(

@@ -37,7 +37,7 @@ pub struct ParsedMarketplaceRegistry {
 }
 
 /// Parse and validate a legacy marketplace `registry.json` (or `marketplace.json`) inside
-/// `registry_dir` via `openat2`-confined reads.
+/// `registry_dir` via confined reads.
 pub fn parse_marketplace_registry_index(
     registry_dir: &Path,
 ) -> Result<ParsedMarketplaceRegistry, StoreError> {

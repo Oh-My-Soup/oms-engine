@@ -10,7 +10,8 @@
 //! - [`credential_bounds`]: provider instance, account, methods, redirects and expiry that a
 //!   credential is bound to.
 //! - [`fs_broker`]: [`ConfinedFsCapBroker`] enforcing dispatch-time epoch + handle revalidation
-//!   over [`oms_platform_fs_safe::ConfinedRoot`] (`openat2` `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`).
+//!   over [`oms_platform_fs_safe::ConfinedRoot`], which stays below its directory and follows no
+//!   links.
 
 #![forbid(unsafe_code)]
 

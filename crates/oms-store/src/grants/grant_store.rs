@@ -2,7 +2,6 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -12,6 +11,8 @@ use oms_contracts::{
     ExecutionContextScope, ModuleId, ModuleIdentity, ModuleTransport, PolicyEpoch, PublisherId,
     StoreTrustRootId, TargetTriple,
 };
+use oms_platform_fs_safe::names::is_git_dir_name;
+use oms_platform_user::{canonicalize, private};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -22,8 +23,8 @@ use super::{
 use crate::{
     clock::{now_unix_ms, now_unix_secs},
     data_location::{GRANT_STORE_FILENAME, PROGRAM_DIR_NAMES, SHARED_DIR_NAME, shared_data_home},
+    durable_files::{check_trusted, ensure_trusted_dir},
     error::StoreError,
-    private_dir::{check_trusted, ensure_trusted_dir},
 };
 
 pub(super) const META_POLICY_EPOCH_KEY: &str = "current_policy_epoch";
@@ -117,8 +118,9 @@ impl HostGrantStore {
     /// Open the grant store that belongs to the data directory of a program.
     ///
     /// The default data directories of `oms` and `oms-next` share
-    /// `$XDG_DATA_HOME/oms/grants.sqlite` (`~/.local/share/oms/grants.sqlite`), so a grant made in
-    /// one program counts in the other. The first use copies the grants from the old file of each
+    /// `$XDG_DATA_HOME/oms/grants.sqlite` (`~/.local/share/oms/grants.sqlite`, or
+    /// `%LOCALAPPDATA%\oms\grants.sqlite` on Windows), so a grant made in one program counts in the
+    /// other. The first use copies the grants from the old file of each
     /// program. Any other directory has its own `grants.sqlite`.
     pub fn open_for_data_dir(data_dir: &Path) -> Result<Self, StoreError> {
         match shared_data_home(data_dir) {
@@ -156,7 +158,7 @@ impl HostGrantStore {
 
         // Refuse placing grants.sqlite inside `.git` directories.
         for comp in db_path.components() {
-            if comp.as_os_str() == ".git" {
+            if comp.as_os_str().to_str().is_some_and(is_git_dir_name) {
                 return Err(StoreError::GrantStorePathUnsafe(format!(
                     "refusing grant store inside .git directory: '{}'",
                     db_path.display()
@@ -171,7 +173,7 @@ impl HostGrantStore {
                     db_path.display()
                 )));
             }
-            check_trusted(&db_path, &meta)?;
+            check_trusted(&db_path)?;
         }
 
         if let Some(parent) = db_path.parent() {
@@ -185,6 +187,8 @@ impl HostGrantStore {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = FULL;
+            PRAGMA fullfsync = ON;
+            PRAGMA checkpoint_fullfsync = ON;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             PRAGMA secure_delete = ON;
@@ -231,7 +235,7 @@ impl HostGrantStore {
             ",
         )?;
 
-        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+        private::restrict_existing(&db_path).map_err(|error| {
             StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), error)
         })?;
 
@@ -248,9 +252,8 @@ impl HostGrantStore {
 
     /// Verify that this Host Grant Store resides strictly OUTSIDE `project_root` (RFC-0001 §5.2).
     pub fn assert_outside_project(&self, project_root: &Path) -> Result<(), StoreError> {
-        let db_canon = fs::canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
-        let proj_canon =
-            fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let db_canon = canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
+        let proj_canon = canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
         if db_canon.starts_with(&proj_canon) {
             return Err(StoreError::GrantStorePathUnsafe(format!(
                 "grant store '{}' must not reside inside project directory '{}'",

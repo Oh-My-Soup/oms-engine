@@ -2,7 +2,6 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -11,9 +10,11 @@ use oms_contracts::{
     ModuleManifest, ModuleTransport, PolicyEpoch, TrustClass,
 };
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, extract_tar_gz_confined};
+use oms_platform_user::rename;
 
 use super::{
     component_check::discover_component_tools,
+    executable_check::is_executable,
     integrity::{hash_confined_tree, verify_generation_integrity},
     layout::StoreManager,
     records::{GenerationReceipt, InstalledModule},
@@ -21,10 +22,12 @@ use super::{
 };
 use crate::{
     clock::now_unix_secs,
-    durable_files::{atomic_write_file, make_tree_readonly, sync_dir, sync_tree},
+    durable_files::{
+        atomic_write_file, ensure_trusted_dir, make_dir_readonly, make_tree_readonly, sync_dir,
+        sync_tree,
+    },
     error::StoreError,
     grants::{GrantCheck, execution_context_key, tools_exceeding_capabilities},
-    private_dir::ensure_trusted_dir,
     trust::{SignedTargetEntry, collect_manifest_capabilities},
 };
 
@@ -160,7 +163,17 @@ impl StoreManager {
             )));
         }
         if target.trust_class == TrustClass::ConfinedNative
-            && (entry_fs_meta.permissions().mode() & 0o100) == 0
+            && !is_executable(
+                &staged_entrypoint_path,
+                &entry_fs_meta,
+                &target.target_triple,
+            )
+            .map_err(|error| {
+                StoreError::io(
+                    format!("read '{}'", staged_entrypoint_path.display()),
+                    error,
+                )
+            })?
         {
             return Err(StoreError::InvalidStoreIndex(format!(
                 "staged ConfinedNative entrypoint '{}' must be an executable regular file",
@@ -170,6 +183,8 @@ impl StoreManager {
 
         // Hash every extracted file in staging so post-install verification can detect ANY tamper.
         let file_hashes = hash_confined_tree(&confined_stage)?;
+        // Windows does not rename a directory that is open.
+        drop(confined_stage);
 
         // ── Step 7: Confined zero-capability handshake smoke-test (ConfinedNative), or compile the component and list its tools ──
         let discovered_tools = if target.trust_class == TrustClass::ConfinedNative {
@@ -205,30 +220,26 @@ impl StoreManager {
             verify_generation_integrity(&generation_dir, &receipt)?;
             if !receipt_path.exists() {
                 let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
-                atomic_write_file(&receipt_path, &receipt_bytes, 0o600)?;
+                atomic_write_file(&receipt_path, &receipt_bytes)?;
             }
             // Staging directory is no longer needed; `stage_guard` drops and cleans it up.
         } else {
             sync_tree(&stage_dir)?;
             let receipt_bytes = serde_json::to_vec_pretty(&receipt)?;
-            atomic_write_file(&receipt_path, &receipt_bytes, 0o600)?;
+            atomic_write_file(&receipt_path, &receipt_bytes)?;
             // Mark all children read-only prior to rename while leaving `stage_dir` itself
             // `0o700` so Linux `rename(2)` across parent directories can update `..`.
             make_tree_readonly(&stage_dir, false)?;
 
-            match fs::rename(&stage_dir, &generation_dir) {
+            match rename(&stage_dir, &generation_dir) {
                 Ok(()) => {
                     stage_guard.disarm();
-                    fs::set_permissions(&generation_dir, fs::Permissions::from_mode(0o500))
-                        .map_err(|error| {
-                            StoreError::io(
-                                format!(
-                                    "chmod generation dir 0o500 '{}'",
-                                    generation_dir.display()
-                                ),
-                                error,
-                            )
-                        })?;
+                    make_dir_readonly(&generation_dir).map_err(|error| {
+                        StoreError::io(
+                            format!("chmod generation dir 0o500 '{}'", generation_dir.display()),
+                            error,
+                        )
+                    })?;
                     sync_dir(&self.generations_dir())?;
                 }
                 Err(rename_err) => {

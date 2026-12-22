@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use super::grant_store::{
     META_CAPABILITY_EPOCH_KEY, META_POLICY_EPOCH_KEY, read_meta_u64, write_meta_u64,
 };
-use crate::{error::StoreError, private_dir::check_trusted};
+use crate::{durable_files::check_trusted, error::StoreError};
 
 /// Import the grant store at `source_path`, unless this was done before. The old file is only read.
 ///
@@ -39,7 +39,7 @@ pub(super) fn import_grants_once(
             source_path.display()
         )));
     }
-    check_trusted(source_path, &meta)?;
+    check_trusted(source_path)?;
     let source = source_path.to_str().ok_or_else(|| {
         StoreError::GrantStorePathUnsafe(format!(
             "path of the old grant store '{}' is not valid UTF-8",

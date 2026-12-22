@@ -86,7 +86,7 @@ impl StoreManager {
             allow_ungranted_install_without_activation,
         )?;
 
-        // ── Steps 5–8: Confined openat2 extraction + manifest verify + Landlock/seccomp handshake + atomic activation ──
+        // ── Steps 5–8: Confined extraction + manifest verify + confined handshake + atomic activation ──
         self.install_verified_target_archive(
             target,
             &verified_artifact.archive_bytes,
@@ -157,7 +157,7 @@ impl StoreManager {
             allow_ungranted_install_without_activation,
         )?;
 
-        // Steps 5–8: Confined openat2 extraction + manifest verify + confined handshake / component verify + atomic activation.
+        // Steps 5–8: Confined extraction + manifest verify + confined handshake / component verify + atomic activation.
         self.install_verified_target_archive(
             target,
             &verified_oci.archive_bytes,
