@@ -1898,3 +1898,128 @@ fn an_encoded_slash_is_allowed_only_in_a_path_that_is_listed_exactly() {
         &["v1%2Fchat".to_owned()]
     ));
 }
+
+#[tokio::test]
+async fn fs_broker_write_remove_rename_enforces_readonly_default_epochs_and_caps() {
+    use oms_contracts::RelativeResourcePath;
+    use oms_sdk::{HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest};
+    use oms_security_runtime::DEFAULT_MAX_WRITE_BYTES;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "oms-sec-rt-write-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let fence = LiveEpochFence::initial();
+    let broker = ConfinedFsCapBroker::new(fence.clone());
+    let readonly_handle = ResourceHandleId::new("ws_ro").unwrap();
+    let writable_handle = ResourceHandleId::new("ws_rw").unwrap();
+
+    broker.register_root(BrokeredRoot::open_default(readonly_handle.clone(), &tmp).unwrap());
+    let cur = fence.current();
+    let err = broker
+        .fs_write(HostFsWriteRequest {
+            root_handle: readonly_handle,
+            relative_path: RelativeResourcePath::parse("a.txt").unwrap(),
+            content: b"nope".to_vec(),
+            create_parents: false,
+            overwrite: true,
+            lease_epoch: cur.lease_epoch,
+            policy_epoch: cur.policy_epoch,
+            capability_epoch: cur.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+
+    broker.register_root(
+        BrokeredRoot::open_default(writable_handle.clone(), &tmp)
+            .unwrap()
+            .with_write_enabled(64),
+    );
+    const {
+        assert!(DEFAULT_MAX_WRITE_BYTES >= 1024 * 1024);
+    }
+
+    let oversized = broker
+        .fs_write(HostFsWriteRequest {
+            root_handle: writable_handle.clone(),
+            relative_path: RelativeResourcePath::parse("big.txt").unwrap(),
+            content: vec![b'x'; 65],
+            create_parents: false,
+            overwrite: true,
+            lease_epoch: cur.lease_epoch,
+            policy_epoch: cur.policy_epoch,
+            capability_epoch: cur.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(oversized, SdkError::CapabilityDenied(_)));
+
+    let resp = broker
+        .fs_write(HostFsWriteRequest {
+            root_handle: writable_handle.clone(),
+            relative_path: RelativeResourcePath::parse("src/main.rs").unwrap(),
+            content: b"fn main() {}\n".to_vec(),
+            create_parents: true,
+            overwrite: true,
+            lease_epoch: cur.lease_epoch,
+            policy_epoch: cur.policy_epoch,
+            capability_epoch: cur.capability_epoch,
+        })
+        .await
+        .expect("broker fs_write must succeed");
+    assert_eq!(resp.bytes_written, 13);
+
+    broker
+        .fs_rename(HostFsRenameRequest {
+            root_handle: writable_handle.clone(),
+            from_path: RelativeResourcePath::parse("src/main.rs").unwrap(),
+            to_path: RelativeResourcePath::parse("src/lib.rs").unwrap(),
+            create_parents: false,
+            overwrite: false,
+            lease_epoch: cur.lease_epoch,
+            policy_epoch: cur.policy_epoch,
+            capability_epoch: cur.capability_epoch,
+        })
+        .await
+        .expect("broker fs_rename must succeed");
+    assert_eq!(
+        std::fs::read_to_string(tmp.join("src/lib.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+
+    fence.advance_capability(CapabilityEpoch::new(2));
+    let stale_err = broker
+        .fs_remove(HostFsRemoveRequest {
+            root_handle: writable_handle.clone(),
+            relative_path: RelativeResourcePath::parse("src/lib.rs").unwrap(),
+            lease_epoch: cur.lease_epoch,
+            policy_epoch: cur.policy_epoch,
+            capability_epoch: cur.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(stale_err, SdkError::StaleEpoch(_)));
+    assert!(tmp.join("src/lib.rs").exists());
+
+    let fresh = fence.current();
+    broker
+        .fs_remove(HostFsRemoveRequest {
+            root_handle: writable_handle,
+            relative_path: RelativeResourcePath::parse("src/lib.rs").unwrap(),
+            lease_epoch: fresh.lease_epoch,
+            policy_epoch: fresh.policy_epoch,
+            capability_epoch: fresh.capability_epoch,
+        })
+        .await
+        .expect("broker fs_remove must succeed with fresh epochs");
+    assert!(!tmp.join("src/lib.rs").exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

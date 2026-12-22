@@ -21,7 +21,8 @@ use oms_contracts::ResourceHandleId;
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
 use oms_sdk::{
     HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, SdkError,
+    HostFsReadResponse, HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest,
+    HostFsWriteResponse, SdkError,
 };
 
 use crate::epochs::LiveEpochFence;
@@ -32,19 +33,27 @@ pub const DEFAULT_MAX_READ_BYTES: usize = 1024 * 1024;
 /// Default per-call directory listing entry cap enforced by [`BrokeredRoot`].
 pub const DEFAULT_MAX_LIST_ENTRIES: usize = 1024;
 
+/// Default per-call write byte cap enforced by write-enabled [`BrokeredRoot`] handles (4 MiB).
+pub const DEFAULT_MAX_WRITE_BYTES: usize = 4 * 1024 * 1024;
+
 /// An authorized confined root directory registered with [`ConfinedFsCapBroker`].
 ///
-/// Holds an open [`ConfinedRoot`] plus broker-side byte/entry caps.
+/// Holds an open [`ConfinedRoot`] plus broker-side byte/entry caps. Newly opened roots are
+/// strictly read-only (`allow_write == false`) unless explicitly opted in via
+/// [`BrokeredRoot::with_write_enabled`].
 #[derive(Debug)]
 pub struct BrokeredRoot {
     pub handle: ResourceHandleId,
     pub confined_root: ConfinedRoot,
     pub max_read_bytes: usize,
     pub max_list_entries: usize,
+    pub allow_write: bool,
+    pub max_write_bytes: usize,
 }
 
 impl BrokeredRoot {
-    /// Open `root_dir` as a [`ConfinedRoot`] and bind it to `handle` with explicit read/list caps.
+    /// Open `root_dir` as a read-only [`ConfinedRoot`] and bind it to `handle` with explicit
+    /// read/list caps.
     pub fn open(
         handle: ResourceHandleId,
         root_dir: &Path,
@@ -57,10 +66,12 @@ impl BrokeredRoot {
             confined_root,
             max_read_bytes,
             max_list_entries,
+            allow_write: false,
+            max_write_bytes: 0,
         })
     }
 
-    /// Open `root_dir` as a [`ConfinedRoot`] using default read/list caps.
+    /// Open `root_dir` as a read-only [`ConfinedRoot`] using default read/list caps.
     pub fn open_default(handle: ResourceHandleId, root_dir: &Path) -> Result<Self, SdkError> {
         Self::open(
             handle,
@@ -68,6 +79,14 @@ impl BrokeredRoot {
             DEFAULT_MAX_READ_BYTES,
             DEFAULT_MAX_LIST_ENTRIES,
         )
+    }
+
+    /// Explicitly opt this [`BrokeredRoot`] into confined write/remove/rename operations bounded
+    /// by `max_write_bytes`.
+    pub fn with_write_enabled(mut self, max_write_bytes: usize) -> Self {
+        self.allow_write = max_write_bytes > 0;
+        self.max_write_bytes = max_write_bytes;
+        self
     }
 }
 
@@ -142,6 +161,7 @@ fn map_fs_safe_error(err: FsSafeError) -> SdkError {
         | FsSafeError::PermissionDenied { .. } => SdkError::CapabilityDenied(err.to_string()),
         FsSafeError::NotFound { .. } => SdkError::NotFound(err.to_string()),
         FsSafeError::InvalidPath { .. }
+        | FsSafeError::AlreadyExists { .. }
         | FsSafeError::NotARegularFile { .. }
         | FsSafeError::NotADirectory { .. } => SdkError::InvalidArgument(err.to_string()),
         other => SdkError::Internal(other.to_string()),
@@ -265,5 +285,104 @@ impl HostCapProxy for ConfinedFsCapBroker {
         })
         .await
         .map_err(|err| SdkError::Internal(format!("fs_list worker task failed: {err}")))?
+    }
+
+    async fn fs_write(&self, req: HostFsWriteRequest) -> Result<HostFsWriteResponse, SdkError> {
+        self.epochs
+            .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
+
+        let root = self.lookup_root(&req.root_handle)?;
+        if !root.allow_write {
+            return Err(SdkError::CapabilityDenied(format!(
+                "filesystem root handle '{}' is read-only",
+                req.root_handle
+            )));
+        }
+        if req.relative_path.is_root() {
+            return Err(SdkError::InvalidArgument(
+                "fs_write requires a non-empty relative file path".into(),
+            ));
+        }
+        if req.content.len() > root.max_write_bytes {
+            return Err(SdkError::CapabilityDenied(format!(
+                "fs_write payload ({} bytes) exceeds broker limit ({} bytes) for root '{}'",
+                req.content.len(),
+                root.max_write_bytes,
+                req.root_handle
+            )));
+        }
+
+        let rel_path = req.relative_path.as_str().to_owned();
+        let content = req.content;
+        let create_parents = req.create_parents;
+        let overwrite = req.overwrite;
+        let bytes_written = content.len() as u64;
+
+        tokio::task::spawn_blocking(move || {
+            root.confined_root
+                .write_file_atomic(&rel_path, &content, create_parents, overwrite)
+                .map_err(map_fs_safe_error)?;
+            Ok(HostFsWriteResponse { bytes_written })
+        })
+        .await
+        .map_err(|err| SdkError::Internal(format!("fs_write worker task failed: {err}")))?
+    }
+
+    async fn fs_remove(&self, req: HostFsRemoveRequest) -> Result<(), SdkError> {
+        self.epochs
+            .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
+
+        let root = self.lookup_root(&req.root_handle)?;
+        if !root.allow_write {
+            return Err(SdkError::CapabilityDenied(format!(
+                "filesystem root handle '{}' is read-only",
+                req.root_handle
+            )));
+        }
+        if req.relative_path.is_root() {
+            return Err(SdkError::InvalidArgument(
+                "fs_remove requires a non-empty relative file path".into(),
+            ));
+        }
+
+        let rel_path = req.relative_path.as_str().to_owned();
+        tokio::task::spawn_blocking(move || {
+            root.confined_root
+                .remove_file(&rel_path)
+                .map_err(map_fs_safe_error)
+        })
+        .await
+        .map_err(|err| SdkError::Internal(format!("fs_remove worker task failed: {err}")))?
+    }
+
+    async fn fs_rename(&self, req: HostFsRenameRequest) -> Result<(), SdkError> {
+        self.epochs
+            .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)?;
+
+        let root = self.lookup_root(&req.root_handle)?;
+        if !root.allow_write {
+            return Err(SdkError::CapabilityDenied(format!(
+                "filesystem root handle '{}' is read-only",
+                req.root_handle
+            )));
+        }
+        if req.from_path.is_root() || req.to_path.is_root() {
+            return Err(SdkError::InvalidArgument(
+                "fs_rename requires non-empty relative source and destination file paths".into(),
+            ));
+        }
+
+        let from_path = req.from_path.as_str().to_owned();
+        let to_path = req.to_path.as_str().to_owned();
+        let create_parents = req.create_parents;
+        let overwrite = req.overwrite;
+
+        tokio::task::spawn_blocking(move || {
+            root.confined_root
+                .rename_file(&from_path, &to_path, create_parents, overwrite)
+                .map_err(map_fs_safe_error)
+        })
+        .await
+        .map_err(|err| SdkError::Internal(format!("fs_rename worker task failed: {err}")))?
     }
 }
