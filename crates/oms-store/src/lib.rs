@@ -16,6 +16,7 @@
 //!   immutable read-only generation publication -> atomic activation pointer flip.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::arithmetic_side_effects)]
 
 mod archive_limits;
 mod clock;
