@@ -14,6 +14,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs,
     path::Path,
 };
@@ -22,12 +23,17 @@ use oms_contracts::{
     ArtifactDigest, CapabilitySpec, ContentDigest, ModuleId, ModuleIdentity, ModuleTransport,
     PublisherId, RelativeResourcePath, StoreTrustRootId, TargetTriple, TrustClass,
 };
+use oms_platform_fs_safe::ConfinedRoot;
+use oms_platform_user::canonicalize;
 use serde::{Deserialize, Serialize};
 
-use crate::{durable_files::atomic_write_file, error::StoreError, trust::SignedTargetEntry};
+use crate::{error::StoreError, trust::SignedTargetEntry};
 
 /// Current schema version of `oms.lock`.
-pub const LOCKFILE_SCHEMA_VERSION: u32 = 1;
+const LOCKFILE_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum accepted size of `oms.lock` (16 MiB).
+const MAX_LOCKFILE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Forbidden authority / trust-bootstrapping keys that MUST NEVER appear anywhere
 /// in an untrusted `oms.lock` file (matched case-insensitively).
@@ -164,15 +170,38 @@ impl ProjectLockfile {
                 path.display()
             )));
         }
-        let content = fs::read_to_string(path).map_err(|error| {
-            StoreError::io(format!("read lockfile '{}'", path.display()), error)
+        // A cloned repository can contain a lockfile of any size, or a FIFO in its place.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(OsStr::to_str))
+        else {
+            return Err(StoreError::InvalidLockfile(format!(
+                "'{}' does not name a lockfile",
+                path.display()
+            )));
+        };
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let real_parent = canonicalize(parent).map_err(|error| {
+            StoreError::io(format!("resolve directory '{}'", parent.display()), error)
         })?;
-        Self::from_toml_str(&content)
+        let read = ConfinedRoot::open(&real_parent)?.read_file_bounded(name, MAX_LOCKFILE_BYTES)?;
+        if read.truncated {
+            return Err(StoreError::InvalidLockfile(format!(
+                "'{}' exceeds {MAX_LOCKFILE_BYTES} bytes",
+                path.display()
+            )));
+        }
+        let content = std::str::from_utf8(&read.bytes).map_err(|error| {
+            StoreError::InvalidLockfile(format!("'{}' is not UTF-8: {error}", path.display()))
+        })?;
+        Self::from_toml_str(content)
     }
 
     /// Load an existing `oms.lock` file from disk, or create a new empty v1 lockfile
     /// when `path` does not yet exist.
-    pub fn load_or_new(path: &Path) -> Result<Self, StoreError> {
+    pub(crate) fn load_or_new(path: &Path) -> Result<Self, StoreError> {
         match fs::symlink_metadata(path) {
             Ok(_) => Self::load_from_path(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
@@ -257,12 +286,6 @@ impl ProjectLockfile {
         toml::to_string_pretty(self)
             .map_err(|error| StoreError::InvalidLockfile(format!("TOML serialize error: {error}")))
     }
-
-    /// Atomically persist this resolution-only lockfile (temp file + fsync + rename).
-    pub fn save_atomic(&self, path: &Path) -> Result<(), StoreError> {
-        let toml_text = self.to_toml_string()?;
-        atomic_write_file(path, toml_text.as_bytes())
-    }
 }
 
 fn scan_forbidden_authority_fields(value: &toml::Value, prefix: &str) -> Result<(), StoreError> {
@@ -292,4 +315,32 @@ fn scan_forbidden_authority_fields(value: &toml::Value, prefix: &str) -> Result<
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn a_huge_lockfile_is_not_read_to_its_end() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("oms.lock");
+        fs::write(&path, ProjectLockfile::new().to_toml_string().unwrap()).unwrap();
+        assert_eq!(
+            ProjectLockfile::load_from_path(&path).unwrap(),
+            ProjectLockfile::new()
+        );
+
+        // A sparse file, which takes no space.
+        let too_long = u64::try_from(MAX_LOCKFILE_BYTES + 1).unwrap();
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(too_long).unwrap();
+        drop(file);
+        let error = ProjectLockfile::load_from_path(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds"), "{error}");
+    }
 }

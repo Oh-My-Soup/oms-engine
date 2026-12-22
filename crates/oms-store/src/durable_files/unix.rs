@@ -7,9 +7,10 @@ use std::{
     path::Path,
 };
 
-/// Command that takes away the write permission of others.
+/// Command that takes away the write permission of others. The path is quoted for a shell.
 pub(super) fn repair_command(path: &Path) -> String {
-    format!("chmod go-w '{}'", path.display())
+    let quoted = path.display().to_string().replace('\'', r"'\''");
+    format!("chmod go-w '{quoted}'")
 }
 
 /// Flush a file of a staged tree to the disk.

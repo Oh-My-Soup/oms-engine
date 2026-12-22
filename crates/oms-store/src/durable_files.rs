@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn a_refused_directory_is_trusted_after_the_suggested_repair() {
         let root = TempDir::new().unwrap();
-        let dir = root.path().join("data");
+        let dir = root.path().join("user's data");
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
 

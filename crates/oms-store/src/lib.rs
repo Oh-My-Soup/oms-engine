@@ -43,7 +43,7 @@ pub use installer::{
     ActiveModulePointer, InstalledModule, LockfileAuditEntry, ProfileModuleEntry, ProfileSummary,
     StoreManager, VerifyReport,
 };
-pub use lockfile::{LOCKFILE_SCHEMA_VERSION, LockedModuleEntry, ProjectLockfile};
+pub use lockfile::{LockedModuleEntry, ProjectLockfile};
 pub use marketplace::{
     LegacyPluginFormat, MarketplaceRegistryPluginEntry, ParsedMarketplaceRegistry,
     QuarantinedAssetFile, QuarantinedBundleDocument, QuarantinedMarketplacePackage,
