@@ -217,6 +217,9 @@ enum DispatchOutcome {
 
 /// Unix time that is read once and then only moves forward with the uptime of the daemon, so that
 /// a change of the system clock neither ends a lease early nor revives an expired one.
+///
+/// It can stand still while the computer sleeps. Only leases use it: a provider counts the
+/// lifetime of a token and a cooldown in real time, so credentials need the system clock.
 #[derive(Clone, Copy)]
 struct SteadyClock {
     started: Instant,
@@ -477,7 +480,10 @@ async fn dispatch_request(
             .await
             .map(|etag| DaemonResponse::AuthUpdated { etag }),
         DaemonRequest::AuthSnapshot { if_none_match_etag } => {
-            let snap = services.auth_broker.snapshot(if_none_match_etag, now).await;
+            let snap = services
+                .auth_broker
+                .snapshot(if_none_match_etag, now_unix_ms())
+                .await;
             Ok(DaemonResponse::AuthSnapshot(snap))
         }
         DaemonRequest::AuthBlockAccount {
@@ -486,12 +492,11 @@ async fn dispatch_request(
             reason,
         } => services
             .auth_broker
-            .block_account(&credential_id, cooldown_ms, reason, now)
+            .block_account(&credential_id, cooldown_ms, reason, now_unix_ms())
             .await
             .map(|etag| DaemonResponse::AuthUpdated { etag }),
         DaemonRequest::AuthRequestRefresh { credential_id } => services
             .auth_broker
-            // The expiry of a token is compared with the system clock.
             .request_refresh(&credential_id, now_unix_ms())
             .await
             .map(DaemonResponse::AuthRefreshed),
@@ -513,4 +518,64 @@ fn now_unix_ms() -> u64 {
 /// Milliseconds fit in a `u64` for over 500 million years.
 fn whole_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::auth_broker::{AuthSnapshotResponse, StoredCredentialInput};
+
+    /// Clients compare the end of a token and of a cooldown with these times.
+    #[tokio::test]
+    async fn credentials_follow_the_system_clock_after_the_computer_slept() {
+        const SLEPT_MS: u64 = 8 * 60 * 60 * 1000;
+        const COOLDOWN_MS: u64 = 60_000;
+
+        let services = DaemonServices::for_user();
+        services
+            .auth_broker
+            .upsert_credential(StoredCredentialInput {
+                credential_id: "cred-1".to_owned(),
+                provider: "openai".to_owned(),
+                account_label: None,
+                access_token: None,
+                expires_at_unix_ms: None,
+                refresh_token: None,
+                client_secret: None,
+                dpop_private_key: None,
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+        let before = now_unix_ms();
+        let clock = SteadyClock {
+            started: Instant::now(),
+            started_unix_ms: before.saturating_sub(SLEPT_MS),
+        };
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+        let block = DaemonRequest::AuthBlockAccount {
+            credential_id: "cred-1".to_owned(),
+            cooldown_ms: COOLDOWN_MS,
+            reason: "rate limit".to_owned(),
+        };
+        dispatch_request(block, 1, &services, &mut shutdown_rx, &disconnect_rx, clock).await;
+        let read = DaemonRequest::AuthSnapshot {
+            if_none_match_etag: None,
+        };
+        let answer =
+            dispatch_request(read, 1, &services, &mut shutdown_rx, &disconnect_rx, clock).await;
+
+        let DispatchOutcome::Reply(DaemonResponse::AuthSnapshot(AuthSnapshotResponse::Snapshot(
+            snapshot,
+        ))) = answer
+        else {
+            panic!("a snapshot without an ETag is complete");
+        };
+        assert!(snapshot.server_now_ms >= before);
+        let blocked_until = snapshot.credentials[0].blocked_until_unix_ms;
+        assert!(blocked_until.is_some_and(|until| until >= before + COOLDOWN_MS));
+    }
 }
