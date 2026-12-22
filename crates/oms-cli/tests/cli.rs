@@ -15,7 +15,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread::{self, JoinHandle},
 };
@@ -141,6 +141,10 @@ fn serve_one_completion(deltas: &[Value]) -> (String, JoinHandle<()>) {
 
 /// Run one turn in which the model sends `deltas`.
 fn run_turn(deltas: &[Value], json_output: bool) -> Output {
+    run_turn_with_stderr(deltas, json_output, Stdio::piped())
+}
+
+fn run_turn_with_stderr(deltas: &[Value], json_output: bool, stderr: Stdio) -> Output {
     let dir = TempDir::new();
     let home = dir.path("home");
     let workspace = home.join("project");
@@ -188,7 +192,11 @@ fn run_turn(deltas: &[Value], json_output: bool) -> Output {
     if json_output {
         args.push(OsStr::new("--json"));
     }
-    let output = oms(&home, args);
+    let output = oms_command(&home)
+        .args(args)
+        .stderr(stderr)
+        .output()
+        .expect("run oms");
     assert_success(&output);
     server.join().unwrap();
     output
@@ -300,6 +308,22 @@ fn run_prints_the_text_of_a_control_sequence_that_never_ends() {
         String::from_utf8(output.stdout).unwrap(),
         "arest of the answer\n"
     );
+}
+
+/// As with `oms run ... 2>&1 | head`, where nobody reads the end of the output.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_finished_turn_is_a_success_if_its_summary_cannot_be_written() {
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let deltas = [
+        json!({ "role": "assistant", "reasoning_content": "thought" }),
+        json!({ "content": "done" }),
+    ];
+    let output = run_turn_with_stderr(&deltas, false, full.into());
+    assert_eq!(output.stdout, b"done\n");
 }
 
 #[test]

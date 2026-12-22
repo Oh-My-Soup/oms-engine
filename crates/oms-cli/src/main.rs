@@ -15,11 +15,7 @@
 //!   `RedirectPolicy::DenyAll`, and are scrubbed via `StreamingLiteralRedactor`.
 
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "command line output"
-)]
+#![expect(clippy::print_stderr, reason = "command line output")]
 
 mod cli_args;
 mod env_key_provider;

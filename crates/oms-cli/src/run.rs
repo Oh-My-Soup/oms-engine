@@ -1,6 +1,7 @@
 //! `oms run`: one durable turn without the terminal UI.
 
 use std::{
+    io::{stderr, stdout},
     pin::pin,
     sync::{Arc, Mutex},
 };
@@ -32,7 +33,7 @@ use crate::{
     CliResult,
     cli_args::RunArgs,
     env_key_provider::{RunProvider, build_env_key_provider},
-    event_printer::print_events,
+    event_printer::{print_events, show},
     interrupt::wait_for_interrupt,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
@@ -339,8 +340,8 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let event_task = tokio::spawn(print_events(
         event_rx,
         stream_human_stdout,
-        std::io::stdout(),
-        std::io::stderr(),
+        stdout(),
+        stderr(),
     ));
 
     // 10. Execute turn & ALWAYS shut down confined tool processes cleanly.
@@ -354,7 +355,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let printed_everything = event_task.await.unwrap_or(false);
     if stream_human_stdout {
         for warning in evidence_warning.iter().chain(&retention_warning) {
-            eprintln!("warning: {warning}");
+            show(&mut stderr(), &format_args!("warning: {warning}\n"));
         }
     }
 
@@ -404,15 +405,27 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         print_json(&out)?;
     } else {
         if !printed_everything {
-            eprintln!("[warning:stream_reconciled] the answer above has gaps; complete answer:");
-            println!("{}", clean_terminal_text(&out.final_text));
+            show(
+                &mut stderr(),
+                &"[warning:stream_reconciled] the answer above has gaps; complete answer:\n",
+            );
+            show(
+                &mut stdout(),
+                &format_args!("{}\n", clean_terminal_text(&out.final_text)),
+            );
         }
         if let Some(ref thought) = out.thinking_summary {
-            eprintln!("[thinking] {}", clean_terminal_text(thought));
+            show(
+                &mut stderr(),
+                &format_args!("[thinking] {}\n", clean_terminal_text(thought)),
+            );
         }
         let summary_json = serde_json::to_string(&out)
             .map_err(|error| format!("failed to serialize summary JSON: {error}"))?;
-        eprintln!("{}", escape_json_controls(&summary_json));
+        show(
+            &mut stderr(),
+            &format_args!("{}\n", escape_json_controls(&summary_json)),
+        );
     }
 
     Ok(())

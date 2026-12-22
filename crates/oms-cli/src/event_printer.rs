@@ -137,7 +137,7 @@ pub(crate) async fn print_events(
     clippy::let_underscore_must_use,
     reason = "without a reader there is nobody to report the error to"
 )]
-fn show(stream: &mut impl Write, text: &dyn Display) {
+pub(crate) fn show(stream: &mut impl Write, text: &dyn Display) {
     let _ = write!(stream, "{text}").and_then(|()| stream.flush());
 }
 
