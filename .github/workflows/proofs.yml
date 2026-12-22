@@ -36,31 +36,9 @@ jobs:
       run:
         working-directory: oms-engine
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Oh-My-Soup/oms-next/.github/actions/setup@main
         with:
-          path: oms-engine
-          persist-credentials: false
-
-      - name: Clone sibling repos
-        working-directory: .
-        env:
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          # A sibling branch with the same name wins, as in the shared Rust workflow.
-          for sibling in oms-contracts oms-frontend-tui oms-platform oms-provider-openai; do
-            url="https://github.com/$OWNER/$sibling"
-            git clone --quiet --depth 1 --branch "$BRANCH" "$url" 2>/dev/null ||
-              git clone --quiet --depth 1 "$url"
-          done
-
-      - name: Install Rust
-        run: rustup toolchain install
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: oms-engine
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          siblings: oms-contracts oms-frontend-tui oms-platform oms-provider-openai
 
       - name: Cache Verus
         id: verus

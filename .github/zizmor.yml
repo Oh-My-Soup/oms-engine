@@ -1,0 +1,7 @@
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Our own shared setup and workflow follow the main branch.
+        Oh-My-Soup/*: ref-pin
+        "*": hash-pin
