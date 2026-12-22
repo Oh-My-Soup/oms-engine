@@ -19,7 +19,7 @@ struct DaemonStatusOutput<'a> {
 
 /// Serve the daemon on `socket` until the user or the system ends the program.
 pub async fn serve(socket: &Path, json_output: bool) -> AdminResult<()> {
-    let server = DaemonServer::bind(socket, DaemonServices::new()).map_err(|error| {
+    let server = DaemonServer::bind(socket, DaemonServices::for_user()).map_err(|error| {
         format!(
             "failed to bind daemon socket `{}`: {error}",
             socket.display()

@@ -508,10 +508,10 @@ Legacy marketplace plugins (`oms-store::marketplace`):
 - It listens only on a per-user Unix socket with mode `0o600`, in a `0o700` directory that is not a symlink.
 - It checks `file_type().is_socket()` with `symlink_metadata` before removing a stale socket.
 - It authenticates each connection with Linux `SO_PEERCRED` (`peer_cred().uid() == current_uid`), without `unsafe` code.
-- It checks the frame limit `MAX_IPC_FRAME = 1 MiB` before allocating.
-- `SessionLeaseService` issues machine-wide `LeaseEpoch` values that only increase, and blocks changes while a move is `MoveState::Frozen`.
+- It checks the frame limit `MAX_IPC_FRAME = 1 MiB` before allocating. It disconnects a peer that needs more than 10 seconds for the rest of a frame, or to read an answer.
+- `SessionLeaseService` issues machine-wide `LeaseEpoch` values that only increase, and blocks changes while a move is `MoveState::Frozen`. `oms daemon serve` starts them at the current time in milliseconds, so they are also higher than those of an earlier daemon, unless the clock was set back in between.
 - `ProviderSlotBroker` releases slots when a client disconnects, through connection guards.
-- `AuthBrokerService` uses `redact_for_wire` and a redacted `fmt::Debug`, so `refresh_token`, `client_secret` and `dpop_private_key` never reach the socket or debug logs.
+- `AuthBrokerService` uses `redact_for_wire` and a redacted `fmt::Debug`, so `refresh_token`, `client_secret` and `dpop_private_key` never reach the socket or debug logs. `oms daemon serve` cannot refresh a credential. It returns an error and keeps the stored token.
 
 ### Session storage
 
