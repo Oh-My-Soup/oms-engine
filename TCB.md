@@ -411,6 +411,8 @@ These mappings lose information:
 | Provider call ID | Leading and trailing whitespace. An empty ID becomes `None` | IDs that differ only there are the same |
 | `CapabilitySpec` to `CapabilitySet` | Limits that have no kernel field: file constraints and write size, network protocol and redirects, secret operation, `delegatable` and `max_depth` | The brokers and grant checks enforce them |
 | A capability without a scope, such as `SessionRead` for any session or `ProcessSpawn` without programs | It maps to `ResourceScope::Empty`, which every scope contains | Admission checks only the permission flag. Limits on the resource are enforced elsewhere |
+| `ProcessSpawn` with several programs | The whole list becomes one hash | For admission, a grant for several programs covers only the same list. The grant check in `oms-store` compares the programs one by one |
+| `ProcessSpawn` with `allow_network` | It sets the network flag, without an origin | The sandbox of the process decides which connections are possible |
 | Error code and message to `ErrorPayload` | The text. The kernel keeps its lengths and a digest | The digest identifies the text. An empty code or message is replaced or rejected before it reaches the kernel |
 
 What a collision of 64-bit values would do:
@@ -420,6 +422,8 @@ What a collision of 64-bit values would do:
 - Two provider call IDs with the same value make `propose_batch` reject the batch. Nothing runs.
 
 SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assumed to give different bytes for different arguments.
+
+`validate_json_schema` checks the arguments of a call before the kernel sees it. It knows only these keywords: `type` with one name, `enum`, `minLength`, `maxLength`, `minimum`, `maximum`, `required`, `properties`, `additionalProperties: false` and `items`. A tool must check everything else in its schema, such as `pattern`, `oneOf` or `$ref`, itself.
 
 ### Native process confinement
 
@@ -437,7 +441,7 @@ SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assu
 `ToolHost` in `oms-runtime` supervises each module process:
 
 - A supervisor task kills the process group when the RPC connection closes for any reason, including a missed deadline or a bad frame. It also checks the grant of the module every second and kills the module when the grant was revoked, expired or was narrowed.
-- A stopped module is never used again. Its tools leave the tool list, and loading it again starts a new process.
+- A stopped module is never used again. Its tools leave the tool list, and loading it again starts a new process. A running process is used again only for the same sandbox and the same arguments.
 - Each process gets a new `ConnectionEpoch`, taken from the clock and always increasing within one host process.
 - The error output of a module is read all the time. The last 4 KiB are kept and added, after redaction, to the result of a call that lost its module.
 
@@ -468,7 +472,7 @@ TUF stores:
 - Expiry is checked against the system clock, which is trusted to be roughly right. A clock that runs slow accepts expired metadata, and one that runs fast refuses valid metadata. For each repository, `trusted_time_unix_secs` holds the latest time at which a chain was accepted, and no earlier time is used after that. Setting the clock back therefore does not make expired metadata valid again. On the first contact with a repository there is no such time.
 - Only the newest root must not be expired. The pinned `1.root.json` and the roots after it are walked without an expiry check, but each step still needs the signatures of the old and the new root.
 - That database uses SQLite WAL and mode `0o600`, and sits outside project directories.
-- `TufRemoteClient` follows no redirects (`reqwest::redirect::Policy::none()`, `RedirectPolicy::DenyAll`), limits response size and rejects remote URLs that are not TUF (`R20`).
+- `TufRemoteClient` follows no redirects (`reqwest::redirect::Policy::none()`, `RedirectPolicy::DenyAll`), limits response size and rejects remote URLs that are not TUF (`R20`). Metadata must arrive within 15 seconds and an archive within 15 minutes. A download also ends when nothing arrives for 15 seconds.
 - `validate_archive_with_kernel` first runs `oms_platform_fs_safe::inspect_tar_gz_entries_bounded`, which limits the gzip stream and caps PAX headers at 64 KiB. It then applies `oms_store_kernel::ArchiveBudget`.
 - `inspect_tar_gz_entries_bounded` also rejects Windows device names such as `CON` and `NUL`. This check is outside the verified kernel.
 
@@ -477,6 +481,7 @@ Installs (`oms-store::installer`):
 - The capabilities that a module's tools report must be covered by the grant, or by the signed manifest if there is no grant yet. A tool that states no byte limit gets the limit of the grant. `workspace-root` in a signed manifest and `workspace` in the host are the same root.
 - A module whose manifest needs other schema, interface or protocol versions is refused at install and when it is loaded.
 - A WebAssembly component is compiled and asked for its tools before it is published. It may be published for `wasm32-wasip2`.
+- `manifests/` holds a receipt for each store that delivered an archive. The files of a generation must match the receipt for the store of the active module.
 - `active/` decides which generation runs. If the process stops between the update of the pointer and of `oms.lock`, the copy in `pending/` proves it and the next check completes the lockfile. Any other mismatch is reported as tampering.
 - Every install first removes staging directories that crashed installs left behind. `flock` locks keep it away from running installs, so the data directory must be on a filesystem that supports them.
 
@@ -495,9 +500,9 @@ OCI v1.1 registries (`oms-store::oci`):
 
 Legacy marketplace plugins (`oms-store::marketplace`):
 
-- `import_legacy_marketplace_plugin` and `import_all_from_marketplace_registry` read `.claude-plugin`, `.cursor-plugin`, `.codex-plugin`, `.omp-plugin` and `.gemini-extension` bundles.
-- The result is a data-only `QuarantinedMarketplacePackage` with `required_capabilities = []`.
-- Dangerous environment overrides are blocked, including `LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONPATH`, `HTTP_PROXY` and `SSL_CERT_FILE`. So are bare `".."` path segments.
+- `import_legacy_marketplace_plugin` reads a folder with `oms-plugin.json`, `.oms-plugin/plugin.json`, `.claude-plugin/plugin.json` or a `package.json` with an `oms` object, or the index of a marketplace (`registry.json` or `marketplace.json`).
+- The result is a data-only `QuarantinedMarketplacePackage`. Its `required_capabilities` are empty, except for one `ProcessSpawn` or `NetworkConnect` for each MCP server that the plugin declares.
+- Dangerous environment overrides are blocked, including `LD_PRELOAD`, `NODE_OPTIONS`, `PYTHONPATH`, `HTTP_PROXY` and `SSL_CERT_FILE`. So are `..` segments in a path, also inside an argument such as `--mount=src=../x`.
 - `NetworkConnect.origin` is normalized to `scheme://host:port`.
 - A declared MCP server starts only after a `HostGrantStore` grant for that context. `subpath_covers` respects `allow_subdirectories`.
 
