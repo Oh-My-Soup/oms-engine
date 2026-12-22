@@ -2065,3 +2065,54 @@ async fn fs_broker_write_remove_rename_enforces_readonly_default_epochs_and_caps
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// The threads for blocking calls can all be busy, so an accepted call can start much later.
+#[test]
+fn a_file_operation_that_waits_for_a_thread_is_stopped_by_a_revocation() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let fence = LiveEpochFence::initial();
+        let broker = ConfinedFsCapBroker::new(fence.clone());
+        let handle = ResourceHandleId::new("ws").unwrap();
+        broker.register_root(
+            BrokeredRoot::open_default(handle.clone(), dir.path())
+                .unwrap()
+                .with_write_enabled(64),
+        );
+
+        for (revoke_root, expected) in [(false, "stale epoch"), (true, "revoked")] {
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || blocked.recv().is_err());
+            let live = fence.current();
+            let request = HostFsWriteRequest {
+                root_handle: handle.clone(),
+                relative_path: RelativeResourcePath::parse("late.txt").unwrap(),
+                content: b"late".to_vec(),
+                create_parents: false,
+                overwrite: true,
+                lease_epoch: live.lease_epoch,
+                policy_epoch: live.policy_epoch,
+                capability_epoch: live.capability_epoch,
+            };
+            let writer = broker.clone();
+            let write = tokio::spawn(async move { writer.fs_write(request).await });
+            // Lets the write get as far as the queue of the thread pool.
+            tokio::task::yield_now().await;
+            if revoke_root {
+                assert!(broker.revoke_root(&handle));
+            } else {
+                fence.bump_lease().unwrap();
+            }
+            drop(release);
+            assert!(busy.await.unwrap());
+
+            let error = write.await.unwrap().unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:?}");
+            assert!(!dir.path().join("late.txt").exists());
+        }
+    });
+}
