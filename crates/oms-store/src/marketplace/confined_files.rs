@@ -2,7 +2,7 @@
 
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind};
 
-use crate::error::StoreError;
+use crate::{archive_limits::extract_limits, error::StoreError};
 
 /// Maximum accepted size of any legacy JSON manifest or markdown asset (4 MiB).
 const MAX_LEGACY_TEXT_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -12,6 +12,34 @@ pub(super) const MAX_LEGACY_BUNDLED_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum directory entries scanned per directory inside a legacy plugin root.
 const MAX_LEGACY_DIR_ENTRIES: usize = 4096;
+
+/// How much content of one plugin may still be read. All of it is kept in memory until it is
+/// packed, and the limit is the one of the packed module.
+pub(super) struct ContentBudget {
+    remaining_bytes: u64,
+}
+
+impl ContentBudget {
+    pub(super) fn new() -> Self {
+        Self {
+            remaining_bytes: extract_limits().max_total_bytes,
+        }
+    }
+
+    pub(super) fn charge(&mut self, bytes: usize, plugin_label: &str) -> Result<(), StoreError> {
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(bytes as u64)
+            .ok_or_else(|| StoreError::MarketplaceQuarantineViolation {
+                plugin: plugin_label.to_owned(),
+                reason: format!(
+                    "the files of the plugin exceed the maximum total size ({} bytes)",
+                    extract_limits().max_total_bytes
+                ),
+            })?;
+        Ok(())
+    }
+}
 
 pub(super) fn audit_confined_tree_no_symlinks(
     confined: &ConfinedRoot,
@@ -171,9 +199,9 @@ pub(super) fn read_confined_utf8(
             ),
         });
     }
-    String::from_utf8(read.bytes).map_err(|_| {
+    String::from_utf8(read.bytes).map_err(|error| {
         StoreError::MarketplaceManifestInvalid(format!(
-            "asset '{rel}' in plugin '{plugin_label}' is not valid UTF-8"
+            "asset '{rel}' in plugin '{plugin_label}' is not valid UTF-8: {error}"
         ))
     })
 }

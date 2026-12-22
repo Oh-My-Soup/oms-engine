@@ -38,15 +38,21 @@ const FORBIDDEN_MCP_ENV_KEYS: &[&str] = &[
     "NODE_PATH",
     "PYTHONPATH",
     "PYTHONSTARTUP",
+    "PYTHONHOME",
     "PERL5OPT",
+    "PERL5LIB",
     "RUBYOPT",
+    "RUBYLIB",
     "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
     "NODE_EXTRA_CA_CERTS",
     "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
     "ZDOTDIR",
     "GCONV_PATH",
     "COMSPEC",
@@ -102,8 +108,10 @@ pub(super) fn load_quarantined_mcp_servers(
         if let Some((found_path, raw_bytes)) =
             find_first_existing_file(confined, &[&dot_mcp, &plain_mcp])?
         {
-            let raw_str = std::str::from_utf8(&raw_bytes).map_err(|_| {
-                StoreError::MarketplaceManifestInvalid(format!("'{found_path}' is not valid UTF-8"))
+            let raw_str = std::str::from_utf8(&raw_bytes).map_err(|error| {
+                StoreError::MarketplaceManifestInvalid(format!(
+                    "'{found_path}' is not valid UTF-8: {error}"
+                ))
             })?;
             Some(parse_mcp_json_server_map(raw_str, &found_path)?)
         } else {
@@ -167,11 +175,7 @@ pub(super) fn load_quarantined_mcp_servers(
                                 "MCP server '{server_name}' 'cwd' must be a string"
                             ))
                         })?;
-                        Some(substitute_and_validate_mcp_cwd(
-                            cwd_s,
-                            plugin_label,
-                            referenced_helpers,
-                        )?)
+                        Some(substitute_and_validate_mcp_cwd(cwd_s, plugin_label)?)
                     }
                     None => None,
                 };
@@ -401,13 +405,10 @@ fn substitute_and_validate_mcp_arg(
     }
 
     if !raw_arg.contains(CLAUDE_ROOT_PLACEHOLDER) && !raw_arg.contains(OMS_ROOT_PLACEHOLDER) {
-        let value_part = raw_arg
-            .split_once('=')
-            .filter(|(flag, _)| flag.starts_with('-'))
-            .map_or(raw_arg, |(_, value)| value);
-        if raw_arg == ".."
-            || value_part == ".."
-            || value_part.split(['/', '\\']).any(|seg| seg == "..")
+        // An option can hold several paths, such as `--mount=src=../x` or `a:../b`.
+        if raw_arg
+            .split(['/', '\\', '=', ':', ','])
+            .any(|segment| segment == "..")
         {
             return Err(StoreError::MarketplaceQuarantineViolation {
                 plugin: plugin_label.to_owned(),
@@ -460,7 +461,6 @@ fn substitute_and_validate_mcp_arg(
 fn substitute_and_validate_mcp_cwd(
     raw_cwd: &str,
     plugin_label: &str,
-    referenced_helpers: &mut BTreeSet<String>,
 ) -> Result<String, StoreError> {
     let trimmed = raw_cwd.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == "./" {
@@ -478,7 +478,6 @@ fn substitute_and_validate_mcp_cwd(
             });
         };
         validate_safe_substituted_rel_path(rel_subpath, plugin_label)?;
-        let _ = referenced_helpers;
         return Ok(format!("assets/{rel_subpath}"));
     }
 
@@ -638,4 +637,52 @@ fn validate_and_classify_mcp_remote_url(
     );
 
     Ok((parsed.to_string(), origin, protocol, transport))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_parent_path_is_refused_in_every_part_of_an_argument() {
+        for arg in [
+            "..",
+            "../x",
+            "a/../b",
+            "--out=..",
+            "--mount=src=../x,dst=/data",
+            "--mount=type=bind,src=..",
+            "KEY=../x",
+            "/data:../x",
+            r"C:\data\..\x",
+        ] {
+            assert!(
+                substitute_and_validate_mcp_arg(arg, "demo", &mut BTreeSet::new()).is_err(),
+                "{arg}"
+            );
+        }
+        for arg in ["main..topic", "--range=1..5", "...", "--name=a.b"] {
+            assert_eq!(
+                substitute_and_validate_mcp_arg(arg, "demo", &mut BTreeSet::new()).unwrap(),
+                arg
+            );
+        }
+    }
+
+    #[test]
+    fn variables_that_load_code_or_trust_are_refused() {
+        for key in [
+            "PYTHONHOME",
+            "PERL5LIB",
+            "RUBYLIB",
+            "JDK_JAVA_OPTIONS",
+            "_JAVA_OPTIONS",
+            "SSL_CERT_DIR",
+            "ssl_cert_file",
+            "dyld_insert_libraries",
+        ] {
+            assert!(is_forbidden_env_key(key), "{key}");
+        }
+        assert!(!is_forbidden_env_key("API_TOKEN"));
+    }
 }

@@ -46,12 +46,10 @@ pub use installer::{
 pub use lockfile::{LOCKFILE_SCHEMA_VERSION, LockedModuleEntry, ProjectLockfile};
 pub use marketplace::{
     LegacyPluginFormat, MarketplaceRegistryPluginEntry, ParsedMarketplaceRegistry,
-    QUARANTINE_BUNDLE_ENTRYPOINT, QuarantinedAssetFile, QuarantinedBundleDocument,
-    QuarantinedMarketplacePackage, QuarantinedMcpServer, QuarantinedMcpTransport,
-    import_all_from_marketplace_registry, import_legacy_marketplace_plugin,
+    QuarantinedAssetFile, QuarantinedBundleDocument, QuarantinedMarketplacePackage,
+    QuarantinedMcpServer, QuarantinedMcpTransport, import_legacy_marketplace_plugin,
     import_legacy_marketplace_plugin_tar_gz, import_legacy_marketplace_plugin_with_options,
     package_quarantined_plugin_to_store, parse_marketplace_registry_index,
-    substitute_plugin_root_in_text,
 };
 pub use multi_store::{
     ConfiguredStore, ConfiguredStoreBackend, MultiStoreResolution, MultiStoreResolver,

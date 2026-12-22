@@ -40,4 +40,4 @@ pub use records::{
     ActiveModulePointer, InstalledModule, LockfileAuditEntry, ProfileModuleEntry, ProfileSummary,
     VerifyReport,
 };
-pub(crate) use staging::StagingGuard;
+pub(crate) use staging::{StagingGuard, unique_dir_name};

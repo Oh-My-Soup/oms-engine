@@ -8,11 +8,14 @@ pub(super) const CLAUDE_ROOT_PLACEHOLDER: &str = "${CLAUDE_PLUGIN_ROOT}";
 
 pub(super) const OMS_ROOT_PLACEHOLDER: &str = "${OMS_PLUGIN_ROOT}";
 
+/// What both placeholders end with.
+const PLACEHOLDER_END: &str = "_PLUGIN_ROOT}";
+
 /// Scan free-form text (Markdown `SKILL.md`, `commands/*.md`, `rules/*.md`, `prompts/*.md`, or
 /// env values) for `${CLAUDE_PLUGIN_ROOT}` and `${OMS_PLUGIN_ROOT}`, validating every attached
 /// relative path via `oms-store-kernel`'s [`validate_relative_path_with_kernel`] and rejecting
 /// `..` traversal, absolute escapes, backslashes, or shell metacharacter injection.
-pub fn substitute_plugin_root_in_text(
+pub(super) fn substitute_plugin_root_in_text(
     input: &str,
     plugin_label: &str,
     referenced_helpers: &mut BTreeSet<String>,
@@ -31,20 +34,18 @@ pub fn substitute_plugin_root_in_text(
     let mut rest = input;
 
     while !rest.is_empty() {
-        let next_claude = rest.split_once(CLAUDE_ROOT_PLACEHOLDER);
-        let next_oms = rest.split_once(OMS_ROOT_PLACEHOLDER);
-        let Some((prefix, after)) = (match (next_claude, next_oms) {
-            (Some(claude), Some(oms)) => {
-                if claude.0.len() <= oms.0.len() {
-                    Some(claude)
-                } else {
-                    Some(oms)
-                }
-            }
-            (found, None) | (None, found) => found,
-        }) else {
+        let Some((before, after)) = rest.split_once(PLACEHOLDER_END) else {
             out.push_str(rest);
             break;
+        };
+        let Some(prefix) = before
+            .strip_suffix("${CLAUDE")
+            .or_else(|| before.strip_suffix("${OMS"))
+        else {
+            out.push_str(before);
+            out.push_str(PLACEHOLDER_END);
+            rest = after;
+            continue;
         };
 
         // Reject path-prefix smuggling such as `/etc/${CLAUDE_PLUGIN_ROOT}` or `../${CLAUDE_PLUGIN_ROOT}`.
@@ -97,8 +98,8 @@ pub fn substitute_plugin_root_in_text(
             .position(|&byte| is_prose_token_delimiter(byte, opened_by_backtick))
             .unwrap_or(after_slash.len());
 
-        if opened_by_backtick && after_slash.as_bytes().get(token_end) == Some(&b'`') {
-            if let Some(&next_b) = after_slash.as_bytes().get(token_end + 1) {
+        if opened_by_backtick {
+            if let Some([b'`', next_b, ..]) = after_slash.as_bytes().get(token_end..) {
                 if !matches!(
                     next_b,
                     b' ' | b'\t' | b'\n' | b'\r' | b'.' | b',' | b':' | b')' | b']'

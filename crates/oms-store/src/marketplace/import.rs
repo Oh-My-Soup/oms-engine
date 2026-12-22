@@ -1,10 +1,6 @@
 //! Imports a legacy plugin and packages it as a confined module.
 
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{collections::BTreeSet, path::Path};
 
 use oms_contracts::{
     CapabilitySpec, ContractSlot, InterfaceDeclaration, MANIFEST_SCHEMA_VERSION, ModuleManifest,
@@ -13,7 +9,7 @@ use oms_contracts::{
 use oms_platform_fs_safe::{ConfinedRoot, ExtractLimits, extract_tar_gz_confined};
 
 use super::{
-    assets::{load_quarantined_markdown_dir_group, load_quarantined_skills},
+    assets::AssetLoader,
     confined_files::{
         MAX_LEGACY_BUNDLED_FILE_BYTES, audit_confined_tree_no_symlinks, file_exists_in_confined,
         find_first_existing_file, join_rel,
@@ -27,13 +23,13 @@ use super::{
         QuarantinedMarketplacePackage,
     },
     registry::{
-        MarketplaceRegistryPluginEntry, parse_marketplace_registry_bytes,
-        parse_marketplace_registry_index, select_registry_entry,
+        MarketplaceRegistryPluginEntry, parse_marketplace_registry_bytes, select_registry_entry,
     },
 };
 use crate::{
+    archive_limits::extract_limits,
     error::StoreError,
-    installer::StagingGuard,
+    installer::{StagingGuard, unique_dir_name},
     trust::{
         STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME, SignedTargetEntry, StoreKeypair,
         TrustedStoreRoot, current_target_triple, package_module_tar_gz, sign_local_store,
@@ -41,8 +37,6 @@ use crate::{
     },
     tuf::{validate_archive_with_kernel, validate_relative_path_with_kernel},
 };
-
-static ARCHIVE_IMPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Import and quarantine a legacy `oh-my-soup` plugin, Claude Code plugin, or single-plugin
 /// marketplace `registry.json` directory into a deterministic, zero-ambient-authority OMS v2
@@ -152,31 +146,6 @@ pub fn import_legacy_marketplace_plugin_with_options(
     )))
 }
 
-/// Import all plugins listed in a legacy marketplace `registry.json` / `marketplace.json`
-/// directory in deterministic lexicographical order.
-pub fn import_all_from_marketplace_registry(
-    registry_dir: &Path,
-    publisher_override: Option<&PublisherId>,
-) -> Result<Vec<QuarantinedMarketplacePackage>, StoreError> {
-    let confined = ConfinedRoot::open(registry_dir)?;
-    audit_confined_tree_no_symlinks(&confined, "<marketplace-registry>")?;
-    let parsed_reg = parse_marketplace_registry_index(registry_dir)?;
-
-    let mut packages = Vec::with_capacity(parsed_reg.plugins.len());
-    for entry in &parsed_reg.plugins {
-        let pkg = import_single_plugin_from_confined_subdir(
-            &confined,
-            &entry.source_rel_dir,
-            LegacyPluginFormat::MarketplaceRegistryIndex,
-            Some(&parsed_reg.registry_name),
-            Some(entry),
-            publisher_override,
-        )?;
-        packages.push(pkg);
-    }
-    Ok(packages)
-}
-
 /// Safely extract a `.tar.gz` legacy plugin archive using `oms-store-kernel` archive budget
 /// validation + confined extraction and import it as a [`QuarantinedMarketplacePackage`].
 pub fn import_legacy_marketplace_plugin_tar_gz(
@@ -194,9 +163,7 @@ pub fn import_legacy_marketplace_plugin_tar_gz(
     };
     validate_archive_with_kernel(archive_bytes, &limits)?;
 
-    let seq = ARCHIVE_IMPORT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stage_dir =
-        temp_staging_parent.join(format!(".oms-legacy-import-{}-{seq}", std::process::id()));
+    let stage_dir = temp_staging_parent.join(unique_dir_name(".oms-legacy-import")?);
     let _guard = StagingGuard::new(stage_dir.clone());
     let _ = extract_tar_gz_confined(archive_bytes, &stage_dir, limits)?;
     import_legacy_marketplace_plugin(&stage_dir)
@@ -296,49 +263,19 @@ fn import_single_plugin_from_confined_subdir(
         None => PublisherId::new(canonicalize_publisher_slug(&parsed_meta.publisher))?,
     };
 
-    let mut bundled_helper_rel_paths: BTreeSet<String> = BTreeSet::new();
+    let mut loader = AssetLoader::new(confined_root, subroot, &plugin_label);
 
     // 1. Discover & sanitize declarative Skills (`skills/*/SKILL.md` or root `SKILL.md`).
-    let skills = load_quarantined_skills(
-        confined_root,
-        subroot,
-        &parsed_meta,
-        &plugin_label,
-        &mut bundled_helper_rel_paths,
-    )?;
+    let skills = loader.load_skills(&parsed_meta)?;
 
     // 2. Discover & sanitize declarative Slash Commands (`commands/*.md` / `slash-commands/*.md`).
-    let commands = load_quarantined_markdown_dir_group(
-        confined_root,
-        subroot,
-        &parsed_meta.command_dirs,
-        "commands",
-        &["md"],
-        &plugin_label,
-        &mut bundled_helper_rel_paths,
-    )?;
+    let commands = loader.load_markdown_group(&parsed_meta.command_dirs, "commands", &["md"])?;
 
     // 3. Discover & sanitize declarative Rules (`rules/*.{md,mdc}`).
-    let rules = load_quarantined_markdown_dir_group(
-        confined_root,
-        subroot,
-        &parsed_meta.rule_dirs,
-        "rules",
-        &["md", "mdc"],
-        &plugin_label,
-        &mut bundled_helper_rel_paths,
-    )?;
+    let rules = loader.load_markdown_group(&parsed_meta.rule_dirs, "rules", &["md", "mdc"])?;
 
     // 4. Discover & sanitize declarative Prompts (`prompts/*.md`).
-    let prompts = load_quarantined_markdown_dir_group(
-        confined_root,
-        subroot,
-        &parsed_meta.prompt_dirs,
-        "prompts",
-        &["md"],
-        &plugin_label,
-        &mut bundled_helper_rel_paths,
-    )?;
+    let prompts = loader.load_markdown_group(&parsed_meta.prompt_dirs, "prompts", &["md"])?;
 
     // 5. Discover, validate & quarantine MCP servers -> explicit default-deny `CapabilitySpec`s!
     let mcp_servers = load_quarantined_mcp_servers(
@@ -347,7 +284,7 @@ fn import_single_plugin_from_confined_subdir(
         &parsed_meta,
         module_id.as_str(),
         &plugin_label,
-        &mut bundled_helper_rel_paths,
+        &mut loader.referenced_helpers,
     )?;
 
     let mut required_capabilities: Vec<CapabilitySpec> = Vec::new();
@@ -380,7 +317,7 @@ fn import_single_plugin_from_confined_subdir(
     }
 
     let mut confirmed_helper_files = Vec::new();
-    for helper_rel in &bundled_helper_rel_paths {
+    for helper_rel in &loader.referenced_helpers {
         validate_relative_path_with_kernel(helper_rel, &[])?;
         let full_source_rel = join_rel(subroot, helper_rel);
         if file_exists_in_confined(confined_root, &full_source_rel)? {
@@ -394,6 +331,7 @@ fn import_single_plugin_from_confined_subdir(
                     ),
                 });
             }
+            loader.budget.charge(read.bytes.len(), &plugin_label)?;
             let quarantined_dest = format!("assets/{helper_rel}");
             validate_relative_path_with_kernel(&quarantined_dest, &[])?;
             if recorded_asset_paths.insert(quarantined_dest.clone()) {
@@ -476,16 +414,7 @@ fn import_single_plugin_from_confined_subdir(
     let packaged_artifact = package_module_tar_gz(&manifest, &bundle_bytes, &extra_refs)?;
 
     // Verify the synthesized `.tar.gz` through Verus-verified `oms-store-kernel`!
-    let verify_limits = ExtractLimits {
-        max_entries: 4096,
-        max_file_bytes: 128 * 1024 * 1024,
-        max_total_bytes: 256 * 1024 * 1024,
-        max_path_depth: 32,
-        max_path_bytes: 1024,
-        allow_executable_files: true,
-        extra_reserved_names: Vec::new(),
-    };
-    validate_archive_with_kernel(&packaged_artifact.archive_bytes, &verify_limits)?;
+    validate_archive_with_kernel(&packaged_artifact.archive_bytes, &extract_limits())?;
 
     Ok(QuarantinedMarketplacePackage {
         source_format: format,

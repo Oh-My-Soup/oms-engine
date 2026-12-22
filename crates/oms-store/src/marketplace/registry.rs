@@ -125,9 +125,7 @@ pub(super) fn parse_marketplace_registry_bytes(
         ))
     })?;
 
-    let mut entries = Vec::new();
-    let mut seen_lower_names = BTreeSet::new();
-
+    let mut named_entries = Vec::new();
     match plugins_val {
         serde_json::Value::Array(arr) => {
             if arr.is_empty() {
@@ -136,12 +134,12 @@ pub(super) fn parse_marketplace_registry_bytes(
                 )));
             }
             for item in arr {
-                let item_obj = item.as_object().ok_or_else(|| {
+                let entry = item.as_object().ok_or_else(|| {
                     StoreError::MarketplaceManifestInvalid(format!(
                         "plugin entry in '{source_label}' must be a JSON object"
                     ))
                 })?;
-                let name = item_obj
+                let name = entry
                     .get("name")
                     .and_then(|value| value.as_str())
                     .map(str::trim)
@@ -150,51 +148,9 @@ pub(super) fn parse_marketplace_registry_bytes(
                         StoreError::MarketplaceManifestInvalid(format!(
                             "plugin entry in '{source_label}' missing non-empty 'name'"
                         ))
-                    })?
-                    .to_owned();
-                validate_legacy_identifier_segment(&name, "plugins[].name")?;
-
-                let lower = name.to_ascii_lowercase();
-                if !seen_lower_names.insert(lower) {
-                    return Err(StoreError::MarketplaceManifestInvalid(format!(
-                        "duplicate or case-colliding plugin name '{name}' in '{source_label}'"
-                    )));
-                }
-
-                let raw_source = match item_obj.get("source").or_else(|| item_obj.get("path")) {
-                    Some(serde_json::Value::String(source)) => source.as_str(),
-                    None => ".",
-                    Some(_other) => {
-                        return Err(StoreError::MarketplaceQuarantineViolation {
-                            plugin: name,
-                            reason: "remote mutable plugin source objects in registry.json cannot be imported without local pinned files".to_owned(),
-                        });
-                    }
-                };
-                let source_rel_dir =
-                    resolve_registry_plugin_source(raw_source, &plugin_root_prefix, &name)?;
-
-                let version = item_obj
-                    .get("version")
-                    .and_then(|value| value.as_str())
-                    .map(|raw_version| parse_legacy_semver(raw_version, &name))
-                    .transpose()?;
-
-                let entry_desc = item_obj
-                    .get("description")
-                    .and_then(|value| value.as_str())
-                    .map(ToOwned::to_owned);
-
-                let publisher =
-                    extract_author_or_publisher(item_obj).or_else(|| owner_name.clone());
-
-                entries.push(MarketplaceRegistryPluginEntry {
-                    name,
-                    source_rel_dir,
-                    version,
-                    description: entry_desc,
-                    publisher,
-                });
+                    })?;
+                validate_legacy_identifier_segment(name, "plugins[].name")?;
+                named_entries.push((name, entry));
             }
         }
         serde_json::Value::Object(map) => {
@@ -204,15 +160,9 @@ pub(super) fn parse_marketplace_registry_bytes(
                 )));
             }
             for (raw_id, val) in map {
-                let plugin_name = raw_id.split('@').next().unwrap_or(raw_id).trim().to_owned();
-                validate_legacy_identifier_segment(&plugin_name, "plugins.<id>")?;
-                let lower = plugin_name.to_ascii_lowercase();
-                if !seen_lower_names.insert(lower) {
-                    return Err(StoreError::MarketplaceManifestInvalid(format!(
-                        "duplicate or case-colliding plugin '{plugin_name}' in '{source_label}'"
-                    )));
-                }
-                let entry_obj = match val {
+                let name = raw_id.split('@').next().unwrap_or(raw_id).trim();
+                validate_legacy_identifier_segment(name, "plugins.<id>")?;
+                let entry = match val {
                     serde_json::Value::Object(entry) => entry,
                     serde_json::Value::Array(arr) => arr
                         .first()
@@ -228,33 +178,7 @@ pub(super) fn parse_marketplace_registry_bytes(
                         )));
                     }
                 };
-
-                let raw_source = entry_obj
-                    .get("source")
-                    .or_else(|| entry_obj.get("path"))
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(".");
-                let source_rel_dir =
-                    resolve_registry_plugin_source(raw_source, &plugin_root_prefix, &plugin_name)?;
-                let version = entry_obj
-                    .get("version")
-                    .and_then(|value| value.as_str())
-                    .map(|raw_version| parse_legacy_semver(raw_version, &plugin_name))
-                    .transpose()?;
-                let entry_desc = entry_obj
-                    .get("description")
-                    .and_then(|value| value.as_str())
-                    .map(ToOwned::to_owned);
-                let publisher =
-                    extract_author_or_publisher(entry_obj).or_else(|| owner_name.clone());
-
-                entries.push(MarketplaceRegistryPluginEntry {
-                    name: plugin_name,
-                    source_rel_dir,
-                    version,
-                    description: entry_desc,
-                    publisher,
-                });
+                named_entries.push((name, entry));
             }
         }
         _ => {
@@ -264,6 +188,22 @@ pub(super) fn parse_marketplace_registry_bytes(
         }
     }
 
+    let mut entries = Vec::with_capacity(named_entries.len());
+    let mut seen_lower_names = BTreeSet::new();
+    for (name, entry) in named_entries {
+        if !seen_lower_names.insert(name.to_ascii_lowercase()) {
+            return Err(StoreError::MarketplaceManifestInvalid(format!(
+                "duplicate or case-colliding plugin name '{name}' in '{source_label}'"
+            )));
+        }
+        entries.push(parse_plugin_entry(
+            name,
+            entry,
+            &plugin_root_prefix,
+            owner_name.as_deref(),
+        )?);
+    }
+
     entries.sort_by(|left, right| left.name.cmp(&right.name));
 
     Ok(ParsedMarketplaceRegistry {
@@ -271,6 +211,38 @@ pub(super) fn parse_marketplace_registry_bytes(
         owner_name,
         description,
         plugins: entries,
+    })
+}
+
+fn parse_plugin_entry(
+    name: &str,
+    entry: &serde_json::Map<String, serde_json::Value>,
+    plugin_root_prefix: &str,
+    owner_name: Option<&str>,
+) -> Result<MarketplaceRegistryPluginEntry, StoreError> {
+    let raw_source = match entry.get("source").or_else(|| entry.get("path")) {
+        Some(serde_json::Value::String(source)) => source.as_str(),
+        None => ".",
+        Some(_other) => {
+            return Err(StoreError::MarketplaceQuarantineViolation {
+                plugin: name.to_owned(),
+                reason: "remote mutable plugin source objects in registry.json cannot be imported without local pinned files".to_owned(),
+            });
+        }
+    };
+    Ok(MarketplaceRegistryPluginEntry {
+        name: name.to_owned(),
+        source_rel_dir: resolve_registry_plugin_source(raw_source, plugin_root_prefix, name)?,
+        version: entry
+            .get("version")
+            .and_then(|value| value.as_str())
+            .map(|raw_version| parse_legacy_semver(raw_version, name))
+            .transpose()?,
+        description: entry
+            .get("description")
+            .and_then(|value| value.as_str())
+            .map(ToOwned::to_owned),
+        publisher: extract_author_or_publisher(entry).or_else(|| owner_name.map(ToOwned::to_owned)),
     })
 }
 
@@ -294,7 +266,7 @@ pub(super) fn select_registry_entry<'a>(
         Ok(only_plugin)
     } else {
         Err(StoreError::MarketplaceManifestInvalid(format!(
-            "marketplace registry '{}' lists {} plugins; use import_legacy_marketplace_plugin_with_options or import_all_from_marketplace_registry",
+            "marketplace registry '{}' lists {} plugins; select one of them by name",
             reg.registry_name,
             reg.plugins.len()
         )))
@@ -321,5 +293,28 @@ fn resolve_registry_plugin_source(
         Ok(joined)
     } else {
         Ok(rel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_source_is_refused_in_both_forms_of_the_index() {
+        let source = r#"{"source": "github", "repo": "owner/demo"}"#;
+        for index in [
+            format!(r#"{{"plugins": [{{"name": "demo", "source": {source}}}]}}"#),
+            format!(r#"{{"plugins": {{"demo@market": {{"source": {source}}}}}}}"#),
+        ] {
+            let result = parse_marketplace_registry_bytes(index.as_bytes(), "registry.json");
+            assert!(
+                matches!(
+                    result,
+                    Err(StoreError::MarketplaceQuarantineViolation { .. })
+                ),
+                "{index}: {result:?}"
+            );
+        }
     }
 }
