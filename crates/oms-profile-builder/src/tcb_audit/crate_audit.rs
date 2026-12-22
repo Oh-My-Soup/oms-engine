@@ -8,6 +8,7 @@ use std::{
 };
 
 use oms_contracts::{ModuleManifest, ModuleTransport, TrustClass};
+use oms_platform_fs_safe::names::name_key;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -403,10 +404,11 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
     })
 }
 
-/// Compares without case: where the file system ignores it, `mod evil;` also loads `evil.RS`.
+/// Compares like a file system that ignores case, where `mod evil;` also loads `evil.RS`.
+/// `extension` is in lower case.
 fn has_extension(path: &str, extension: &str) -> bool {
     path.rsplit_once('.')
-        .is_some_and(|(_, found)| found.eq_ignore_ascii_case(extension))
+        .is_some_and(|(_, found)| name_key(found) == extension)
 }
 
 fn has_store_archive_suffix(path: &Path) -> bool {

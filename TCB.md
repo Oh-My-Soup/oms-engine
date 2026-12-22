@@ -568,7 +568,7 @@ The terminal UI is `oms-frontend-tui`, started by `oms-cli` with `oms` or `oms t
 - `compute_crate_tcb_digest` computes a binary Merkle SHA-256 over all regular files under `crate_dir`, except `target/` and `.git/` next to `Cargo.toml` and any `.DS_Store`. The tree has the RFC 6962 shape and its own hash prefixes.
 - The audit scans `.rs` and `.inc` files, `[lib]` and `[[bin]]` targets, build scripts, and the files that `include!(...)` and `#[path = ...]` name for `unsafe`. A `path` inside `cfg_attr` counts too.
 - It rejects symlinks, special files such as pipes, directives that use `..` or absolute paths to leave the crate, and untrusted store archives.
-- It compares the names of files and directories without case, because the file system of the build can ignore it.
+- It takes two names of files or directories for the same if the file system of the build could: without case, in another Unicode spelling, or on Windows as a short name.
 - It also rejects a directive whose path is not one plain string literal, such as `include!(concat!(...))`, a directive that names no audited file, and source it cannot split into tokens. Crates that include generated code from `OUT_DIR` are therefore refused.
 - `#![forbid(unsafe_code)]` counts only among the attributes at the start of the crate root.
 - The audit does not expand macros. It refuses a crate with macro variables if a macro of that crate writes the word `include` or `path`, or receives it in a call. The word `target` is refused there too if a source file next to `Cargo.toml` loads other files. The input side of a rule and variables that the rule declares, such as `$path`, do not count.

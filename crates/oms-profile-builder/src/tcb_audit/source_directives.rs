@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use oms_platform_fs_safe::names::may_be_same_name;
+
 use super::{
     rust_lexer::{Token, decode_string_literal, group_body},
     source_tree::{is_ds_store, is_skipped_root_dir},
@@ -168,8 +170,9 @@ pub(super) fn starts_in_skipped_dir(target_raw: &str) -> bool {
 /// and return every audited file it can name.
 ///
 /// The base directory depends on inline modules and, inside a macro, on the calling file.
-/// Matching the end of each audited path covers every base directory. Case is ignored, because the
-/// file system can ignore it, and the audit has to scan the file that rustc then opens.
+/// Matching the end of each audited path covers every base directory. Names match if some file
+/// system takes them for the same, for example without case, because the audit has to scan the file
+/// that rustc then opens.
 pub(super) fn resolve_and_validate_directive_target(
     source_rel: &str,
     target_raw: &str,
@@ -212,27 +215,26 @@ pub(super) fn resolve_and_validate_directive_target(
     if clean_segments.iter().any(|segment| is_ds_store(segment)) {
         return Err(refuse("names a file that the audit skips"));
     }
-    let clean = clean_segments.join("/");
+    let may_name = |rel: &str| {
+        let mut found = rel.rsplit('/');
+        clean_segments.iter().rev().all(|wanted| {
+            found
+                .next()
+                .is_some_and(|name| may_be_same_name(name, wanted))
+        })
+    };
 
     let resolved: Vec<String> = merkle_files
         .keys()
-        .filter(|rel| {
-            rel.len()
-                .checked_sub(clean.len())
-                .and_then(|start| rel.split_at_checked(start))
-                .is_some_and(|(base, end)| {
-                    end.eq_ignore_ascii_case(&clean) && (base.is_empty() || base.ends_with('/'))
-                })
-        })
+        .filter(|rel| may_name(rel))
         .cloned()
         .collect();
     // On an inline module the path names a directory, whose `.rs` files are all scanned.
-    let directory = format!("/{clean}/").to_ascii_lowercase();
-    if resolved.is_empty()
-        && !merkle_files
-            .keys()
-            .any(|rel| format!("/{}", rel.to_ascii_lowercase()).contains(&directory))
-    {
+    let names_directory = |rel: &str| {
+        rel.match_indices('/')
+            .any(|(end, _)| rel.get(..end).is_some_and(may_name))
+    };
+    if resolved.is_empty() && !merkle_files.keys().any(|rel| names_directory(rel)) {
         return Err(refuse("does not name an audited file"));
     }
     Ok(resolved)

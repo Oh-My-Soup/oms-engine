@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+use oms_platform_fs_safe::names::{is_git_dir_name, may_be_same_name};
 use sha2::{Digest, Sha256};
 
 use crate::error::ProfileBuildError;
@@ -68,14 +69,14 @@ pub(super) fn is_skipped_path(rel: &str) -> bool {
 }
 
 /// Returns `true` if `name` can open a directory that the crate walk skips next to `Cargo.toml`.
-/// Many file systems of macOS and Windows ignore case.
+/// Many file systems of macOS and Windows ignore case, or take another spelling for the same name.
 pub(super) fn is_skipped_root_dir(name: &str) -> bool {
-    name.eq_ignore_ascii_case("target") || name.eq_ignore_ascii_case(".git")
+    may_be_same_name(name, "target") || is_git_dir_name(name)
 }
 
 /// Returns `true` if `name` can open a `.DS_Store` file, which the crate walk skips.
 pub(super) fn is_ds_store(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".DS_Store")
+    may_be_same_name(name, ".DS_Store")
 }
 
 fn normalize_rel_path(rel: &Path) -> Result<String, ProfileBuildError> {

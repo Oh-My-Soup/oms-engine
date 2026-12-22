@@ -1977,6 +1977,30 @@ fn test_11_case_does_not_hide_a_file() {
     assert!(refused.contains("skips"), "{refused}");
 }
 
+/// The file systems of macOS also take the long s for an `s` and the Kelvin sign for a `k`.
+#[test]
+fn test_11_another_spelling_does_not_hide_a_file() {
+    let unsafe_code = "pub fn f() { unsafe {} }\n";
+    let forbid = "#![forbid(unsafe_code)]\n";
+    for (loads, hidden) in [
+        ("mod evil;\n", "src/evil.r\u{17f}"),
+        ("include!(\"k.txt\");\n", "src/\u{212a}.txt"),
+        ("include!(\"k/a.txt\");\n", "src/\u{212a}/a.txt"),
+    ] {
+        let files = [
+            (hidden, unsafe_code),
+            ("other/k.txt", ""),
+            ("other/k/a.txt", ""),
+        ];
+        let audit = audit_synthetic("", &format!("{forbid}{loads}"), &files).expect("audit crate");
+        assert!(audit.has_unsafe_token, "{hidden}");
+    }
+
+    let ds_store = format!("{forbid}#[path = \".D\u{17f}_Store\"]\nmod x;\n");
+    let refused = refusal("", &ds_store, &[("other/.D\u{17f}_Store", "")]);
+    assert!(refused.contains("skips"), "{refused}");
+}
+
 /// In edition 2015 Cargo takes `src/<name>.rs` as the library if `src/lib.rs` is missing.
 #[test]
 fn test_11_a_program_does_not_vouch_for_the_library() {
