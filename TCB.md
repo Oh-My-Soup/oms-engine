@@ -36,8 +36,8 @@ All 1,329 items verify with 0 errors. `scripts/verify-kernels.sh` checks them an
 `scripts/verify-kernels.sh` checks these rules in the source of each kernel:
 
 - The crate root has `#![forbid(unsafe_code)]`, and there are no `unsafe` blocks.
-- There is no `assume(...)` or `admit()`.
-- There is no `#[verifier::external_body]`, `#[verifier::external]`, `external_fn_specification` or `external_type_specification`.
+- There is no `assume(...)`, `admit()`, `axiom` or `assume_specification`.
+- There is no `#[verifier::external]` or `#[verus_verify(external)]`, and none of the `external_*` attributes: `external_body`, `external_fn_specification`, `external_type_specification` and `external_trait_specification`.
 - There is no `cfg(not(verus_only))`.
 
 Production builds (`cargo build`, `cargo test`) and verified builds (`cargo-verus verify`) run the same reducer code. `#[cfg(verus_only)]` is allowed only for ghost trait specifications, ghost spec re-exports and imports of ghost items.

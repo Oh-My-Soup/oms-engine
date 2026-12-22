@@ -568,7 +568,7 @@ fn scan_multi_eof_buf(
     out
 }
 
-/// Verified executable whole-input multi-literal redactor matching [`spec_redact_multi_whole`].
+/// Verified executable whole-input multi-literal redactor matching `spec_redact_multi_whole`.
 pub fn redact_multi_whole_exec(
     rules: &[LiteralRule],
     input: &[u8],
@@ -620,9 +620,9 @@ pub struct VerifiedMultiLiteralRedactor {
     max_pattern_len: usize,
     max_literal_len: usize,
     tail: Vec<u8>,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the proofs read this field")]
     fed_ghost: Ghost<Seq<u8>>,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the proofs read this field")]
     emitted_ghost: Ghost<Seq<u8>>,
 }
 
@@ -895,7 +895,7 @@ impl VerifiedMultiLiteralRedactor {
     }
 
     /// Signal EOF and flush remaining bytes with exact byte-for-byte equivalence to
-    /// [`spec_redact_multi_whole`].
+    /// `spec_redact_multi_whole`.
     pub fn finish(self) -> (out: Vec<u8>)
         requires
             self.well_formed(),

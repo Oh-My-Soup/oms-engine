@@ -268,7 +268,7 @@ pub struct TufVerifierState {
     accepted_timestamp: Option<TimestampMeta>,
     accepted_snapshot: Option<SnapshotMeta>,
     active_target: Option<ActivatedTarget>,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the proofs read this field")]
     activation_witness: Ghost<Option<TufActivationWitness>>,
 }
 

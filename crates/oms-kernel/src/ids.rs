@@ -177,7 +177,7 @@ impl Eq for Digest256 {}
 #[derive(Clone)]
 pub struct CheckedIdCounter {
     next: u64,
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "only the proofs read this field")]
     allocated: Ghost<Seq<u64>>,
 }
 
