@@ -39,6 +39,7 @@ use tokio::sync::mpsc::Sender;
 use crate::{
     CliResult,
     cli_args::TuiArgs,
+    interrupt::wait_for_interrupt,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
         provider_capabilities,
@@ -580,7 +581,15 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     // 9. Run the 60 FPS interactive `oh-my-soup` graphical terminal session.
     let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx)
         .with_turn_cancel_tx(turn_cancel_tx);
-    let run_res = tui_session.run_terminal().await;
+    // Ctrl-C is a key press here, so a signal comes from another process or from the end of the
+    // terminal. Dropping `run_terminal` restores the terminal.
+    let run_res = tokio::select! {
+        biased;
+        () = wait_for_interrupt() => Err("interrupted".to_owned()),
+        ended = tui_session.run_terminal() => {
+            ended.map_err(|error| format!("interactive TUI session error: {error}"))
+        }
+    };
 
     // Closing `tui_session` drops `prompt_tx`. `shutdown_tx` then cancels a running turn, which
     // records its outcome in the journal before the worker stops the tool processes. A worker
@@ -599,7 +608,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         abort_handle.abort();
     }
 
-    run_res.map_err(|error| format!("interactive TUI session error: {error}"))
+    run_res
 }
 
 /// Show a warning about modules in the UI, which has not started yet.
