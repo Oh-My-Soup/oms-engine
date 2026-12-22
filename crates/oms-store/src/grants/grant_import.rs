@@ -6,7 +6,7 @@ use oms_contracts::CapabilityEpoch;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::grant_store::{
-    META_CAPABILITY_EPOCH_KEY, META_POLICY_EPOCH_KEY, read_meta_u64, write_meta_u64,
+    META_CAPABILITY_EPOCH_KEY, META_POLICY_EPOCH_KEY, read_meta_u64, u64_to_sql_i64, write_meta_u64,
 };
 use crate::{durable_files::check_trusted, error::StoreError};
 
@@ -38,6 +38,10 @@ pub(super) fn import_grants_once(
             "old grant store '{}' is not a regular file",
             source_path.display()
         )));
+    }
+    // SQLite also reads the write-ahead log next to the file, so nobody else may have put one there.
+    if let Some(dir) = source_path.parent() {
+        check_trusted(dir)?;
     }
     check_trusted(source_path)?;
     let source = source_path.to_str().ok_or_else(|| {
@@ -78,12 +82,13 @@ fn import_attached(conn: &mut Connection, marker: &str) -> Result<(), StoreError
     let policy = own_policy.max(source_policy);
     tx.execute(
         "UPDATE main.host_grants SET policy_epoch = ?1 WHERE policy_epoch = ?2",
-        params![to_sql(policy)?, to_sql(own_policy)?],
+        params![u64_to_sql_i64(policy)?, u64_to_sql_i64(own_policy)?],
     )?;
     write_meta_u64(&tx, META_POLICY_EPOCH_KEY, policy)?;
 
     // When both stores have the same grant, the newer decision counts. An outdated grant does not
-    // replace a valid one, but a newer revocation always counts.
+    // replace a valid one, but a newer revocation always counts. The times are whole seconds, so a
+    // revocation also wins against a grant of the same second.
     tx.execute(
         "
         INSERT INTO main.host_grants (
@@ -134,12 +139,14 @@ fn import_attached(conn: &mut Connection, marker: &str) -> Result<(), StoreError
             approved_at = excluded.approved_at,
             expires_at_unix_ms = excluded.expires_at_unix_ms,
             revoked_at = excluded.revoked_at
-        WHERE MAX(excluded.approved_at, COALESCE(excluded.revoked_at, 0))
-            > MAX(host_grants.approved_at, COALESCE(host_grants.revoked_at, 0))
-          AND (excluded.revoked_at IS NOT NULL
-               OR excluded.policy_epoch >= host_grants.policy_epoch)
+        WHERE (excluded.revoked_at IS NOT NULL
+               AND MAX(excluded.approved_at, excluded.revoked_at)
+                   >= MAX(host_grants.approved_at, COALESCE(host_grants.revoked_at, 0)))
+           OR (excluded.policy_epoch >= host_grants.policy_epoch
+               AND excluded.approved_at
+                   > MAX(host_grants.approved_at, COALESCE(host_grants.revoked_at, 0)))
         ",
-        params![to_sql(source_policy)?, to_sql(policy)?],
+        params![u64_to_sql_i64(source_policy)?, u64_to_sql_i64(policy)?],
     )?;
 
     let own_capability = read_meta_u64(&tx, META_CAPABILITY_EPOCH_KEY)?;
@@ -171,12 +178,6 @@ fn read_source_meta(conn: &Connection, key: &str) -> Result<u64, StoreError> {
     )?;
     value.parse().map_err(|error| {
         StoreError::InvalidStoreIndex(format!("corrupt '{key}' in the old grant store: {error}"))
-    })
-}
-
-fn to_sql(value: u64) -> Result<i64, StoreError> {
-    i64::try_from(value).map_err(|_| {
-        StoreError::InvalidStoreIndex(format!("epoch {value} exceeds the SQLite integer range"))
     })
 }
 
@@ -256,5 +257,46 @@ mod tests {
         let reopened = HostGrantStore::open_shared(home.path()).unwrap();
         assert!(!is_granted(&reopened, "only-oms"));
         assert!(is_granted(&reopened, "both"));
+    }
+
+    #[test]
+    fn a_revocation_in_the_second_of_another_grant_counts() {
+        let home = TempDir::new().unwrap();
+        for (name, decision) in [
+            ("oms-v2", "approved_at = 100"),
+            ("oms-next", "approved_at = 100, revoked_at = 100"),
+        ] {
+            let old = HostGrantStore::open(home.path().join(name).join("grants.sqlite")).unwrap();
+            grant(&old, "both");
+            old.lock_conn()
+                .execute_batch(&format!("UPDATE host_grants SET {decision}"))
+                .unwrap();
+        }
+        let shared = HostGrantStore::open_shared(home.path()).unwrap();
+        assert!(!is_granted(&shared, "both"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_store_in_a_directory_that_everyone_can_write_is_refused() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let home = TempDir::new().unwrap();
+        let old_dir = home.path().join("oms-v2");
+        grant(
+            &HostGrantStore::open(old_dir.join("grants.sqlite")).unwrap(),
+            "module",
+        );
+        let set_mode = |mode| {
+            fs::set_permissions(&old_dir, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o777);
+        let error = HostGrantStore::open_shared(home.path()).unwrap_err();
+        assert!(error.to_string().contains("oms-v2"), "{error}");
+
+        set_mode(0o700);
+        let shared = HostGrantStore::open_shared(home.path()).unwrap();
+        assert!(is_granted(&shared, "module"));
     }
 }

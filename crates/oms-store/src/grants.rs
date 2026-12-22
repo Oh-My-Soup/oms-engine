@@ -32,4 +32,4 @@ pub use context_scope::{execution_context_key, project_context_scope};
 pub use grant_record::{GrantCheck, HostGrantRecord};
 pub use grant_store::HostGrantStore;
 pub use tool_capabilities::{limit_to_grant, tools_exceeding_capabilities};
-pub use workspace_handle::{is_workspace_handle, with_workspace_handle};
+pub use workspace_handle::with_workspace_handle;

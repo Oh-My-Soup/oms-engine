@@ -7,7 +7,7 @@ use super::{
     capability_containment::capability_is_satisfied_by,
     context_scope::execution_context_key,
     grant_record::{GrantCheck, HostGrantRecord},
-    grant_store::{HostGrantStore, decode_grant_row},
+    grant_store::{GRANT_COLUMNS, HostGrantStore, decode_grant_row},
 };
 use crate::{clock::now_unix_ms, error::StoreError};
 
@@ -34,30 +34,18 @@ impl HostGrantStore {
         let conn = self.lock_conn();
         let maybe_record: Option<HostGrantRecord> = conn
             .query_row(
-                "
-                SELECT grant_id,
-                       store_trust_root_id,
-                       publisher_id,
-                       module_id,
-                       version,
-                       target_triple,
-                       transport,
-                       artifact_digest,
-                       execution_context_json,
-                       capability_grants_json,
-                       policy_epoch,
-                       capability_epoch,
-                       approved_at,
-                       expires_at_unix_ms,
-                       revoked_at
-                  FROM host_grants
-                 WHERE store_trust_root_id = ?1
-                   AND publisher_id = ?2
-                   AND module_id = ?3
-                   AND artifact_digest = ?4
-                   AND execution_context_key = ?5
-                   AND revoked_at IS NULL
-                ",
+                &format!(
+                    "
+                    SELECT {GRANT_COLUMNS}
+                      FROM host_grants
+                     WHERE store_trust_root_id = ?1
+                       AND publisher_id = ?2
+                       AND module_id = ?3
+                       AND artifact_digest = ?4
+                       AND execution_context_key = ?5
+                       AND revoked_at IS NULL
+                    ",
+                ),
                 params![
                     identity.store_trust_root_id.as_str(),
                     identity.publisher_id.as_str(),
@@ -179,7 +167,7 @@ impl HostGrantStore {
     /// Enforce authorization, converting [`GrantCheck::CrossContextGrantDenied`] into
     /// [`StoreError::CrossContextGrantDenied`] and [`GrantCheck::Denied`] into
     /// [`StoreError::GrantDenied`].
-    pub fn require_authorized(
+    pub(crate) fn require_authorized(
         &self,
         identity: &ModuleIdentity,
         context: &ExecutionContextScope,

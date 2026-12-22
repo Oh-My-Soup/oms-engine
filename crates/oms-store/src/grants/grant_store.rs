@@ -1,7 +1,6 @@
 //! SQLite store of the local grants (`grants.sqlite`).
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -11,8 +10,6 @@ use oms_contracts::{
     ModuleId, ModuleIdentity, ModuleTransport, PolicyEpoch, PublisherId, StoreTrustRootId,
     TargetTriple,
 };
-use oms_platform_fs_safe::names::is_git_dir_name;
-use oms_platform_user::{canonicalize, private};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::{
@@ -22,13 +19,23 @@ use super::{
 use crate::{
     clock::now_unix_secs,
     data_location::{GRANT_STORE_FILENAME, PROGRAM_DIR_NAMES, SHARED_DIR_NAME, shared_data_home},
-    durable_files::{check_trusted, ensure_trusted_dir},
+    durable_files::ensure_trusted_dir,
     error::StoreError,
+    private_database,
 };
 
 pub(super) const META_POLICY_EPOCH_KEY: &str = "current_policy_epoch";
 
 pub(super) const META_CAPABILITY_EPOCH_KEY: &str = "current_capability_epoch";
+
+/// What this database is called in errors.
+const SUBJECT: &str = "grant store";
+
+/// The columns that [`decode_grant_row`] reads, in its order.
+pub(super) const GRANT_COLUMNS: &str = "grant_id, store_trust_root_id, publisher_id, module_id, \
+    version, target_triple, transport, artifact_digest, execution_context_json, \
+    capability_grants_json, policy_epoch, capability_epoch, approved_at, expires_at_unix_ms, \
+    revoked_at";
 
 /// Locally trusted, context-bound Host Grant Store backed by SQLite WAL (`grants.sqlite`).
 ///
@@ -84,49 +91,9 @@ impl HostGrantStore {
     /// directories that belong to another user or that everyone can write.
     pub fn open(db_path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let db_path = db_path.into();
-        if db_path.as_os_str().is_empty() {
-            return Err(StoreError::GrantStorePathUnsafe(
-                "db_path must not be empty".to_owned(),
-            ));
-        }
-
-        // Refuse placing grants.sqlite inside `.git` directories.
-        for comp in db_path.components() {
-            if comp.as_os_str().to_str().is_some_and(is_git_dir_name) {
-                return Err(StoreError::GrantStorePathUnsafe(format!(
-                    "refusing grant store inside .git directory: '{}'",
-                    db_path.display()
-                )));
-            }
-        }
-
-        if let Ok(meta) = fs::symlink_metadata(&db_path) {
-            if meta.file_type().is_symlink() {
-                return Err(StoreError::GrantStorePathUnsafe(format!(
-                    "refusing symlink grant store database '{}'",
-                    db_path.display()
-                )));
-            }
-            check_trusted(&db_path)?;
-        }
-
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                ensure_trusted_dir(parent)?;
-            }
-        }
-
-        let conn = Connection::open(&db_path)?;
+        let conn = private_database::open(&db_path, SUBJECT)?;
         conn.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA fullfsync = ON;
-            PRAGMA checkpoint_fullfsync = ON;
-            PRAGMA foreign_keys = ON;
-            PRAGMA busy_timeout = 5000;
-            PRAGMA secure_delete = ON;
-
             CREATE TABLE IF NOT EXISTS store_meta (
                 key TEXT PRIMARY KEY NOT NULL,
                 value TEXT NOT NULL
@@ -169,10 +136,6 @@ impl HostGrantStore {
             ",
         )?;
 
-        private::restrict_existing(&db_path).map_err(|error| {
-            StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), error)
-        })?;
-
         Ok(Self {
             db_path,
             conn: Arc::new(Mutex::new(conn)),
@@ -186,16 +149,7 @@ impl HostGrantStore {
 
     /// Verify that this Host Grant Store resides strictly OUTSIDE `project_root` (RFC-0001 §5.2).
     pub fn assert_outside_project(&self, project_root: &Path) -> Result<(), StoreError> {
-        let db_canon = canonicalize(&self.db_path).unwrap_or_else(|_| self.db_path.clone());
-        let proj_canon = canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-        if db_canon.starts_with(&proj_canon) {
-            return Err(StoreError::GrantStorePathUnsafe(format!(
-                "grant store '{}' must not reside inside project directory '{}'",
-                db_canon.display(),
-                proj_canon.display()
-            )));
-        }
-        Ok(())
+        private_database::ensure_outside_project(&self.db_path, project_root, SUBJECT)
     }
 
     /// Current monotonic `PolicyEpoch` recorded in `grants.sqlite`.
@@ -208,7 +162,7 @@ impl HostGrantStore {
     /// under earlier policy epochs.
     pub fn advance_policy_epoch(&self) -> Result<PolicyEpoch, StoreError> {
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cur = PolicyEpoch::new(read_meta_u64(&tx, META_POLICY_EPOCH_KEY)?);
         let next = cur.checked_next()?;
         write_meta_u64(&tx, META_POLICY_EPOCH_KEY, next.as_u64())?;
@@ -241,7 +195,8 @@ impl HostGrantStore {
         let approved_at = now_unix_secs();
 
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
+        // Another process may change the epoch, so this takes the write lock before it reads.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cur_cap_epoch = CapabilityEpoch::new(read_meta_u64(&tx, META_CAPABILITY_EPOCH_KEY)?);
         let next_cap_epoch = cur_cap_epoch.checked_next()?;
         write_meta_u64(&tx, META_CAPABILITY_EPOCH_KEY, next_cap_epoch.as_u64())?;
@@ -350,7 +305,7 @@ impl HostGrantStore {
         let revoked_at = u64_to_sql_i64(now_unix_secs())?;
 
         let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "
             UPDATE host_grants
@@ -392,30 +347,16 @@ impl HostGrantStore {
 
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare(&format!(
             "
             UPDATE host_grants
                SET revoked_at = ?1
              WHERE module_id = ?2
                AND execution_context_key = ?3
                AND revoked_at IS NULL
-            RETURNING grant_id,
-                      store_trust_root_id,
-                      publisher_id,
-                      module_id,
-                      version,
-                      target_triple,
-                      transport,
-                      artifact_digest,
-                      execution_context_json,
-                      capability_grants_json,
-                      policy_epoch,
-                      capability_epoch,
-                      approved_at,
-                      expires_at_unix_ms,
-                      revoked_at
+            RETURNING {GRANT_COLUMNS}
             ",
-        )?;
+        ))?;
         let rows = stmt.query_map(
             params![u64_to_sql_i64(revoked_at)?, module_id, context_key],
             decode_grant_row,
@@ -438,35 +379,21 @@ impl HostGrantStore {
     }
 
     /// List all active (non-revoked) grants bound strictly to `context`.
-    pub fn list_grants_for_context(
+    pub(crate) fn list_grants_for_context(
         &self,
         context: &ExecutionContextScope,
     ) -> Result<Vec<HostGrantRecord>, StoreError> {
         let context_key = execution_context_key(context);
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "
-            SELECT grant_id,
-                   store_trust_root_id,
-                   publisher_id,
-                   module_id,
-                   version,
-                   target_triple,
-                   transport,
-                   artifact_digest,
-                   execution_context_json,
-                   capability_grants_json,
-                   policy_epoch,
-                   capability_epoch,
-                   approved_at,
-                   expires_at_unix_ms,
-                   revoked_at
+            SELECT {GRANT_COLUMNS}
               FROM host_grants
              WHERE execution_context_key = ?1
                AND revoked_at IS NULL
              ORDER BY module_id ASC, approved_at DESC
             ",
-        )?;
+        ))?;
         let rows = stmt.query_map(params![context_key], decode_grant_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -476,30 +403,16 @@ impl HostGrantStore {
     }
 
     /// List all active (non-revoked) grants across all execution contexts.
-    pub fn list_all_grants(&self) -> Result<Vec<HostGrantRecord>, StoreError> {
+    pub(crate) fn list_all_grants(&self) -> Result<Vec<HostGrantRecord>, StoreError> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "
-            SELECT grant_id,
-                   store_trust_root_id,
-                   publisher_id,
-                   module_id,
-                   version,
-                   target_triple,
-                   transport,
-                   artifact_digest,
-                   execution_context_json,
-                   capability_grants_json,
-                   policy_epoch,
-                   capability_epoch,
-                   approved_at,
-                   expires_at_unix_ms,
-                   revoked_at
+            SELECT {GRANT_COLUMNS}
               FROM host_grants
              WHERE revoked_at IS NULL
              ORDER BY execution_context_key ASC, module_id ASC
             ",
-        )?;
+        ))?;
         let rows = stmt.query_map([], decode_grant_row)?;
         let mut out = Vec::new();
         for row in rows {
@@ -515,6 +428,8 @@ impl HostGrantStore {
     }
 }
 
+/// Decode a row of [`GRANT_COLUMNS`]. A value that this version does not know is an error, so such
+/// a grant never authorizes anything.
 pub(super) fn decode_grant_row(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<Result<HostGrantRecord, StoreError>> {
@@ -583,7 +498,7 @@ pub(super) fn write_meta_u64(conn: &Connection, key: &str, value: u64) -> Result
     Ok(())
 }
 
-fn u64_to_sql_i64(value: u64) -> Result<i64, StoreError> {
+pub(super) fn u64_to_sql_i64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| {
         StoreError::InvalidStoreIndex(format!("integer {value} exceeds SQLite i64 range"))
     })
@@ -593,4 +508,90 @@ fn sql_i64_to_u64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| {
         StoreError::InvalidStoreIndex(format!("negative integer {value} in grant store"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, thread};
+
+    use oms_contracts::{ContentDigest, PolicyEpoch};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn identity(module_id: &str) -> ModuleIdentity {
+        ModuleIdentity {
+            store_trust_root_id: StoreTrustRootId::new("root").unwrap(),
+            publisher_id: PublisherId::new("publisher").unwrap(),
+            module_id: ModuleId::new(module_id).unwrap(),
+            version: semver::Version::new(0, 1, 0),
+            target_triple: TargetTriple::new("x86_64-unknown-linux-gnu").unwrap(),
+            transport: ModuleTransport::NativeRpcStdio,
+            artifact_digest: ArtifactDigest::sha256_of(module_id.as_bytes()),
+        }
+    }
+
+    #[test]
+    fn grants_of_several_processes_wait_for_each_other() {
+        const WRITERS: usize = 4;
+        const GRANTS: u64 = 8;
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("grants.sqlite");
+        let store = HostGrantStore::open(&db_path).unwrap();
+        // All writers start at once, or each could finish before the next one begins.
+        let start = Barrier::new(WRITERS);
+
+        thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                // A connection of its own, like another process.
+                let other = HostGrantStore::open(&db_path).unwrap();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for number in 0..GRANTS {
+                        other
+                            .grant(
+                                &identity(&format!("module-{writer}-{number}")),
+                                &ExecutionContextScope::UserGlobal,
+                                Vec::new(),
+                                PolicyEpoch::initial(),
+                                None,
+                            )
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let grants = u64::try_from(WRITERS).unwrap() * GRANTS;
+        let stored = store.list_all_grants().unwrap().len();
+        assert_eq!(u64::try_from(stored).unwrap(), grants);
+        let epoch = store.current_capability_epoch().unwrap().as_u64();
+        assert_eq!(epoch, 1 + grants);
+    }
+
+    #[test]
+    fn a_capability_that_this_version_does_not_know_denies() {
+        let dir = TempDir::new().unwrap();
+        let store = HostGrantStore::open(dir.path().join("grants.sqlite")).unwrap();
+        let module = identity("module");
+        let context = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"project"),
+            label: None,
+        };
+        let epoch = PolicyEpoch::initial();
+        store
+            .grant(&module, &context, Vec::new(), epoch, None)
+            .unwrap();
+        let check = || store.is_authorized(&module, &context, &[], epoch);
+        assert!(check().unwrap().is_authorized());
+
+        store
+            .lock_conn()
+            .execute(
+                r#"UPDATE host_grants SET capability_grants_json = '[{"kind":"from_the_future"}]'"#,
+                [],
+            )
+            .unwrap();
+        assert!(check().is_err());
+    }
 }

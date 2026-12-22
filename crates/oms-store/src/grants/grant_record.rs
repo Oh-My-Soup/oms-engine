@@ -1,8 +1,7 @@
 //! A persisted grant, and the answer to whether one covers a request.
 
 use oms_contracts::{
-    CapabilityEpoch, CapabilityGrant, CapabilitySpec, ExecutionContextScope, ModuleIdentity,
-    PolicyEpoch,
+    CapabilityEpoch, CapabilitySpec, ExecutionContextScope, ModuleIdentity, PolicyEpoch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -20,22 +19,6 @@ pub struct HostGrantRecord {
     pub expires_at_unix_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_at_unix_secs: Option<u64>,
-}
-
-impl HostGrantRecord {
-    /// Convert this persisted host grant record into an `oms-contracts` [`CapabilityGrant`].
-    pub fn to_capability_grant(&self) -> CapabilityGrant {
-        CapabilityGrant {
-            grant_id: self.grant_id.clone(),
-            identity: self.identity.clone(),
-            context_scope: self.execution_context_scope.clone(),
-            capabilities: self.capabilities.clone(),
-            policy_epoch: self.policy_epoch,
-            capability_epoch: self.capability_epoch,
-            expires_at_unix_ms: self.expires_at_unix_ms,
-            revocable: true,
-        }
-    }
 }
 
 /// Result of [`HostGrantStore::is_authorized`].
