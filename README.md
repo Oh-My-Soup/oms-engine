@@ -2,7 +2,7 @@
 
 The runtime behind [OMS](https://github.com/Oh-My-Soup/oms-next). It runs sessions and tool calls, stores their history in SQLite, checks permissions, sandboxes tool processes and installs signed modules.
 
-It runs on Linux, macOS and Windows. The verification below needs Linux.
+It runs on Linux, macOS and Windows, on x64 and ARM64. The verification below needs Linux.
 
 The rules that decide what is allowed live in eight small kernel crates that are formally verified with [Verus](https://github.com/verus-lang/verus). The other crates do the I/O and call into them.
 

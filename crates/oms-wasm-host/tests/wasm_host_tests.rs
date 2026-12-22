@@ -20,7 +20,7 @@
 )]
 
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::{
         Arc, OnceLock,
@@ -477,9 +477,9 @@ async fn test_zero_ambient_wasi_fs_authority() {
     let host = shared_host_with_config(WasmComponentConfig::default());
     let live = epochs.current();
 
-    // Verify /etc/hostname (or fallback /etc/passwd) genuinely exists on the host so the test is non-vacuous.
-    let probe_path = if Path::new("/etc/hostname").exists() {
-        "/etc/hostname"
+    // A file that the host can read, so that the refusal below proves something.
+    let probe_path = if cfg!(windows) {
+        r"C:\Windows\win.ini"
     } else {
         "/etc/passwd"
     };
@@ -488,7 +488,7 @@ async fn test_zero_ambient_wasi_fs_authority() {
         "host must be able to read {probe_path} for non-vacuous confinement proof"
     );
 
-    // 1. Direct std::fs::read_to_string("/etc/hostname") inside wasm32-wasip2 MUST FAIL.
+    // 1. Direct std::fs::read_to_string of that file inside wasm32-wasip2 MUST FAIL.
     let resp = host
         .invoke(
             "wasm_direct_fs_probe",

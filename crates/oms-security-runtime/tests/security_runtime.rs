@@ -1873,7 +1873,10 @@ async fn an_error_after_sending_leaves_the_outcome_unknown() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unused = format!("http://{}/v1", listener.local_addr().unwrap());
     drop(listener);
-    let refused = broker.execute_http(request(unused)).await.unwrap_err();
+    let mut unanswered = request(unused);
+    // Windows tries for about two seconds before it reports the refusal.
+    unanswered.timeout_ms = 30_000;
+    let refused = broker.execute_http(unanswered).await.unwrap_err();
     assert!(matches!(refused, SdkError::Internal(_)), "{refused:?}");
 }
 
