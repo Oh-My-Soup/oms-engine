@@ -587,13 +587,19 @@ async fn dropping_the_handle_stops_the_server() {
     client.ping().await.unwrap();
     drop(handle);
 
+    // Without a server that accepts, clients can still connect until its queue is full.
+    let is_gone = async || {
+        LocalStream::connect(&sock_path)
+            .await
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
     tokio::time::timeout(Duration::from_secs(20), async {
-        while DaemonClient::connect(&sock_path).await.is_ok() {
+        while !is_gone().await {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the server must stop listening");
+    .expect("the server must remove its socket");
 }
 
 #[tokio::test]
