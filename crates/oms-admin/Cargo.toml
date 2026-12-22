@@ -16,7 +16,7 @@ oms-store = { path = "../oms-store" }
 oms-daemon = { path = "../oms-daemon" }
 oms-profile-builder = { path = "../oms-profile-builder" }
 
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,7 +1,8 @@
 //! Ed25519 keys and signatures.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 use crate::error::StoreError;
 
@@ -22,7 +23,7 @@ impl std::fmt::Debug for StoreKeypair {
 impl StoreKeypair {
     /// Generate a fresh Ed25519 keypair from OS CSPRNG.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
         Self { signing_key }
     }
 

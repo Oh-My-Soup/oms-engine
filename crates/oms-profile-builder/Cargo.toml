@@ -9,7 +9,7 @@ description = "Generates custom OMS binary crates from a profile"
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

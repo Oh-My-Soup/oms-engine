@@ -410,7 +410,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE move_2pc_transactions SET decision = 'Commit', new_dest_writer = ?1",
-                params![DEST_WRITER.as_u64()],
+                params![i64::try_from(DEST_WRITER.as_u64()).unwrap()],
             )
             .unwrap();
 
