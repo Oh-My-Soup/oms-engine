@@ -1798,6 +1798,52 @@ async fn a_move_under_a_used_transaction_id_does_not_freeze_the_session() {
     }
 }
 
+/// The recorded commit of a finished move forbids an abort, so a session that a second move under
+/// the same ID froze could never be used again.
+#[tokio::test]
+async fn a_finished_move_cannot_be_repeated_after_the_session_came_back() {
+    let node_1 = SqliteSessionStore::open_in_memory().unwrap();
+    let node_2 = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(905);
+    let writer = EngineId::new(11);
+    seed_rich_session(&node_1, sid, BranchId::new(1), writer, LeaseEpoch::new(1)).await;
+    let execute = |tx_id, to_node_2: bool| {
+        let (source, dest, source_id, dest_id) = if to_node_2 {
+            (&node_1, &node_2, 1, 2)
+        } else {
+            (&node_2, &node_1, 2, 1)
+        };
+        execute_two_phase_session_move(
+            &coordinator,
+            source,
+            dest,
+            MoveTxId::new(tx_id),
+            sid,
+            NodeId::new(source_id),
+            NodeId::new(dest_id),
+            writer,
+        )
+    };
+    execute(1, true).unwrap();
+    let header = execute(2, false).unwrap().dest_header;
+    let fence = StorageFence {
+        session_id: sid,
+        branch_id: header.active_branch_id,
+        writer_id: header.lease_holder,
+        expected_rev: header.revision,
+        expected_lease_epoch: header.lease_epoch,
+    };
+    node_1.update_title(&fence, "changed").unwrap();
+
+    assert!(matches!(
+        execute(1, true),
+        Err(SessionMoveError::CommitAlreadyDecided { tx_id: 1 })
+    ));
+    assert_eq!(node_1.move_state(sid).unwrap(), MoveState::Active);
+    execute(3, true).unwrap();
+}
+
 /// The coordinator must not decide for nodes that it does not have on record: the decision could
 /// not be carried out, and it would also forbid the abort.
 #[tokio::test]

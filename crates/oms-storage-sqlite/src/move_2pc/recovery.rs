@@ -53,7 +53,7 @@ pub enum MoveRecoveryOutcome {
 /// `coordinator` (`prepare_source` -> `register_pending` -> `prepare_dest` -> `record_commit` ->
 /// `commit_dest` -> `finalize_source_moved_out`).
 ///
-/// `tx_id` must be new, reserved for exactly this move, or the one of an earlier attempt at it.
+/// `tx_id` must be new, reserved for exactly this move, or the one of an unfinished attempt at it.
 /// Otherwise the call fails before it freezes the source.
 #[expect(
     clippy::too_many_arguments,
@@ -69,12 +69,19 @@ pub fn execute_two_phase_session_move(
     dest_node_id: NodeId,
     new_dest_writer: EngineId,
 ) -> Result<CompletedSessionMoveReport, SessionMoveError> {
-    if inspect_node_session_state(source, session_id, false)?.is_none() {
-        return Err(SessionMoveError::SessionNotFound(session_id));
-    }
+    let observed = inspect_node_session_state(source, session_id, false)?
+        .ok_or(SessionMoveError::SessionNotFound(session_id))?;
+    let source_is_frozen = observed.move_state == MoveState::PreparingMove
+        && observed.move_tx_id == Some(tx_id.as_u64());
     // Recovery finds the frozen session through the coordinator, so the coordinator has to know
     // about it first.
-    coordinator.claim_move_tx(tx_id, session_id, source_node_id, dest_node_id)?;
+    coordinator.claim_move_tx(
+        tx_id,
+        session_id,
+        source_node_id,
+        dest_node_id,
+        source_is_frozen,
+    )?;
     let prepared_src =
         prepare_source_move_out(source, tx_id, session_id, source_node_id, dest_node_id)?;
     coordinator.register_pending_move(&prepared_src)?;

@@ -171,13 +171,15 @@ impl TwoPhaseMoveCoordinator {
     /// Make sure that `tx_id` stands for this move, and reserve it if it is new.
     ///
     /// Fails if the ID belongs to a move of another session or between other nodes, or if the move
-    /// was aborted.
+    /// was aborted. `source_is_frozen` tells whether the source is still frozen by this move. If
+    /// not, a committed move is over, and its ID cannot move a session that came back.
     pub(super) fn claim_move_tx(
         &self,
         tx_id: MoveTxId,
         session_id: SessionId,
         source_node_id: NodeId,
         dest_node_id: NodeId,
+        source_is_frozen: bool,
     ) -> Result<(), SessionMoveError> {
         if tx_id.as_u64() == 0 {
             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
@@ -207,6 +209,13 @@ impl TwoPhaseMoveCoordinator {
             }
             Some(existing) if existing.decision == CoordinatorDecision::Abort => {
                 return Err(SessionMoveError::AbortAlreadyDecided {
+                    tx_id: tx_id.as_u64(),
+                });
+            }
+            Some(existing)
+                if existing.decision == CoordinatorDecision::Commit && !source_is_frozen =>
+            {
+                return Err(SessionMoveError::CommitAlreadyDecided {
                     tx_id: tx_id.as_u64(),
                 });
             }
