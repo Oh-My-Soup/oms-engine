@@ -167,8 +167,11 @@ impl ToolRegistry {
         Ok(())
     }
 
+    /// A module must not take over the name of a built-in tool, because the user could no longer
+    /// tell which code runs.
     fn ensure_no_builtin_collision<'a>(
         &self,
+        module: &str,
         tool_ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), RuntimeError> {
         for tool_id in tool_ids {
@@ -178,7 +181,7 @@ impl ToolRegistry {
                 .is_some_and(|existing| existing.trust_class == TrustClass::TrustedStatic)
             {
                 return Err(RuntimeError::InvalidArgument(format!(
-                    "module tool `{tool_id}` cannot replace built-in tool `{tool_id}`"
+                    "module `{module}` has a tool `{tool_id}`, and a module cannot replace a built-in tool; remove the module or revoke its grant, or use a build without the built-in tool"
                 )));
             }
         }
@@ -193,6 +196,7 @@ impl ToolRegistry {
     ) -> Result<(), RuntimeError> {
         let descriptors = handle.discovered_tools();
         self.ensure_no_builtin_collision(
+            handle.module_identity().module_id.as_str(),
             descriptors
                 .iter()
                 .map(|descriptor| descriptor.tool_id.as_str()),
@@ -215,15 +219,18 @@ impl ToolRegistry {
 
     /// Register all tools of a WebAssembly component with the digest `module_digest`. Their names
     /// were checked when the component was loaded, and none may replace a built-in
-    /// (`TrustedStatic`) tool. `grant` is the verified grant of a component from a store.
+    /// (`TrustedStatic`) tool. `module` names the component in errors. `grant` is the verified
+    /// grant of a component from a store.
     pub(super) fn register_wasm_batch(
         &mut self,
+        module: &str,
         tools: &[Arc<WasmComponentTool>],
         module_digest: &ArtifactDigest,
         grant: Option<&Arc<ModuleGrant>>,
     ) -> Result<(), RuntimeError> {
         let descriptors: Vec<ToolDescriptor> = tools.iter().map(|tool| tool.descriptor()).collect();
         self.ensure_no_builtin_collision(
+            module,
             descriptors
                 .iter()
                 .map(|descriptor| descriptor.tool_id.as_str()),
@@ -336,12 +343,12 @@ mod tests {
             .register_static(Arc::new(DummyBuiltinTool("read_file")))
             .unwrap();
         let err = registry
-            .ensure_no_builtin_collision(["custom_tool", "read_file"])
+            .ensure_no_builtin_collision("test/module", ["custom_tool", "read_file"])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("cannot replace built-in tool"), "{err}");
+        assert!(err.contains("cannot replace a built-in tool"), "{err}");
         registry
-            .ensure_no_builtin_collision(["custom_tool", "other_tool"])
+            .ensure_no_builtin_collision("test/module", ["custom_tool", "other_tool"])
             .unwrap();
     }
 }

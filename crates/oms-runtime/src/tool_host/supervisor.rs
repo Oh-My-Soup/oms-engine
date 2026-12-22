@@ -396,7 +396,8 @@ impl ToolHost {
         let host = WasmComponentHost::from_bytes(wasm_bytes, config)?;
         let tools = host.load_tools_with_caps(cap_resolver).await?;
         let registered: Vec<Arc<WasmComponentTool>> = tools.into_iter().map(Arc::new).collect();
-        registry.register_wasm_batch(&registered, &module_digest, None)?;
+        let module = format!("WebAssembly component {}", module_digest.as_hex());
+        registry.register_wasm_batch(&module, &registered, &module_digest, None)?;
         Ok(registered)
     }
 
@@ -466,6 +467,7 @@ impl ToolHost {
                 let registered: Vec<Arc<WasmComponentTool>> =
                     tools.into_iter().map(Arc::new).collect();
                 registry.register_wasm_batch(
+                    report.identity.module_id.as_str(),
                     &registered,
                     &report.identity.artifact_digest,
                     Some(&grant),

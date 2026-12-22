@@ -35,7 +35,7 @@ use crate::{
 
 /// What a [`TestTool`] does when it runs.
 #[derive(Clone)]
-enum Action {
+pub(super) enum Action {
     Finish,
     /// Waits until all earlier calls of the batch ended.
     AwaitEarlier,
@@ -47,7 +47,7 @@ enum Action {
 }
 
 #[derive(Clone)]
-struct TestTool {
+pub(super) struct TestTool {
     descriptor: ToolDescriptor,
     action: Action,
     runs: Arc<AtomicUsize>,
@@ -57,7 +57,7 @@ struct TestTool {
 }
 
 impl TestTool {
-    fn new(tool_id: &str, action: Action) -> Self {
+    pub(super) fn new(tool_id: &str, action: Action) -> Self {
         Self {
             descriptor: ToolDescriptor {
                 tool_id: tool_id.to_owned(),

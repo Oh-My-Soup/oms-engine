@@ -590,6 +590,7 @@ The tools are `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`, and `board
 - A `ConfinedComponent` build would run in Wasmtime 51 without ambient WASI authority.
 - Loaded tools need a `HostGrantStore` grant for the context, and the 10-field `ApprovalBinding` check.
 - `oms-next` can also compile these tools in. It then registers them with `register_static`, so they run inside the host process as `TrustedStatic` and belong to its trusted code.
+- A module with a tool that has the name of a built-in tool is refused as a whole. The built-in tool stays.
 
 ## Runtime obligations
 

@@ -24,7 +24,11 @@ use oms_wire::WireDeadlines;
 use semver::{Version, VersionReq};
 use serde_json::json;
 
-use crate::{RecordingChannel, SESSION, config, configured_session, denial, outcomes};
+use crate::{
+    RecordingChannel, SESSION, config, configured_session, denial,
+    in_process_tools::{Action, TestTool},
+    outcomes,
+};
 
 const TOOL_BINARY: &str = env!("CARGO_BIN_EXE_oms-runtime-test-tool");
 const MODULE_ID: &str = "oms-runtime-test-tool";
@@ -651,6 +655,38 @@ async fn a_tool_that_asks_for_more_than_the_grant_is_refused_at_load() {
     );
     assert!(registry.is_empty());
     assert_eq!(host.active_process_count(), 0);
+}
+
+#[tokio::test]
+async fn a_module_with_the_name_of_a_built_in_tool_is_refused_as_a_whole() {
+    let module = InstalledModule::new("tool").await;
+    let epochs = LiveEpochFence::initial();
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    registry
+        .register_static(Arc::new(TestTool::new("broker_read", Action::Finish)))
+        .unwrap();
+    let error = module
+        .load(&mut host, &mut registry, &epochs)
+        .await
+        .unwrap_err()
+        .to_string();
+    for part in ["`broker_read`", MODULE_ID, "remove the module", "build"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert_eq!(registry.len(), 1);
+    let kept = registry.get("broker_read").unwrap();
+    assert_eq!(kept.trust_class, TrustClass::TrustedStatic);
+    assert_eq!(host.active_process_count(), 0);
+
+    // Without the built-in tool, the same module loads.
+    let mut registry = ToolRegistry::new();
+    module
+        .load(&mut host, &mut registry, &epochs)
+        .await
+        .unwrap();
+    assert!(registry.len() > 1);
+    host.shutdown_all().await.unwrap();
 }
 
 /// The registry gets either all tools of a module or none.
