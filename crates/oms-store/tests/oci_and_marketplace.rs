@@ -1639,6 +1639,56 @@ async fn test_8_quarantined_plugin_published_and_installed_via_live_oci_v2_regis
 // ============================================================================
 
 #[test]
+fn packaging_a_plugin_refuses_a_store_with_only_one_index_file() {
+    let env = Phase3TestEnv::new();
+    let plugin_dir = env.root_path().join("notes-plugin");
+    fs::create_dir_all(plugin_dir.join("commands")).unwrap();
+    fs::write(
+        plugin_dir.join("package.json"),
+        serde_json::to_vec(&json!({
+            "name": "notes",
+            "version": "1.0.0",
+            "oms": { "description": "Notes", "commands": ["./commands"] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(plugin_dir.join("commands/note.md"), "# Note\n").unwrap();
+    let plugin = import_legacy_marketplace_plugin(&plugin_dir).expect("import plugin");
+
+    let keypair = StoreKeypair::generate();
+    let publish = || {
+        package_quarantined_plugin_to_store(
+            &plugin,
+            &env.store_dir,
+            StoreTrustRootId::new("notes-store").unwrap(),
+            &keypair,
+            BASE_TIME,
+        )
+    };
+    publish().expect("publish into an empty store");
+
+    let index_path = env.store_dir.join("store-index.json");
+    let sig_path = env.store_dir.join("store-index.sig");
+    let index = fs::read(&index_path).unwrap();
+    let signature = fs::read(&sig_path).unwrap();
+
+    fs::remove_file(&index_path).unwrap();
+    assert!(publish().is_err(), "a lost index must not be replaced");
+    assert!(!index_path.exists());
+    assert_eq!(fs::read(&sig_path).unwrap(), signature);
+
+    fs::write(&index_path, &index).unwrap();
+    fs::remove_file(&sig_path).unwrap();
+    assert!(publish().is_err(), "an unsigned index must not be replaced");
+    assert!(!sig_path.exists());
+    assert_eq!(fs::read(&index_path).unwrap(), index);
+
+    fs::write(&sig_path, &signature).unwrap();
+    publish().expect("a complete store accepts the plugin again");
+}
+
+#[test]
 fn t1_m2_subpath_covers_and_canonical_origin_matching() {
     let root = ResourceHandleId::new("ws-root").unwrap();
     let grant_flat = vec![CapabilitySpec::FsRead {

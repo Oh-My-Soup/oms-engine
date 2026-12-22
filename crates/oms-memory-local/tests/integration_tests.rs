@@ -53,6 +53,39 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn file_backed_memory_is_private_and_refuses_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDirGuard::new("private_file");
+    std::fs::set_permissions(&tmp.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mode_of = |path: &PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+    let db_path = tmp.dir.join("memory.sqlite");
+    let memory = LocalMemorySystem::open(&db_path).expect("create memory database");
+    assert_eq!(mode_of(&db_path), 0o600);
+    drop(memory);
+
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _reopened = LocalMemorySystem::open(&db_path).expect("reopen memory database");
+    assert_eq!(mode_of(&db_path), 0o600);
+
+    let link_path = tmp.dir.join("link.sqlite");
+    symlink(&db_path, &link_path).unwrap();
+    assert!(matches!(
+        LocalMemorySystem::open(&link_path),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // A directory in place of the WAL file makes SQLite fail right after it opened the database,
+    // which shows the mode that the file was created with.
+    let failed_path = tmp.dir.join("failed.sqlite");
+    std::fs::create_dir(tmp.dir.join("failed.sqlite-wal")).unwrap();
+    assert!(LocalMemorySystem::open(&failed_path).is_err());
+    assert_eq!(mode_of(&failed_path), 0o600);
+}
+
 fn make_module_identity(module_id: &str, transport: ModuleTransport) -> ModuleIdentity {
     ModuleIdentity {
         store_trust_root_id: StoreTrustRootId::new("test-trust-root").unwrap(),

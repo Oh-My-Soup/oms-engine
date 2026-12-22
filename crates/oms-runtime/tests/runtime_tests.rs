@@ -31,7 +31,7 @@ use oms_contracts::{
     ProviderRequestPlan, ProviderTurnResult, PublisherId, RedirectPolicy, RelativeResourcePath,
     ResourceHandleId, RetentionRecord, SchedulingClass, SecretHandleId, SessionId,
     SpeculationClass, StoreTrustRootId, TokenUsage, ToolCallSpec, ToolDescriptor, ToolInvocation,
-    ToolOutcome, ToolOutput, TrustClass,
+    ToolOutcome, ToolOutput, TrajectoryEvent, TrustClass,
 };
 use oms_kernel::{ApprovalChannel, ApprovalMode, CapFlags, CapabilitySet, ResourceScope};
 use oms_memory_local::LocalMemorySystem;
@@ -41,13 +41,14 @@ use oms_provider_openai::{
 };
 use oms_runtime::{
     ApprovalPolicyConfig, AutoApproveTrustedChannel, CrashFaultPoint, RuntimeError,
-    SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry, canonical_resource_id,
-    delegate_subagent_authority, delegate_subagent_layers, delegate_subagent_strict_attenuate,
+    SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry,
+    canonical_op_content_digest, canonical_resource_id, delegate_subagent_authority,
+    delegate_subagent_layers, delegate_subagent_strict_attenuate,
     readonly_workspace_authority_layers,
 };
 use oms_sdk::{
     HostCapProxy, HostFsReadRequest, MemorySystem, Middleware, Provider, SdkError, SessionStore,
-    Tool, ToolExecutionContext, TrustedApprovalChannel,
+    Tool, ToolExecutionContext, TrajectoryObserver, TrustedApprovalChannel,
 };
 use oms_security_runtime::{
     BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, ProtectedSecret,
@@ -2472,6 +2473,634 @@ async fn t1_h5_restricted_path_normalization_and_details_progress_error_redactio
             other => panic!("expected Failed outcome, got {other:?}"),
         }
     }
+}
+
+// ============================================================================
+// Registered secrets in prompts, tool arguments and approval prompts
+// ============================================================================
+
+struct RecordingApproveChannel {
+    requests: Mutex<Vec<ApprovalRequest>>,
+}
+
+impl RecordingApproveChannel {
+    fn new() -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl TrustedApprovalChannel for RecordingApproveChannel {
+    async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
+        self.requests.lock().unwrap().push(req.clone());
+        Ok(ApprovalDecision::ApprovedOnce {
+            binding: req.binding,
+            decided_at_unix_ms: 1_700_000_000_999,
+        })
+    }
+}
+
+struct RecordingObserver {
+    events: Mutex<Vec<TrajectoryEvent>>,
+}
+
+#[async_trait]
+impl TrajectoryObserver for RecordingObserver {
+    fn observer_id(&self) -> &'static str {
+        "recording-observer"
+    }
+
+    async fn observe(&self, event: TrajectoryEvent) -> Result<(), SdkError> {
+        self.events.lock().unwrap().push(event);
+        Ok(())
+    }
+}
+
+fn single_secret_redactor(secret: &str) -> StreamingLiteralRedactor {
+    StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "test_secret",
+        secret.as_bytes().to_vec(),
+        b"[REDACTED]".to_vec(),
+    )])
+    .unwrap()
+}
+
+fn host_call(native_id: &str, tool_name: &str, arguments_json: Value) -> ToolCallSpec {
+    ToolCallSpec {
+        logical_call_id: LogicalCallId::new(1),
+        provider_call_id: Some(ProviderCallId::new(native_id).unwrap()),
+        provider_item_id: None,
+        execution_owner: ExecutionOwner::Host,
+        tool_name: tool_name.to_owned(),
+        arguments_json,
+    }
+}
+
+#[tokio::test]
+async fn registered_secret_in_prompt_and_arguments_reaches_only_the_tool() {
+    let secret = "sk-r1-SUPERSECRET-4242";
+    let sid = SessionId::new(8901);
+    let bid = BranchId::new(1);
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SqliteSessionStore::open(tmp.path().join("session.sqlite3")).unwrap();
+
+    let start_log = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = ToolRegistry::new();
+    registry
+        .register_static(Arc::new(
+            DelayedTool::new(
+                "run_cmd",
+                Duration::ZERO,
+                SchedulingClass::Exec,
+                Arc::new(Mutex::new(Vec::new())),
+            )
+            .with_severity(ApprovalSeverity::High)
+            .with_start_log(Arc::clone(&start_log)),
+        ))
+        .unwrap();
+
+    let raw_label = format!("curl -H {secret}");
+    let raw_args = json!({ "label": raw_label });
+    let mut tool_turn = make_tool_call_turn(
+        "resp_secret_1",
+        vec![host_call("call_secret", "run_cmd", raw_args.clone())],
+    );
+    tool_turn.assistant_content.insert(
+        0,
+        ContentBlock::Text {
+            text: format!("using {secret}"),
+        },
+    );
+    tool_turn.assistant_content.insert(
+        1,
+        ContentBlock::Reasoning {
+            text: format!("the key is {secret}"),
+            signature: None,
+        },
+    );
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        tool_turn,
+        make_text_turn("resp_secret_2", "done"),
+    ]));
+
+    let memory = Arc::new(LocalMemorySystem::open_in_memory().unwrap());
+    memory
+        .add_note(
+            &ExecutionContextScope::Session {
+                session_id: sid,
+                branch_id: bid,
+            },
+            "deploy",
+            format!("deploy with {secret}"),
+        )
+        .unwrap();
+
+    let channel = Arc::new(RecordingApproveChannel::new());
+    let observer = Arc::new(RecordingObserver {
+        events: Mutex::new(Vec::new()),
+    });
+    let mut coord = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5"),
+        store.clone(),
+        provider.clone(),
+    )
+    .with_tools(registry)
+    .with_local_memory(memory)
+    .with_approval_channel(channel.clone())
+    .with_observer(observer.clone())
+    .with_redactor(single_secret_redactor(secret))
+    .create_session()
+    .await
+    .unwrap();
+
+    let mut events_rx = coord.subscribe_events();
+    coord
+        .run_turn(&format!("deploy with key {secret}"))
+        .await
+        .unwrap();
+
+    // The tool runs with the arguments the model wrote, and the approval covers exactly those.
+    assert_eq!(*start_log.lock().unwrap(), vec![raw_label]);
+    {
+        let requests = channel.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].summary,
+            format!(
+                "Approve tool `run_cmd` (call {})\nlabel: curl -H [REDACTED]",
+                requests[0].binding.logical_call_id.as_u64()
+            )
+        );
+        assert_eq!(
+            requests[0].binding.finalized_op_digest,
+            canonical_op_content_digest("run_cmd", &raw_args)
+        );
+    }
+
+    let transcript = store.load_transcript(sid, bid).await.unwrap();
+    assert_eq!(
+        transcript[0].content,
+        vec![ContentBlock::Text {
+            text: "deploy with key [REDACTED]".to_owned(),
+        }]
+    );
+    let transcript_json = serde_json::to_string(&transcript).unwrap();
+    assert!(!transcript_json.contains(secret), "{transcript_json}");
+    assert!(transcript_json.contains("curl -H [REDACTED]"));
+
+    let journal = store.load_journal(sid).await.unwrap();
+    let journal_json = serde_json::to_string(&journal).unwrap();
+    assert!(!journal_json.contains(secret), "{journal_json}");
+    let find_payload = |kind: &str| {
+        journal
+            .iter()
+            .map(|entry| &entry.payload_json)
+            .find(|payload| payload["kind"] == kind)
+            .unwrap()
+    };
+    assert_eq!(
+        find_payload("tool_call")["arguments_json"],
+        json!({ "label": "curl -H [REDACTED]" })
+    );
+    let journaled_result: ProviderTurnResult =
+        serde_json::from_value(find_payload("provider_response_received")["turn_result"].clone())
+            .unwrap();
+    assert_eq!(
+        journaled_result.assistant_content[0],
+        ContentBlock::Text {
+            text: "using [REDACTED]".to_owned(),
+        }
+    );
+    assert_eq!(
+        journaled_result.tool_calls[0].arguments_json,
+        json!({ "label": "curl -H [REDACTED]" })
+    );
+
+    let plans = provider.seen_plans();
+    assert_eq!(plans.len(), 2);
+    let plans_json = serde_json::to_string(&plans).unwrap();
+    assert!(!plans_json.contains(secret), "{plans_json}");
+
+    let adopted = store.load_adopted_receipts(sid, bid).unwrap();
+    assert_eq!(adopted.len(), 1);
+    let contribution = store
+        .load_receipt_content(&adopted[0].injection_id, sid)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&contribution).contains("deploy with [REDACTED]"));
+
+    let trajectory = observer.events.lock().unwrap();
+    for category in ["user_message", "reasoning", "tool_call", "tool_result"] {
+        assert!(
+            trajectory.iter().any(|event| event.category == category),
+            "missing trajectory event {category}"
+        );
+    }
+    let trajectory_json = serde_json::to_string(&*trajectory).unwrap();
+    assert!(!trajectory_json.contains(secret), "{trajectory_json}");
+
+    while let Ok(event) = events_rx.try_recv() {
+        let event_json = serde_json::to_string(&event).unwrap();
+        assert!(!event_json.contains(secret), "{event_json}");
+    }
+
+    // Content blobs, receipts and the write-ahead log are in these files too.
+    for file in std::fs::read_dir(tmp.path()).unwrap() {
+        let path = file.unwrap().path();
+        assert_eq!(
+            find_subslice(&std::fs::read(&path).unwrap(), secret.as_bytes()),
+            None,
+            "secret stored in {}",
+            path.display()
+        );
+    }
+}
+
+#[tokio::test]
+async fn recovery_with_redacted_arguments_marks_the_call_unknown_without_replay() {
+    let secret = "sk-crash-SUPERSECRET-4242";
+    let sid = SessionId::new(8902);
+    let bid = BranchId::new(1);
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let mut registry = ToolRegistry::new();
+    registry
+        .register_static(Arc::new(
+            DelayedTool::new(
+                "run_cmd",
+                Duration::ZERO,
+                SchedulingClass::Exec,
+                Arc::new(Mutex::new(Vec::new())),
+            )
+            .with_counter(Arc::clone(&executions)),
+        ))
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![make_tool_call_turn(
+        "resp_crash",
+        vec![host_call(
+            "call_crash",
+            "run_cmd",
+            json!({ "label": secret }),
+        )],
+    )]));
+
+    let mut coord = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5"),
+        store.clone(),
+        provider.clone(),
+    )
+    .with_tools(registry.clone())
+    .with_redactor(single_secret_redactor(secret))
+    .with_crash_hook(CrashFaultPoint::AfterDispatchCommitBeforeIo)
+    .create_session()
+    .await
+    .unwrap();
+    coord
+        .run_turn("run it")
+        .await
+        .expect_err("crash hook must abort");
+    drop(coord);
+
+    let pending = store.load_pending_dispatches(sid).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].payload_json["arguments_json"],
+        json!({ "label": "[REDACTED]" })
+    );
+
+    let (_recovered, report) = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(2), sid, bid, "gpt-5"),
+        store.clone(),
+        provider,
+    )
+    .with_tools(registry)
+    .with_redactor(single_secret_redactor(secret))
+    .recover_session(true)
+    .await
+    .unwrap();
+    assert_eq!(report.recovered_effects.len(), 1);
+    assert_eq!(
+        report.recovered_effects[0].final_state,
+        EffectLifecycleState::OutcomeUnknown
+    );
+    assert_eq!(report.recovered_provider_outcomes, 1);
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        store.load_pending_dispatches(sid).unwrap(),
+        [] as [oms_contracts::JournalEntry; 0]
+    );
+}
+
+#[tokio::test]
+async fn resumed_history_and_side_questions_are_sent_without_registered_secret() {
+    let secret = "sk-resume-SUPERSECRET-4242";
+    let sid = SessionId::new(8903);
+    let bid = BranchId::new(1);
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let mut registry = ToolRegistry::new();
+    registry
+        .register_static(Arc::new(DelayedTool::new(
+            "run_cmd",
+            Duration::ZERO,
+            SchedulingClass::Read,
+            Arc::new(Mutex::new(Vec::new())),
+        )))
+        .unwrap();
+
+    // Written before the secret was registered, so the store holds it.
+    let first_provider = Arc::new(ScriptedProvider::new(vec![
+        make_tool_call_turn(
+            "resp_resume_1",
+            vec![host_call(
+                "call_resume",
+                "run_cmd",
+                json!({ "label": secret }),
+            )],
+        ),
+        make_text_turn("resp_resume_2", &format!("used {secret}")),
+    ]));
+    let mut coord = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5"),
+        store.clone(),
+        first_provider,
+    )
+    .with_tools(registry.clone())
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn(&format!("use {secret}")).await.unwrap();
+    drop(coord);
+    let stored = serde_json::to_string(&store.load_transcript(sid, bid).await.unwrap()).unwrap();
+    assert!(stored.contains(secret));
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        make_text_turn("resp_resume_btw", "side answer"),
+        make_text_turn("resp_resume_3", "next answer"),
+    ]));
+    let (mut recovered, _) = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(2), sid, bid, "gpt-5"),
+        store,
+        provider.clone(),
+    )
+    .with_tools(registry)
+    .with_redactor(single_secret_redactor(secret))
+    .recover_session(true)
+    .await
+    .unwrap();
+    recovered
+        .run_side_question(&format!("is {secret} valid?"))
+        .await
+        .unwrap();
+    recovered.run_turn("continue").await.unwrap();
+
+    let plans = provider.seen_plans();
+    assert_eq!(plans.len(), 2);
+    for plan in &plans {
+        let plan_json = serde_json::to_string(plan).unwrap();
+        assert!(!plan_json.contains(secret), "{plan_json}");
+        assert!(plan_json.contains("use [REDACTED]"));
+        assert!(plan_json.contains("used [REDACTED]"));
+    }
+    let side_question = serde_json::to_string(&plans[0].messages).unwrap();
+    assert!(side_question.contains("is [REDACTED] valid?"));
+}
+
+#[tokio::test]
+async fn registered_secret_used_as_unknown_tool_name_is_redacted() {
+    let secret = "sk-name-SUPERSECRET-4242";
+    let sid = SessionId::new(8904);
+    let bid = BranchId::new(1);
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        make_tool_call_turn(
+            "resp_name_1",
+            vec![host_call("call_name", secret, json!({}))],
+        ),
+        make_text_turn("resp_name_2", "no such tool"),
+    ]));
+    let mut coord = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5"),
+        store.clone(),
+        provider,
+    )
+    .with_redactor(single_secret_redactor(secret))
+    .create_session()
+    .await
+    .unwrap();
+
+    let mut events_rx = coord.subscribe_events();
+    let summary = coord.run_turn("call it").await.unwrap();
+    assert_eq!(summary.tool_results[0].tool_name, "_REDACTED_");
+    assert!(matches!(
+        &summary.tool_results[0].outcome,
+        ToolOutcome::Failed { error_code, .. } if error_code == "tool_not_found"
+    ));
+
+    let transcript = store.load_transcript(sid, bid).await.unwrap();
+    let journal = store.load_journal(sid).await.unwrap();
+    let stored = serde_json::to_string(&(transcript, journal)).unwrap();
+    assert!(!stored.contains(secret), "{stored}");
+    while let Ok(event) = events_rx.try_recv() {
+        let event_json = serde_json::to_string(&event).unwrap();
+        assert!(!event_json.contains(secret), "{event_json}");
+    }
+}
+
+/// Run one `run_cmd` call and return the arguments part of its approval prompt.
+async fn approval_arguments_text(arguments: Value) -> String {
+    let mut registry = ToolRegistry::new();
+    registry
+        .register_static(Arc::new(
+            DelayedTool::new(
+                "run_cmd",
+                Duration::ZERO,
+                SchedulingClass::Exec,
+                Arc::new(Mutex::new(Vec::new())),
+            )
+            .with_severity(ApprovalSeverity::High),
+        ))
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        make_tool_call_turn(
+            "resp_args_1",
+            vec![host_call("call_args", "run_cmd", arguments)],
+        ),
+        make_text_turn("resp_args_2", "done"),
+    ]));
+    let channel = Arc::new(RecordingApproveChannel::new());
+    let mut coord = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(8906),
+            BranchId::new(1),
+            "gpt-5",
+        ),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        provider,
+    )
+    .with_tools(registry)
+    .with_approval_channel(channel.clone())
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("go").await.unwrap();
+
+    let requests = channel.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let (_, arguments_text) = requests[0].summary.split_once('\n').unwrap();
+    arguments_text.to_owned()
+}
+
+#[tokio::test]
+async fn a_long_or_multi_line_value_cannot_hide_or_fake_another_argument() {
+    let forged = format!("rm -rf build\npath: tmp\n{}", "#".repeat(6000));
+    let text = approval_arguments_text(json!({
+        "cmd": forged,
+        "path": "src",
+        "zz": "ok"
+    }))
+    .await;
+    // 5 bytes go to the short values, so 4091 of the 6023 bytes of `cmd` are shown.
+    assert_eq!(
+        text,
+        format!(
+            "cmd: rm -rf build\n    path: tmp\n    {}\n    [cut: 1932 more bytes are not shown]\npath: src\nzz: ok",
+            "#".repeat(4091 - 23)
+        )
+    );
+
+    let text = approval_arguments_text(json!({
+        "cmd": "a".repeat(5000),
+        "path": "b".repeat(5000)
+    }))
+    .await;
+    assert_eq!(
+        text,
+        format!(
+            "cmd: {}\n    [cut: 2952 more bytes are not shown]\npath: {}\n    [cut: 2952 more bytes are not shown]",
+            "a".repeat(2048),
+            "b".repeat(2048)
+        )
+    );
+
+    let many: serde_json::Map<String, Value> = (0..70)
+        .map(|index| (format!("f{index:02}"), json!(index)))
+        .collect();
+    let text = approval_arguments_text(Value::Object(many)).await;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 65);
+    assert_eq!(lines[63], "f63: 63");
+    assert_eq!(lines[64], "[cut: 6 more arguments are not shown]");
+
+    let text = approval_arguments_text(json!({ "n".repeat(200): 1 })).await;
+    assert_eq!(
+        text,
+        format!(
+            "{} [cut: 72 more bytes of this name are not shown]: 1",
+            "n".repeat(128)
+        )
+    );
+}
+
+#[tokio::test]
+async fn invisible_characters_are_marked_in_approval_prompts() {
+    let text = approval_arguments_text(json!({
+        "cmd": "a\u{200b}b\u{200c}\u{ad}\u{feff}\u{2060}\u{e0041}c\u{200d}d \u{1f468}\u{200d}\u{1f4bb}"
+    }))
+    .await;
+    assert_eq!(
+        text,
+        "cmd: a\u{fffd}b\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}c\u{fffd}d \u{1f468}\u{200d}\u{1f4bb}"
+    );
+}
+
+#[tokio::test]
+async fn approval_prompts_show_the_arguments_and_say_when_they_are_cut() {
+    let secret = "sk-r7-SUPERSECRET-4242";
+    let mut registry = ToolRegistry::new();
+    registry
+        .register_static(Arc::new(
+            DelayedTool::new(
+                "run_cmd",
+                Duration::ZERO,
+                SchedulingClass::Exec,
+                Arc::new(Mutex::new(Vec::new())),
+            )
+            .with_severity(ApprovalSeverity::High),
+        ))
+        .unwrap();
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        make_tool_call_turn(
+            "resp_prompt_1",
+            vec![host_call(
+                "call_prompt",
+                "run_cmd",
+                json!({
+                    "cmd": format!("rm -rf build\n\techo {secret} \u{1b}[2J\u{202e}x"),
+                    "env": { "KEY": secret, "N": 1 },
+                    "timeout": 30,
+                    "x\ncmd": "ls"
+                }),
+            )],
+        ),
+        make_text_turn("resp_prompt_2", "done"),
+    ]));
+
+    let mut cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(8905),
+        BranchId::new(1),
+        "gpt-5",
+    );
+    cfg.approval_policy = ApprovalPolicyConfig {
+        reauthorize_on_invalidation: true,
+        ..ApprovalPolicyConfig::default()
+    };
+    let channel = Arc::new(RecordingApproveChannel::new());
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_tools(registry)
+            .with_approval_channel(channel.clone())
+            .with_post_approval_middleware(Arc::new(MutatingMiddleware {
+                // Two bytes per character after the first, so the 4096-byte limit falls inside one.
+                new_args: json!({ "cmd": format!("x{}", "\u{e9}".repeat(3000)) }),
+            }))
+            .with_redactor(single_secret_redactor(secret))
+            .create_session()
+            .await
+            .unwrap();
+    coord.run_turn("clean up").await.unwrap();
+
+    let requests = channel.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let call_id = requests[0].binding.logical_call_id.as_u64();
+
+    let (title, arguments) = requests[0].summary.split_once('\n').unwrap();
+    assert_eq!(title, format!("Approve tool `run_cmd` (call {call_id})"));
+    let lines: Vec<&str> = arguments.lines().collect();
+    assert_eq!(lines.len(), 5, "{arguments}");
+    for expected in [
+        "cmd: rm -rf build",
+        "    \techo [REDACTED] \u{fffd}[2J\u{fffd}x",
+        r#"env: {"KEY":"[REDACTED]","N":1}"#,
+        "timeout: 30",
+        "x\u{fffd}cmd: ls",
+    ] {
+        assert!(
+            lines.contains(&expected),
+            "missing {expected:?} in {arguments}"
+        );
+    }
+
+    // "x" and 2047 two-byte characters fit in 4096 bytes; 953 characters do not.
+    assert_eq!(
+        requests[1].summary,
+        format!(
+            "Re-approve mutated arguments for tool `run_cmd` (call {call_id})\ncmd: x{}\n    [cut: 1906 more bytes are not shown]",
+            "\u{e9}".repeat(2047)
+        )
+    );
 }
 
 // ============================================================================

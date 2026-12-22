@@ -160,6 +160,27 @@ fn main() {
                 };
                 println!("PRCTL_PTRACER={set_ptracer_err}");
 
+                let mut parent_limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                // SAFETY: getppid takes no arguments, a null new limit means the limits are only
+                // read, and `parent_limit` is a live, writable `rlimit` for the whole call.
+                let prlimit_ret = unsafe {
+                    libc::prlimit(
+                        libc::getppid(),
+                        libc::RLIMIT_NOFILE,
+                        std::ptr::null(),
+                        &raw mut parent_limit,
+                    )
+                };
+                let prlimit_err = if prlimit_ret < 0 {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                } else {
+                    0
+                };
+                println!("PRLIMIT_PARENT={prlimit_err}");
+
                 // SAFETY: setsid takes no arguments and accesses no user memory.
                 let setsid_ret = unsafe { libc::setsid() };
                 let setsid_err = if setsid_ret < 0 {

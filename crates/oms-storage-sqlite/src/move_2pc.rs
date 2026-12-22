@@ -26,6 +26,10 @@
 //!    Rolls forward to `MovedOut / Active` if coordinator durably recorded `Commit`, or
 //!    conservatively aborts back to `source = Active` with a strictly bumped `lease_epoch` (fencing
 //!    pre-move writers) and cleans/fences `dest = AbortedInbound` if coordinator remained `Pending`.
+//!
+//! A move that an older build prepared with a version 1 snapshot digest cannot continue and fails
+//! with [`SessionMoveError::OutdatedSnapshot`]. Recovery still aborts it, or rolls it forward if
+//! the older build had already recorded `Commit`.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -34,7 +38,7 @@ use std::{
 };
 
 use oms_contracts::{
-    BlobRef, BranchId, ContentDigest, ContractError, EngineId, ExecutionContextScope,
+    BlobRef, BranchId, ContentDigest, ContractError, EffectId, EngineId, ExecutionContextScope,
     InjectionReceipt, JournalEntry, LeaseEpoch, RetentionRecord, RetentionStatus, SessionHeader,
     SessionId, StorageFence,
 };
@@ -60,13 +64,26 @@ use crate::{
         sha256_hex_from_blob_ref, sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
     },
     store::{
-        SqliteSessionStore, harden_sqlite_db_files, insert_injection_receipt_tx,
+        SqliteSessionStore, harden_sqlite_db_files, insert_injection_receipt_for_effect_tx,
         persist_verified_blob_tx, prepare_private_sqlite_path, verify_blob_persisted_tx,
     },
 };
 
 /// Domain separation prefix for 256-bit canonical session move snapshot digests.
-pub const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
+pub const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V2\0";
+
+/// Domain prefix of version 1 digests, which older builds may have left in a database.
+const SNAPSHOT_DOMAIN_V1: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
+
+/// Which snapshot digest to compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotVersion {
+    /// Does not cover the `provider_effect_id` of injection receipts. Only used to recognize
+    /// moves that an older build started.
+    V1,
+    /// Covers every field of the bundle.
+    V2,
+}
 
 /// Typed error surface for Distributed Two-Phase Session Moves (`2PC`).
 #[derive(Debug, Error)]
@@ -105,6 +122,13 @@ pub enum SessionMoveError {
         expected: String,
         actual: String,
     },
+
+    /// The move was prepared by an older build, whose snapshot digest does not cover everything
+    /// this build moves. Recovering the move restores the session.
+    #[error(
+        "session {0} has a move that was prepared by an older version of OMS; recover that move, then start it again"
+    )]
+    OutdatedSnapshot(SessionId),
 
     /// Coordinator has already durably decided `Commit`; abort or conflicting transition refused.
     #[error("2PC move transaction {tx_id} has already durably decided Commit; abort is forbidden")]
@@ -189,6 +213,9 @@ pub struct SessionMoveReceiptRecord {
     pub receipt: InjectionReceipt,
     pub erased: bool,
     pub erased_at_unix_ms: Option<u64>,
+    /// Provider call that the receipt belongs to. Bundles from older builds do not have it.
+    #[serde(default)]
+    pub provider_effect_id: Option<EffectId>,
 }
 
 /// Complete, deterministically serializable & SHA-256 hashed authoritative session snapshot
@@ -220,7 +247,15 @@ impl SessionMoveBundle {
     /// complete logical state (`header`, `title`, `transcript_arena`, `execution_journal`,
     /// `injection_receipts`, `retention_outbox`, and `blobs`).
     pub fn compute_canonical_digest(&self) -> Result<PayloadDigest256, SessionMoveError> {
+        self.compute_digest(SnapshotVersion::V2)
+    }
+
+    fn compute_digest(
+        &self,
+        version: SnapshotVersion,
+    ) -> Result<PayloadDigest256, SessionMoveError> {
         compute_canonical_snapshot_digest(
+            version,
             &self.header,
             self.title.as_deref(),
             &self.transcript_arena,
@@ -737,6 +772,19 @@ impl TwoPhaseMoveCoordinator {
                 observed: inbound.revision,
             });
         }
+        if live_src_digest != src_meta.snapshot_digest {
+            let src_conn = source.lock_conn()?;
+            let (_, v1_digest) =
+                compute_session_snapshot_from_conn(&src_conn, session_id, SnapshotVersion::V1)?;
+            if v1_digest == src_meta.snapshot_digest {
+                return Err(SessionMoveError::OutdatedSnapshot(session_id));
+            }
+            return Err(SessionMoveError::DigestMismatch {
+                context: format!("frozen source check for session {session_id}"),
+                expected: src_meta.snapshot_digest_hex,
+                actual: hex::encode(live_src_digest.as_bytes()),
+            });
+        }
         if live_dst_digest != live_src_digest
             || dst_meta.snapshot_digest != src_meta.snapshot_digest
         {
@@ -1079,6 +1127,9 @@ pub fn prepare_source_move_out(
             pre_prepare_epoch,
         )?;
         if bundle.snapshot_digest() != meta.snapshot_digest {
+            if bundle.compute_digest(SnapshotVersion::V1)? == meta.snapshot_digest {
+                return Err(SessionMoveError::OutdatedSnapshot(session_id));
+            }
             return Err(SessionMoveError::DigestMismatch {
                 context: format!("frozen source re-export for session {session_id}"),
                 expected: meta.snapshot_digest_hex,
@@ -1341,7 +1392,14 @@ pub fn prepare_dest_move_in(
 
                 // Recompute both currently staged SQLite digest AND incoming retry bundle digest!
                 let (staged_rev, staged_digest) =
-                    compute_session_snapshot_from_conn(&tx, session_id)?;
+                    compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V2)?;
+                if staged_digest != meta.snapshot_digest {
+                    let (_, v1_digest) =
+                        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V1)?;
+                    if v1_digest == meta.snapshot_digest {
+                        return Err(SessionMoveError::OutdatedSnapshot(session_id));
+                    }
+                }
                 if expected_digest != meta.snapshot_digest {
                     return Err(SessionMoveError::DigestMismatch {
                         context: format!(
@@ -1524,10 +1582,18 @@ pub fn prepare_dest_move_in(
 
     // 3. Recompute `(staged_rev, staged_digest)` directly from the staged SQLite rows on `dest`
     //    and drive `Move2pcMachine::prepare_dest`! Any 1-byte mismatch aborts & rolls back `tx`!
-    let (staged_rev, staged_digest) = compute_session_snapshot_from_conn(&tx, session_id)?;
+    let (staged_rev, staged_digest) =
+        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V2)?;
     let dest_epoch = machine
         .prepare_dest(SessionRev::new(staged_rev), staged_digest)
         .map_err(|error| match error {
+            MoveKernelError::DigestMismatch
+                if bundle
+                    .compute_digest(SnapshotVersion::V1)
+                    .is_ok_and(|v1_digest| v1_digest == expected_digest) =>
+            {
+                SessionMoveError::OutdatedSnapshot(session_id)
+            }
             MoveKernelError::DigestMismatch => SessionMoveError::DigestMismatch {
                 context: format!("staged destination snapshot for session {session_id}"),
                 expected: hex::encode(expected_digest.as_bytes()),
@@ -1737,7 +1803,8 @@ pub fn commit_dest_move_in(
         ));
     }
 
-    let (staged_rev, staged_digest) = compute_session_snapshot_from_conn(&tx, session_id)?;
+    let (staged_rev, staged_digest) =
+        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V2)?;
     if staged_rev != coord_rec.expected_revision {
         return Err(SessionMoveError::RevisionMismatch {
             session_id,
@@ -1746,11 +1813,17 @@ pub fn commit_dest_move_in(
         });
     }
     if staged_digest != coord_rec.snapshot_digest {
-        return Err(SessionMoveError::DigestMismatch {
-            context: format!("commit_dest verification for session {session_id}"),
-            expected: coord_rec.snapshot_digest_hex.clone(),
-            actual: hex::encode(staged_digest.as_bytes()),
-        });
+        // A commit decided by an older build cannot be aborted, so refusing its version 1 digest
+        // would leave the session without a writable copy. Verify the staged rows against it.
+        let (_, v1_digest) =
+            compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V1)?;
+        if v1_digest != coord_rec.snapshot_digest {
+            return Err(SessionMoveError::DigestMismatch {
+                context: format!("commit_dest verification for session {session_id}"),
+                expected: coord_rec.snapshot_digest_hex.clone(),
+                actual: hex::encode(staged_digest.as_bytes()),
+            });
+        }
     }
 
     let mut machine = Move2pcMachine {
@@ -1773,7 +1846,7 @@ pub fn commit_dest_move_in(
             node_id: dest_node_id,
             mode: NodeMoveMode::PreparedInbound,
             rev: SessionRev::new(staged_rev),
-            snapshot_digest: staged_digest,
+            snapshot_digest: coord_rec.snapshot_digest,
             lease_holder: WriterId::new(new_dest_writer.as_u64()),
             lease_epoch: KernelLeaseEpoch::new(obs_epoch),
             lease_valid: false,
@@ -3000,7 +3073,7 @@ fn inspect_node_session_state(
             move_state,
             MoveState::PreparingMove | MoveState::PreparedInbound
         ) {
-        Some(compute_session_snapshot_from_conn(&conn, session_id)?.1)
+        Some(compute_session_snapshot_from_conn(&conn, session_id, SnapshotVersion::V2)?.1)
     } else {
         None
     };
@@ -3491,6 +3564,7 @@ fn export_session_move_bundle_conn(
     ) = read_authoritative_session_state_conn(conn, session_id)?;
 
     let digest = compute_canonical_snapshot_digest(
+        SnapshotVersion::V2,
         &header,
         title.as_deref(),
         &transcript_arena,
@@ -3522,6 +3596,7 @@ fn export_session_move_bundle_conn(
 fn compute_session_snapshot_from_conn(
     conn: &Connection,
     session_id: SessionId,
+    version: SnapshotVersion,
 ) -> Result<(u64, PayloadDigest256), SessionMoveError> {
     let (
         header,
@@ -3534,6 +3609,7 @@ fn compute_session_snapshot_from_conn(
     ) = read_authoritative_session_state_conn(conn, session_id)?;
 
     let digest = compute_canonical_snapshot_digest(
+        version,
         &header,
         title.as_deref(),
         &transcript_arena,
@@ -3596,7 +3672,7 @@ fn read_authoritative_session_state_conn(
     {
         let mut stmt = conn
             .prepare(
-                "SELECT branch_id, receipt_json, erased, erased_at
+                "SELECT branch_id, receipt_json, erased, erased_at, provider_effect_id
                  FROM injection_receipts
                  WHERE session_id = ?1
                  ORDER BY branch_id ASC, ordering_key ASC, injection_id ASC",
@@ -3609,11 +3685,13 @@ fn read_authoritative_session_state_conn(
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             })
             .map_err(sqlite_err)?;
         for row in rows {
-            let (branch_i64, json, erased_int, erased_at_opt) = row.map_err(sqlite_err)?;
+            let (branch_i64, json, erased_int, erased_at_opt, effect_id_opt) =
+                row.map_err(sqlite_err)?;
             let branch_id = BranchId::new(i64_to_u64(branch_i64, "branch_id")?);
             let receipt: InjectionReceipt = serde_json::from_str(&json)
                 .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
@@ -3621,11 +3699,16 @@ fn read_authoritative_session_state_conn(
                 Some(ts) => Some(i64_to_u64(ts, "erased_at")?),
                 None => None,
             };
+            let provider_effect_id = match effect_id_opt {
+                Some(id) => Some(EffectId::new(i64_to_u64(id, "provider_effect_id")?)),
+                None => None,
+            };
             injection_receipts.push(SessionMoveReceiptRecord {
                 branch_id,
                 receipt,
                 erased: erased_int != 0,
                 erased_at_unix_ms,
+                provider_effect_id,
             });
         }
     }
@@ -3990,7 +4073,14 @@ fn stage_injection_receipts_tx(
         let receipt_json = serde_json::to_string(&rec.receipt).map_err(|error| {
             SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
         })?;
-        insert_injection_receipt_tx(tx, session_id, rec.branch_id, &rec.receipt, &receipt_json)?;
+        insert_injection_receipt_for_effect_tx(
+            tx,
+            session_id,
+            rec.branch_id,
+            &rec.receipt,
+            &receipt_json,
+            rec.provider_effect_id,
+        )?;
         if rec.erased {
             let erased_at_i64 = match rec.erased_at_unix_ms {
                 Some(ts) => Some(u64_to_i64(ts, "erased_at_unix_ms")?),
@@ -4138,7 +4228,12 @@ fn decode_digest_hex_32(hex_str: &str) -> Result<[u8; 32], SessionMoveError> {
 /// Compute a deterministic, domain-separated 256-bit SHA-256 digest over the complete logical
 /// session snapshot (invariant to per-node lease holder/epoch mutations and physical SQLite
 /// rowid offsets when importing alongside existing sessions).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument after the version is one part of the session snapshot"
+)]
 fn compute_canonical_snapshot_digest(
+    version: SnapshotVersion,
     header: &SessionHeader,
     title: Option<&str>,
     transcript_arena: &[TranscriptArenaRow],
@@ -4148,7 +4243,10 @@ fn compute_canonical_snapshot_digest(
     blobs: &[SessionMoveBlob],
 ) -> Result<PayloadDigest256, SessionMoveError> {
     let mut hasher = Sha256::new();
-    hasher.update(SESSION_MOVE_SNAPSHOT_DOMAIN);
+    hasher.update(match version {
+        SnapshotVersion::V1 => SNAPSHOT_DOMAIN_V1,
+        SnapshotVersion::V2 => SESSION_MOVE_SNAPSHOT_DOMAIN,
+    });
 
     // 1. Authoritative logical session metadata (excluding volatile per-node lease fields).
     hash_u64(&mut hasher, header.session_id.as_u64());
@@ -4221,6 +4319,9 @@ fn compute_canonical_snapshot_digest(
         hash_u64(&mut hasher, rec.branch_id.as_u64());
         hasher.update([u8::from(rec.erased)]);
         hash_opt_u64(&mut hasher, rec.erased_at_unix_ms);
+        if version == SnapshotVersion::V2 {
+            hash_opt_u64(&mut hasher, rec.provider_effect_id.map(EffectId::as_u64));
+        }
         hash_canonical_value(
             &mut hasher,
             &serde_json::to_value(&rec.receipt).map_err(|error| json_err(&error))?,
@@ -4320,5 +4421,226 @@ fn hash_canonical_value(hasher: &mut Sha256, val: &Value) {
                 hash_canonical_value(hasher, value);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{ArtifactDigest, DeliveryState, PromptRegion};
+    use semver::Version;
+
+    use super::*;
+    use crate::schema::blob_ref_for_digest;
+
+    const TX_ID: MoveTxId = MoveTxId::new(1);
+    const SOURCE_NODE: NodeId = NodeId::new(1);
+    const DEST_NODE: NodeId = NodeId::new(2);
+    const SESSION: SessionId = SessionId::new(7);
+    const EFFECT: EffectId = EffectId::new(5);
+    const SOURCE_WRITER: EngineId = EngineId::new(11);
+    const DEST_WRITER: EngineId = EngineId::new(22);
+
+    struct OldMove {
+        coordinator: TwoPhaseMoveCoordinator,
+        source: SqliteSessionStore,
+        dest: SqliteSessionStore,
+        bundle: SessionMoveBundle,
+    }
+
+    fn overwrite_recorded_digest(store: &SqliteSessionStore, digest_hex: &str) {
+        let changed = store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE session_move_node_state SET snapshot_digest_hex = ?1",
+                params![digest_hex],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    impl OldMove {
+        /// A move that a build with version 1 digests prepared on the source and registered as
+        /// `Pending`. The session has one receipt that is bound to [`EFFECT`].
+        fn prepared_on_source() -> Self {
+            let branch_id = BranchId::new(1);
+            let epoch = LeaseEpoch::new(1);
+            let context_scope = ExecutionContextScope::Session {
+                session_id: SESSION,
+                branch_id,
+            };
+            let source = SqliteSessionStore::open_in_memory().unwrap();
+            source
+                .create_session(
+                    SessionHeader {
+                        session_id: SESSION,
+                        active_branch_id: branch_id,
+                        revision: 0,
+                        lease_holder: SOURCE_WRITER,
+                        lease_epoch: epoch,
+                        context_scope: context_scope.clone(),
+                        schema_version: Version::new(0, 1, 0),
+                        created_at_unix_ms: 1_700_100_000_000,
+                        updated_at_unix_ms: 1_700_100_000_000,
+                    },
+                    SOURCE_WRITER,
+                    epoch,
+                )
+                .unwrap();
+            let content = b"remembered";
+            let digest = ContentDigest::sha256_of(content);
+            source
+                .store_frozen_receipt_for_effect(
+                    &StorageFence {
+                        session_id: SESSION,
+                        branch_id,
+                        writer_id: SOURCE_WRITER,
+                        expected_rev: 0,
+                        expected_lease_epoch: epoch,
+                    },
+                    &InjectionReceipt {
+                        injection_id: "inj-old".to_owned(),
+                        module_digest: ArtifactDigest::sha256_of(b"module"),
+                        config_digest: ContentDigest::sha256_of(b"config"),
+                        renderer_version: Version::new(0, 1, 0),
+                        placement: PromptRegion::SessionStartMemory,
+                        ordering_key: "02:0:oms-memory-local:inj-old".to_owned(),
+                        rendered_content_ref: blob_ref_for_digest(&digest).unwrap(),
+                        rendered_content_digest: digest,
+                        visibility_scope: context_scope,
+                        delivery_state: DeliveryState::Frozen,
+                        delivered_at_unix_ms: None,
+                    },
+                    content,
+                    Some(EFFECT),
+                )
+                .unwrap();
+
+            let mut prepared =
+                prepare_source_move_out(&source, TX_ID, SESSION, SOURCE_NODE, DEST_NODE).unwrap();
+            for record in &mut prepared.bundle.injection_receipts {
+                record.provider_effect_id = None;
+            }
+            let v1_digest = prepared.bundle.compute_digest(SnapshotVersion::V1).unwrap();
+            let v1_hex = hex::encode(v1_digest.as_bytes());
+            prepared.bundle.snapshot_digest_bytes = *v1_digest.as_bytes();
+            prepared.bundle.snapshot_digest_hex.clone_from(&v1_hex);
+            prepared.snapshot_digest_bytes = *v1_digest.as_bytes();
+            prepared.snapshot_digest_hex.clone_from(&v1_hex);
+            overwrite_recorded_digest(&source, &v1_hex);
+
+            let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+            coordinator.register_pending_move(&prepared).unwrap();
+            Self {
+                coordinator,
+                source,
+                dest: SqliteSessionStore::open_in_memory().unwrap(),
+                bundle: prepared.bundle,
+            }
+        }
+
+        /// Stage the rows on the destination as the older build did.
+        fn stage_on_dest(&self) {
+            let mut bundle = self.bundle.clone();
+            let digest = bundle.compute_canonical_digest().unwrap();
+            bundle.snapshot_digest_bytes = *digest.as_bytes();
+            bundle.snapshot_digest_hex = hex::encode(digest.as_bytes());
+            prepare_dest_move_in(&self.dest, TX_ID, &bundle).unwrap();
+            overwrite_recorded_digest(&self.dest, &self.bundle.snapshot_digest_hex);
+        }
+    }
+
+    #[test]
+    fn move_prepared_by_older_build_fails_closed_and_can_be_aborted() {
+        let old = OldMove::prepared_on_source();
+
+        let error = prepare_source_move_out(&old.source, TX_ID, SESSION, SOURCE_NODE, DEST_NODE)
+            .unwrap_err();
+        assert!(matches!(error, SessionMoveError::OutdatedSnapshot(SESSION)));
+        assert!(error.to_string().contains("older version of OMS"));
+
+        assert!(matches!(
+            prepare_dest_move_in(&old.dest, TX_ID, &old.bundle),
+            Err(SessionMoveError::OutdatedSnapshot(SESSION))
+        ));
+        assert!(matches!(
+            old.dest.move_state(SESSION),
+            Err(SdkError::NotFound(_))
+        ));
+
+        old.stage_on_dest();
+        assert!(matches!(
+            prepare_dest_move_in(&old.dest, TX_ID, &old.bundle),
+            Err(SessionMoveError::OutdatedSnapshot(SESSION))
+        ));
+        assert!(matches!(
+            old.coordinator.record_commit_decision(
+                &old.source,
+                &old.dest,
+                TX_ID,
+                SESSION,
+                DEST_WRITER
+            ),
+            Err(SessionMoveError::OutdatedSnapshot(SESSION))
+        ));
+
+        abort_two_phase_move(
+            &old.coordinator,
+            &old.source,
+            &old.dest,
+            TX_ID,
+            SOURCE_WRITER,
+        )
+        .unwrap();
+        assert_eq!(old.source.move_state(SESSION).unwrap(), MoveState::Active);
+
+        execute_two_phase_session_move(
+            &old.coordinator,
+            &old.source,
+            &old.dest,
+            MoveTxId::new(2),
+            SESSION,
+            SOURCE_NODE,
+            DEST_NODE,
+            DEST_WRITER,
+        )
+        .unwrap();
+        assert_eq!(
+            old.dest
+                .load_receipts_for_effect(SESSION, EFFECT)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn commit_decided_by_older_build_rolls_forward() {
+        let old = OldMove::prepared_on_source();
+        old.stage_on_dest();
+        old.coordinator
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE move_2pc_transactions SET decision = 'Commit', new_dest_writer = ?1",
+                params![DEST_WRITER.as_u64()],
+            )
+            .unwrap();
+
+        let outcome = recover_two_phase_session_move(
+            &old.coordinator,
+            &old.source,
+            &old.dest,
+            TX_ID,
+            SOURCE_WRITER,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            MoveRecoveryOutcome::RolledForwardCommit(_)
+        ));
+        assert_eq!(old.source.move_state(SESSION).unwrap(), MoveState::MovedOut);
+        assert_eq!(old.dest.move_state(SESSION).unwrap(), MoveState::Active);
     }
 }

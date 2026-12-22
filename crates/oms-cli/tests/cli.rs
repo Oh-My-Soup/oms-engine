@@ -1,0 +1,570 @@
+//! Tests that run the built `oms` binary.
+
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use oms_contracts::StoreTrustRootId;
+use oms_store::{TufRepositoryPublisher, TufSigningKey};
+use serde_json::{Value, json};
+
+const API_KEY: &str = "sk-live-split-secret-0123456789";
+
+/// A directory that is removed at the end of the test.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("oms-cli-{}-{id}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn oms<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(home: &Path, args: I) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_oms"))
+        .env("HOME", home)
+        .args(args)
+        .output()
+        .expect("run oms")
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "oms failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+// ============================================================================
+// `oms run`
+// ============================================================================
+
+/// Serve one Chat Completions stream with these deltas, and return the base URL.
+fn serve_one_completion(deltas: &[Value]) -> (String, JoinHandle<()>) {
+    let mut body = String::new();
+    for delta in deltas {
+        let chunk = json!({
+            "id": "chatcmpl_1",
+            "object": "chat.completion.chunk",
+            "choices": [{ "index": 0, "delta": delta, "finish_reason": null }]
+        });
+        body.push_str("data: ");
+        body.push_str(&chunk.to_string());
+        body.push_str("\n\n");
+    }
+    body.push_str(concat!(
+        "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",",
+        "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
+        "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":4,\"total_tokens\":8}}\n\n",
+        "data: [DONE]\n\n"
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut content_length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        let mut request = vec![0u8; content_length];
+        reader.read_exact(&mut request).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    (base_url, server)
+}
+
+/// Run one turn in which the model sends `deltas`.
+fn run_turn(deltas: &[Value], json_output: bool) -> Output {
+    let dir = TempDir::new();
+    let home = dir.path("home");
+    let workspace = home.join("project");
+    let agent_dir = dir.path("agent");
+    let data_dir = dir.path("data");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&agent_dir).unwrap();
+
+    let (base_url, server) = serve_one_completion(deltas);
+    fs::write(
+        agent_dir.join("config.yml"),
+        "modelRoles:\n  default: local/mock\n",
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("models.yml"),
+        format!(
+            r#"providers:
+  local:
+    baseUrl: "{base_url}"
+    api: openai-completions
+    apiKey: "{API_KEY}"
+    models:
+      - id: mock
+        name: Mock
+        contextWindow: 131072
+        maxTokens: 1024
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut args = vec![
+        OsStr::new("run"),
+        OsStr::new("--prompt"),
+        OsStr::new("hello"),
+        OsStr::new("--oms-catalog"),
+        OsStr::new("--oms-agent-dir"),
+        agent_dir.as_os_str(),
+        OsStr::new("--workspace"),
+        workspace.as_os_str(),
+        OsStr::new("--data-dir"),
+        data_dir.as_os_str(),
+    ];
+    if json_output {
+        args.push(OsStr::new("--json"));
+    }
+    let output = oms(&home, args);
+    assert_success(&output);
+    server.join().unwrap();
+    output
+}
+
+#[test]
+fn run_redacts_a_secret_split_across_reasoning_deltas() {
+    let (head, tail) = API_KEY.split_at(9);
+    let deltas = [
+        json!({ "role": "assistant", "reasoning_content": format!("the key is {head}") }),
+        json!({ "reasoning_content": format!("{tail} ok") }),
+        json!({ "content": "done" }),
+    ];
+
+    for json_output in [true, false] {
+        let output = run_turn(&deltas, json_output);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for stream in [&stdout, &stderr] {
+            assert!(!stream.contains(API_KEY), "secret was printed: {stream}");
+            assert!(!stream.contains(tail), "secret was printed: {stream}");
+        }
+        if json_output {
+            let summary: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(summary["thinking_summary"], "the key is [REDACTED] ok");
+        } else {
+            assert!(
+                stderr.contains("[thinking] the key is [REDACTED] ok"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn run_prints_model_text_without_terminal_control_sequences() {
+    let text = "a\x1b]52;c;eA==\x07b\u{009B}2Jc";
+    let whole = [json!({ "role": "assistant", "content": text })];
+    let split = [
+        json!({ "role": "assistant", "content": "a\x1b]52;c;e" }),
+        json!({ "content": "A==\x07b\u{009B}" }),
+        json!({ "content": "2Jc" }),
+    ];
+
+    for deltas in [&whole[..], &split[..]] {
+        let output = run_turn(deltas, false);
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "ab2Jc\n");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !stderr.contains(['\x1b', '\x07', '\u{009B}']),
+            "control character on stderr: {stderr:?}"
+        );
+
+        let output = run_turn(deltas, true);
+        let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(summary["final_text"], text, "JSON keeps the original text");
+    }
+}
+
+#[test]
+fn run_prints_the_text_of_a_control_sequence_that_never_ends() {
+    let deltas = [
+        json!({ "role": "assistant", "content": "a\x1b]rest of " }),
+        json!({ "content": "the answer" }),
+    ];
+    let output = run_turn(&deltas, false);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "arest of the answer\n"
+    );
+}
+
+#[test]
+fn run_refuses_a_workspace_that_exposes_the_home_directory() {
+    let dir = TempDir::new();
+    let outside = TempDir::new();
+    let home = dir.path("home");
+    let data_dir = outside.path("data");
+    fs::create_dir_all(&home).unwrap();
+
+    for workspace in [&home, &dir.0] {
+        let output = oms(
+            &home,
+            [
+                OsStr::new("run"),
+                OsStr::new("--prompt"),
+                OsStr::new("hello"),
+                OsStr::new("--workspace"),
+                workspace.as_os_str(),
+                OsStr::new("--data-dir"),
+                data_dir.as_os_str(),
+            ],
+        );
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("home directory"), "{stderr}");
+        assert!(!data_dir.exists(), "nothing may be opened before the check");
+    }
+}
+
+// ============================================================================
+// `oms store`
+// ============================================================================
+
+/// Write a manifest and an entrypoint for `module_id`, and return both paths.
+fn write_module(dir: &TempDir, module_id: &str) -> (PathBuf, PathBuf) {
+    let file_name = module_id.replace('/', "-");
+    let manifest = dir.path(&format!("{file_name}.toml"));
+    let binary = dir.path(&file_name);
+    fs::write(
+        &manifest,
+        format!(
+            r#"manifest_schema_version = "0.1.0"
+module_id = "{module_id}"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "native_rpc_stdio"
+trust_class = "confined_native"
+entrypoint = "bin/tool"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = []
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(&binary, module_id).unwrap();
+    (manifest, binary)
+}
+
+fn publish_dev(dir: &TempDir, module_id: &str) -> Output {
+    let (manifest, binary) = write_module(dir, module_id);
+    oms(
+        &dir.0,
+        [
+            OsStr::new("--json"),
+            OsStr::new("store"),
+            OsStr::new("publish-dev"),
+            OsStr::new("--trust-root"),
+            OsStr::new("test-store"),
+            OsStr::new("--store-dir"),
+            dir.path("store").as_os_str(),
+            OsStr::new("--key-file"),
+            dir.path("store.key").as_os_str(),
+            OsStr::new("--manifest"),
+            manifest.as_os_str(),
+            OsStr::new("--binary"),
+            binary.as_os_str(),
+        ],
+    )
+}
+
+#[test]
+fn publish_dev_refuses_a_store_with_only_one_index_file() {
+    let dir = TempDir::new();
+    let init = oms(
+        &dir.0,
+        [
+            OsStr::new("store"),
+            OsStr::new("init-dev"),
+            OsStr::new("--trust-root"),
+            OsStr::new("test-store"),
+            OsStr::new("--store-dir"),
+            dir.path("store").as_os_str(),
+            OsStr::new("--key-out"),
+            dir.path("store.key").as_os_str(),
+            OsStr::new("--pubkey-out"),
+            dir.path("store.pub").as_os_str(),
+        ],
+    );
+    assert_success(&init);
+    assert_success(&publish_dev(&dir, "oms/first"));
+
+    let index_path = dir.path("store/store-index.json");
+    let sig_path = dir.path("store/store-index.sig");
+    let index = fs::read(&index_path).unwrap();
+    let signature = fs::read(&sig_path).unwrap();
+
+    fs::remove_file(&sig_path).unwrap();
+    assert!(!publish_dev(&dir, "oms/second").status.success());
+    assert_eq!(fs::read(&index_path).unwrap(), index);
+    assert!(!sig_path.exists());
+
+    fs::write(&sig_path, &signature).unwrap();
+    fs::remove_file(&index_path).unwrap();
+    assert!(!publish_dev(&dir, "oms/second").status.success());
+    assert!(!index_path.exists());
+
+    fs::write(&index_path, &index).unwrap();
+    let published = publish_dev(&dir, "oms/second");
+    assert_success(&published);
+    let summary: Value = serde_json::from_slice(&published.stdout).unwrap();
+    assert_eq!(summary["total_targets_in_index"], 2);
+}
+
+fn publish_tuf(dir: &TempDir, module_id: &str, key_in: Option<&Path>) -> Output {
+    let (manifest, binary) = write_module(dir, module_id);
+    let mut args: Vec<OsString> = vec![
+        "--json".into(),
+        "store".into(),
+        "publish-tuf".into(),
+        "--trust-root".into(),
+        "test-tuf".into(),
+        "--repo-dir".into(),
+        dir.path("repo").into_os_string(),
+        "--key-out".into(),
+        dir.path("tuf.key").into_os_string(),
+        "--pubkey-out".into(),
+        dir.path("tuf.pub").into_os_string(),
+        "--bootstrap-out".into(),
+        dir.path("root.json").into_os_string(),
+        "--manifest".into(),
+        manifest.into_os_string(),
+        "--binary".into(),
+        binary.into_os_string(),
+    ];
+    if let Some(key_path) = key_in {
+        args.push("--key-in".into());
+        args.push(key_path.into());
+    }
+    oms(&dir.0, args)
+}
+
+#[test]
+fn publish_tuf_refuses_existing_targets_that_the_key_did_not_sign() {
+    let dir = TempDir::new();
+    let key_path = dir.path("tuf.key");
+    let targets_path = dir.path("repo/targets.json");
+    assert_success(&publish_tuf(&dir, "oms/first", None));
+    let signed_targets = fs::read(&targets_path).unwrap();
+
+    let mut tampered: Value = serde_json::from_slice(&signed_targets).unwrap();
+    let mut injected = tampered["signed"]["targets"][0].clone();
+    injected["module_id"] = json!("oms/injected");
+    tampered["signed"]["targets"]
+        .as_array_mut()
+        .unwrap()
+        .push(injected);
+    let tampered = serde_json::to_vec_pretty(&tampered).unwrap();
+    fs::write(&targets_path, &tampered).unwrap();
+
+    let refused = publish_tuf(&dir, "oms/second", Some(&key_path));
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("not signed by the --key-in key"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&targets_path).unwrap(), tampered);
+    assert!(!dir.path("repo/2.targets.json").exists());
+
+    fs::write(&targets_path, &signed_targets).unwrap();
+    let published = publish_tuf(&dir, "oms/second", Some(&key_path));
+    assert_success(&published);
+    let summary: Value = serde_json::from_slice(&published.stdout).unwrap();
+    assert_eq!(summary["targets_version"], 2);
+    assert_eq!(summary["total_targets"], 2);
+}
+
+#[test]
+fn publish_tuf_refuses_to_hand_out_a_root_from_another_key() {
+    let dir = TempDir::new();
+    let attacker = TempDir::new();
+    let bootstrap_path = dir.path("root.json");
+    assert_success(&publish_tuf(&dir, "oms/first", None));
+    assert_success(&publish_tuf(&attacker, "oms/first", None));
+    let trusted_root = fs::read(&bootstrap_path).unwrap();
+    let targets = fs::read(dir.path("repo/targets.json")).unwrap();
+    fs::copy(
+        attacker.path("repo/1.root.json"),
+        dir.path("repo/1.root.json"),
+    )
+    .unwrap();
+
+    let refused = publish_tuf(&dir, "oms/second", Some(&dir.path("tuf.key")));
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("not signed by the --key-in key"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&bootstrap_path).unwrap(), trusted_root);
+    assert_eq!(fs::read(dir.path("repo/targets.json")).unwrap(), targets);
+}
+
+#[test]
+fn publish_tuf_updates_a_rotated_repository_with_a_trusted_root_copy() {
+    const EXPIRES_AT: u64 = 4_000_000_000;
+
+    let dir = TempDir::new();
+    let old_key = TufSigningKey::generate(9);
+    let new_key = TufSigningKey::generate(1);
+    let publisher =
+        TufRepositoryPublisher::new(dir.path("repo"), StoreTrustRootId::new("test-tuf").unwrap())
+            .unwrap();
+    publisher
+        .publish_initial_root(
+            1,
+            [old_key.public_key_entry()].into(),
+            &[&old_key],
+            EXPIRES_AT,
+        )
+        .unwrap();
+    publisher
+        .publish_rotated_root(
+            2,
+            1,
+            [new_key.public_key_entry()].into(),
+            &[&old_key, &new_key],
+            EXPIRES_AT,
+        )
+        .unwrap();
+    let key_path = dir.path("new.key");
+    fs::write(&key_path, new_key.keypair.secret_key_hex()).unwrap();
+
+    let refused = publish_tuf(&dir, "oms/first", Some(&key_path));
+    assert!(!refused.status.success());
+    assert!(!dir.path("root.json").exists());
+
+    fs::copy(dir.path("repo/1.root.json"), dir.path("root.json")).unwrap();
+    assert_success(&publish_tuf(&dir, "oms/first", Some(&key_path)));
+}
+
+// ============================================================================
+// `oms daemon`
+// ============================================================================
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn daemon_accepts_clients_again_after_it_ran_out_of_file_descriptors() {
+    let dir = TempDir::new();
+    let socket = dir.path("run/daemon.sock");
+    let mut daemon = KillOnDrop(
+        Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -n 32 && exec \"$0\" daemon serve --socket \"$1\"",
+            ])
+            .arg(env!("CARGO_BIN_EXE_oms"))
+            .arg(&socket)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut stdout = BufReader::new(daemon.0.stdout.take().unwrap());
+    let mut ready = String::new();
+    stdout.read_line(&mut ready).unwrap();
+    assert!(ready.contains("listening"), "daemon did not start: {ready}");
+
+    let stderr = BufReader::new(daemon.0.stderr.take().unwrap());
+    let (line_tx, line_rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let clients: Vec<UnixStream> = (0..64)
+        .map(|_| UnixStream::connect(&socket).expect("the daemon must keep listening"))
+        .collect();
+    let warning = line_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the daemon must report that it cannot accept");
+    assert!(warning.contains("cannot accept connections"), "{warning}");
+    drop(clients);
+
+    let ping = oms(
+        &dir.0,
+        [
+            OsStr::new("daemon"),
+            OsStr::new("ping"),
+            OsStr::new("--socket"),
+            socket.as_os_str(),
+        ],
+    );
+    assert_success(&ping);
+}

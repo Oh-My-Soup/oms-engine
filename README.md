@@ -61,12 +61,10 @@ Requires Rust 1.100.1. Clone these repos next to this one:
 - `oms-memory-mnemopi`, `oms-middleware-core`, `oms-observer-observational`
 - `oms-tool-board`, `oms-tool-desktop`, `oms-tool-mcp-bridge`, `oms-tool-re-disasm`, `oms-tool-shell`
 
-The end-to-end tests also need `oms-tool-files` and `oms-store-dev` next to this repo. They run debug binaries from `oms-tool-files` and `oms-tool-mcp-bridge` and compile a WebAssembly guest, so build the binaries and add the target first. From the repo root:
+The end-to-end tests also need `oms-tool-files` and `oms-store-dev` next to this repo. They build the binaries they run from `oms-tool-files` and `oms-tool-mcp-bridge`, and compile a WebAssembly guest, so add its target first. From the repo root:
 
 ```bash
 rustup target add wasm32-wasip2
-(cd ../oms-tool-files && cargo build)
-(cd ../oms-tool-mcp-bridge && cargo build)
 cargo test
 ```
 

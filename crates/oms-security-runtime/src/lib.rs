@@ -27,6 +27,6 @@ pub use http_broker::{
     parse_canonical_origin,
 };
 pub use redactor::{
-    DEFAULT_MAX_PATTERN_BYTES, ProtectedSecret, RedactorError, StreamingLiteralRedactor,
-    redact_whole,
+    DEFAULT_MAX_PATTERN_BYTES, MIN_REDACTED_KEY_BYTES, ProtectedSecret, RedactorError,
+    StreamingLiteralRedactor, redact_whole,
 };

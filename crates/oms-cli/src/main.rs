@@ -21,12 +21,15 @@
     reason = "command line output"
 )]
 
+mod terminal_text;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    pin::pin,
     process::{ExitCode, Stdio},
     sync::{
         Arc, Mutex,
@@ -41,7 +44,6 @@ use oms_contracts::{
     AuthorizationDomain, BranchId, EngineEvent, EngineId, ExecutionContextScope, InjectionReceipt,
     LeaseEpoch, ModuleManifest, ModuleTransport, ProviderAccountAffinity, PublisherId,
     RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId, StoreTrustRootId, TrustClass,
-    TurnId,
 };
 use oms_daemon::{DaemonClient, DaemonServer, DaemonServices};
 use oms_frontend_tui::{
@@ -67,11 +69,13 @@ use oms_runtime::{
     SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry,
     readonly_workspace_authority_layers,
 };
-use oms_sdk::{HttpCredentialBroker, Provider, SdkError, SessionStore, TrustedApprovalChannel};
+use oms_sdk::{
+    CancelSignal, HttpCredentialBroker, Provider, SdkError, SessionStore, TrustedApprovalChannel,
+};
 use oms_security_runtime::{
     BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES,
-    LiveEpochFence, LiveEpochs, ProtectedSecret, ScopedHttpCredentialBroker,
-    StreamingLiteralRedactor, canonical_origin,
+    LiveEpochFence, LiveEpochs, MIN_REDACTED_KEY_BYTES, ProtectedSecret,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin,
 };
 use oms_storage_sqlite::{
     MoveRecoveryOutcome, SqliteSessionStore, TwoPhaseMoveCoordinator,
@@ -79,16 +83,19 @@ use oms_storage_sqlite::{
 };
 use oms_store::{
     HostGrantStore, LegacyPluginFormat, OciArtifactRef, OciAttestationEnvelope, OciAuthAnchor,
-    OciStoreClient, OciTrustRoot, STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME, SignedTufRole,
-    StoreConfig, StoreIndex, StoreKeypair, StoreManager, TrustedStoreRoot, TufBootstrapRoot,
-    TufRemoteClient, TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey, TufTargetsRole,
-    current_target_triple, execution_context_key, import_legacy_marketplace_plugin,
+    OciStoreClient, OciTrustRoot, STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME,
+    SignedTargetEntry, SignedTufRole, StoreConfig, StoreIndex, StoreKeypair, StoreManager,
+    TrustedStoreRoot, TufBootstrapRoot, TufRemoteClient, TufRemoteStoreConfig,
+    TufRepositoryPublisher, TufSigningKey, TufTargetsRole, current_target_triple,
+    execution_context_key, import_legacy_marketplace_plugin,
     import_legacy_marketplace_plugin_with_options, package_module_tar_gz,
     package_quarantined_plugin_to_store, project_context_scope, sign_local_store,
     write_packaged_artifact_to_store,
 };
 use serde::Serialize;
 use url::Url;
+
+use crate::terminal_text::{TerminalTextFilter, clean_terminal_text, escape_json_controls};
 
 type CliResult<T> = Result<T, String>;
 
@@ -469,7 +476,7 @@ struct RunArgs {
     /// Local OMS host data directory holding `sessions.sqlite`, `memory.sqlite`, `grants.sqlite`.
     #[arg(long)]
     data_dir: PathBuf,
-    /// Workspace root directory exposed via `ConfinedFsCapBroker` under handle `"workspace"`.
+    /// Workspace root directory exposed via `ConfinedFsCapBroker` under handle `"workspace"`. Must not be or contain the home directory.
     #[arg(long)]
     workspace: PathBuf,
     /// User prompt text to send for this turn.
@@ -682,6 +689,7 @@ impl EpochProvider for LiveFenceEpochAdapter {
 struct SqliteReceiptContributionResolver {
     store: SqliteSessionStore,
     session_id: SessionId,
+    redactor: Option<StreamingLiteralRedactor>,
 }
 
 impl ContributionResolver for SqliteReceiptContributionResolver {
@@ -690,7 +698,12 @@ impl ContributionResolver for SqliteReceiptContributionResolver {
             .store
             .load_receipt_content(&receipt.injection_id, self.session_id)
             .ok()?;
-        String::from_utf8(bytes).ok()
+        // Older versions stored contributions without redacting them.
+        let safe = match &self.redactor {
+            Some(redactor) => redactor.redact_bytes(&bytes),
+            None => bytes,
+        };
+        String::from_utf8(safe).ok()
     }
 }
 
@@ -1181,21 +1194,23 @@ fn write_file_with_mode(path: &Path, content: &[u8], mode: u32) -> CliResult<()>
 
 fn build_cli_api_key_redactor(api_key: &str) -> CliResult<StreamingLiteralRedactor> {
     let max_pattern_bytes = api_key.len().max(DEFAULT_MAX_PATTERN_BYTES);
-    StreamingLiteralRedactor::new(
+    let redaction_rules = if api_key.len() < MIN_REDACTED_KEY_BYTES {
+        Vec::new()
+    } else {
         vec![ProtectedSecret::new(
             "provider_api_key",
             api_key.as_bytes().to_vec(),
             b"[REDACTED]".to_vec(),
-        )],
-        max_pattern_bytes,
-    )
-    .map_err(|error| format!("failed to build streaming secret redactor: {error}"))
+        )]
+    };
+    StreamingLiteralRedactor::new(redaction_rules, max_pattern_bytes)
+        .map_err(|error| format!("failed to build streaming secret redactor: {error}"))
 }
 
 fn print_json<T: Serialize>(value: &T) -> CliResult<()> {
     let serialized = serde_json::to_string_pretty(value)
         .map_err(|error| format!("failed to serialize JSON output: {error}"))?;
-    println!("{serialized}");
+    println!("{}", escape_json_controls(&serialized));
     Ok(())
 }
 
@@ -1304,8 +1319,11 @@ fn cmd_store_publish_dev(args: &PublishDevArgs, json_output: bool) -> CliResult<
         )
     })?;
 
-    // Preserve any existing verified targets in `store-index.json` when already signed.
-    let mut targets = if args.store_dir.join(STORE_INDEX_SIG_FILENAME).exists() {
+    // Keep the verified targets of an existing index. When only one of the two files is left,
+    // verification fails here, so the index is not replaced by an empty one.
+    let mut targets = if args.store_dir.join(STORE_INDEX_FILENAME).exists()
+        || args.store_dir.join(STORE_INDEX_SIG_FILENAME).exists()
+    {
         let existing_root = TrustedStoreRoot::new(
             trust_root_id.clone(),
             keypair.public_key_hex(),
@@ -1376,6 +1394,79 @@ fn cmd_store_publish_dev(args: &PublishDevArgs, json_output: bool) -> CliResult<
 // Subcommand 2b: `oms store publish-tuf` (Phase 2)
 // ============================================================================
 
+/// Read the targets of an existing `targets.json`, and the version that follows it.
+///
+/// The caller signs these entries again, so the file must carry a valid signature by `signer`.
+/// Expired metadata is accepted, because publishing again is how it is renewed.
+fn load_targets_signed_by(
+    signer: &TufSigningKey,
+    path: &Path,
+    trust_root_id: &StoreTrustRootId,
+) -> CliResult<(Vec<SignedTargetEntry>, u64)> {
+    let raw = fs::read(path)
+        .map_err(|error| format!("failed to read existing `{}`: {error}", path.display()))?;
+    let parsed: SignedTufRole<TufTargetsRole> = serde_json::from_slice(&raw)
+        .map_err(|error| format!("failed to parse existing `{}`: {error}", path.display()))?;
+    let valid_signatures = parsed
+        .count_valid_signatures(&BTreeMap::from([signer.public_key_entry()]))
+        .map_err(|error| {
+            format!(
+                "failed to check signatures of existing `{}`: {error}",
+                path.display()
+            )
+        })?;
+    if valid_signatures == 0 {
+        return Err(format!(
+            "existing `{}` is not signed by the --key-in key; refusing to sign its entries",
+            path.display()
+        ));
+    }
+    parsed
+        .signed
+        .validate(trust_root_id)
+        .map_err(|error| format!("existing `{}` is invalid: {error}", path.display()))?;
+    Ok((
+        parsed.signed.targets,
+        parsed.signed.version.saturating_add(1),
+    ))
+}
+
+/// Check that the operator can vouch for the `1.root.json` of an existing repository before it is
+/// handed out as the trust anchor for clients.
+///
+/// The root must be signed by `signer`, or be identical to the copy that `bootstrap_out` already
+/// holds outside the repository. A chain of rotated roots is no proof: whoever replaces
+/// `1.root.json` can also add their own signature to `2.root.json`.
+fn check_existing_root(
+    signer: &TufSigningKey,
+    root: &TufBootstrapRoot,
+    root_bytes: &[u8],
+    repo_dir: &Path,
+    bootstrap_out: &Path,
+) -> CliResult<()> {
+    let valid_signatures = root
+        .signed_root
+        .count_valid_signatures(&BTreeMap::from([signer.public_key_entry()]))
+        .map_err(|error| format!("failed to check signatures of existing 1.root.json: {error}"))?;
+    if valid_signatures > 0 {
+        return Ok(());
+    }
+    if let (Ok(repo_path), Ok(copy_path)) =
+        (fs::canonicalize(repo_dir), fs::canonicalize(bootstrap_out))
+    {
+        if !copy_path.starts_with(&repo_path)
+            && fs::read(&copy_path).is_ok_and(|copy| copy == root_bytes)
+        {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "existing `{}` is not signed by the --key-in key and does not match a trusted copy at --bootstrap-out `{}`; if the root key was rotated, put your own copy of the original 1.root.json there first",
+        repo_dir.join("1.root.json").display(),
+        bootstrap_out.display()
+    ))
+}
+
 fn cmd_store_publish_tuf(args: PublishTufArgs, json_output: bool) -> CliResult<()> {
     let trust_root_id = StoreTrustRootId::new(args.trust_root.trim())
         .map_err(|error| format!("invalid --trust-root: {error}"))?;
@@ -1441,6 +1532,15 @@ fn cmd_store_publish_tuf(args: PublishTufArgs, json_output: bool) -> CliResult<(
     let publisher = TufRepositoryPublisher::new(&args.repo_dir, trust_root_id.clone())
         .map_err(|error| format!("failed to initialize TUF repository publisher: {error}"))?;
 
+    // Preserve existing targets and bump metadata version if updating an existing TUF repo with `--key-in`.
+    // This runs before anything is written to the repository.
+    let existing_targets_path = args.repo_dir.join("targets.json");
+    let (mut targets, auto_version) = if args.key_in.is_some() && existing_targets_path.exists() {
+        load_targets_signed_by(&signer, &existing_targets_path, &trust_root_id)?
+    } else {
+        (Vec::new(), 1u64)
+    };
+
     // Preserve existing `1.root.json` if updating with `--key-in`, otherwise publish initial root v1.
     let existing_root_path = args.repo_dir.join("1.root.json");
     let (root_version, bootstrap_bytes) = if args.key_in.is_some() && existing_root_path.exists() {
@@ -1452,6 +1552,13 @@ fn cmd_store_publish_tuf(args: PublishTufArgs, json_output: bool) -> CliResult<(
         })?;
         let parsed = TufBootstrapRoot::from_json_bytes(trust_root_id.clone(), &bytes, now)
             .map_err(|error| format!("existing 1.root.json failed validation: {error}"))?;
+        check_existing_root(
+            &signer,
+            &parsed,
+            &bytes,
+            &args.repo_dir,
+            &args.bootstrap_out,
+        )?;
         (parsed.signed_root.signed.version, bytes)
     } else {
         let keys = BTreeMap::from([signer.public_key_entry()]);
@@ -1464,25 +1571,6 @@ fn cmd_store_publish_tuf(args: PublishTufArgs, json_output: bool) -> CliResult<(
         (signed_root.signed.version, bytes)
     };
     write_file_with_mode(&args.bootstrap_out, &bootstrap_bytes, 0o644)?;
-
-    // Preserve existing targets and bump metadata version if updating an existing TUF repo with `--key-in`.
-    let existing_targets_path = args.repo_dir.join("targets.json");
-    let (mut targets, auto_version) = if args.key_in.is_some() && existing_targets_path.exists() {
-        let raw = fs::read(&existing_targets_path).map_err(|error| {
-            format!(
-                "failed to read existing `{}`: {error}",
-                existing_targets_path.display()
-            )
-        })?;
-        let parsed: SignedTufRole<TufTargetsRole> = serde_json::from_slice(&raw)
-            .map_err(|error| format!("failed to parse existing targets.json: {error}"))?;
-        (
-            parsed.signed.targets,
-            parsed.signed.version.saturating_add(1),
-        )
-    } else {
-        (Vec::new(), 1u64)
-    };
 
     let meta_version = args.metadata_version.unwrap_or(auto_version);
     if meta_version == 0 {
@@ -2172,7 +2260,27 @@ async fn cmd_daemon_ping(args: DaemonPingArgs, json_output: bool) -> CliResult<(
 // Subcommand 7: `oms run`
 // ============================================================================
 
+/// Refuse a workspace that would let tools read the home directory, which holds provider keys.
+fn reject_workspace_with_home(workspace: &Path, home: Option<&Path>) -> CliResult<()> {
+    let Some(home) = home else {
+        return Ok(());
+    };
+    let workspace_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let home_canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if home_canon.starts_with(&workspace_canon) {
+        return Err(format!(
+            "--workspace `{}` is or contains the home directory `{}`, so tools could read OMS credentials; choose a project directory",
+            workspace.display(),
+            home.display()
+        ));
+    }
+    Ok(())
+}
+
 async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    reject_workspace_with_home(&args.workspace, home_dir.as_deref())?;
+
     fs::create_dir_all(&args.data_dir).map_err(|error| {
         format!(
             "failed to create --data-dir `{}`: {error}",
@@ -2284,7 +2392,15 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
 
     // 6. Configure `ScopedHttpCredentialBroker` + `StreamingLiteralRedactor` + `AnyOpenAiProvider`.
     let api_flag_override = parse_cli_api_flag(&args.api)?;
+    // Holds unredacted text: a secret can be split across deltas, so only the joined text can be
+    // redacted. Do not print it before that.
     let thinking_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let thinking_acc = Arc::clone(&thinking_buf);
+    let thinking_cb: ThinkingCallback = Arc::new(move |delta: &str| {
+        if let Ok(mut guard) = thinking_acc.lock() {
+            guard.push_str(delta);
+        }
+    });
 
     let (provider, effective_model, redactor): (
         Arc<dyn Provider>,
@@ -2312,19 +2428,6 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         })?;
 
         apply_catalog_overrides(&mut loaded, args.endpoint.as_deref(), api_flag_override)?;
-
-        let redactor_for_cb = loaded.redactor.clone();
-        let thinking_acc = Arc::clone(&thinking_buf);
-        let thinking_cb: ThinkingCallback = Arc::new(move |delta: &str| {
-            if delta.is_empty() {
-                return;
-            }
-            let clean = String::from_utf8_lossy(&redactor_for_cb.redact_bytes(delta.as_bytes()))
-                .into_owned();
-            if let Ok(mut guard) = thinking_acc.lock() {
-                guard.push_str(&clean);
-            }
-        });
 
         let ws_instructions = format!(
             "You are OMS v2, a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.",
@@ -2428,6 +2531,7 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
             Arc::new(SqliteReceiptContributionResolver {
                 store: session_store.clone(),
                 session_id,
+                redactor: redactor.clone(),
             });
         let affinity = ProviderAccountAffinity::new("oms-cli-local")
             .map_err(|error| format!("invalid account affinity: {error}"))?;
@@ -2459,23 +2563,6 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                 )
                 .with_compat(ChatCompletionsCompat::default())
                 .with_redirect_policy(RedirectPolicy::DenyAll);
-                let redactor_for_cb = redactor.clone();
-                let thinking_acc = Arc::clone(&thinking_buf);
-                let thinking_cb: ThinkingCallback = Arc::new(move |delta: &str| {
-                    if delta.is_empty() {
-                        return;
-                    }
-                    let clean = match &redactor_for_cb {
-                        Some(secrets) => {
-                            String::from_utf8_lossy(&secrets.redact_bytes(delta.as_bytes()))
-                                .into_owned()
-                        }
-                        None => delta.to_owned(),
-                    };
-                    if let Ok(mut guard) = thinking_acc.lock() {
-                        guard.push_str(&clean);
-                    }
-                });
                 let chat_provider =
                     OpenAiChatCompletionsProvider::new(provider_cfg, Arc::clone(&http_broker) as _)
                         .map_err(|error| {
@@ -2542,7 +2629,7 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         ws_handle.as_str()
     );
 
-    let redactor_for_err = redactor.clone();
+    let output_redactor = redactor.clone();
     let mut builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
         .with_epochs(epochs)
         .with_local_memory(memory)
@@ -2596,11 +2683,13 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let stream_human_stdout = !json_output;
     let event_task = tokio::spawn(async move {
         let mut saw_text_delta = false;
+        let mut text_filter = TerminalTextFilter::default();
+        let mut reasoning_filter = TerminalTextFilter::default();
         loop {
             match event_rx.recv().await {
                 Ok(EngineEvent::AssistantTextDelta { delta, .. }) => {
                     if stream_human_stdout && !delta.is_empty() {
-                        print!("{delta}");
+                        print!("{}", text_filter.push(&delta));
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort flush of streamed progress output"
@@ -2611,7 +2700,7 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                 }
                 Ok(EngineEvent::AssistantReasoningDelta { delta, .. }) => {
                     if stream_human_stdout && !delta.is_empty() {
-                        eprint!("{delta}");
+                        eprint!("{}", reasoning_filter.push(&delta));
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort flush of streamed progress output"
@@ -2625,11 +2714,14 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                     state,
                     ..
                 }) => {
+                    // The message before a tool call is complete.
+                    print!("{}", text_filter.finish());
+                    eprint!("{}", reasoning_filter.finish());
                     if stream_human_stdout {
                         eprintln!(
                             "[tool #{}: {} -> {:?}]",
                             logical_call_id.as_u64(),
-                            tool_name,
+                            clean_terminal_text(&tool_name),
                             state
                         );
                     }
@@ -2639,7 +2731,7 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                         eprintln!(
                             "[tool #{} progress] {}",
                             upd.logical_call_id.as_u64(),
-                            upd.message
+                            clean_terminal_text(&upd.message)
                         );
                     }
                 }
@@ -2648,23 +2740,39 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                         eprintln!(
                             "[tool #{} ({}) finished]",
                             result.logical_call_id.as_u64(),
-                            result.tool_name
+                            clean_terminal_text(&result.tool_name)
                         );
                     }
                 }
                 Ok(EngineEvent::TurnFailed { code, message, .. }) => {
-                    eprintln!("[turn_failed:{code}] {message}");
+                    print!("{}", text_filter.finish());
+                    eprint!("{}", reasoning_filter.finish());
+                    eprintln!(
+                        "[turn_failed:{}] {}",
+                        clean_terminal_text(&code),
+                        clean_terminal_text(&message)
+                    );
                 }
                 Ok(EngineEvent::Warning { code, message }) => {
-                    eprintln!("[warning:{code}] {message}");
+                    eprintln!(
+                        "[warning:{}] {}",
+                        clean_terminal_text(&code),
+                        clean_terminal_text(&message)
+                    );
                 }
                 Ok(EngineEvent::Error { code, message }) => {
-                    eprintln!("[error:{code}] {message}");
+                    eprintln!(
+                        "[error:{}] {}",
+                        clean_terminal_text(&code),
+                        clean_terminal_text(&message)
+                    );
                 }
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
+        print!("{}", text_filter.finish());
+        eprint!("{}", reasoning_filter.finish());
         if stream_human_stdout && saw_text_delta {
             println!();
         }
@@ -2683,7 +2791,10 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
 
     let summary = turn_res.map_err(|error| {
         let raw_msg = format!("turn execution failed: {error}");
-        scrub_text_with_optional_redactor(redactor_for_err.as_ref(), &raw_msg)
+        clean_terminal_text(&scrub_text_with_optional_redactor(
+            output_redactor.as_ref(),
+            &raw_msg,
+        ))
     })?;
     if let Err(err) = shutdown_tools_res {
         return Err(format!("failed shutting down confined tools: {err}"));
@@ -2695,7 +2806,11 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let thinking_summary = thinking_buf
         .lock()
         .ok()
-        .map(|text| text.trim().to_owned())
+        .map(|text| {
+            scrub_text_with_optional_redactor(output_redactor.as_ref(), &text)
+                .trim()
+                .to_owned()
+        })
         .filter(|text| !text.is_empty());
 
     let out = RunSummaryOutput {
@@ -2720,11 +2835,11 @@ async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         print_json(&out)?;
     } else {
         if let Some(ref thought) = out.thinking_summary {
-            eprintln!("[thinking] {thought}");
+            eprintln!("[thinking] {}", clean_terminal_text(thought));
         }
         let summary_json = serde_json::to_string(&out)
             .map_err(|error| format!("failed to serialize summary JSON: {error}"))?;
-        eprintln!("{summary_json}");
+        eprintln!("{}", escape_json_controls(&summary_json));
     }
 
     Ok(())
@@ -2933,6 +3048,24 @@ fn cmd_build(args: BuildProfileArgs, json_output: bool) -> CliResult<()> {
 // Phase 3 Subcommand 9: `oms session {move, recover-move}`
 // ============================================================================
 
+/// Use the explicit `--tx-id`, or reserve the next free one in the coordinator database, so that
+/// two concurrent moves never get the same ID.
+fn select_move_tx_id(
+    coordinator: &TwoPhaseMoveCoordinator,
+    explicit_tx_id: Option<u64>,
+    session_id: SessionId,
+    source_node_id: NodeId,
+    dest_node_id: NodeId,
+) -> CliResult<MoveTxId> {
+    match explicit_tx_id {
+        Some(0) => Err("--tx-id must be >= 1".to_owned()),
+        Some(tx_id) => Ok(MoveTxId::new(tx_id)),
+        None => coordinator
+            .reserve_next_move_tx(session_id, source_node_id, dest_node_id)
+            .map_err(|error| format!("failed to reserve a 2PC move transaction ID: {error}")),
+    }
+}
+
 fn cmd_session_move(args: &SessionMoveArgs, json_output: bool) -> CliResult<()> {
     if args.session_id == 0 {
         return Err("--session-id must be >= 1".to_owned());
@@ -2970,36 +3103,25 @@ fn cmd_session_move(args: &SessionMoveArgs, json_output: bool) -> CliResult<()> 
         )
     })?;
 
-    let tx_id_raw = match args.tx_id {
-        Some(0) => return Err("--tx-id must be >= 1".to_owned()),
-        Some(explicit) => explicit,
-        None => {
-            let mut candidate = 1u64;
-            loop {
-                let exists = coordinator
-                    .load_transaction(MoveTxId::new(candidate))
-                    .map_err(|error| {
-                        format!("failed probing coordinator tx_id {candidate}: {error}")
-                    })?
-                    .is_some();
-                if !exists {
-                    break candidate;
-                }
-                candidate = candidate
-                    .checked_add(1)
-                    .ok_or_else(|| "exhausted 2PC move transaction IDs".to_owned())?;
-            }
-        }
-    };
+    let session_id = SessionId::new(args.session_id);
+    let source_node_id = NodeId::new(args.source_node_id);
+    let dest_node_id = NodeId::new(args.dest_node_id);
+    let tx_id = select_move_tx_id(
+        &coordinator,
+        args.tx_id,
+        session_id,
+        source_node_id,
+        dest_node_id,
+    )?;
 
     let report = execute_two_phase_session_move(
         &coordinator,
         &source,
         &dest,
-        MoveTxId::new(tx_id_raw),
-        SessionId::new(args.session_id),
-        NodeId::new(args.source_node_id),
-        NodeId::new(args.dest_node_id),
+        tx_id,
+        session_id,
+        source_node_id,
+        dest_node_id,
         EngineId::new(new_writer_raw),
     )
     .map_err(|error| format!("2PC session move failed: {error}"))?;
@@ -3480,6 +3602,7 @@ fn build_any_openai_provider_from_loaded(
         Arc::new(SqliteReceiptContributionResolver {
             store: session_store,
             session_id,
+            redactor: Some(loaded.redactor.clone()),
         });
     let broker: Arc<dyn HttpCredentialBroker> = Arc::clone(&loaded.http_broker) as _;
     let any_provider = match loaded.profile.api_kind {
@@ -3853,35 +3976,7 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             }
         }
 
-        let active_turn_id = Arc::new(AtomicU64::new(1));
         let streamed_chars = Arc::new(AtomicU64::new(0));
-        let redactor_for_think = loaded.redactor.clone();
-        let active_turn_for_think = Arc::clone(&active_turn_id);
-        let streamed_chars_for_think = Arc::clone(&streamed_chars);
-        let update_tx_for_think = update_tx.clone();
-
-        let thinking_cb: ThinkingCallback = Arc::new(move |delta: &str| {
-            if delta.is_empty() {
-                return;
-            }
-            let clean = String::from_utf8_lossy(&redactor_for_think.redact_bytes(delta.as_bytes()))
-                .into_owned();
-            if clean.is_empty() {
-                return;
-            }
-            let tid = active_turn_for_think.load(Ordering::Acquire).max(1);
-            let est_tokens = ((clean.len() as u64).saturating_add(3) / 4).max(1);
-            streamed_chars_for_think.fetch_add(clean.len() as u64, Ordering::Relaxed);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "live display update; dropped when the UI is busy or gone"
-            )]
-            let _ = update_tx_for_think.try_send(InteractiveRuntimeUpdate::ThinkingDelta {
-                turn_id: TurnId::new(tid),
-                delta: clean,
-                tokens_delta: est_tokens,
-            });
-        });
 
         let ws_instructions = if expose_workspace_root {
             format!(
@@ -3892,12 +3987,14 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         } else {
             "You are OMS v2, a formally verified modular Rust coding assistant. Direct filesystem tool roots are disabled while launched from $HOME to protect local OMS credentials and grant stores; launch `oms` inside a project directory to enable workspace file tools.".to_owned()
         };
+        // No thinking callback: it gets unredacted deltas. The UI shows reasoning from
+        // `AssistantReasoningDelta` events, which the coordinator redacts across deltas.
         let provider = build_any_openai_provider_from_loaded(
             &loaded,
             epochs.clone(),
             session_store.clone(),
             session_id,
-            Some(thinking_cb),
+            None,
             Some(ws_instructions.clone()),
         )?;
 
@@ -3964,7 +4061,6 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         };
 
         let update_tx_events = update_tx.clone();
-        let active_turn_for_events = Arc::clone(&active_turn_id);
         let streamed_chars_for_events = Arc::clone(&streamed_chars);
         let event_forwarder = tokio::spawn(async move {
             let mut turn_started_at = Instant::now();
@@ -3972,12 +4068,14 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                 match coord_event_rx.recv().await {
                     Ok(ev) => {
                         match &ev {
-                            EngineEvent::TurnStarted { turn_id, .. } => {
-                                active_turn_for_events.store(turn_id.as_u64(), Ordering::Release);
+                            EngineEvent::TurnStarted { .. } => {
                                 streamed_chars_for_events.store(0, Ordering::Relaxed);
                                 turn_started_at = Instant::now();
                             }
-                            EngineEvent::AssistantTextDelta { delta, .. } if !delta.is_empty() => {
+                            EngineEvent::AssistantTextDelta { delta, .. }
+                            | EngineEvent::AssistantReasoningDelta { delta, .. }
+                                if !delta.is_empty() =>
+                            {
                                 let total_chars = streamed_chars_for_events
                                     .fetch_add(delta.len() as u64, Ordering::Relaxed)
                                     .saturating_add(delta.len() as u64);
@@ -4016,73 +4114,18 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             }
         });
 
-        let redactor_for_worker = Some(loaded.redactor);
+        let redactor_for_worker = loaded.redactor;
         let update_tx_worker = update_tx.clone();
         tokio::spawn(async move {
-            loop {
-                let maybe_prompt = tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(&mut shutdown_rx) => None,
-                    received = prompt_rx.recv() => received,
-                };
-                let Some(prompt) = maybe_prompt else {
-                    break;
-                };
-                let started = Instant::now();
-                let shutdown_requested = tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(&mut shutdown_rx) => true,
-                    turn_res = coordinator.run_turn(&prompt) => {
-                        match turn_res {
-                            Ok(summary) => {
-                                let total_tokens = summary
-                                    .usage
-                                    .input_tokens
-                                    .saturating_add(summary.usage.output_tokens);
-                                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                                let est_from_chars =
-                                    streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
-                                let out_tokens = summary.usage.output_tokens.max(est_from_chars);
-                                #[expect(
-                                    clippy::cast_precision_loss,
-                                    reason = "approximate token rate for display only"
-                                )]
-                                let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "the receiver is gone only when the TUI is shutting down"
-                                )]
-                                let _ = update_tx_worker
-                                    .send(InteractiveRuntimeUpdate::Telemetry {
-                                        tok_per_sec: tps,
-                                        context_used_tokens: (total_tokens > 0).then_some(total_tokens),
-                                    })
-                                    .await;
-                            }
-                            Err(err) => {
-                                let msg = scrub_text_with_optional_redactor(
-                                    redactor_for_worker.as_ref(),
-                                    &err.to_string(),
-                                );
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "the receiver is gone only when the TUI is shutting down"
-                                )]
-                                let _ = update_tx_worker
-                                    .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
-                                        code: "TURN_ERROR".to_owned(),
-                                        message: msg,
-                                    }))
-                                    .await;
-                            }
-                        }
-                        false
-                    }
-                };
-                if shutdown_requested {
-                    break;
-                }
-            }
+            run_tui_prompts(
+                &mut coordinator,
+                &mut prompt_rx,
+                &mut shutdown_rx,
+                &update_tx_worker,
+                &streamed_chars,
+                &redactor_for_worker,
+            )
+            .await;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort teardown after the TUI has stopped listening"
@@ -4149,8 +4192,9 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx);
     let run_res = tui_session.run_terminal().await;
 
-    // Closing `tui_session` drops `prompt_tx` AND signals `shutdown_tx` so any in-flight
-    // `coordinator.run_turn` exits cleanly via `tokio::select!` and runs confined tool teardown!
+    // Closing `tui_session` drops `prompt_tx`. `shutdown_tx` then cancels a running turn, which
+    // records its outcome in the journal before the worker stops the tool processes. A worker
+    // that takes longer than the limit below is aborted.
     drop(tui_session);
     #[expect(
         clippy::let_underscore_must_use,
@@ -4166,6 +4210,79 @@ async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     }
 
     run_res.map_err(|error| format!("interactive TUI session error: {error}"))
+}
+
+/// Run each prompt from the UI as one turn, until the UI closes or shutdown is signalled.
+async fn run_tui_prompts(
+    coordinator: &mut SessionCoordinator,
+    prompt_rx: &mut tokio::sync::mpsc::Receiver<String>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    update_tx: &tokio::sync::mpsc::Sender<InteractiveRuntimeUpdate>,
+    streamed_chars: &AtomicU64,
+    redactor: &StreamingLiteralRedactor,
+) {
+    loop {
+        let maybe_prompt = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => None,
+            received = prompt_rx.recv() => received,
+        };
+        let Some(prompt) = maybe_prompt else {
+            return;
+        };
+        let started = Instant::now();
+        // Shutdown cancels the turn instead of dropping it. A dropped turn cannot write its
+        // outcome to the journal, and the next resume would treat it as a crash.
+        let (cancel_tx, cancel_signal) = CancelSignal::channel();
+        let mut turn = pin!(coordinator.run_turn_cancellable(&prompt, cancel_signal));
+        let turn_res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => {
+                cancel_tx.send_replace(true);
+                turn.await
+            }
+            finished = &mut turn => finished,
+        };
+        match turn_res {
+            Ok(summary) => {
+                let total_tokens = summary
+                    .usage
+                    .input_tokens
+                    .saturating_add(summary.usage.output_tokens);
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let est_from_chars = streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
+                let out_tokens = summary.usage.output_tokens.max(est_from_chars);
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "approximate token rate for display only"
+                )]
+                let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the receiver is gone only when the TUI is shutting down"
+                )]
+                let _ = update_tx
+                    .send(InteractiveRuntimeUpdate::Telemetry {
+                        tok_per_sec: tps,
+                        context_used_tokens: (total_tokens > 0).then_some(total_tokens),
+                    })
+                    .await;
+            }
+            Err(err) => {
+                let msg = scrub_text_with_optional_redactor(Some(redactor), &err.to_string());
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the receiver is gone only when the TUI is shutting down"
+                )]
+                let _ = update_tx
+                    .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
+                        code: "TURN_ERROR".to_owned(),
+                        message: msg,
+                    }))
+                    .await;
+            }
+        }
+    }
 }
 
 async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -4210,7 +4327,166 @@ fn resolve_tui_workspace_policy(
 
 #[cfg(test)]
 mod tests {
+    use oms_contracts::EffectLifecycleState;
+    use oms_frontend_tui::sanitize_terminal_text;
+
     use super::*;
+
+    #[test]
+    fn complete_sequences_are_removed_like_in_the_tui() {
+        for text in [
+            "plain\n\ttext é",
+            "a\x1b]52;c;eA==\x07b",
+            "a\x1b]8;;http://x\x1b\\b",
+            "a\x1b[31mb\x1b[0m",
+            "a\x1bPq\x07\x1b\\b",
+            "a\x1bcb",
+            "a\x1b\nb",
+            "a\x07\x08\rb\x7f",
+            "a\u{202E}b",
+        ] {
+            assert_eq!(
+                clean_terminal_text(text),
+                sanitize_terminal_text(text),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_tx_ids_are_reserved_when_chosen() {
+        let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        let reserve = |session_id: u64| {
+            select_move_tx_id(
+                &coordinator,
+                None,
+                SessionId::new(session_id),
+                NodeId::new(1),
+                NodeId::new(2),
+            )
+            .unwrap()
+            .as_u64()
+        };
+        let first = reserve(10);
+        let second = reserve(11);
+        assert_ne!(first, second, "two moves must not share a transaction ID");
+    }
+
+    #[test]
+    fn run_workspace_may_be_inside_home_but_not_contain_it() {
+        let home = Path::new("/nonexistent/home/user");
+        assert!(reject_workspace_with_home(home, Some(home)).is_err());
+        assert!(reject_workspace_with_home(Path::new("/nonexistent/home"), Some(home)).is_err());
+        assert!(reject_workspace_with_home(&home.join("project"), Some(home)).is_ok());
+        assert!(
+            reject_workspace_with_home(Path::new("/nonexistent/home/user2"), Some(home)).is_ok()
+        );
+        assert!(reject_workspace_with_home(home, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_turn_records_the_outcome() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("oms-cli-shutdown-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        fs::write(
+            dir.join("config.yml"),
+            "modelRoles:\n  default: local/mock\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("models.yml"),
+            format!(
+                "providers:\n  local:\n    baseUrl: \"{base_url}\"\n    api: openai-completions\n    apiKey: \"sk-shutdown-test-key\"\n    models:\n      - id: mock\n        name: Mock\n        contextWindow: 131072\n        maxTokens: 1024\n"
+            ),
+        )
+        .unwrap();
+
+        let session_id = SessionId::new(1);
+        let epochs = LiveEpochFence::initial();
+        let store = SqliteSessionStore::open(dir.join("sessions.sqlite")).unwrap();
+        let loaded = load_live_model_from_agent_dir(&dir, None, Some(epochs.clone())).unwrap();
+        let provider = build_any_openai_provider_from_loaded(
+            &loaded,
+            epochs.clone(),
+            store.clone(),
+            session_id,
+            None,
+            None,
+        )
+        .unwrap();
+        let config = |engine_id: u64| {
+            SessionCoordinatorConfig::new(
+                EngineId::new(engine_id),
+                session_id,
+                BranchId::initial(),
+                "mock",
+            )
+        };
+        let mut coordinator =
+            SessionCoordinator::builder(config(1), store.clone(), Arc::clone(&provider))
+                .with_epochs(epochs.clone())
+                .create_session()
+                .await
+                .unwrap();
+
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel(1);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (update_tx, _update_rx) = tokio::sync::mpsc::channel(8);
+        prompt_tx.send("hello".to_owned()).await.unwrap();
+
+        // The server never answers, so the turn is still running when shutdown is signalled.
+        let shut_down_on_request = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            stream.readable().await.unwrap();
+            shutdown_tx.send(true).unwrap();
+            stream
+        };
+        let streamed_chars = AtomicU64::new(0);
+        let worker = run_tui_prompts(
+            &mut coordinator,
+            &mut prompt_rx,
+            &mut shutdown_rx,
+            &update_tx,
+            &streamed_chars,
+            &loaded.redactor,
+        );
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(shut_down_on_request, worker)
+        })
+        .await
+        .expect("the worker must stop after shutdown");
+        drop(coordinator);
+
+        let journal = store.load_journal(session_id).await.unwrap();
+        assert!(
+            journal
+                .iter()
+                .any(|entry| entry.state == EffectLifecycleState::OutcomeUnknown),
+            "the cancelled turn must write its outcome: {journal:?}"
+        );
+        let (_recovered, report) = SessionCoordinator::builder(config(2), store, provider)
+            .with_epochs(epochs)
+            .recover_session(true)
+            .await
+            .unwrap();
+        assert!(
+            report.recovered_effects.is_empty(),
+            "resume must not treat a clean exit as a crash: {report:?}"
+        );
+
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup of the test directory"
+        )]
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn t1_h4_write_file_with_mode_is_atomic_0600_and_rejects_symlinks() {
@@ -4251,6 +4527,86 @@ mod tests {
             reason = "best-effort cleanup of the test directory"
         )]
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn short_api_key_is_not_a_redaction_rule() {
+        let short = build_cli_api_key_redactor("localxx").unwrap();
+        assert_eq!(short.redact_bytes(b"src/localxx.rs"), b"src/localxx.rs");
+        let long = build_cli_api_key_redactor("localxxx").unwrap();
+        assert_eq!(long.redact_bytes(b"key localxxx"), b"key [REDACTED]");
+    }
+
+    #[test]
+    fn stored_contribution_is_redacted_when_it_is_resolved() {
+        use oms_contracts::{
+            ArtifactDigest, BlobRef, ContentDigest, DeliveryState, PromptRegion, SessionHeader,
+            StorageFence,
+        };
+
+        let secret = "sk-old-contribution-4242";
+        let session_id = SessionId::new(77);
+        let branch_id = BranchId::new(1);
+        let scope = ExecutionContextScope::Session {
+            session_id,
+            branch_id,
+        };
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let header = store
+            .create_session(
+                SessionHeader {
+                    session_id,
+                    active_branch_id: branch_id,
+                    revision: 0,
+                    lease_holder: EngineId::new(1),
+                    lease_epoch: LeaseEpoch::initial(),
+                    context_scope: scope.clone(),
+                    schema_version: "0.1.0".parse().unwrap(),
+                    created_at_unix_ms: 1,
+                    updated_at_unix_ms: 1,
+                },
+                EngineId::new(1),
+                LeaseEpoch::initial(),
+            )
+            .unwrap();
+        let content = format!("deploy with {secret}");
+        let digest = ContentDigest::sha256_of(content.as_bytes());
+        let receipt = InjectionReceipt {
+            injection_id: "inj:old".to_owned(),
+            module_digest: ArtifactDigest::sha256_of(b"module"),
+            config_digest: ContentDigest::sha256_of(b"config"),
+            renderer_version: "0.1.0".parse().unwrap(),
+            placement: PromptRegion::SessionStartMemory,
+            ordering_key: "02:old".to_owned(),
+            rendered_content_ref: BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap(),
+            rendered_content_digest: digest,
+            visibility_scope: scope,
+            delivery_state: DeliveryState::Frozen,
+            delivered_at_unix_ms: None,
+        };
+        store
+            .store_frozen_receipt(
+                &StorageFence {
+                    session_id,
+                    branch_id,
+                    writer_id: EngineId::new(1),
+                    expected_rev: header.revision,
+                    expected_lease_epoch: header.lease_epoch,
+                },
+                &receipt,
+                content.as_bytes(),
+            )
+            .unwrap();
+
+        let resolver = SqliteReceiptContributionResolver {
+            store,
+            session_id,
+            redactor: Some(build_cli_api_key_redactor(secret).unwrap()),
+        };
+        assert_eq!(
+            resolver.resolve_contribution(&receipt).as_deref(),
+            Some("deploy with [REDACTED]")
+        );
     }
 
     #[test]

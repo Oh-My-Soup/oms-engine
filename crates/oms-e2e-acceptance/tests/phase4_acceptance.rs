@@ -13,14 +13,18 @@
     reason = "test code"
 )]
 
+#[path = "support/binaries.rs"]
+mod binaries;
+
 use std::{
     collections::VecDeque,
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
+use binaries::{ensure_oms_cli_binary, ensure_oms_tool_files_binary};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use oms_board_kernel::{
     AgentId, BeadPriority, BeadRecord, BoardGovernanceState, BoardKernelError, DepEdge, FileHash,
@@ -78,65 +82,6 @@ use tokio::{
 // ============================================================================
 // Shared CLI & Mock HTTP Server Helpers
 // ============================================================================
-
-fn workspace_root_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .expect("oms-next parent root")
-        .to_path_buf()
-}
-
-fn ensure_oms_cli_binary() -> PathBuf {
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || workspace_root_dir().join("oms-engine").join("target"),
-        PathBuf::from,
-    );
-    let oms_bin = target_dir.join("debug").join("oms");
-    if oms_bin.exists() {
-        return oms_bin;
-    }
-
-    let engine_manifest = workspace_root_dir().join("oms-engine").join("Cargo.toml");
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--manifest-path",
-            engine_manifest.to_str().unwrap(),
-            "-p",
-            "oms-cli",
-            "--bin",
-            "oms",
-        ])
-        .status()
-        .expect("failed to invoke cargo build for oms-cli");
-    assert!(status.success(), "cargo build -p oms-cli failed");
-    assert!(
-        oms_bin.exists(),
-        "oms binary missing at {}",
-        oms_bin.display()
-    );
-    oms_bin
-}
-
-fn ensure_oms_tool_files_binary() -> (PathBuf, PathBuf) {
-    let repo_dir = workspace_root_dir().join("oms-tool-files");
-    let manifest_toml = repo_dir.join("oms-module.toml");
-    let bin_path = repo_dir.join("target").join("debug").join("oms-tool-files");
-    if !bin_path.exists() {
-        let status = Command::new("cargo")
-            .args([
-                "build",
-                "--manifest-path",
-                repo_dir.join("Cargo.toml").to_str().unwrap(),
-            ])
-            .status()
-            .expect("build oms-tool-files");
-        assert!(status.success(), "oms-tool-files build failed");
-    }
-    (manifest_toml, bin_path)
-}
 
 fn run_oms_cmd(oms_bin: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(oms_bin);

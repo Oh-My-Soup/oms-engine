@@ -1,13 +1,14 @@
 //! Per-user Unix Domain Socket (`0o600`) IPC server (`DaemonServer`, RFC-0001 Phase 2).
 
 use std::{
+    io::Write,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::{
@@ -26,6 +27,9 @@ use crate::{
     },
     slots::ProviderSlotBroker,
 };
+
+/// Wait after a failed accept. Without free file descriptors every attempt fails at once.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Shared bundle of all three coordination services hosted by [`DaemonServer`].
 #[derive(Clone)]
@@ -232,6 +236,9 @@ impl DaemonServer {
     }
 
     /// Spawn the accept loop onto the current Tokio runtime and return a [`DaemonServerHandle`].
+    ///
+    /// A failed accept is reported on stderr and retried, so the daemon accepts clients again
+    /// once, for example, file descriptors are free.
     pub fn spawn(self) -> DaemonServerHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let socket_path = self.socket_path.clone();
@@ -240,6 +247,7 @@ impl DaemonServer {
         let next_conn_id = Arc::new(AtomicU64::new(1));
 
         let accept_task = tokio::spawn(async move {
+            let mut accept_failing = false;
             loop {
                 tokio::select! {
                     biased;
@@ -251,6 +259,7 @@ impl DaemonServer {
                     accepted = self.listener.accept() => {
                         match accepted {
                             Ok((stream, _addr)) => {
+                                accept_failing = false;
                                 let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                                 let svc = self.services.clone();
                                 let conn_shutdown = shutdown_rx.clone();
@@ -258,8 +267,19 @@ impl DaemonServer {
                                     handle_connection(stream, conn_id, expected_uid, svc, conn_shutdown).await;
                                 });
                             }
-                            Err(_) => {
-                                break;
+                            Err(error) => {
+                                if !accept_failing {
+                                    accept_failing = true;
+                                    #[expect(
+                                        clippy::let_underscore_must_use,
+                                        reason = "a closed stderr must not stop the daemon"
+                                    )]
+                                    let _ = writeln!(
+                                        std::io::stderr(),
+                                        "warning: daemon cannot accept connections, retrying: {error}"
+                                    );
+                                }
+                                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
                             }
                         }
                     }

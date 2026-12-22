@@ -1148,23 +1148,13 @@ impl StoreManager {
         self.write_active_pointer(&pointer, context)?;
         if let Err(lock_err) = atomic_write_file(&lockfile_path, lockfile_toml.as_bytes(), 0o600) {
             // Best-effort rollback of the active pointer if persisting the lockfile fails.
-            match previous_pointer_bytes {
-                Some(prev) => {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort rollback; the lockfile write error is returned to the caller"
-                    )]
-                    let _ = atomic_write_file(&pointer_path, &prev, 0o600);
-                }
-                None => {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort rollback; the lockfile write error is returned to the caller"
-                    )]
-                    let _ = fs::remove_file(&pointer_path);
-                }
-            }
-            return Err(lock_err);
+            let rollback = match previous_pointer_bytes {
+                Some(prev) => atomic_write_file(&pointer_path, &prev, 0o600),
+                None => fs::remove_file(&pointer_path).map_err(|error| {
+                    StoreError::io(format!("remove '{}'", pointer_path.display()), error)
+                }),
+            };
+            return Err(lockfile_write_error(lock_err, &pointer_path, rollback));
         }
         Ok(())
     }
@@ -1625,6 +1615,25 @@ fn load_json_no_symlink<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, 
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Choose the error to return when `oms.lock` could not be written. A failed rollback of the
+/// active pointer is reported together with the lockfile error.
+fn lockfile_write_error(
+    lock_err: StoreError,
+    pointer_path: &Path,
+    rollback: Result<(), StoreError>,
+) -> StoreError {
+    match rollback {
+        Ok(()) => lock_err,
+        Err(rollback_err) => StoreError::io(
+            format!(
+                "{lock_err}; restoring active pointer '{}' also failed, so the new version may still be active",
+                pointer_path.display()
+            ),
+            std::io::Error::other(rollback_err.to_string()),
+        ),
+    }
+}
+
 fn context_dir_slug(context: &ExecutionContextScope) -> String {
     let key = execution_context_key(context);
     let digest = ContentDigest::sha256_of(key.as_bytes());
@@ -1645,4 +1654,40 @@ fn safe_module_key(module_id: &str) -> String {
         })
         .collect();
     format!("{slug}-{:.16}", digest.as_hex())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk_full(context: &str) -> StoreError {
+        StoreError::io(
+            context,
+            std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full"),
+        )
+    }
+
+    #[test]
+    fn failed_pointer_rollback_is_reported_with_the_lockfile_error() {
+        let pointer_path = Path::new("/data/active/ctx/module.json");
+
+        let restored = lockfile_write_error(disk_full("write oms.lock"), pointer_path, Ok(()));
+        assert_eq!(
+            restored.to_string(),
+            disk_full("write oms.lock").to_string()
+        );
+
+        let not_restored = lockfile_write_error(
+            disk_full("write oms.lock"),
+            pointer_path,
+            Err(disk_full("write module.json")),
+        )
+        .to_string();
+        assert!(not_restored.contains("write oms.lock"), "{not_restored}");
+        assert!(not_restored.contains("write module.json"), "{not_restored}");
+        assert!(
+            not_restored.contains("/data/active/ctx/module.json"),
+            "{not_restored}"
+        );
+    }
 }

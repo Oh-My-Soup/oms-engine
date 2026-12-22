@@ -43,7 +43,7 @@ pub struct CrateTcbAudit {
     pub source_dir: PathBuf,
     /// Canonical reproducible binary Merkle SHA-256 hex digest over sorted relative source paths.
     pub tree_sha256: String,
-    /// Sorted relative paths included in the Merkle tree (all regular files under `crate_dir` excluding `target/`, `.git/`, and `.DS_Store`).
+    /// Sorted relative paths included in the Merkle tree (all regular files under `crate_dir` excluding the top-level `target/` and `.git/`, and `.DS_Store`).
     pub audited_files: Vec<String>,
     /// `true` if a `build.rs` or `[package].build` compile-time script exists.
     pub has_build_rs: bool,
@@ -53,7 +53,7 @@ pub struct CrateTcbAudit {
     pub build_script_sha256: Option<String>,
     /// `true` if `Cargo.toml` declares `proc-macro = true` or `crate-type = ["proc-macro"]`.
     pub is_proc_macro: bool,
-    /// `true` if the crate root explicitly declares `#![forbid(unsafe_code)]`.
+    /// `true` if the crate root starts with inner attributes that include `#![forbid(unsafe_code)]`.
     pub forbids_unsafe: bool,
     /// `true` if any source file contains `#[allow(unsafe_code)]` / `#![allow(unsafe_code)]` / `expect(unsafe_code)`.
     pub allows_unsafe_attr: bool,
@@ -70,7 +70,8 @@ impl CrateTcbAudit {
 }
 
 /// Compute the canonical, reproducible SHA-256 Merkle digest of a Rust crate source tree
-/// (all regular files under `crate_dir`, excluding `target/`, `.git/`, and `.DS_Store`, rejecting symlinks).
+/// (all regular files under `crate_dir`, excluding the top-level `target/` and `.git/`, and `.DS_Store`,
+/// rejecting symlinks).
 pub fn compute_crate_tcb_digest(crate_dir: &Path) -> Result<String, ProfileBuildError> {
     audit_crate_tcb(crate_dir).map(|audit| audit.tree_sha256)
 }
@@ -247,8 +248,8 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         merkle_files.insert(rel.clone(), bytes.clone());
     }
 
-    // 8. Recursively walk the entire `crate_dir` (excluding `target/`, `.git/`, and `.DS_Store`,
-    //    rejecting all symlinks) so every regular file is bound into `tree_sha256`.
+    // 8. Recursively walk the entire `crate_dir` (excluding the top-level `target/` and `.git/`, and
+    //    `.DS_Store`, rejecting all symlinks) so every regular file is bound into `tree_sha256`.
     collect_crate_files_recursive(crate_dir, crate_dir, &mut merkle_files)?;
 
     // Collect and validate any explicit `[lib] path = ...` and `[[bin]] path = ...` paths.
@@ -270,22 +271,16 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
     }
 
     // 9. Audit `#![forbid(unsafe_code)]`, `allow(unsafe_code)`, `unsafe` tokens,
-    //    and `include!(...)` / `#[path = ...]` confinement across all `.rs`/`.inc` and target files.
+    //    and `include!(...)` / `#[path = ...]` confinement across all `.rs`/`.inc`, target and
+    //    build script files.
     let crate_root_rel = resolve_crate_root_rel_path(&cargo_doc, &merkle_files);
-    let forbids_unsafe = crate_root_rel
-        .and_then(|rel| merkle_files.get(&rel))
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .is_some_and(|src| {
-            let stripped = strip_comments_and_literals(src);
-            contains_crate_forbid_unsafe(&stripped)
-        });
 
     let mut scan_queue: VecDeque<String> = VecDeque::new();
     let mut scanned: BTreeSet<String> = BTreeSet::new();
 
     #[expect(
         clippy::case_sensitive_file_extension_comparisons,
-        reason = "Rust module files use a lowercase `.rs` suffix; `[lib]` and `[[bin]]` paths and directives are queued below, but a build script without that suffix is not scanned"
+        reason = "Rust module files use a lowercase `.rs` suffix; `[lib]` and `[[bin]]` paths, build scripts and directives are queued below"
     )]
     for rel in merkle_files.keys() {
         if (rel.ends_with(".rs") || rel.ends_with(".inc")) && scanned.insert(rel.clone()) {
@@ -302,9 +297,19 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
             scan_queue.push_back(rel.clone());
         }
     }
+    for rel in build_script_sources.into_keys() {
+        if scanned.insert(rel.clone()) {
+            scan_queue.push_back(rel);
+        }
+    }
 
+    let mut forbids_unsafe = false;
     let mut allows_unsafe_attr = false;
     let mut has_unsafe_token = false;
+    // A file next to `Cargo.toml` that loads other files can reach the skipped root directories.
+    let mut root_file_loads = false;
+    let mut skipped_dir_directive = false;
+    let mut sources: Vec<Vec<Token<'_>>> = Vec::new();
 
     while let Some(rel) = scan_queue.pop_front() {
         let Some(bytes) = merkle_files.get(&rel) else {
@@ -315,29 +320,59 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
                 "Rust source/include file `{rel}` in crate `{crate_name}` is not valid UTF-8: {error}"
             ))
         })?;
-        let stripped = strip_comments_and_literals(src);
-        if contains_allow_or_expect_unsafe(&stripped) {
+        let refuse = |reason: &str| {
+            ProfileBuildError::InvalidProfileSpec(format!(
+                "cannot audit Rust source/include file `{rel}` in crate `{crate_name}`: {reason}"
+            ))
+        };
+        let tokens = tokenize(src).map_err(refuse)?;
+        if crate_root_rel.as_deref() == Some(rel.as_str()) {
+            forbids_unsafe = contains_crate_forbid_unsafe(&tokens);
+        }
+        if contains_allow_or_expect_unsafe(&tokens) {
             allows_unsafe_attr = true;
         }
-        if contains_unsafe_keyword_token(&stripped) {
+        if contains_unsafe_keyword_token(&tokens) {
             has_unsafe_token = true;
+        }
+        if !rel.contains('/') {
+            if declares_target_module(&tokens) {
+                return Err(refuse(
+                    "a module next to `Cargo.toml` could load from `target/`, which is not audited",
+                ));
+            }
+            root_file_loads |= has_word(&tokens, "mod") || has_word(&tokens, "include");
         }
 
         // Validate all `include!("...")` and `#[path = "..."]` directives against crate escape,
         // and ensure every referenced in-crate file is also scanned for `unsafe` even if non-.rs.
-        let referenced = extract_include_and_path_directives(src, &rel, &crate_name)?;
+        let referenced = extract_include_and_path_directives(&tokens).map_err(refuse)?;
         for target_raw in referenced {
-            if let Some(resolved_rel) = resolve_and_validate_directive_target(
+            skipped_dir_directive |= starts_in_skipped_dir(&target_raw);
+            let resolved = resolve_and_validate_directive_target(
                 &rel,
                 &target_raw,
                 &merkle_files,
                 &crate_name,
-            )? {
+            )?;
+            for resolved_rel in resolved {
                 if scanned.insert(resolved_rel.clone()) {
                     scan_queue.push_back(resolved_rel);
                 }
             }
         }
+        sources.push(tokens);
+    }
+
+    if root_file_loads && skipped_dir_directive {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "a directive in crate `{crate_name}` could load from `target/` or `.git/` next to `Cargo.toml`, which the audit skips"
+        )));
+    }
+    if let Some(reason) = find_macro_built_directive(&sources, root_file_loads) {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "cannot audit the macros of crate `{crate_name}`: {reason}"
+        )));
     }
 
     // 10. Compute canonical binary Merkle SHA-256 over sorted `(rel_path, bytes)`.
@@ -385,10 +420,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// Check whether a raw Rust expression string contains an `unsafe` token or `allow(unsafe_code)`.
+/// Check whether a raw Rust expression string contains an `unsafe` token or `allow(unsafe_code)`,
+/// or cannot be split into tokens.
 pub(crate) fn expr_contains_unsafe(expr: &str) -> bool {
-    let stripped = strip_comments_and_literals(expr);
-    contains_unsafe_keyword_token(&stripped) || contains_allow_or_expect_unsafe(&stripped)
+    let Ok(tokens) = tokenize(expr) else {
+        return true;
+    };
+    contains_unsafe_keyword_token(&tokens) || contains_allow_or_expect_unsafe(&tokens)
 }
 
 fn has_store_archive_suffix(path: &Path) -> bool {
@@ -551,6 +589,15 @@ fn read_validated_rel_file(
             reason: "`[package].build` path must not be empty".to_owned(),
         });
     }
+    if is_skipped_path(validated.as_str()) {
+        return Err(ProfileBuildError::UnapprovedBuildScript {
+            module_id: crate_name.to_owned(),
+            crate_name: crate_name.to_owned(),
+            reason: format!(
+                "`[package].build` path `{rel_raw}` is in a directory that the audit skips"
+            ),
+        });
+    }
     let mut cur = crate_dir.to_path_buf();
     for seg in validated.segments() {
         cur.push(seg);
@@ -582,7 +629,10 @@ fn collect_crate_files_recursive(
 
     for path in entries {
         let file_name = path.file_name().and_then(|n| n.to_str());
-        if matches!(file_name, Some("target" | ".git" | ".DS_Store")) {
+        // Deeper `target` and `.git` entries can hold source files, such as `src/target/mod.rs`.
+        if file_name == Some(".DS_Store")
+            || (dir == crate_root && matches!(file_name, Some("target" | ".git")))
+        {
             continue;
         }
         let meta =
@@ -651,250 +701,391 @@ fn extract_manifest_target_paths(
     Ok(out)
 }
 
-/// Parse a Rust string literal (`"..."` or `r#*"..."#*`) starting at `bytes[start]`,
-/// returning `(decoded_string, next_index)`.
-fn parse_rust_string_literal(src: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = src.as_bytes();
-    if start >= bytes.len() {
+/// Collect the decoded target of every `include!("...")` and `#[path = "..."]`, including
+/// `path` inside `cfg_attr`.
+///
+/// A target that is not one plain string literal is an error, because the audit cannot tell
+/// which file rustc would open.
+fn extract_include_and_path_directives(tokens: &[Token<'_>]) -> Result<Vec<String>, &'static str> {
+    let mut found = Vec::new();
+    let mut rest = tokens;
+    while let [_, tail @ ..] = rest {
+        match rest {
+            [Token::Punct('#'), Token::Punct('['), attribute @ ..]
+            | [
+                Token::Punct('#'),
+                Token::Punct('!'),
+                Token::Punct('['),
+                attribute @ ..,
+            ] => {
+                let attribute = group_body(attribute).ok_or("unclosed attribute")?;
+                collect_path_attribute(attribute, &mut found)?;
+            }
+            [
+                Token::Ident {
+                    name: "include", ..
+                },
+                Token::Punct('!'),
+                Token::Punct('(' | '[' | '{'),
+                arguments @ ..,
+            ] => {
+                let arguments = group_body(arguments).ok_or("unclosed `include!`")?;
+                let ([Token::Str(text)] | [Token::Str(text), Token::Punct(',')]) = arguments else {
+                    return Err("`include!` path is not one plain string literal");
+                };
+                found.push(decode_target(text)?);
+            }
+            // `include != value` is a comparison.
+            [
+                Token::Ident {
+                    name: "include", ..
+                },
+                Token::Punct('!'),
+                next @ ..,
+            ] if next.first() != Some(&Token::Punct('=')) => {
+                return Err("`include!` without its arguments");
+            }
+            // Outside `use`, `include as usize` is a cast.
+            [Token::Ident { name: "use", .. }, ..] => {
+                let renames_include = tail
+                    .split(|token| *token == Token::Punct(';'))
+                    .next()
+                    .is_some_and(|item| {
+                        item.windows(2).any(|pair| {
+                            matches!(
+                                pair,
+                                [
+                                    Token::Ident {
+                                        name: "include",
+                                        ..
+                                    },
+                                    Token::Ident { name: "as", .. },
+                                ]
+                            )
+                        })
+                    });
+                if renames_include {
+                    return Err("`include` renamed with `as`");
+                }
+            }
+            _ => {}
+        }
+        rest = tail;
+    }
+    Ok(found)
+}
+
+/// Collect the target of a `path = "..."` attribute, also from inside `cfg_attr(predicate, ...)`.
+fn collect_path_attribute(
+    attribute: &[Token<'_>],
+    found: &mut Vec<String>,
+) -> Result<(), &'static str> {
+    match attribute {
+        [
+            Token::Ident { name: "path", .. },
+            Token::Punct('='),
+            value @ ..,
+        ] => {
+            let [Token::Str(text)] = value else {
+                return Err("`path` attribute is not one plain string literal");
+            };
+            found.push(decode_target(text)?);
+        }
+        [
+            Token::Ident {
+                name: "cfg_attr", ..
+            },
+            Token::Punct('(' | '[' | '{'),
+            arguments @ ..,
+        ] => {
+            let arguments = group_body(arguments).ok_or("unclosed `cfg_attr`")?;
+            let mut depth = 0usize;
+            let items = arguments.split(|token| {
+                match token {
+                    Token::Punct('(' | '[' | '{') => depth += 1,
+                    Token::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                depth == 0 && *token == Token::Punct(',')
+            });
+            // The first item is the predicate.
+            for item in items.skip(1) {
+                collect_path_attribute(item, found)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn decode_target(text: &str) -> Result<String, &'static str> {
+    decode_string_literal(text).ok_or("malformed escape in a `path` or `include!` literal")
+}
+
+/// Find a word in a macro of this crate that could become part of a file-loading directive.
+///
+/// A macro can join its fragments in any order, so the check does not follow the expansion.
+/// `macro_rules!` cannot create a word. A directive built by a macro of this crate therefore needs
+/// `include`, `path` or `target` in a macro definition or in the arguments of a macro call.
+fn find_macro_built_directive(
+    sources: &[Vec<Token<'_>>],
+    root_file_loads: bool,
+) -> Option<&'static str> {
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for window in sources.iter().flat_map(|tokens| tokens.windows(3)) {
+        if let [
+            Token::Ident {
+                name: "macro_rules",
+                ..
+            },
+            Token::Punct('!'),
+            Token::Ident { name, .. },
+        ]
+        | [
+            _,
+            Token::Ident { name: "as", .. },
+            Token::Ident { name, .. },
+        ] = window
+        {
+            names.insert(*name);
+        }
+    }
+    let collect = |every_call: bool| -> Vec<MacroRegion<'_, '_>> {
+        sources
+            .iter()
+            .flat_map(|tokens| macro_regions(tokens, &names, every_call))
+            .collect()
+    };
+    let mut regions = collect(false);
+    // Such a macro can define or rename a macro, so any call may reach a macro of this crate.
+    if regions
+        .iter()
+        .any(|region| has_word(region.tokens, "macro_rules") || has_word(region.tokens, "use"))
+    {
+        regions = collect(true);
+    }
+
+    if regions.iter().any(MacroRegion::has_item_rule) {
+        return Some("`attr` and `derive` rules in `macro_rules!` are not supported");
+    }
+    if root_file_loads
+        && regions
+            .iter()
+            .any(|region| has_word(region.tokens, "target"))
+    {
+        return Some(
+            "the word `target` in a macro could load a module from `target/`, which the audit skips",
+        );
+    }
+    // Without macro variables a macro only repeats its own directives, which are checked above.
+    if !sources
+        .iter()
+        .any(|tokens| tokens.contains(&Token::Punct('$')))
+    {
         return None;
     }
-    if let Some((hashes, body_start)) = try_match_raw_string_open(bytes, start) {
-        let end = skip_raw_string_body(bytes, body_start, hashes);
-        if end < body_start + 1 + hashes {
-            return None;
-        }
-        let body_end = end - 1 - hashes;
-        return Some((src.get(body_start..body_end)?.to_owned(), end));
+    if regions
+        .iter()
+        .any(|region| has_word(region.tokens, "include"))
+    {
+        return Some("the word `include` in a macro could load a file that the audit cannot see");
     }
-    if bytes.get(start) == Some(&b'"') {
-        let mut i = start + 1;
-        let mut out = String::new();
-        let mut chars = src.get(i..)?.chars();
-        while let Some(ch) = chars.next() {
-            i += ch.len_utf8();
-            if ch == '\\' {
-                let escaped = chars.next()?;
-                i += escaped.len_utf8();
-                match escaped {
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    '0' => out.push('\0'),
-                    other => out.push(other),
-                }
-                continue;
-            }
-            if ch == '"' {
-                return Some((out, i));
-            }
-            out.push(ch);
-        }
+    if regions.iter().any(MacroRegion::has_path_word) {
+        return Some("the word `path` in a macro could load a file that the audit cannot see");
     }
     None
 }
 
-/// Scan `src` (skipping comments and unrelated literals) for `include!(...)` and
-/// `#[path = "..."]` directives, returning all referenced path strings.
-fn extract_include_and_path_directives(
-    src: &str,
-    rel: &str,
-    crate_name: &str,
-) -> Result<Vec<String>, ProfileBuildError> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut found = Vec::new();
+/// Body of a `macro_rules!` definition, or the arguments of a macro call.
+struct MacroRegion<'tok, 'src> {
+    tokens: &'tok [Token<'src>],
+    is_definition: bool,
+}
 
-    while let Some(&byte) = bytes.get(i) {
-        #[expect(
-            clippy::string_slice,
-            reason = "`i` only stops beside an ASCII byte, after a whole character, or at the end, so it is a char boundary"
-        )]
-        let rest = &src[i..];
-
-        // Skip line comment
-        if rest.starts_with("//") {
-            i += 2;
-            while bytes.get(i).is_some_and(|next| *next != b'\n') {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Skip nested block comment
-        if rest.starts_with("/*") {
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-
-        // Skip unrelated string/char literals so string contents don't false-positive.
-        if let Some((hashes, after_open)) = try_match_raw_string_open(bytes, i) {
-            i = skip_raw_string_body(bytes, after_open, hashes);
-            continue;
-        }
-        if rest.starts_with("b\"") || rest.starts_with("c\"") {
-            i = skip_escaped_quoted(bytes, i + 2, b'"');
-            continue;
-        }
-        if rest.starts_with("b'") {
-            i = skip_escaped_quoted(bytes, i + 2, b'\'');
-            continue;
-        }
-        if byte == b'"' {
-            i = skip_escaped_quoted(bytes, i + 1, b'"');
-            continue;
-        }
-        if byte == b'\'' {
-            if let Some(next_idx) = try_skip_char_literal(rest) {
-                i += next_idx;
-                continue;
-            }
-        }
-
-        // Match `#[path = "..."]` (with optional whitespace)
-        if rest.starts_with("#[") {
-            let mut j = skip_ascii_whitespace(bytes, i + 2);
-            if bytes.get(j..).is_some_and(|tail| tail.starts_with(b"path"))
-                && !is_ident_continue_at(bytes, j + 4)
-            {
-                j = skip_ascii_whitespace(bytes, j + 4);
-                if bytes.get(j) == Some(&b'=') {
-                    j = skip_ascii_whitespace(bytes, j + 1);
-                    if let Some((path_val, next_j)) = parse_rust_string_literal(src, j) {
-                        found.push(path_val);
-                        i = next_j;
-                        continue;
-                    }
-                    return Err(ProfileBuildError::InvalidProfileSpec(format!(
-                        "unparseable `#[path = ...]` directive in `{rel}` of crate `{crate_name}`"
-                    )));
-                }
-            }
-        }
-
-        // Match `include!(...)` / `include![...]` / `include!{...}` (not `include_str!` / `include_bytes!`)
-        if rest.starts_with("include") {
-            let left_ok = !follows_ident_continue(bytes, i);
-            let after_word = i + "include".len();
-            let right_ok = after_word < len && !is_ident_continue_at(bytes, after_word);
-            if left_ok && right_ok {
-                let mut j = skip_ascii_whitespace(bytes, after_word);
-                if bytes.get(j) == Some(&b'!') {
-                    j = skip_ascii_whitespace(bytes, j + 1);
-                    let delimiters = match bytes.get(j) {
-                        Some(b'(') => Some((b'(', b')')),
-                        Some(b'[') => Some((b'[', b']')),
-                        Some(b'{') => Some((b'{', b'}')),
-                        _ => None,
-                    };
-                    if let Some((open, close)) = delimiters {
-                        let arg_start = skip_ascii_whitespace(bytes, j + 1);
-                        if let Some((path_val, after_arg)) =
-                            parse_rust_string_literal(src, arg_start)
-                        {
-                            found.push(path_val);
-                            i = after_arg;
-                            continue;
-                        }
-                        // Non-literal `include!(...)` (e.g. concat!(...)): scan string args inside delimiters
-                        let mut depth = 1usize;
-                        let mut scan = j + 1;
-                        while scan < len && depth > 0 {
-                            if let Some((lit, after_lit)) = parse_rust_string_literal(src, scan) {
-                                if lit.contains("..")
-                                    || lit.starts_with('/')
-                                    || lit.starts_with('\\')
-                                {
-                                    found.push(lit);
-                                }
-                                scan = after_lit;
-                                continue;
-                            }
-                            if bytes.get(scan) == Some(&open) {
-                                depth += 1;
-                            } else if bytes.get(scan) == Some(&close) {
-                                depth -= 1;
-                            }
-                            scan += 1;
-                        }
-                        i = scan;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let ch = rest.chars().next().unwrap_or(' ');
-        i += ch.len_utf8();
+impl MacroRegion<'_, '_> {
+    /// Returns `true` if the word `path` appears, except as the fragment type in `$name:path`.
+    fn has_path_word(&self) -> bool {
+        self.tokens.iter().enumerate().any(|(index, token)| {
+            let is_fragment_type = self.is_definition
+                && matches!(
+                    self.tokens.get(..index),
+                    Some([
+                        ..,
+                        Token::Punct('$'),
+                        Token::Ident { .. },
+                        Token::Punct(':')
+                    ])
+                );
+            matches!(token, Token::Ident { name: "path", .. }) && !is_fragment_type
+        })
     }
 
-    Ok(found)
+    /// Returns `true` for an `attr(...)` or `derive(...)` rule, which reads whole items that are
+    /// not in the arguments of a macro call.
+    fn has_item_rule(&self) -> bool {
+        self.is_definition
+            && (matches!(self.tokens.first(), Some(Token::Ident { .. }))
+                || self.tokens.windows(3).any(|window| {
+                    matches!(
+                        window,
+                        [
+                            Token::Punct(';'),
+                            Token::Ident {
+                                name: "attr" | "derive",
+                                ..
+                            },
+                            Token::Punct('('),
+                        ]
+                    )
+                }))
+    }
+}
+
+/// Collect every `macro_rules!` body and the arguments of calls to the macros in `names`, or of
+/// all macro calls.
+fn macro_regions<'tok, 'src>(
+    tokens: &'tok [Token<'src>],
+    names: &BTreeSet<&str>,
+    every_call: bool,
+) -> Vec<MacroRegion<'tok, 'src>> {
+    let mut regions = Vec::new();
+    let mut rest = tokens;
+    while let [_, tail @ ..] = rest {
+        let (body, is_definition) = match rest {
+            [
+                Token::Ident {
+                    name: "macro_rules",
+                    ..
+                },
+                Token::Punct('!'),
+                Token::Ident { .. },
+                Token::Punct('(' | '[' | '{'),
+                body @ ..,
+            ] => (body, true),
+            [
+                Token::Ident { name, .. },
+                Token::Punct('!'),
+                Token::Punct('(' | '[' | '{'),
+                body @ ..,
+            ] if every_call || names.contains(name) => (body, false),
+            _ => {
+                rest = tail;
+                continue;
+            }
+        };
+        regions.push(MacroRegion {
+            tokens: group_body(body).unwrap_or(body),
+            is_definition,
+        });
+        rest = tail;
+    }
+    regions
+}
+
+/// Returns `true` if `word` appears as an identifier or keyword.
+fn has_word(tokens: &[Token<'_>], word: &str) -> bool {
+    tokens
+        .iter()
+        .any(|token| matches!(token, Token::Ident { name, .. } if *name == word))
+}
+
+/// Returns `true` if the source declares a module named `target`.
+///
+/// In a source file next to `Cargo.toml` such a module loads from the build output directory,
+/// which the crate walk skips.
+fn declares_target_module(tokens: &[Token<'_>]) -> bool {
+    tokens.windows(2).any(|pair| {
+        matches!(
+            pair,
+            [
+                Token::Ident { name: "mod", .. },
+                Token::Ident { name: "target", .. },
+            ]
+        )
+    })
+}
+
+/// Returns `true` if a directive path would enter `target/` or `.git/` from the crate root.
+fn starts_in_skipped_dir(target_raw: &str) -> bool {
+    let first = target_raw
+        .split('/')
+        .find(|segment| !segment.is_empty() && *segment != ".");
+    matches!(first, Some("target" | ".git"))
+}
+
+/// Returns `true` if the crate walk leaves out this path relative to the crate root.
+fn is_skipped_path(rel: &str) -> bool {
+    rel.split('/').any(|segment| segment == ".DS_Store")
+        || matches!(rel.split('/').next(), Some("target" | ".git"))
 }
 
 /// Validate a `#[path = "..."]` or `include!("...")` target against `..` / absolute escape,
-/// and resolve it to a relative path inside `merkle_files` if present.
+/// and return every audited file it can name.
+///
+/// The base directory depends on inline modules and, inside a macro, on the calling file.
+/// Matching the end of each audited path covers every base directory.
 fn resolve_and_validate_directive_target(
     source_rel: &str,
     target_raw: &str,
     merkle_files: &BTreeMap<String, Vec<u8>>,
     crate_name: &str,
-) -> Result<Option<String>, ProfileBuildError> {
+) -> Result<Vec<String>, ProfileBuildError> {
+    let refuse = |reason: &str| {
+        ProfileBuildError::InvalidProfileSpec(format!(
+            "directive path `{}` in `{source_rel}` of crate `{crate_name}` {reason}",
+            target_raw.escape_debug()
+        ))
+    };
     if target_raw.is_empty()
         || target_raw.starts_with('/')
         || target_raw.starts_with('\\')
-        || target_raw.bytes().any(|byte| byte == 0)
         || matches!(target_raw.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
     {
-        return Err(ProfileBuildError::InvalidProfileSpec(format!(
-            "directive path `{target_raw}` in `{source_rel}` of crate `{crate_name}` escapes crate directory"
-        )));
+        return Err(refuse("escapes crate directory"));
+    }
+    // On Unix a backslash is part of a file name, on Windows it separates directories.
+    if target_raw.contains(|ch: char| ch == '\\' || ch.is_control()) {
+        return Err(refuse("contains a backslash or a control character"));
     }
 
     let mut clean_segments: Vec<&str> = Vec::new();
-    for seg in target_raw.split(['/', '\\']) {
+    for seg in target_raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if seg == ".." {
-            return Err(ProfileBuildError::InvalidProfileSpec(format!(
-                "directive path `{target_raw}` in `{source_rel}` of crate `{crate_name}` contains forbidden `..` traversal"
-            )));
+            return Err(refuse("contains forbidden `..` traversal"));
         }
         clean_segments.push(seg);
     }
-
-    let crate_rel_candidate = clean_segments.join("/");
-
-    // Rust resolves `include!` and `#[path = ...]` relative to the declaring file's directory.
-    let parent_dir = Path::new(source_rel)
-        .parent()
-        .and_then(|parent| parent.to_str())
-        .unwrap_or("");
-    let file_rel_candidate = if parent_dir.is_empty() {
-        crate_rel_candidate.clone()
-    } else {
-        format!("{parent_dir}/{crate_rel_candidate}")
-    };
-
-    if merkle_files.contains_key(&file_rel_candidate) {
-        return Ok(Some(file_rel_candidate));
+    if clean_segments.is_empty() {
+        // `#[path = "."]` keeps the modules inside an inline module in the same directory.
+        return Ok(Vec::new());
     }
-    if merkle_files.contains_key(&crate_rel_candidate) {
-        return Ok(Some(crate_rel_candidate));
+
+    if clean_segments.contains(&".DS_Store") {
+        return Err(refuse("names a file that the audit skips"));
     }
-    Ok(None)
+    let clean = clean_segments.join("/");
+
+    let resolved: Vec<String> = merkle_files
+        .keys()
+        .filter(|rel| {
+            rel.strip_suffix(clean.as_str())
+                .is_some_and(|base| base.is_empty() || base.ends_with('/'))
+        })
+        .cloned()
+        .collect();
+    // On an inline module the path names a directory, whose `.rs` files are all scanned.
+    let directory = format!("/{clean}/");
+    if resolved.is_empty()
+        && !merkle_files
+            .keys()
+            .any(|rel| format!("/{rel}").contains(&directory))
+    {
+        return Err(refuse("does not name an audited file"));
+    }
+    Ok(resolved)
 }
 
 fn normalize_rel_path(rel: &Path) -> Result<String, ProfileBuildError> {
@@ -988,269 +1179,403 @@ pub(crate) fn compute_merkle_root_hex(files: &BTreeMap<String, Vec<u8>>) -> Stri
 }
 
 // ============================================================================
-// Rust Comment / Literal Stripper & Safety Token Scanner
+// Rust Tokenizer & Safety Token Scanner
 // ============================================================================
 
-/// Replace all Rust comments (`//`, nested `/* ... */`) and string/char/raw-string literals
-/// with spaces so downstream keyword & attribute scanners never false-positive on comments
-/// or literals while preserving exact identifier boundaries.
-pub(crate) fn strip_comments_and_literals(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
+/// One token of Rust source. The tokenizer drops whitespace and comments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token<'src> {
+    /// Identifier or keyword. A raw identifier is stored without its `r#`.
+    Ident { name: &'src str, raw: bool },
+    /// Source text of a `"..."` or `r"..."` literal without a suffix.
+    Str(&'src str),
+    /// Number, lifetime, or any other literal.
+    Opaque,
+    /// Any other character.
+    Punct(char),
+}
 
-    while let Some(&byte) = bytes.get(i) {
-        #[expect(
-            clippy::string_slice,
-            reason = "`i` only stops beside an ASCII byte, after a whole character, or at the end, so it is a char boundary"
-        )]
-        let rest = &src[i..];
+/// Split Rust source into tokens with the same literal and comment boundaries as rustc.
+///
+/// Source that rustc could split differently is an error, because code could hide in the difference.
+fn tokenize(src: &str) -> Result<Vec<Token<'_>>, &'static str> {
+    let mut rest = skip_shebang(src)?;
+    let mut tokens = Vec::new();
+    loop {
+        rest = skip_trivia(rest)?;
+        if rest.is_empty() {
+            return Ok(tokens);
+        }
+        let (token, after) = next_token(rest)?;
+        tokens.push(token);
+        rest = after;
+    }
+}
 
-        // 1. Line comment `//...`
+/// Skip a byte order mark and a `#!` line. `#![` starts an attribute, not a `#!` line.
+fn skip_shebang(src: &str) -> Result<&str, &'static str> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    let mut rest = src;
+    if let Some(line) = src.strip_prefix("#!") {
+        let next = line.trim_start_matches(is_rust_whitespace);
+        if next.starts_with("//") || next.starts_with("/*") {
+            return Err("comment after a leading `#!`");
+        }
+        if !next.starts_with('[') {
+            rest = line.split_once('\n').map_or("", |(_, after)| after);
+        }
+    }
+    if rest
+        .trim_start_matches(is_rust_whitespace)
+        .starts_with("---")
+    {
+        return Err("frontmatter is not supported");
+    }
+    Ok(rest)
+}
+
+/// Skip whitespace, line comments and nested block comments.
+fn skip_trivia(mut rest: &str) -> Result<&str, &'static str> {
+    loop {
+        rest = rest.trim_start_matches(is_rust_whitespace);
         if rest.starts_with("//") {
-            out.push(' ');
-            i += 2;
-            while bytes.get(i).is_some_and(|next| *next != b'\n') {
-                i += 1;
+            rest = rest.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            rest = skip_block_comment(body)?;
+        } else {
+            return Ok(rest);
+        }
+    }
+}
+
+fn skip_block_comment(mut body: &str) -> Result<&str, &'static str> {
+    let mut depth = 1usize;
+    while depth > 0 {
+        if let Some(after) = body.strip_prefix("/*") {
+            depth += 1;
+            body = after;
+        } else if let Some(after) = body.strip_prefix("*/") {
+            depth -= 1;
+            body = after;
+        } else {
+            let mut chars = body.chars();
+            if chars.next().is_none() {
+                return Err("unterminated block comment");
             }
-            continue;
+            body = chars.as_str();
         }
+    }
+    Ok(body)
+}
 
-        // 2. Nested block comment `/* ... /* ... */ ... */`
-        if rest.starts_with("/*") {
-            out.push(' ');
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes.get(i) == Some(&b'\n') {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
+/// Read the token at the start of `rest`, which must not be empty or start with trivia.
+fn next_token(rest: &str) -> Result<(Token<'_>, &str), &'static str> {
+    let word = word_prefix(rest);
+    let after = rest.get(word.len()..).unwrap_or_default();
+    if starts_with_digit(word) {
+        return Ok((Token::Opaque, after));
+    }
+    let mut after_chars = after.chars();
+    let next = after_chars.next();
+    let tail = after_chars.as_str();
+    match (word, next) {
+        ("r" | "br" | "cr", Some('"' | '#')) => raw_token(rest, word, after),
+        ("" | "b" | "c", Some('"')) => {
+            let end = skip_escaped(tail, '"').ok_or("unterminated string literal")?;
+            let token = if word.is_empty() {
+                Token::Str(text_before(rest, end))
+            } else {
+                Token::Opaque
+            };
+            Ok(with_suffix(token, end))
+        }
+        ("" | "b", Some('\'')) => {
+            if let Some(end) = skip_char_literal(tail) {
+                return Ok(with_suffix(Token::Opaque, end));
             }
-            continue;
+            let lifetime = word_prefix(tail);
+            let end = tail.get(lifetime.len()..).unwrap_or_default();
+            if word == "b" || lifetime.is_empty() || end.starts_with('\'') {
+                return Err("malformed character literal");
+            }
+            Ok((Token::Opaque, end))
         }
+        ("", Some(punct)) => Ok((Token::Punct(punct), tail)),
+        _ => Ok((
+            Token::Ident {
+                name: word,
+                raw: false,
+            },
+            after,
+        )),
+    }
+}
 
-        // 3. Raw strings: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`
-        if let Some((hashes, after_open_quote)) = try_match_raw_string_open(bytes, i) {
-            out.push(' ');
-            i = skip_raw_string_body(bytes, after_open_quote, hashes);
-            continue;
+/// Read a raw identifier, or a raw string whose `prefix` is `r`, `br` or `cr`.
+fn raw_token<'src>(
+    rest: &'src str,
+    prefix: &str,
+    after_prefix: &'src str,
+) -> Result<(Token<'src>, &'src str), &'static str> {
+    let unhashed = after_prefix.trim_start_matches('#');
+    let hashes = after_prefix.len() - unhashed.len();
+    let Some(mut body) = unhashed.strip_prefix('"') else {
+        let name = word_prefix(unhashed);
+        if prefix == "r" && hashes == 1 && !name.is_empty() && !starts_with_digit(name) {
+            let after = unhashed.get(name.len()..).unwrap_or_default();
+            return Ok((Token::Ident { name, raw: true }, after));
         }
+        return Err("malformed raw string literal");
+    };
+    let end = loop {
+        let (_, tail) = body
+            .split_once('"')
+            .ok_or("unterminated raw string literal")?;
+        if let Some((marks, end)) = tail.split_at_checked(hashes) {
+            if marks.bytes().all(|byte| byte == b'#') {
+                break end;
+            }
+        }
+        body = tail;
+    };
+    let text = text_before(rest, end);
+    // Before edition 2021 `cr"..."` is the word `cr` and an ordinary string, which can end elsewhere.
+    if prefix == "cr" && (text.contains('\\') || text.matches('"').count() != 2) {
+        return Err("raw C string that older editions read differently");
+    }
+    let token = if prefix == "r" {
+        Token::Str(text)
+    } else {
+        Token::Opaque
+    };
+    Ok(with_suffix(token, end))
+}
 
-        // 4. Byte or C-string prefix `b"..."`, `c"..."` or byte char literal `b'...'`
-        if rest.starts_with("b\"") || rest.starts_with("c\"") {
-            out.push(' ');
-            i = skip_escaped_quoted(bytes, i + 2, b'"');
-            continue;
+/// Skip a literal body with backslash escapes up to and including `quote`.
+fn skip_escaped(mut body: &str, quote: char) -> Option<&str> {
+    loop {
+        let at = body.find(['\\', quote])?;
+        let mut chars = body.get(at..)?.chars();
+        if chars.next()? == quote {
+            return Some(chars.as_str());
         }
-        if rest.starts_with("b'") {
-            out.push(' ');
-            i = skip_escaped_quoted(bytes, i + 2, b'\'');
-            continue;
-        }
+        chars.next()?;
+        body = chars.as_str();
+    }
+}
 
-        // 5. Ordinary string literal `"..."`
-        if byte == b'"' {
-            out.push(' ');
-            i = skip_escaped_quoted(bytes, i + 1, b'"');
-            continue;
-        }
+/// Skip a character literal whose opening quote was already read. `None` for a lifetime.
+fn skip_char_literal(body: &str) -> Option<&str> {
+    let mut chars = body.chars();
+    match chars.next()? {
+        '\\' => skip_escaped(body, '\''),
+        '\'' => None,
+        _ => chars.as_str().strip_prefix('\''),
+    }
+}
 
-        // 6. Character literal `'x'` or `'\...'` (carefully distinguished from lifetimes `'a`, `'static`)
-        if byte == b'\'' {
-            if let Some(next_idx) = try_skip_char_literal(rest) {
-                out.push(' ');
-                i += next_idx;
+/// Add the literal suffix that rustc reads as part of the token, as in `"text"suffix`.
+fn with_suffix<'src>(token: Token<'src>, after: &'src str) -> (Token<'src>, &'src str) {
+    let suffix = word_prefix(after);
+    if suffix.is_empty() || starts_with_digit(suffix) {
+        return (token, after);
+    }
+    (Token::Opaque, after.get(suffix.len()..).unwrap_or_default())
+}
+
+/// The part of `whole` before `rest`, which must be the end of `whole`.
+fn text_before<'src>(whole: &'src str, rest: &str) -> &'src str {
+    whole.get(..whole.len() - rest.len()).unwrap_or_default()
+}
+
+/// The longest start of `text` made of identifier characters or digits.
+fn word_prefix(text: &str) -> &str {
+    let end = text
+        .find(|ch: char| {
+            let is_word = if ch.is_ascii() {
+                ch == '_' || ch.is_ascii_alphanumeric()
+            } else {
+                !is_rust_whitespace(ch)
+            };
+            !is_word
+        })
+        .unwrap_or(text.len());
+    text.get(..end).unwrap_or_default()
+}
+
+fn starts_with_digit(text: &str) -> bool {
+    text.starts_with(|ch: char| ch.is_ascii_digit())
+}
+
+fn is_rust_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n'
+            | '\u{b}'
+            | '\u{c}'
+            | '\r'
+            | ' '
+            | '\u{85}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// Decode the source text of a [`Token::Str`]. `None` for an escape that rustc rejects.
+fn decode_string_literal(text: &str) -> Option<String> {
+    if let Some(raw) = text.strip_prefix('r') {
+        let quoted = raw.trim_matches('#');
+        return quoted
+            .strip_prefix('"')?
+            .strip_suffix('"')
+            .map(str::to_owned);
+    }
+    let mut rest = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut decoded = String::with_capacity(rest.len());
+    while let Some((plain, escape)) = rest.split_once('\\') {
+        decoded.push_str(plain);
+        let mut chars = escape.chars();
+        let kind = chars.next()?;
+        rest = chars.as_str();
+        let ch = match kind {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            '0' => '\0',
+            '\\' | '\'' | '"' => kind,
+            'x' => {
+                let (digits, after) = rest.split_at_checked(2)?;
+                rest = after;
+                parse_hex_char(digits).filter(char::is_ascii)?
+            }
+            'u' => {
+                let (digits, after) = rest.strip_prefix('{')?.split_once('}')?;
+                rest = after;
+                parse_hex_char(&digits.replace('_', ""))?
+            }
+            // rustc turns CRLF into LF first, so a CR here also ends the line.
+            '\n' | '\r' => {
+                rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
                 continue;
             }
-        }
-
-        // Normal code character (decode full UTF-8 scalar cleanly)
-        let ch = rest.chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
+            _ => return None,
+        };
+        decoded.push(ch);
     }
-
-    out
+    decoded.push_str(rest);
+    Some(decoded)
 }
 
-fn try_match_raw_string_open(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
-    if follows_ident_continue(bytes, start) {
+fn parse_hex_char(digits: &str) -> Option<char> {
+    // `from_str_radix` alone would also accept a leading `+`.
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    let mut i = match bytes.get(start) {
-        Some(b'b' | b'c') if bytes.get(start + 1) == Some(&b'r') => start + 2,
-        Some(b'r') => start + 1,
-        _ => return None,
-    };
-
-    let mut hashes = 0usize;
-    while bytes.get(i) == Some(&b'#') {
-        hashes += 1;
-        i += 1;
-    }
-    if bytes.get(i) == Some(&b'"') {
-        Some((hashes, i + 1))
-    } else {
-        None
-    }
+    char::from_u32(u32::from_str_radix(digits, 16).ok()?)
 }
 
-fn skip_raw_string_body(bytes: &[u8], mut i: usize, hashes: usize) -> usize {
-    while let Some(&byte) = bytes.get(i) {
-        if byte == b'"' {
-            let mut matched = 0usize;
-            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
-                matched += 1;
-            }
-            if matched == hashes {
-                return i + 1 + hashes;
-            }
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_escaped_quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
-    let len = bytes.len();
-    while let Some(&byte) = bytes.get(i) {
-        if byte == b'\\' {
-            i = (i + 2).min(len);
-            continue;
-        }
-        if byte == quote {
-            return i + 1;
-        }
-        i += 1;
-    }
-    len
-}
-
-fn try_skip_char_literal(tail: &str) -> Option<usize> {
-    // tail starts with `'`
-    let mut chars = tail.strip_prefix('\'')?.chars();
-    let first = chars.next()?;
-    if first == '\\' {
-        // Escaped char literal `'\n'`, `'\x7f'`, `'\u{1F600}'`, `'\''`
-        let bytes = tail.as_bytes();
-        let mut i = 2; // skip `'\`
-        if i < bytes.len() {
-            i += 1; // skip escaped initial char (even if `'`)
-        }
-        while i <= 16 {
-            match bytes.get(i)? {
-                b'\'' => return Some(i + 1),
-                b'\n' => return None,
-                _ => i += 1,
-            }
-        }
-        None
-    } else if first != '\'' && first != '\n' && first != '\r' {
-        if chars.as_str().starts_with('\'') {
-            Some(1 + first.len_utf8() + 1)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-fn is_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn is_ident_continue_at(bytes: &[u8], index: usize) -> bool {
-    bytes.get(index).copied().is_some_and(is_ident_continue)
-}
-
-fn follows_ident_continue(bytes: &[u8], index: usize) -> bool {
-    index
-        .checked_sub(1)
-        .is_some_and(|previous| is_ident_continue_at(bytes, previous))
-}
-
-fn skip_ascii_whitespace(bytes: &[u8], mut index: usize) -> usize {
-    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
-        index += 1;
-    }
-    index
-}
-
-/// Tokenize stripped Rust code into identifier words and single punctuation characters.
-fn compact_no_ws(source: &str) -> String {
-    source.chars().filter(|ch| !ch.is_whitespace()).collect()
-}
-
-/// Returns `true` if crate-level `#![forbid(...unsafe_code...)]` appears in stripped source.
-fn contains_crate_forbid_unsafe(stripped: &str) -> bool {
-    let compact = compact_no_ws(stripped);
-    let mut remaining = compact.as_str();
-    while let Some((_, body)) = remaining.split_once("#![forbid(") {
-        if let Some((inside, after)) = body.split_once(")]") {
-            if inside
-                .split(',')
-                .any(|item| item == "unsafe_code" || item == "rust::unsafe_code")
-            {
-                return true;
-            }
-            remaining = after;
-        } else {
-            break;
-        }
-    }
-    false
-}
-
-/// Returns `true` if `allow(...unsafe_code...)` or `expect(...unsafe_code...)` appears in stripped source.
-fn contains_allow_or_expect_unsafe(stripped: &str) -> bool {
-    let compact = compact_no_ws(stripped);
-    for needle in ["allow(", "expect("] {
-        let mut remaining = compact.as_str();
-        while let Some((_, body)) = remaining.split_once(needle) {
-            if let Some((inside, after)) = body.split_once(')') {
-                if inside
-                    .split(',')
-                    .any(|item| item == "unsafe_code" || item == "rust::unsafe_code")
-                {
-                    return true;
+/// The tokens of a group whose opening delimiter was already read. `None` if it is not closed.
+fn group_body<'tok, 'src>(tokens: &'tok [Token<'src>]) -> Option<&'tok [Token<'src>]> {
+    let mut depth = 1usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Punct('(' | '[' | '{') => depth += 1,
+            Token::Punct(')' | ']' | '}') => {
+                depth -= 1;
+                if depth == 0 {
+                    return tokens.get(..index);
                 }
-                remaining = after;
-            } else {
-                break;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Returns `true` if the source starts with inner attributes that include `#![forbid(unsafe_code)]`.
+///
+/// The same attribute inside a nested module does not cover the crate, so later tokens do not count.
+fn contains_crate_forbid_unsafe(tokens: &[Token<'_>]) -> bool {
+    let mut rest = tokens;
+    while let [
+        Token::Punct('#'),
+        Token::Punct('!'),
+        Token::Punct('['),
+        tail @ ..,
+    ] = rest
+    {
+        let Some(attribute) = group_body(tail) else {
+            return false;
+        };
+        if let [
+            Token::Ident { name: "forbid", .. },
+            Token::Punct('('),
+            lints @ ..,
+            Token::Punct(')'),
+        ] = attribute
+        {
+            let forbids = lints
+                .split(|token| *token == Token::Punct(','))
+                .any(|lint| {
+                    matches!(
+                        lint,
+                        [Token::Ident {
+                            name: "unsafe_code",
+                            ..
+                        }]
+                    )
+                });
+            if forbids {
+                return true;
             }
         }
+        rest = tail.get(attribute.len() + 1..).unwrap_or_default();
     }
     false
 }
 
-/// Returns `true` if standalone identifier token `unsafe` (not `r#unsafe` or `my_unsafe_var`) appears.
-fn contains_unsafe_keyword_token(stripped: &str) -> bool {
-    let bytes = stripped.as_bytes();
-    let target = b"unsafe";
-    let mut i = 0usize;
-    while let Some(window) = bytes.get(i..i + target.len()) {
-        if window == target {
-            let is_raw_ident = bytes.get(..i).is_some_and(|before| before.ends_with(b"r#"));
-            let left_ok = !is_raw_ident && !follows_ident_continue(bytes, i);
-            let right_ok = !is_ident_continue_at(bytes, i + target.len());
-            if left_ok && right_ok {
+/// Returns `true` if `allow(...unsafe_code...)` or `expect(...unsafe_code...)` appears.
+fn contains_allow_or_expect_unsafe(tokens: &[Token<'_>]) -> bool {
+    let mut rest = tokens;
+    while let [_, tail @ ..] = rest {
+        if let [
+            Token::Ident {
+                name: "allow" | "expect",
+                ..
+            },
+            Token::Punct('('),
+            lints @ ..,
+        ] = rest
+        {
+            let overrides = lints
+                .iter()
+                .take_while(|token| **token != Token::Punct(')'))
+                .any(|token| {
+                    matches!(
+                        token,
+                        Token::Ident {
+                            name: "unsafe_code",
+                            ..
+                        }
+                    )
+                });
+            if overrides {
                 return true;
             }
         }
-        i += 1;
+        rest = tail;
     }
     false
+}
+
+/// Returns `true` if the keyword `unsafe` (not `r#unsafe` or `my_unsafe_var`) appears.
+fn contains_unsafe_keyword_token(tokens: &[Token<'_>]) -> bool {
+    tokens.contains(&Token::Ident {
+        name: "unsafe",
+        raw: false,
+    })
 }
 
 #[cfg(test)]
@@ -1276,10 +1601,10 @@ pub fn tricky<'a, 'static_like>(input: &'a str) -> &'a str {
     input
 }
 "###;
-        let stripped = strip_comments_and_literals(sample);
-        assert!(contains_crate_forbid_unsafe(&stripped));
-        assert!(!contains_allow_or_expect_unsafe(&stripped));
-        assert!(!contains_unsafe_keyword_token(&stripped));
+        let tokens = tokenize(sample).expect("tokenize sample");
+        assert!(contains_crate_forbid_unsafe(&tokens));
+        assert!(!contains_allow_or_expect_unsafe(&tokens));
+        assert!(!contains_unsafe_keyword_token(&tokens));
     }
 
     #[test]
@@ -1288,10 +1613,119 @@ pub fn tricky<'a, 'static_like>(input: &'a str) -> &'a str {
 #[expect(unsafe_code)]
 pub unsafe fn raw_fn() {}
 ";
-        let stripped = strip_comments_and_literals(sample);
-        assert!(!contains_crate_forbid_unsafe(&stripped));
-        assert!(contains_allow_or_expect_unsafe(&stripped));
-        assert!(contains_unsafe_keyword_token(&stripped));
+        let tokens = tokenize(sample).expect("tokenize sample");
+        assert!(!contains_crate_forbid_unsafe(&tokens));
+        assert!(contains_allow_or_expect_unsafe(&tokens));
+        assert!(contains_unsafe_keyword_token(&tokens));
+    }
+
+    #[test]
+    fn literals_end_where_rustc_ends_them() {
+        // Each literal holds or looks like it holds a quote. `unsafe` after it is real code.
+        for literal in [
+            r#"'"'"#,
+            r"'\''",
+            r"b'\''",
+            r"'\u{2____________________2}'",
+            r##"r#"a"b"#"##,
+            r#"r"\""#,
+            r#""\"""#,
+            r#"br"\""#,
+            // `r` is the suffix of the first string, so the second one has escapes.
+            r#""x"r"\"""#,
+            // Before edition 2021 this is the word `ab` and the lifetime `'c`.
+            "ab'c",
+            "r#r",
+            "/* /* \" */ */",
+        ] {
+            let source = format!("m!({literal}); fn f() {{ unsafe {{}} }} // \" '");
+            let tokens = tokenize(&source).expect("tokenize literal");
+            assert!(contains_unsafe_keyword_token(&tokens), "{literal}");
+        }
+    }
+
+    #[test]
+    fn first_line_cannot_hide_the_code_after_it() {
+        for first_line in ["#!/usr/bin/env \"", "\u{feff}#!/usr/bin/env r#\"", "#! '"] {
+            let source = format!("{first_line}\nunsafe {{}}\n");
+            let tokens = tokenize(&source).expect("tokenize shebang source");
+            assert!(contains_unsafe_keyword_token(&tokens), "{first_line}");
+        }
+        assert!(contains_crate_forbid_unsafe(
+            &tokenize("#!\n[forbid(unsafe_code)]").expect("tokenize attribute")
+        ));
+    }
+
+    #[test]
+    fn tokenizer_refuses_source_it_cannot_split_like_rustc() {
+        for source in [
+            "/* /* */",
+            "\"open",
+            "r#\"open\"",
+            "'ab'",
+            "b'ab'",
+            "br##x",
+            r#"cr"\""#,
+            "#!/* c */[forbid(unsafe_code)]",
+            "---\n\"\n---\n",
+        ] {
+            assert!(tokenize(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn string_literals_decode_like_rustc() {
+        for (literal, expected) in [
+            (r#""\x2e\u{2_e}/a""#, Some("../a")),
+            ("\"a\\\n   /b\"", Some("a/b")),
+            ("\"a\\\r\n\t/b\"", Some("a/b")),
+            (r#""\n\t\r\0\\\'\"""#, Some("\n\t\r\0\\'\"")),
+            (r##"r#"\x2e"#"##, Some(r"\x2e")),
+            (r#""\x+1""#, None),
+            (r#""\xff""#, None),
+            (r#""\u{110000}""#, None),
+            (r#""\q""#, None),
+        ] {
+            assert_eq!(
+                decode_string_literal(literal).as_deref(),
+                expected,
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    fn directives_skip_comments_strings_and_other_attributes() {
+        let sample = r##"
+//! #[path = "../a.rs"]
+/* include!("../b.rs") */
+const TEXT: &str = r#"#[path = "../c.rs"] include!("../d.rs")"#;
+#[cfg_attr(all(), serde(path = "../e.rs"), doc = "x")]
+#[cfg_attr(path = "../f.rs", allow(dead_code))]
+#[path::helper]
+struct Options { include: bool }
+fn check(options: &Options, include: bool) -> bool {
+    include != (options.include) && include as usize == 1 && include_str!("../g.txt").is_empty()
+}
+"##;
+        let tokens = tokenize(sample).expect("tokenize sample");
+        assert_eq!(extract_include_and_path_directives(&tokens), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn directives_built_by_a_macro_are_refused() {
+        for source in [
+            "macro_rules! m { ($file:literal) => { include!($file); } }",
+            "macro_rules! m { ($file:literal) => { #[path = $file] mod a; } }",
+            "use std::include as load;",
+            "m!(include !);",
+        ] {
+            let tokens = tokenize(source).expect("tokenize macro");
+            assert!(
+                extract_include_and_path_directives(&tokens).is_err(),
+                "{source}"
+            );
+        }
     }
 
     #[test]

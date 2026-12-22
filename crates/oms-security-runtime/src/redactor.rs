@@ -20,6 +20,12 @@ use thiserror::Error;
 /// Default upper bound (in bytes) for any single protected literal pattern.
 pub const DEFAULT_MAX_PATTERN_BYTES: usize = 256;
 
+/// Shortest API key that callers should turn into a redaction rule.
+///
+/// Local servers often use a placeholder key such as `local`. Replacing every occurrence of such
+/// a word would garble prompts, commands and approval text.
+pub const MIN_REDACTED_KEY_BYTES: usize = 8;
+
 /// Error returned when constructing or invoking a bounded-literal redactor with invalid secrets.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RedactorError {

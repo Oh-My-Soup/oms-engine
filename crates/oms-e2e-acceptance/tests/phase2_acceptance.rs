@@ -18,16 +18,20 @@
     reason = "test code"
 )]
 
+#[path = "support/binaries.rs"]
+mod binaries;
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
+use binaries::{build_binary, ensure_oms_cli_binary, ensure_oms_tool_files_binary};
 use futures_util::{SinkExt, StreamExt};
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::{
@@ -102,77 +106,9 @@ fn workspace_root_dir() -> PathBuf {
         .to_path_buf()
 }
 
-fn ensure_oms_cli_binary() -> PathBuf {
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || workspace_root_dir().join("oms-engine").join("target"),
-        PathBuf::from,
-    );
-    let oms_bin = target_dir.join("debug").join("oms");
-    if oms_bin.exists() {
-        return oms_bin;
-    }
-
-    let engine_manifest = workspace_root_dir().join("oms-engine").join("Cargo.toml");
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--manifest-path",
-            engine_manifest.to_str().unwrap(),
-            "-p",
-            "oms-cli",
-            "--bin",
-            "oms",
-        ])
-        .status()
-        .expect("failed to invoke cargo build for oms-cli");
-    assert!(status.success(), "cargo build -p oms-cli failed");
-    assert!(
-        oms_bin.exists(),
-        "oms binary missing at {}",
-        oms_bin.display()
-    );
-    oms_bin
-}
-
-fn ensure_oms_tool_files_binary() -> (PathBuf, PathBuf) {
-    let repo_dir = workspace_root_dir().join("oms-tool-files");
-    let manifest_toml = repo_dir.join("oms-module.toml");
-    let bin_path = repo_dir.join("target").join("debug").join("oms-tool-files");
-    if !bin_path.exists() {
-        let status = Command::new("cargo")
-            .args([
-                "build",
-                "--manifest-path",
-                repo_dir.join("Cargo.toml").to_str().unwrap(),
-            ])
-            .status()
-            .expect("build oms-tool-files");
-        assert!(status.success(), "oms-tool-files build failed");
-    }
-    (manifest_toml, bin_path)
-}
-
-fn ensure_mock_mcp_server_binary() -> PathBuf {
-    let repo_dir = workspace_root_dir().join("oms-tool-mcp-bridge");
-    let bin_path = repo_dir
-        .join("target")
-        .join("debug")
-        .join("oms_mock_mcp_server");
-    if !bin_path.exists() {
-        let status = Command::new("cargo")
-            .args([
-                "build",
-                "--manifest-path",
-                repo_dir.join("Cargo.toml").to_str().unwrap(),
-                "--bin",
-                "oms_mock_mcp_server",
-            ])
-            .status()
-            .expect("build oms_mock_mcp_server");
-        assert!(status.success(), "oms_mock_mcp_server build failed");
-    }
-    bin_path
-}
+// `oms-tool-mcp-bridge` does not commit a `Cargo.lock`, so `--locked` would fail in a new clone.
+static MOCK_MCP_SERVER: LazyLock<PathBuf> =
+    LazyLock::new(|| build_binary("oms-tool-mcp-bridge", "oms_mock_mcp_server", &[]));
 
 static WASM_GUEST_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -1490,7 +1426,7 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
 
 #[tokio::test]
 async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
-    let mock_mcp_bin = ensure_mock_mcp_server_binary();
+    let mock_mcp_bin = MOCK_MCP_SERVER.clone();
     let tmp = tempfile::tempdir().expect("tempdir");
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();

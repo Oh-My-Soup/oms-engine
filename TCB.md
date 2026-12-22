@@ -385,6 +385,7 @@ These are assumed correct: `rustc 1.100.1`, LLVM code generation, the VIR loweri
 - `PR_SET_NO_NEW_PRIVS`.
 - A seccomp-BPF filter. Among the blocked calls and flags are `pidfd_open`, `pidfd_getfd`, `pidfd_send_signal`, `open_by_handle_at`, `name_to_handle_at`, `kcmp`, `process_madvise`, `process_mrelease`, `setsid`, `setpgid` and `CLONE_NEWTIME`.
 - A filter on `arg0` of `prctl` that blocks `PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE` and `PR_SET_PTRACER`.
+- A filter on `arg0` of `prlimit64` that allows only pid 0, the calling process. A module cannot read or change the resource limits of another process.
 - Process groups. `ConfinedChild` tracks `pgid_killed` separately from reaping the leader, so `kill_tree(-pgid)` and `Drop` also end orphaned grandchildren.
 - File access through `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
 
@@ -406,6 +407,7 @@ These are assumed correct: `rustc 1.100.1`, LLVM code generation, the VIR loweri
 
 TUF stores:
 
+- `oms store publish-tuf --key-in` keeps the entries of an existing `targets.json` only if the same key signed it. It copies an existing `1.root.json` to `--bootstrap-out` only if that key signed it, or if the same file is already there.
 - `TufStateStore` saves rotated roots and the marks `(high_water_root, high_water_timestamp, high_water_snapshot, high_water_targets)` in `tuf_state.sqlite`. A restart therefore cannot roll back `TufVerifierState`.
 - That database uses SQLite WAL and mode `0o600`, and sits outside project directories.
 - `TufRemoteClient` follows no redirects (`reqwest::redirect::Policy::none()`, `RedirectPolicy::DenyAll`), limits response size and rejects remote URLs that are not TUF (`R20`).
@@ -464,7 +466,7 @@ All 9 model provider repos default to `RedirectPolicy::DenyAll`. They also accep
 - It rejects symlinked files.
 - It parses YAML under `#![forbid(unsafe_code)]` and never repeats source lines in errors.
 - It registers each `apiKey` with `ScopedHttpCredentialBroker`, limited to one origin and path with `RedirectPolicy::DenyAll`.
-- It also registers each key with `StreamingLiteralRedactor`. `max_pattern_bytes` grows to fit, so long OAuth2 or JWT tokens do not turn redaction off.
+- It also registers each key of 8 bytes or more with `StreamingLiteralRedactor`. `max_pattern_bytes` grows to fit, so long OAuth2 or JWT tokens do not turn redaction off.
 - `ResolvedLiveModelProfile` exposes only `SecretHandleId` values, and its `Debug` output prints `<redacted>`.
 
 ### Terminal UI and bridges
@@ -474,9 +476,9 @@ The terminal UI is `oms-frontend-tui`, started by `oms-cli` with `oms` or `oms t
 - `InteractiveTuiSession` talks to `SessionCoordinator`. `TerminalGuard` restores raw mode and the alternate screen on exit or panic.
 - Paths are normalized before the `is_restricted_target` check.
 - `details_json`, `ToolOutcome`, `ToolProgress` and `provider_turn_error` are redacted recursively.
-- Shutdown uses a `watch` channel and stops confined tools.
+- Shutdown uses a `watch` channel. It cancels a running turn, which records its outcome in the journal, and stops confined tools.
 - Approvals use the separate `TrustedTuiApprovalChannel`, which needs a `TrustedInputToken` (`R16`).
-- Running `oms` from `$HOME` never registers `$HOME` as an unrestricted `BrokeredRoot`. Tools therefore cannot reach `grants.sqlite` or `~/.oms/agent/models.yml`.
+- Running `oms` from `$HOME` never registers `$HOME` as an unrestricted `BrokeredRoot`. Tools therefore cannot reach `grants.sqlite` or `~/.oms/agent/models.yml`. `oms run` refuses a `--workspace` that is `$HOME` or contains it.
 - Local secrets are written to a new `0o600` temporary file (`O_CREAT | O_EXCL`), then moved into place with `rename`.
 
 `oms-frontend-acp` and `oms-tool-mcp-bridge` narrow authority with `oms_kernel::delegate_capabilities` (`G_bridge ⊆ G_session`). `AcpPermissionGate` fails closed.
@@ -485,9 +487,13 @@ The terminal UI is `oms-frontend-tui`, started by `oms-cli` with `oms` or `oms t
 
 `oms-profile-builder` implements `oms build --profile`.
 
-- `compute_crate_tcb_digest` computes a binary Merkle SHA-256 over all regular files under `crate_dir`, except `target/`, `.git/` and `.DS_Store`. The tree has the RFC 6962 shape and its own hash prefixes.
-- The audit scans `.rs` and `.inc` files, `[lib]` and `[[bin]]` targets, and `include!(...)` and `#[path = ...]` directives for `unsafe`.
+- `compute_crate_tcb_digest` computes a binary Merkle SHA-256 over all regular files under `crate_dir`, except `target/` and `.git/` next to `Cargo.toml` and any `.DS_Store`. The tree has the RFC 6962 shape and its own hash prefixes.
+- The audit scans `.rs` and `.inc` files, `[lib]` and `[[bin]]` targets, build scripts, and the files that `include!(...)` and `#[path = ...]` name for `unsafe`. A `path` inside `cfg_attr` counts too.
 - It rejects symlinks, directives that use `..` or absolute paths to leave the crate, and untrusted store archives.
+- It also rejects a directive whose path is not one plain string literal, such as `include!(concat!(...))`, a directive that names no audited file, and source it cannot split into tokens. Crates that include generated code from `OUT_DIR` are therefore refused.
+- `#![forbid(unsafe_code)]` counts only among the attributes at the start of the crate root.
+- The audit does not expand macros. It refuses a crate whose own `macro_rules!` macros use variables and contain or receive the word `include` or `path`. The word `target` is refused there too if a source file next to `Cargo.toml` loads other files. The fragment type in `$name:path` is allowed.
+- Not covered: directives that a macro from another crate creates, including procedural macros, and data files outside the crate that `include_str!` or `include_bytes!` reads.
 - `audit_crate_tcb` and `verify_static_module_against_opt_in` link a `TrustedStatic` module only if the operator's `tcb-opt-in.toml` (`TcbOptInManifest`) approves `(profile_name, module_id, crate_name, approved_tree_sha256)`. The generated binary has `#![forbid(unsafe_code)]`.
 - `rust_constructor_expr` must match the grammar `ident (:: ident)* ("()")?` and equal `approved_constructor_expr`.
 - `build.rs`, `proc-macro = true` and `unsafe` each need their own approval.
@@ -531,7 +537,10 @@ After a crash, an incomplete dispatch becomes `OutcomeUnknown` or `DeliveryUnkno
 ### Redaction
 
 - `StreamingLiteralRedactor` in `oms-security-runtime` calls `oms_redaction_kernel::{VerifiedLiteralRedactor, VerifiedMultiLiteralRedactor}`.
-- Provider text, canonical blocks and `TrajectoryEvent` payloads are scrubbed before they leave the runtime.
+- User prompts, prompt contributions, provider text, tool arguments, canonical blocks, journaled provider results and `TrajectoryEvent` payloads are scrubbed before they are stored, sent or emitted. A tool still runs with the original arguments, and `finalized_op_digest` covers those.
+- Contributions stored by older versions are scrubbed again when a provider loads them.
+- An approval prompt shows the tool arguments after the same redaction. Long values are cut one by one, to 4 KiB in total, with a note of how many bytes are missing. At most 64 arguments are shown, with a note of how many are left out. Further lines of a value are indented, and invisible characters are shown as U+FFFD.
+- Keys shorter than 8 bytes (`MIN_REDACTED_KEY_BYTES`) are not redacted from this text, because a placeholder such as `local` would garble it. `ScopedHttpCredentialBroker` still holds them and scrubs them from its error messages.
 - Events go to each `TrajectoryObserver` without blocking. `ObservationalObserver` also replaces the OS username with a deterministic 3-word placeholder before sending over WebSocket.
 
 ### Signatures and archives
@@ -554,7 +563,8 @@ The code is in `oms-storage-sqlite::move_2pc`.
   - `abort_two_phase_move`
   - `recover_two_phase_session_move`
 - The commit decision is stored in `move_2pc_transactions`, in SQLite WAL with `PRAGMA synchronous = FULL`.
-- `SessionMoveBundle` hashes the whole session: `sessions` metadata, `canonical_transcript`, `execution_journal`, `injection_receipts`, `retention_outbox` and scoped `blobs`.
+- `SessionMoveBundle` hashes the whole session: `sessions` metadata, `canonical_transcript`, `execution_journal`, `injection_receipts` with their `provider_effect_id`, `retention_outbox` and scoped `blobs`.
+- Digests from older builds (version 1) do not cover `provider_effect_id`. A move that such a build prepared fails with `SessionMoveError::OutdatedSnapshot` and can only be aborted. If that build had already recorded the commit, recovery checks the staged rows against the version 1 digest and finishes the move.
 - The destination stores every blob and checks its SHA-256 before staging rows (`PreparedInbound`, `lease_valid = 0`).
 - `staged_digest` is computed again from the staged rows. A changed payload or blob fails with `SessionMoveError::DigestMismatch` and rolls back before activation.
 
@@ -569,7 +579,7 @@ The code is in `oms-storage-sqlite::move_2pc`.
 
 ### Keys in the UI
 
-`oms-next` and `oms-cli` connect `oms-provider-openai::oms_catalog` (`ScopedHttpCredentialBroker`, `StreamingLiteralRedactor`) and `oms-frontend-tui::InteractiveTuiSession` (`TrustedTuiApprovalChannel`, `R16`) to `SessionCoordinator`. API keys must not reach stdout, stderr, thinking streams, UI frames or SQLite transcripts.
+`oms-next` and `oms-cli` connect `oms-provider-openai::oms_catalog` (`ScopedHttpCredentialBroker`, `StreamingLiteralRedactor`) and `oms-frontend-tui::InteractiveTuiSession` (`TrustedTuiApprovalChannel`, `R16`) to `SessionCoordinator`. API keys must not reach stdout, stderr, thinking streams, UI frames or SQLite transcripts. The `run` commands also remove terminal control sequences from model and tool text before they print it.
 
 ## Runtime integration
 

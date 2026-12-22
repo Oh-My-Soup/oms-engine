@@ -28,6 +28,9 @@
     reason = "test code"
 )]
 
+#[path = "support/binaries.rs"]
+mod binaries;
+
 use std::{
     collections::VecDeque,
     os::unix::fs::PermissionsExt,
@@ -41,6 +44,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use binaries::{ensure_oms_cli_binary, ensure_oms_tool_files_binary};
 use oms_confinement::{ConfinementPolicy, spawn_confined};
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationDomain,
@@ -110,46 +114,6 @@ fn workspace_root_dir() -> PathBuf {
 
 fn oms_store_dev_dir() -> PathBuf {
     workspace_root_dir().join("oms-store-dev")
-}
-
-fn oms_tool_files_binary() -> PathBuf {
-    workspace_root_dir()
-        .join("oms-tool-files")
-        .join("target")
-        .join("debug")
-        .join("oms-tool-files")
-}
-
-fn ensure_oms_cli_binary() -> PathBuf {
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || workspace_root_dir().join("oms-engine").join("target"),
-        PathBuf::from,
-    );
-    let oms_bin = target_dir.join("debug").join("oms");
-    if oms_bin.exists() {
-        return oms_bin;
-    }
-
-    let engine_manifest = workspace_root_dir().join("oms-engine").join("Cargo.toml");
-    let status = Command::new("cargo")
-        .args([
-            "build",
-            "--manifest-path",
-            engine_manifest.to_str().unwrap(),
-            "-p",
-            "oms-cli",
-            "--bin",
-            "oms",
-        ])
-        .status()
-        .expect("failed to invoke cargo build for oms-cli");
-    assert!(status.success(), "cargo build -p oms-cli failed");
-    assert!(
-        oms_bin.exists(),
-        "oms binary missing at {}",
-        oms_bin.display()
-    );
-    oms_bin
 }
 
 fn run_oms_cmd(oms_bin: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
@@ -1992,13 +1956,6 @@ async fn scenario_06_child_delegation_broader_permissions_denied() {
 
 #[tokio::test]
 async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
-    let tool_files_bin = oms_tool_files_binary();
-    assert!(
-        tool_files_bin.exists(),
-        "real oms-tool-files binary must be built at {}",
-        tool_files_bin.display()
-    );
-
     let tmp = tempfile::tempdir().expect("tempdir");
     let workspace = tmp.path().join("workspace");
     let outside_secret = tmp.path().join("outside_secret.txt");
@@ -3087,14 +3044,9 @@ async fn scenario_13_artifact_tamper_after_lock_fails_activation() {
     std::fs::create_dir_all(&workspace).unwrap();
 
     // Package REAL `oms-tool-files` into an isolated temp signed store
-    let bin_path = oms_tool_files_binary();
+    let (manifest_path, bin_path) = ensure_oms_tool_files_binary();
     let bin_bytes = std::fs::read(&bin_path).expect("read oms-tool-files binary");
-    let manifest_toml = std::fs::read_to_string(
-        workspace_root_dir()
-            .join("oms-tool-files")
-            .join("oms-module.toml"),
-    )
-    .expect("read oms-module.toml");
+    let manifest_toml = std::fs::read_to_string(&manifest_path).expect("read oms-module.toml");
     let manifest = ModuleManifest::from_toml_str(&manifest_toml).unwrap();
 
     let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).unwrap();

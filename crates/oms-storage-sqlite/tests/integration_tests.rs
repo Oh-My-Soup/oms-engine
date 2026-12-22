@@ -1095,6 +1095,30 @@ fn t1_h4_sqlite_open_enforces_0700_private_parent_and_0600_db_file() {
     let _ = std::fs::remove_dir_all(&base_dir);
 }
 
+/// The database files are created with mode `0o600`, not changed to it later. A directory in place
+/// of the WAL file makes SQLite fail right after it opened the database, which shows the mode that
+/// the file was created with.
+#[cfg(unix)]
+#[test]
+fn new_database_files_are_private_before_sqlite_sets_them_up() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use oms_storage_sqlite::TwoPhaseMoveCoordinator;
+
+    let tmp = TempDbPath::new("private_from_creation");
+    let coord_path = tmp.dir.join("coordinator.sqlite3");
+    std::fs::create_dir(tmp.dir.join("session.sqlite3-wal")).unwrap();
+    std::fs::create_dir(tmp.dir.join("coordinator.sqlite3-wal")).unwrap();
+
+    assert!(SqliteSessionStore::open(&tmp.db_path).is_err());
+    assert!(TwoPhaseMoveCoordinator::open(&coord_path).is_err());
+
+    for db in [&tmp.db_path, &coord_path] {
+        let mode = std::fs::metadata(db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "`{}`", db.display());
+    }
+}
+
 /// Astra C1, C2, H12, H13:
 /// - `commit_grouped_exchange_atomic` commits multiple canonical messages + terminal journal
 ///   entries + continuation + counters atomically in one `BEGIN IMMEDIATE` transaction,

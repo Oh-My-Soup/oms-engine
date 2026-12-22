@@ -71,6 +71,7 @@ mod arch {
     pub(super) const SYS_CLONE3: u32 = 435;
     pub(super) const SYS_SOCKETPAIR: u32 = 53;
     pub(super) const SYS_PRCTL: u32 = 157;
+    pub(super) const SYS_PRLIMIT64: u32 = 302;
 
     pub(super) const ALWAYS_DENIED: &[u32] = &[
         101, // ptrace
@@ -159,6 +160,7 @@ mod arch {
     pub(super) const SYS_CLONE3: u32 = 435;
     pub(super) const SYS_SOCKETPAIR: u32 = 199;
     pub(super) const SYS_PRCTL: u32 = 167;
+    pub(super) const SYS_PRLIMIT64: u32 = 261;
 
     pub(super) const ALWAYS_DENIED: &[u32] = &[
         117, // ptrace
@@ -255,6 +257,7 @@ enum Label {
     SkipClone,
     SkipSocketpair,
     SkipPrctl,
+    SkipPrlimit,
     Allow,
     Eperm,
     Enosys,
@@ -281,14 +284,14 @@ enum JumpTarget {
 
 struct BpfBuilder {
     insns: Vec<PendingInsn>,
-    labels: [Option<usize>; 7],
+    labels: [Option<usize>; 8],
 }
 
 impl BpfBuilder {
     fn new() -> Self {
         Self {
             insns: Vec::with_capacity(128),
-            labels: [None; 7],
+            labels: [None; 8],
         }
     }
 
@@ -297,16 +300,17 @@ impl BpfBuilder {
             Label::SkipClone => 0,
             Label::SkipSocketpair => 1,
             Label::SkipPrctl => 2,
-            Label::Allow => 3,
-            Label::Eperm => 4,
-            Label::Enosys => 5,
-            Label::Kill => 6,
+            Label::SkipPrlimit => 3,
+            Label::Allow => 4,
+            Label::Eperm => 5,
+            Label::Enosys => 6,
+            Label::Kill => 7,
         }
     }
 
     #[expect(
         clippy::indexing_slicing,
-        reason = "label_idx returns 0 to 6 and labels has 7 entries"
+        reason = "label_idx returns 0 to 7 and labels has 8 entries"
     )]
     fn bind(&mut self, label: Label) {
         self.labels[Self::label_idx(label)] = Some(self.insns.len());
@@ -613,6 +617,24 @@ impl PreparedSeccomp {
             );
             builder.bind(Label::SkipPrctl);
 
+            // 10. Allow prlimit64(pid, ...) only with pid 0, the calling process. glibc uses that
+            //     form for getrlimit and setrlimit. Any other pid could change the limits of
+            //     another process of the same user.
+            builder.jeq(
+                arch::SYS_PRLIMIT64,
+                JumpTarget::Next,
+                JumpTarget::Label(Label::SkipPrlimit),
+            );
+            builder.ld_abs(OFFSET_ARG0_HI);
+            builder.jeq(0, JumpTarget::Next, JumpTarget::Label(Label::Eperm));
+            builder.ld_abs(OFFSET_ARG0_LO);
+            builder.jeq(
+                0,
+                JumpTarget::Label(Label::Allow),
+                JumpTarget::Label(Label::Eperm),
+            );
+            builder.bind(Label::SkipPrlimit);
+
             // Terminal outcomes.
             builder.bind(Label::Allow);
             builder.ret(SECCOMP_RET_ALLOW);
@@ -907,6 +929,33 @@ mod tests {
             ),
             SECCOMP_RET_ALLOW
         );
+    }
+
+    #[test]
+    fn seccomp_allows_prlimit64_only_on_the_calling_process() {
+        let prlimit64 = u32::try_from(libc::SYS_prlimit64).unwrap();
+        for (allow_network, allow_subprocess) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let filter = PreparedSeccomp::build(allow_network, allow_subprocess).unwrap();
+            for (pid, expected) in [
+                (0, SECCOMP_RET_ALLOW),
+                (1234, RET_EPERM),
+                (1 << 32, RET_EPERM),
+                (u64::MAX, RET_EPERM),
+            ] {
+                assert_eq!(
+                    eval_bpf(
+                        filter.as_slice(),
+                        arch::EXPECTED_AUDIT_ARCH,
+                        prlimit64,
+                        [pid, 0, 0, 0, 0, 0]
+                    ),
+                    expected,
+                    "pid={pid:#x} allow_network={allow_network} allow_subprocess={allow_subprocess}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -1160,6 +1160,77 @@ async fn test_6_tampered_bundle_digest_rejection_fails_closed_before_activation(
     assert_eq!(restored.revision, seeded.final_source_revision);
 }
 
+/// A receipt stays bound to its provider call after a move, and the snapshot digest covers that
+/// binding.
+#[test]
+fn move_keeps_the_provider_effect_of_injection_receipts() {
+    let sid = SessionId::new(651);
+    let bid = BranchId::new(1);
+    let writer = EngineId::new(11);
+    let epoch = LeaseEpoch::new(1);
+    let effect = EffectId::new(10);
+    let tx_id = MoveTxId::new(6501);
+
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+
+    source
+        .create_session(sample_header(sid, bid, writer, epoch), writer, epoch)
+        .unwrap();
+    let content = b"<memory>bound to effect 10</memory>";
+    let receipt = sample_receipt(
+        "inj-effect-10",
+        content,
+        ExecutionContextScope::Session {
+            session_id: sid,
+            branch_id: bid,
+        },
+        DeliveryState::Frozen,
+        None,
+    );
+    source
+        .store_frozen_receipt_for_effect(
+            &StorageFence {
+                session_id: sid,
+                branch_id: bid,
+                writer_id: writer,
+                expected_rev: 0,
+                expected_lease_epoch: epoch,
+            },
+            &receipt,
+            content,
+            Some(effect),
+        )
+        .unwrap();
+
+    let mut stripped_bundle =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2))
+            .unwrap()
+            .bundle;
+    stripped_bundle.injection_receipts[0].provider_effect_id = None;
+    assert!(matches!(
+        prepare_dest_move_in(&dest, tx_id, &stripped_bundle),
+        Err(SessionMoveError::DigestMismatch { .. })
+    ));
+
+    execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        tx_id,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        EngineId::new(22),
+    )
+    .unwrap();
+    assert_eq!(
+        dest.load_receipts_for_effect(sid, effect).unwrap(),
+        [receipt]
+    );
+}
+
 /// Test 7: Multi-Hop Chained 2PC Moves (`Node 1 -> Node 2 -> Node 3 -> Node 1`) exercising
 /// `DestNodeState::into_active_source()` promotion and `MovedOut` tombstone replacement under
 /// strictly increasing transaction IDs and lease epochs.

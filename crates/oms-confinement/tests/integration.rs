@@ -22,8 +22,8 @@ use std::{
 };
 
 use oms_confinement::{
-    ConfinementError, ConfinementPolicy, ResourceLimits, StdioConfig, probe_confinement_support,
-    spawn_confined, spawn_confined_with_stdio,
+    ConfinementError, ConfinementPolicy, ResourceLimits, StdioConfig, kill_process_group,
+    probe_confinement_support, spawn_confined, spawn_confined_with_stdio,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -284,7 +284,24 @@ async fn test_5_no_new_privs_seccomp_env_and_fd_hygiene() {
         Some(&"2"),
         "Seccomp mode must be 2 (SECCOMP_MODE_FILTER); got {kv:?}"
     );
-    assert_eq!(kv.get("SECCOMP_FILTERS"), Some(&"1"));
+    // The kernel also counts inherited filters, so the child has one more than the thread that
+    // spawned it. Older kernels do not report the count.
+    let own_status = fs::read_to_string("/proc/thread-self/status").expect("read own /proc status");
+    let expected_filters = own_status
+        .lines()
+        .find_map(|line| line.strip_prefix("Seccomp_filters:"))
+        .map_or_else(
+            || "MISSING".to_owned(),
+            |count| {
+                let inherited: u32 = count.trim().parse().expect("numeric filter count");
+                (inherited + 1).to_string()
+            },
+        );
+    assert_eq!(
+        kv.get("SECCOMP_FILTERS").copied(),
+        Some(expected_filters.as_str()),
+        "confinement must add exactly one seccomp filter; got {kv:?}"
+    );
     assert_eq!(
         kv.get("SECRET_ENV"),
         Some(&"ABSENT"),
@@ -474,6 +491,7 @@ async fn dangerous_kernel_syscalls_return_eperm_in_live_kernel() {
     assert_eq!(kv.get("PRCTL_PDEATHSIG").copied(), Some(eperm.as_str()));
     assert_eq!(kv.get("PRCTL_DUMPABLE").copied(), Some(eperm.as_str()));
     assert_eq!(kv.get("PRCTL_PTRACER").copied(), Some(eperm.as_str()));
+    assert_eq!(kv.get("PRLIMIT_PARENT").copied(), Some(eperm.as_str()));
     assert_eq!(kv.get("SETSID").copied(), Some(eperm.as_str()));
     assert_eq!(kv.get("SETPGID").copied(), Some(eperm.as_str()));
     assert_eq!(kv.get("PIDFD_OPEN").copied(), Some(eperm.as_str()));
@@ -596,6 +614,64 @@ async fn kill_tree_terminates_descendant_grandchild_in_process_group() {
     assert!(
         grandchild_dead,
         "grandchild PID {grandchild_pid} survived kill_tree()"
+    );
+}
+
+#[test]
+fn kill_process_group_refuses_unsafe_pids() {
+    for pid in [0, 1, u32::try_from(i32::MAX).unwrap() + 1, u32::MAX] {
+        let error = kill_process_group(pid).expect_err("pid must be refused");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "pid {pid} must be refused before any signal is sent"
+        );
+    }
+}
+
+#[tokio::test]
+async fn kill_process_group_kills_leader_and_descendant() {
+    let exe = probe_bin();
+    let mut child = tokio::process::Command::new(&exe)
+        .arg("spawn-grandchild")
+        .arg(&exe)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn unconfined probe");
+
+    let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for GRANDCHILD")
+        .expect("read GRANDCHILD");
+    let grandchild_pid: u32 = line
+        .trim()
+        .rsplit(':')
+        .next()
+        .and_then(|pid| pid.parse().ok())
+        .expect("grandchild pid");
+
+    kill_process_group(child.id().expect("child was not reaped")).expect("kill process group");
+    let status = child.wait().await.expect("wait for leader");
+    assert!(!status.success());
+
+    let mut grandchild_dead = false;
+    for _ in 0..500 {
+        let running = fs::read_to_string(format!("/proc/{grandchild_pid}/status"))
+            .is_ok_and(|text| !text.contains("State:\tZ") && !text.contains("State:\tX"));
+        if !running {
+            grandchild_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        grandchild_dead,
+        "grandchild PID {grandchild_pid} survived kill_process_group()"
     );
 }
 

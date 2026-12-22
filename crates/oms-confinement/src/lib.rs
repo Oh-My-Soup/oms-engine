@@ -8,9 +8,10 @@
 //! - **`PR_SET_NO_NEW_PRIVS`**: enabled and verified via `PR_GET_NO_NEW_PRIVS`.
 //! - **seccomp-BPF**: architecture + x32 ABI validation, unconditional denial of dangerous
 //!   kernel/escape syscalls (`ptrace`, `mount`, `unshare`, `setns`, `bpf`, `io_uring_*`,
-//!   `userfaultfd`, `keyctl`, module/kexec syscalls, namespace `clone` flags, etc.),
-//!   default-deny network syscalls (`!allow_network`), and default-deny subprocess spawning
-//!   (`!allow_subprocess`, while permitting OS threads via `clone(CLONE_THREAD)`).
+//!   `userfaultfd`, `keyctl`, module/kexec syscalls, namespace `clone` flags, `prlimit64` on
+//!   another process, etc.), default-deny network syscalls (`!allow_network`), and default-deny
+//!   subprocess spawning (`!allow_subprocess`, while permitting OS threads via
+//!   `clone(CLONE_THREAD)`).
 //! - **Resource limits (`setrlimit`)**: `RLIMIT_CORE = 0`, `RLIMIT_FSIZE`, `RLIMIT_AS`,
 //!   `RLIMIT_NOFILE`, and optional `RLIMIT_CPU` / `RLIMIT_NPROC`.
 //! - **Descriptor & environment hygiene**: `env_clear()` + explicit allowlist, working directory
@@ -242,6 +243,56 @@ where
             exit_status: None,
             pgid_killed: false,
         })
+    }
+}
+
+/// Send `SIGKILL` to every process in the group led by `leader_pid`.
+///
+/// This is for unconfined children started with `Command::process_group(0)`, which makes the child
+/// the leader of its own group. [`ConfinedChild`] does the same for confined children.
+///
+/// Pass the pid that spawn returned, and call this only while that child has not been reaped. Until
+/// then the kernel cannot give the number to another process or group. For a Tokio child, use the
+/// value of `Child::id()` at the time of the call, because it is `None` once the child was reaped.
+///
+/// A descendant that moved to another group or session is not killed. It is not an error if the
+/// group does not exist.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] for 0 and 1, which `kill(2)` would treat as the caller's
+/// own group and as every process, and for a value that is not a valid pid. Returns
+/// [`io::ErrorKind::Unsupported`] on systems other than Unix.
+pub fn kill_process_group(leader_pid: u32) -> io::Result<()> {
+    let group = i32::try_from(leader_pid)
+        .ok()
+        .filter(|group| *group > 1)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{leader_pid} is not a process group that can be killed"),
+            )
+        })?;
+
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    #[cfg(unix)]
+    {
+        #[expect(unsafe_code, reason = "calls kill(2) through libc")]
+        // SAFETY: `kill` takes two integers and accesses no caller memory. `group` is at least 2,
+        // so negating it cannot overflow and never yields 0 or -1.
+        let ret = unsafe { libc::kill(-group, libc::SIGKILL) };
+        if ret != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 }
 

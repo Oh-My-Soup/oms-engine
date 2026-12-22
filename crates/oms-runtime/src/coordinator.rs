@@ -4,6 +4,7 @@
 //! (RFC-0001 §§2–4, §7 Phases 1B–1E, Scenarios 1–15).
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     sync::{
         Arc,
@@ -78,6 +79,15 @@ pub const DEFAULT_MAX_TURN_STEPS: usize = 16;
 
 /// Default broadcast channel capacity for public [`EngineEvent`] subscribers.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Bytes of argument values shown in an approval prompt, shared between all arguments.
+const MAX_APPROVAL_ARGUMENT_BYTES: usize = 4 * 1024;
+
+/// Most arguments shown in an approval prompt.
+const MAX_APPROVAL_FIELDS: usize = 64;
+
+/// Longest argument name shown in an approval prompt.
+const MAX_APPROVAL_NAME_BYTES: usize = 128;
 
 /// Optional deterministic test hook invoked immediately after durable `DispatchCommitted`
 /// and immediately before broker pre-I/O revalidation (e.g. for Scenario 10 lease takeover tests).
@@ -719,7 +729,7 @@ impl SessionCoordinatorBuilder {
             crash_hook: self.crash_hook,
             pre_tool_io_hook: self.pre_tool_io_hook,
             revoked_scopes: self.revoked_scopes,
-            transcript,
+            transcript: Vec::new(),
             active_compacted_transcript: None,
             last_replay: None,
             session_start_memory_retrieved: false,
@@ -754,6 +764,16 @@ impl SessionCoordinatorBuilder {
                 .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?,
             next_trajectory_event_id: AtomicU64::new(id_counters.next_trajectory_seq),
         };
+
+        // Imported sessions, and sessions from before a secret was registered, can still hold it.
+        // The projection sent to the provider must not.
+        coordinator.transcript = transcript
+            .into_iter()
+            .map(|mut message| {
+                message.content = coordinator.redact_content_blocks(message.content);
+                message
+            })
+            .collect();
 
         // 1. Reconcile pending `DispatchCommitted` / `Dispatched` journal entries -> `OutcomeUnknown`.
         let pending = coordinator
@@ -1710,8 +1730,8 @@ impl SessionCoordinator {
     ///
     /// Guarantees ZERO mutations to SQLite (`canonical_transcript`, `execution_journal`,
     /// `retention_outbox`, `sessions.revision`, `sessions.continuation_json`) or coordinator
-    /// in-memory state, uses NO continuation token, and redacts the returned response text
-    /// through `self.redactor`.
+    /// in-memory state, uses NO continuation token, and redacts the question and the returned
+    /// response text through `self.redactor`.
     pub async fn run_side_question(&self, question: &str) -> Result<String, RuntimeError> {
         let mut messages = self.project_messages_for_provider();
         let parent_entry_id = messages.last().map(|msg| msg.entry_id);
@@ -1728,7 +1748,7 @@ impl SessionCoordinator {
             turn_id: ephemeral_turn_id,
             role: MessageRole::User,
             content: vec![ContentBlock::Text {
-                text: question.to_owned(),
+                text: self.redact_str(question),
             }],
             created_at_unix_ms: now_unix_ms(),
             injection_receipts: Vec::new(),
@@ -1862,6 +1882,9 @@ impl SessionCoordinator {
             return Err(RuntimeError::Cancelled);
         }
 
+        // Everything below stores, sends or emits the prompt, so only the redacted text is used.
+        let user_prompt = self.redact_str(user_prompt);
+
         // 1. Persist canonical User message atomically under fenced CAS via
         //    `commit_grouped_exchange_atomic` with `adopted_injection_ids = []` (`H12`, `H9`).
         let user_entry_id = self.allocate_entry_id()?;
@@ -1871,7 +1894,7 @@ impl SessionCoordinator {
             turn_id: initial_turn_id,
             role: MessageRole::User,
             content: vec![ContentBlock::Text {
-                text: user_prompt.to_owned(),
+                text: user_prompt.clone(),
             }],
             created_at_unix_ms: now_unix_ms(),
             injection_receipts: Vec::new(),
@@ -1945,7 +1968,7 @@ impl SessionCoordinator {
                     .retrieve_contributions(
                         self.session_id,
                         self.branch_id,
-                        user_prompt,
+                        &user_prompt,
                         &self.context_scope,
                     )
                     .await?;
@@ -2015,7 +2038,7 @@ impl SessionCoordinator {
                         .retrieve_contributions(
                             self.session_id,
                             self.branch_id,
-                            user_prompt,
+                            &user_prompt,
                             &self.context_scope,
                         )
                         .await?;
@@ -2535,7 +2558,8 @@ impl SessionCoordinator {
                 // `adopted_injection_ids` + retention records (with scoped blob!) + `continuation`
                 // + `id_counters` in ONE SINGLE `commit_grouped_exchange_atomic` transaction!
                 let redacted_content = self.redact_content_blocks(turn_result.assistant_content);
-                let final_text = extract_text_from_blocks(&redacted_content);
+                // Joining the blocks can complete a secret that was split between two of them.
+                let final_text = self.redact_str(&extract_text_from_blocks(&redacted_content));
 
                 // Verify kernel adoption transition ONLY for this turn's exact acknowledged receipts.
                 let mut adopted_receipts_for_msg: Vec<InjectionReceipt> =
@@ -2674,9 +2698,11 @@ impl SessionCoordinator {
             }
 
             // `C2`: Provider returned tool calls -> persist the complete immutable,
-            // reconstructible `ProviderTurnResult` JSON inside `provider_response_received`
-            // BEFORE tool execution begins so crash recovery can inspect/recover it via
-            // `load_pending_provider_outcomes` without silently losing the provider result!
+            // reconstructible (redacted) `ProviderTurnResult` JSON inside
+            // `provider_response_received` BEFORE tool execution begins so crash recovery can
+            // inspect/recover it via `load_pending_provider_outcomes` without silently losing the
+            // provider result!
+            let journaled_turn_result = self.redact_turn_result(&turn_result);
             let provider_response_entry = self.make_journal_entry(
                 step_turn_id,
                 Some(provider_effect_id),
@@ -2689,7 +2715,7 @@ impl SessionCoordinator {
                     "attempt_id": attempt_id.as_u64(),
                     "response_id": turn_result.response_id,
                     "finish_reason": turn_result.finish_reason,
-                    "turn_result": &turn_result,
+                    "turn_result": journaled_turn_result,
                 }),
             )?;
             let fence = self.storage_fence();
@@ -2819,16 +2845,19 @@ impl SessionCoordinator {
                         message,
                         provider_code,
                     } => {
-                        let safe_msg = if let Some(redactor) = &text_redactor {
-                            redactor.redact_str_oneshot(&message)
+                        let code = provider_code.unwrap_or_else(|| "provider_refusal".to_owned());
+                        let (safe_code, safe_msg) = if let Some(redactor) = &text_redactor {
+                            (
+                                redactor.redact_str_oneshot(&code),
+                                redactor.redact_str_oneshot(&message),
+                            )
                         } else {
-                            message
+                            (code, message)
                         };
                         publish_event(
                             &event_tx,
                             EngineEvent::Warning {
-                                code: provider_code
-                                    .unwrap_or_else(|| "provider_refusal".to_owned()),
+                                code: safe_code,
                                 message: safe_msg,
                             },
                         );
@@ -2961,6 +2990,7 @@ impl SessionCoordinator {
             let assigned_lcid = from_kernel_logical_call_id(call.logical_call_id);
             let mut spec = orig_spec.clone();
             spec.logical_call_id = assigned_lcid;
+            spec.tool_name = self.redact_tool_name(spec.tool_name);
             if spec.execution_owner == ExecutionOwner::Host {
                 publish_event(
                     &self.event_tx,
@@ -3178,7 +3208,10 @@ impl SessionCoordinator {
                             lcid.as_u64()
                         ),
                         severity: registered.descriptor.approval_severity,
-                        summary: format!("Approve tool `{tool_name}` (call {})", lcid.as_u64()),
+                        summary: self.approval_summary(
+                            &format!("Approve tool `{tool_name}` (call {})", lcid.as_u64()),
+                            &current_args,
+                        ),
                         requested_capabilities: effective_caps.clone(),
                         binding: contract_binding.clone(),
                         speculation_class: registered.descriptor.speculation_class,
@@ -3440,9 +3473,12 @@ impl SessionCoordinator {
                             lcid.as_u64()
                         ),
                         severity: registered.descriptor.approval_severity,
-                        summary: format!(
-                            "Re-approve mutated arguments for tool `{tool_name}` (call {})",
-                            lcid.as_u64()
+                        summary: self.approval_summary(
+                            &format!(
+                                "Re-approve mutated arguments for tool `{tool_name}` (call {})",
+                                lcid.as_u64()
+                            ),
+                            &mutated_args,
                         ),
                         requested_capabilities: mutated_caps.clone(),
                         binding: mutated_contract_binding.clone(),
@@ -3618,7 +3654,7 @@ impl SessionCoordinator {
                     "batch_id": batch_id.as_u64(),
                     "tool_name": tool_name,
                     "provider_call_id": slot.spec.provider_call_id.as_ref().map(oms_contracts::ProviderCallId::as_str),
-                    "arguments_json": slot.spec.arguments_json,
+                    "arguments_json": self.redact_json_value(slot.spec.arguments_json.clone()),
                 }),
             )?;
             let fence = self.storage_fence();
@@ -4527,6 +4563,7 @@ impl SessionCoordinator {
         let store_clone = self.store.clone();
         let sid = self.session_id;
         let ctx_scope = context_blob_scope(&self.context_scope);
+        let redactor = self.redactor.as_ref();
         let frozen_plan = self.planner.plan_for_session(
             self.session_id,
             self.branch_id,
@@ -4536,14 +4573,19 @@ impl SessionCoordinator {
             &self.transcript,
             self.prompt_budget_bytes,
             |blob_ref| {
-                if let Some(custom_loader) = &loader {
-                    custom_loader.load_bytes(blob_ref)
+                let bytes = if let Some(custom_loader) = &loader {
+                    custom_loader.load_bytes(blob_ref)?
                 } else {
                     store_clone
                         .load_blob_scoped(blob_ref, &session_blob_scope(sid))
                         .or_else(|_| store_clone.load_blob_scoped(blob_ref, &ctx_scope))
-                        .or_else(|_| store_clone.load_blob_scoped(blob_ref, UNSCOPED_BLOB_SCOPE))
-                }
+                        .or_else(|_| store_clone.load_blob_scoped(blob_ref, UNSCOPED_BLOB_SCOPE))?
+                };
+                // The planner digests, stores and sends these bytes, so redact them first.
+                Ok(match redactor {
+                    Some(active) => active.redact_bytes(&bytes),
+                    None => bytes,
+                })
             },
         )?;
         Ok(frozen_plan)
@@ -4649,6 +4691,103 @@ impl SessionCoordinator {
         String::from_utf8_lossy(&safe).into_owned()
     }
 
+    /// Redact a tool name written by the model. Registered names come from the host and stay as
+    /// they are.
+    fn redact_tool_name(&self, tool_name: String) -> String {
+        if self.redactor.is_none() || self.tools.get(&tool_name).is_some() {
+            return tool_name;
+        }
+        let redacted = self.redact_str(&tool_name);
+        if redacted == tool_name {
+            return tool_name;
+        }
+        // Providers reject a history whose tool names contain other characters.
+        redacted
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    /// Redact a tool call for storage, events and the provider. The tool itself runs with the
+    /// original arguments.
+    fn redact_tool_call(&self, mut spec: ToolCallSpec) -> ToolCallSpec {
+        spec.tool_name = self.redact_tool_name(spec.tool_name);
+        spec.arguments_json = self.redact_json_value(spec.arguments_json);
+        spec
+    }
+
+    fn redact_turn_result<'turn>(
+        &self,
+        turn_result: &'turn ProviderTurnResult,
+    ) -> Cow<'turn, ProviderTurnResult> {
+        if self.redactor.is_none() {
+            return Cow::Borrowed(turn_result);
+        }
+        let mut redacted = turn_result.clone();
+        redacted.assistant_content = self.redact_content_blocks(redacted.assistant_content);
+        redacted.tool_calls = redacted
+            .tool_calls
+            .into_iter()
+            .map(|spec| self.redact_tool_call(spec))
+            .collect();
+        Cow::Owned(redacted)
+    }
+
+    /// Build the text of an approval prompt: `title`, then the redacted tool arguments.
+    ///
+    /// Only an argument name starts in the first column. Further lines of a value are indented,
+    /// so a value cannot pass for another argument, and each value is cut on its own, so a long
+    /// one cannot push another argument out of the prompt.
+    fn approval_summary(&self, title: &str, arguments: &Value) -> String {
+        let (fields, hidden_fields) = match arguments {
+            Value::Object(map) if !map.is_empty() => {
+                let fields: Vec<(String, String)> = map
+                    .iter()
+                    .take(MAX_APPROVAL_FIELDS)
+                    .map(|(name, value)| {
+                        let text = match value {
+                            Value::String(text) => self.redact_str(text),
+                            other => self.redact_json_value(other.clone()).to_string(),
+                        };
+                        (
+                            approval_field_label(&self.redact_str(name)),
+                            mark_hidden_characters(&text),
+                        )
+                    })
+                    .collect();
+                (fields, map.len().saturating_sub(MAX_APPROVAL_FIELDS))
+            }
+            other => {
+                let text = self.redact_json_value(other.clone()).to_string();
+                (vec![(String::new(), mark_hidden_characters(&text))], 0)
+            }
+        };
+
+        let value_limit = fair_value_limit(fields.iter().map(|(_, value)| value.len()).collect());
+        let mut summary = title.to_owned();
+        for (label, value) in &fields {
+            let (shown, hidden_bytes) = cut_at_char_boundary(value, value_limit);
+            summary.push('\n');
+            summary.push_str(label);
+            summary.push_str(&shown.replace('\n', "\n    "));
+            if hidden_bytes > 0 {
+                let note = format!("\n    [cut: {hidden_bytes} more bytes are not shown]");
+                summary.push_str(&note);
+            }
+        }
+        if hidden_fields > 0 {
+            let note = format!("\n[cut: {hidden_fields} more arguments are not shown]");
+            summary.push_str(&note);
+        }
+        summary
+    }
+
     fn redact_tool_outcome(&self, outcome: ToolOutcome) -> ToolOutcome {
         if self.redactor.is_none() {
             return outcome;
@@ -4657,6 +4796,9 @@ impl SessionCoordinator {
             ToolOutcome::Completed { mut output } => {
                 output.content_blocks = self.redact_content_blocks(output.content_blocks);
                 output.details_json = self.redact_json_value(output.details_json);
+                for artifact in &mut output.artifacts {
+                    artifact.name = self.redact_str(&artifact.name);
+                }
                 ToolOutcome::Completed { output }
             }
             ToolOutcome::Failed {
@@ -4746,7 +4888,26 @@ impl SessionCoordinator {
                         signature,
                     }
                 }
-                other => other,
+                ContentBlock::ToolCall(spec) => ContentBlock::ToolCall(self.redact_tool_call(spec)),
+                ContentBlock::ToolResult(mut result) => {
+                    result.tool_name = self.redact_tool_name(result.tool_name);
+                    result.outcome = self.redact_tool_outcome(result.outcome);
+                    ContentBlock::ToolResult(result)
+                }
+                ContentBlock::ArtifactRef {
+                    blob_ref,
+                    media_type,
+                    label,
+                } => ContentBlock::ArtifactRef {
+                    blob_ref,
+                    media_type,
+                    label: label.map(|text| self.redact_str(&text)),
+                },
+                ContentBlock::Redacted { reason, digest } => ContentBlock::Redacted {
+                    reason: self.redact_str(&reason),
+                    digest,
+                },
+                image @ ContentBlock::ImageRef { .. } => image,
             })
             .collect()
     }
@@ -4871,6 +5032,79 @@ struct BatchExecutionOutcome {
 )]
 fn publish_event(event_tx: &broadcast::Sender<EngineEvent>, event: EngineEvent) {
     let _ = event_tx.send(event);
+}
+
+/// Whether `ch` could hide or reorder text in an approval prompt: control characters other than
+/// newline and tab, Unicode line separators, bidirectional controls and invisible characters.
+fn is_hidden_in_approval(ch: char) -> bool {
+    (ch.is_control() && !matches!(ch, '\n' | '\t'))
+        || matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// Replace every character of `text` that a prompt would not show with U+FFFD.
+fn mark_hidden_characters(text: &str) -> String {
+    let mut marked = String::with_capacity(text.len());
+    let mut previous: Option<char> = None;
+    let mut rest = text.chars().peekable();
+    while let Some(ch) = rest.next() {
+        let hidden = if ch == '\u{200D}' {
+            // Joined emoji need the zero-width joiner. Next to ASCII it only hides.
+            previous.is_none_or(|near| near.is_ascii()) || rest.peek().is_none_or(char::is_ascii)
+        } else {
+            is_hidden_in_approval(ch)
+        };
+        marked.push(if hidden { '\u{FFFD}' } else { ch });
+        previous = Some(ch);
+    }
+    marked
+}
+
+/// Split `text` at `limit` bytes or just before, and count the bytes left out.
+fn cut_at_char_boundary(text: &str, limit: usize) -> (&str, usize) {
+    text.split_at_checked(text.floor_char_boundary(limit))
+        .map_or((text, 0), |(shown, hidden)| (shown, hidden.len()))
+}
+
+/// Format an argument name as the start of its line. A line break in it could pass for another
+/// argument, so it is replaced.
+fn approval_field_label(name: &str) -> String {
+    let marked = mark_hidden_characters(name).replace('\n', "\u{FFFD}");
+    let (shown, hidden_bytes) = cut_at_char_boundary(&marked, MAX_APPROVAL_NAME_BYTES);
+    if hidden_bytes == 0 {
+        format!("{shown}: ")
+    } else {
+        format!("{shown} [cut: {hidden_bytes} more bytes of this name are not shown]: ")
+    }
+}
+
+/// Longest value that may be shown so that all values fit in [`MAX_APPROVAL_ARGUMENT_BYTES`].
+/// Space that short values do not use goes to the longer ones.
+fn fair_value_limit(mut lengths: Vec<usize>) -> usize {
+    lengths.sort_unstable();
+    let mut unused_bytes = MAX_APPROVAL_ARGUMENT_BYTES;
+    let mut values_left = lengths.len();
+    for length in lengths {
+        let share = unused_bytes / values_left;
+        if length > share {
+            return share;
+        }
+        unused_bytes -= length;
+        values_left -= 1;
+    }
+    MAX_APPROVAL_ARGUMENT_BYTES
 }
 
 fn missing_batch_slot() -> RuntimeError {

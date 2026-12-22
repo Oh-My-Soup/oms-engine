@@ -16,9 +16,11 @@
 //!   local grants prior to spawning, enforces zero-FS fail-closed Linux confinement
 //!   (`oms-confinement`) with strict authorization-domain isolation (`B5`), and mediates
 //!   all host filesystem/network I/O through dispatch-time revalidating capability brokers.
-//! - **Bounded-Literal Streaming Redaction**: Pipes provider streaming deltas and final
-//!   text through [`oms_security_runtime::StreamingLiteralRedactor`] so chunk-split secrets
-//!   never leak on public event streams or transcripts.
+//! - **Bounded-Literal Streaming Redaction**: Pipes user prompts, provider streaming deltas,
+//!   final text, tool arguments and tool results through
+//!   [`oms_security_runtime::StreamingLiteralRedactor`] so secrets, including chunk-split ones,
+//!   never leak on public event streams, transcripts, the journal or approval prompts. A tool
+//!   still runs with the original arguments, and the operation digest covers those.
 
 #![forbid(unsafe_code)]
 

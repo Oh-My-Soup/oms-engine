@@ -56,7 +56,7 @@ verus --version
 echo "==> [3/10] Running Verus verification on oms-board-kernel (136 proofs)..."
 cargo-verus verify --manifest-path "${BOARD_DIR}/Cargo.toml"
 
-echo "==> [4/10] Running Verus verification on oms-beads-kernel (128 proofs)..."
+echo "==> [4/10] Running Verus verification on oms-beads-kernel (131 proofs)..."
 cargo-verus verify --manifest-path "${BEADS_DIR}/Cargo.toml"
 
 echo "==> [5/10] Running Verus verification on oms-mnemopi-kernel (106 proofs)..."
@@ -77,4 +77,4 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path "${MNEMOPI_DIR}/Cargo.toml"
 echo "==> [10/10] Running executable Rust unit & integration tests on oms-compaction-kernel..."
 RUSTFLAGS="-D warnings" cargo test --manifest-path "${COMPACTION_DIR}/Cargo.toml"
 
-echo "==> SUCCESS: All 4 Phase 4 Verus kernels (oms-board-kernel 136 + oms-beads-kernel 128 + oms-mnemopi-kernel 106 + oms-compaction-kernel 79 = 449 proofs; 1,312 total across all 8 kernels) verified and tested with 0 errors."
+echo "==> SUCCESS: All 4 Phase 4 Verus kernels (oms-board-kernel 136 + oms-beads-kernel 131 + oms-mnemopi-kernel 106 + oms-compaction-kernel 79 = 452 proofs; 1,315 total across all 8 kernels) verified and tested with 0 errors."

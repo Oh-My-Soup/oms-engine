@@ -13,7 +13,7 @@ use std::{
 use ed25519_dalek::SigningKey;
 use oms_contracts::{ModuleTransport, TrustClass};
 use oms_profile_builder::{
-    AssembleOptions, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_SCHEMA_VERSION,
+    AssembleOptions, CrateTcbAudit, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_SCHEMA_VERSION,
     ProfileBuildError, ProfileKind, ProfileModuleSpec, ProfileSpec, ProfileTransport,
     RegistrationAdapterKind, TCB_OPT_IN_SCHEMA_VERSION, TcbApprovalEntry, TcbBuildAttestation,
     TcbOptInManifest, assemble_profile_bundle, audit_crate_tcb, compute_crate_tcb_digest,
@@ -1347,7 +1347,7 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
         ProfileBuildError::InvalidProfileSpec(_)
     ));
 
-    // 4. `target/` and `.git/` and `.DS_Store` are ignored so build artifacts don't poison Merkle root.
+    // 4. Top-level `target/` and `.git/` and `.DS_Store` are ignored so build artifacts don't poison Merkle root.
     let crate_e = scratch.path().join("oms-ignore-target");
     write_synthetic_crate(
         &crate_e,
@@ -1424,4 +1424,340 @@ fn l6_l7_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
     assert!(main_rs.contains("Some(\"--describe\")"));
     assert!(main_rs.contains("Some(\"--list-modules\")"));
     assert!(main_rs.contains("INTERACTIVE_AGENT_LOOP: bool = false"));
+}
+
+// ============================================================================
+// Test 11: Source that hides a file or an attribute from the TCB audit
+// ============================================================================
+
+/// Audit a synthetic crate made of `lib_rs` and `extra_files`.
+fn audit_synthetic(
+    cargo_extra: &str,
+    lib_rs: &str,
+    extra_files: &[(&str, &str)],
+) -> Result<CrateTcbAudit, ProfileBuildError> {
+    let scratch = TempDir::new().expect("temp scratch");
+    let crate_dir = scratch.path().join("oms-audited");
+    write_synthetic_crate(&crate_dir, "oms-audited", cargo_extra, lib_rs, None);
+    for (rel, content) in extra_files {
+        let path = crate_dir.join(rel);
+        fs::create_dir_all(path.parent().expect("parent of extra file")).expect("mkdir extra");
+        fs::write(path, content).expect("write extra file");
+    }
+    audit_crate_tcb(&crate_dir)
+}
+
+/// Audit a crate that must be refused with `InvalidProfileSpec` and return the message.
+fn refusal(cargo_extra: &str, lib_rs: &str, extra_files: &[(&str, &str)]) -> String {
+    let err = audit_synthetic(cargo_extra, lib_rs, extra_files).expect_err(lib_rs);
+    assert!(
+        matches!(err, ProfileBuildError::InvalidProfileSpec(_)),
+        "{err:?}"
+    );
+    err.to_string()
+}
+
+const UNSAFE_FN: &str = "pub fn hidden() { unsafe {} }\n";
+const SAFE_FN: &str = "pub fn visible() {}\n";
+
+fn lists(audit: &CrateTcbAudit, rel: &str) -> bool {
+    audit.audited_files.iter().any(|path| path == rel)
+}
+
+#[test]
+fn test_11_nested_target_directory_is_hashed_and_scanned() {
+    let lib_rs = "#![forbid(unsafe_code)]\nmod target;\n";
+    let hidden = audit_synthetic("", lib_rs, &[("src/target/mod.rs", UNSAFE_FN)])
+        .expect("audit nested target module");
+    assert!(lists(&hidden, "src/target/mod.rs"));
+    assert!(hidden.has_unsafe_token);
+
+    let edited = audit_synthetic("", lib_rs, &[("src/target/mod.rs", SAFE_FN)])
+        .expect("audit edited target module");
+    assert!(edited.is_strictly_safe_rust());
+    assert_ne!(hidden.tree_sha256, edited.tree_sha256);
+
+    // Next to `Cargo.toml` the same module would load from the build output directory.
+    let reason = refusal(
+        "[lib]\npath = \"lib.rs\"",
+        "",
+        &[("lib.rs", "mod target;"), ("target/mod.rs", UNSAFE_FN)],
+    );
+    assert!(reason.contains("`target/`"), "{reason}");
+}
+
+#[test]
+fn test_11_escaped_directive_paths_are_decoded() {
+    for lib_rs in [
+        r#"include!("\x2e\x2e/escape.rs");"#,
+        r#"#[path = "\u{2e}\u{2e}/escape.rs"] mod evil;"#,
+        "include!(\"\\\n    ../escape.rs\");",
+    ] {
+        let reason = refusal("", lib_rs, &[]);
+        assert!(reason.contains("forbidden `..` traversal"), "{reason}");
+    }
+
+    let audit = audit_synthetic(
+        "",
+        r#"include!("p\x61yload.txt");"#,
+        &[("src/payload.txt", UNSAFE_FN)],
+    )
+    .expect("audit escaped in-crate include");
+    assert!(audit.has_unsafe_token);
+}
+
+#[test]
+fn test_11_unresolved_directive_targets_are_refused() {
+    let reason = refusal("", "include!(\"missing.inc\");", &[]);
+    assert!(reason.contains("does not name an audited file"), "{reason}");
+
+    // The build script reads `target/`, which the audit skips, and not the file under `src/`.
+    let reason = refusal(
+        "",
+        SAFE_FN,
+        &[
+            ("build.rs", "include!(\"target/gen.txt\");"),
+            ("target/gen.txt", UNSAFE_FN),
+            ("src/target/gen.txt", SAFE_FN),
+        ],
+    );
+    assert!(reason.contains("the audit skips"), "{reason}");
+
+    let audit = audit_synthetic(
+        "",
+        "#[path = \"target/hidden.rs\"] mod hidden;",
+        &[("src/target/hidden.rs", UNSAFE_FN)],
+    )
+    .expect("audit path into nested target");
+    assert!(lists(&audit, "src/target/hidden.rs"));
+    assert!(audit.has_unsafe_token);
+}
+
+#[test]
+fn test_11_paths_in_inline_modules_resolve_to_every_possible_file() {
+    // rustc opens `src/inner/code.txt` here, not the harmless `src/code.txt`.
+    let audit = audit_synthetic(
+        "",
+        "mod inner { #[path = \"code.txt\"] mod code; }",
+        &[("src/code.txt", SAFE_FN), ("src/inner/code.txt", UNSAFE_FN)],
+    )
+    .expect("audit path attribute in inline module");
+    assert!(audit.has_unsafe_token);
+
+    // On an inline module the path is a directory.
+    let audit = audit_synthetic(
+        "",
+        "#[path = \"unix\"] mod imp { mod code; }",
+        &[("src/unix/code.rs", SAFE_FN)],
+    )
+    .expect("audit path attribute that names a directory");
+    assert!(!audit.has_unsafe_token);
+}
+
+#[test]
+fn test_11_path_inside_cfg_attr_is_checked() {
+    for lib_rs in [
+        r#"#[cfg_attr(all(), path = "../../evil.rs")] mod evil;"#,
+        r#"#[cfg_attr(all(), allow(dead_code), cfg_attr(all(), path = "../../evil.rs"))] mod evil;"#,
+        r#"mod evil { #![cfg_attr(all(), path = "../../evil.rs")] mod code; }"#,
+    ] {
+        let reason = refusal("", lib_rs, &[]);
+        assert!(reason.contains("forbidden `..` traversal"), "{reason}");
+    }
+
+    audit_synthetic(
+        "",
+        r#"#[cfg_attr(all(), serde(path = "../x"))] pub struct Value;"#,
+        &[],
+    )
+    .expect("`path` inside another attribute is not a directive");
+}
+
+#[test]
+fn test_11_whitespace_and_comments_do_not_hide_directives() {
+    for lib_rs in [
+        r#"# [path = "../../evil.rs"] mod evil;"#,
+        r#"#[/* c */path /* c */ = "../../evil.rs"] mod evil;"#,
+        "#[path = // c\n\"../../evil.rs\"] mod evil;",
+        r#"#[r#path = "../../evil.rs"] mod evil;"#,
+        r#"include!/**/("../evil.rs");"#,
+        r#"include /* c */ ! [ /* c */ "../evil.rs" ];"#,
+    ] {
+        let reason = refusal("", lib_rs, &[]);
+        assert!(reason.contains("forbidden `..` traversal"), "{reason}");
+    }
+
+    let audit = audit_synthetic(
+        "",
+        r#"include!(/**/"payload.txt",);"#,
+        &[("src/payload.txt", UNSAFE_FN)],
+    )
+    .expect("audit include with a comment");
+    assert!(audit.has_unsafe_token);
+}
+
+#[test]
+fn test_11_computed_include_paths_are_refused() {
+    for lib_rs in [
+        r#"include!(env!("CARGO_PKG_DESCRIPTION"));"#,
+        r#"include!(concat!(".", "./evil.rs"));"#,
+        r#"include!(concat!("pay", "load.txt"));"#,
+    ] {
+        let reason = refusal(
+            "description = \"../../evil.rs\"",
+            lib_rs,
+            &[("src/payload.txt", UNSAFE_FN)],
+        );
+        assert!(reason.contains("not one plain string literal"), "{reason}");
+    }
+
+    let macro_call = "macro_rules! call { ($name:ident, $file:literal) => { $name!($file); } }\n";
+    let hidden = format!("{macro_call}call!(include, \"../../evil.rs\");\n");
+    let reason = refusal("", &hidden, &[]);
+    assert!(reason.contains("the word `include`"), "{reason}");
+    audit_synthetic("", macro_call, &[]).expect("a macro variable alone is not a directive");
+}
+
+#[test]
+fn test_11_long_character_literal_does_not_hide_code() {
+    let literal = "pub const C: [char; 2] = ['\\u{6____________________1}','\"'];\n";
+    let audit = audit_synthetic("", &format!("{literal}{UNSAFE_FN}"), &[])
+        .expect("audit long character literal");
+    assert!(audit.has_unsafe_token);
+
+    let hidden_path = format!("{literal}#[path = \"../../evil.rs\"] mod evil;\n");
+    let reason = refusal("", &hidden_path, &[]);
+    assert!(reason.contains("forbidden `..` traversal"), "{reason}");
+}
+
+#[test]
+fn test_11_only_leading_crate_attributes_forbid_unsafe() {
+    for lib_rs in [
+        "mod sealed { #![forbid(unsafe_code)] }\n#[no_mangle] pub extern \"C\" fn hidden() {}\n",
+        "// #![forbid(unsafe_code)]\n",
+        "pub const TEXT: &str = \"#![forbid(unsafe_code)]\";\n",
+    ] {
+        let audit = audit_synthetic("", lib_rs, &[]).expect("audit crate without forbid");
+        assert!(!audit.forbids_unsafe, "{lib_rs}");
+    }
+
+    let audit = audit_synthetic(
+        "",
+        "//! Docs.\n#![deny(missing_docs)]\n/* c */\n#![forbid(unused, unsafe_code)]\n",
+        &[],
+    )
+    .expect("audit crate with forbid");
+    assert!(audit.forbids_unsafe);
+}
+
+#[test]
+fn test_11_custom_build_script_is_scanned() {
+    let audit = audit_synthetic(
+        "build = \"gen.txt\"",
+        "#![forbid(unsafe_code)]\n",
+        &[("gen.txt", "fn main() { unsafe {} }\n")],
+    )
+    .expect("audit custom build script");
+    assert!(audit.has_build_rs);
+    assert!(audit.has_unsafe_token);
+
+    let reason = refusal(
+        "build = \"gen.txt\"",
+        SAFE_FN,
+        &[("gen.txt", "include!(\"../evil.rs\"); fn main() {}\n")],
+    );
+    assert!(reason.contains("forbidden `..` traversal"), "{reason}");
+
+    // Modules of a script in `target/` would load from the directory that the audit skips.
+    let err = audit_synthetic(
+        "build = \"target/gen.rs\"",
+        SAFE_FN,
+        &[("target/gen.rs", "fn main() {}\n")],
+    )
+    .expect_err("build script in target/ must be refused");
+    assert!(matches!(
+        err,
+        ProfileBuildError::UnapprovedBuildScript { .. }
+    ));
+}
+
+#[test]
+fn test_11_macros_cannot_supply_a_path_attribute() {
+    for lib_rs in [
+        "macro_rules! load { ($m:meta) => { #[$m] mod evil; } }\nload!(path = \"../../evil.rs\");",
+        "macro_rules! load { ($a:tt) => { # $a mod evil; } }\nload!([path = \"../../evil.rs\"]);",
+        "macro_rules! load { ($a:ident) => { #[$a = \"../../evil.rs\"] mod evil; } }\nload!(path);",
+        "macro_rules! load { ($a:tt $b:tt) => { $a [path = \"../../evil.rs\"] mod evil; } }\nload!(#[inline]);",
+        "macro_rules! load { ($m:meta) => { #[$m] mod evil; } }\nuse load as open;\nopen!(path = \"../../evil.rs\");",
+        "macro_rules! make { ($n:ident) => { macro_rules! $n { ($$m:meta) => { #[$$m] mod evil; } } } }\nmake!(open);\nopen!(path = \"../../evil.rs\");",
+    ] {
+        let reason = refusal("", lib_rs, &[]);
+        assert!(reason.contains("the word `path`"), "{reason}");
+    }
+
+    let audit = audit_synthetic(
+        "",
+        "#![forbid(unsafe_code)]\nuse std::path::Path;\n\
+         macro_rules! id { ($(#[$meta:meta])* $name:ident, $kind:path) => { $(#[$meta])* pub struct $name(pub $kind); } }\n\
+         id!(/// Documented.\n #[derive(Debug)] Id, u64);\n\
+         pub fn show(path: &Path, include: bool) -> String { if include { format!(\"{}\", path.display()) } else { String::new() } }\n",
+        &[],
+    )
+    .expect("forwarded attributes and ordinary uses of the words are valid");
+    assert!(audit.is_strictly_safe_rust());
+}
+
+#[test]
+fn test_11_macros_cannot_load_a_module_from_the_root_target_directory() {
+    let root_lib = "[lib]\npath = \"lib.rs\"";
+    for (lib_rs, module) in [
+        (
+            "#[macro_use] mod m;\nhide!();",
+            "macro_rules! hide { () => { mod target; } }",
+        ),
+        (
+            "macro_rules! hide { ($a:tt) => { $a target; } }\nhide!(mod);",
+            "",
+        ),
+        (
+            "#[macro_use] mod m;\nhide!();",
+            "macro_rules! hide { () => { #[path = \"target\"] mod outer { mod hidden; } } }",
+        ),
+    ] {
+        let reason = refusal(
+            root_lib,
+            "",
+            &[
+                ("lib.rs", lib_rs),
+                ("m/mod.rs", module),
+                ("m/target/hidden.rs", SAFE_FN),
+                ("target/mod.rs", UNSAFE_FN),
+                ("target/hidden.rs", UNSAFE_FN),
+            ],
+        );
+        assert!(reason.contains("the audit skips"), "{reason}");
+    }
+
+    // A build script that loads no files cannot reach a macro under `src/`.
+    audit_synthetic(
+        "",
+        "macro_rules! declare { () => { mod target; } }\ndeclare!();",
+        &[
+            ("src/target/mod.rs", SAFE_FN),
+            ("build.rs", "fn main() {}\n"),
+        ],
+    )
+    .expect("`src/target` is audited");
+}
+
+#[test]
+fn test_11_macros_cannot_split_an_include() {
+    for lib_rs in [
+        "macro_rules! join { ($a:tt $b:tt) => { include $a $b; } }\njoin!(! (\"../../evil.rs\"));",
+        "macro_rules! join { ($n:ident) => { use std::$n as inc; } }\njoin!(include);\ninc!(\"../../evil.rs\");",
+        "macro_rules! join { ($n:ident ! $a:tt) => { $n!(\"../../evil.rs\"); } }\njoin!(include!(\"payload.txt\"));",
+    ] {
+        let reason = refusal("", lib_rs, &[("src/payload.txt", SAFE_FN)]);
+        assert!(reason.contains("the word `include`"), "{reason}");
+    }
 }

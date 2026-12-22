@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use async_trait::async_trait;
@@ -174,7 +174,35 @@ pub(crate) fn prepare_private_sqlite_path(path: &Path) -> Result<(), SdkError> {
         }
     }
 
-    Ok(())
+    create_private_sqlite_file(path)
+}
+
+/// Held while [`create_private_sqlite_file`] has a database file open. Closing any descriptor of a
+/// file drops all POSIX locks that the process holds on it, including those of a SQLite connection
+/// that another thread opened in the meantime.
+static CREATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Create a missing database file with mode `0o600` before SQLite opens it. SQLite itself would
+/// create it with the umask permissions, and another user could open it before the later chmod.
+fn create_private_sqlite_file(path: &Path) -> Result<(), SdkError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    // Close the file here, before the guard is released.
+    let created = options.open(path).map(drop);
+    match created {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(SdkError::Internal(format!(
+            "failed to create SQLite database `{}`: {error}",
+            path.display()
+        ))),
+    }
 }
 
 pub(crate) fn harden_sqlite_db_files(path: &Path) -> Result<(), SdkError> {

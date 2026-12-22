@@ -42,9 +42,9 @@ use crate::{
     error::StoreError,
     installer::StagingGuard,
     trust::{
-        PackagedModuleArtifact, STORE_INDEX_FILENAME, SignedTargetEntry, StoreKeypair,
-        TrustedStoreRoot, current_target_triple, package_module_tar_gz, sign_local_store,
-        write_packaged_artifact_to_store,
+        PackagedModuleArtifact, STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME, SignedTargetEntry,
+        StoreKeypair, TrustedStoreRoot, current_target_triple, package_module_tar_gz,
+        sign_local_store, write_packaged_artifact_to_store,
     },
     tuf::{validate_archive_with_kernel, validate_relative_path_with_kernel},
 };
@@ -414,6 +414,8 @@ pub fn import_legacy_marketplace_plugin_tar_gz(
 /// Write and Ed25519-sign a [`QuarantinedMarketplacePackage`] into a local OMS v2 store directory
 /// (`store-index.json` + `store-index.sig`), preserving any existing signed targets in the store
 /// and returning `(TrustedStoreRoot, SignedTargetEntry)`.
+///
+/// Fails without changing the store if it holds only one of the two index files.
 pub fn package_quarantined_plugin_to_store(
     quarantined: &QuarantinedMarketplacePackage,
     store_root_dir: &Path,
@@ -433,7 +435,10 @@ pub fn package_quarantined_plugin_to_store(
         }
     }
 
+    // Loading fails when only one of the two files is left, so the index is not replaced by an
+    // empty one.
     let mut targets: Vec<SignedTargetEntry> = if store_root_dir.join(STORE_INDEX_FILENAME).exists()
+        || store_root_dir.join(STORE_INDEX_SIG_FILENAME).exists()
     {
         let existing_root = TrustedStoreRoot::new(
             trust_root_id.clone(),
