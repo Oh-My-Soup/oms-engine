@@ -394,7 +394,7 @@ impl SessionCoordinator {
                 mut reason,
                 cancelled,
             } => {
-                if let Some(output) = module_error_output(batch, slot_idx) {
+                if let Some(output) = module_error_output(batch, slot_idx).await {
                     reason.push_str("\nLast error output of the module:\n");
                     reason.push_str(&output);
                 }
@@ -599,13 +599,13 @@ fn publish_ready_outcomes(batch: &mut ToolBatch) {
     let _published = batch.kernel.flush_canonical_publications();
 }
 
-/// The error output of the module behind a call, if it runs in its own process and wrote any.
-fn module_error_output(batch: &ToolBatch, slot_idx: usize) -> Option<String> {
+/// The last error output of the module behind a call, if it runs in its own process and wrote any.
+async fn module_error_output(batch: &ToolBatch, slot_idx: usize) -> Option<String> {
     let authorized = batch.slots.get(slot_idx)?.authorized.as_ref()?;
     let ToolBackend::ConfinedRpc(handle) = &authorized.registered.backend else {
         return None;
     };
-    Some(handle.stderr_tail()).filter(|output| !output.is_empty())
+    Some(handle.last_stderr().await).filter(|output| !output.is_empty())
 }
 
 /// Whether an earlier call that has not ended has a footprint that conflicts with the one of this

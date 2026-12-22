@@ -702,14 +702,15 @@ async fn scenario_03_confined_plugin_crash_recovers_outcome_unknown() {
     let summary = coord.run_turn("trigger plugin crash").await.unwrap();
 
     assert_eq!(summary.tool_results.len(), 1);
-    assert!(
-        matches!(
-            summary.tool_results[0].outcome,
-            ToolOutcome::OutcomeUnknown { .. }
+    match &summary.tool_results[0].outcome {
+        ToolOutcome::OutcomeUnknown { reason, .. } => assert!(
+            reason.contains("the last words of the module"),
+            "the reason must have the error output of the module: {reason}"
         ),
-        "crashing plugin mid-invocation must produce OutcomeUnknown, got {:?}",
-        summary.tool_results[0].outcome
-    );
+        other => {
+            panic!("crashing plugin mid-invocation must produce OutcomeUnknown, got {other:?}")
+        }
+    }
 
     let mut finished_count = 0usize;
     while let Ok(ev) = ev_rx.try_recv() {

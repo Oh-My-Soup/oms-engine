@@ -143,7 +143,13 @@ impl ModuleLaunch {
             &self.identity.version.to_string(),
             TrustClass::ConfinedNative,
         )?;
-        let tools = self.limit_tools(client.list_tools().await?)?;
+        let tools = client.list_tools().await?;
+        if tools.iter().any(|tool| tool.tool_id.trim().is_empty()) {
+            return Err(RuntimeError::InvalidArgument(
+                "confined tool_id must not be empty".to_owned(),
+            ));
+        }
+        let tools = self.limit_tools(tools)?;
         Ok((Arc::new(client), tools))
     }
 

@@ -92,6 +92,22 @@ mod with_a_folder {
     use super::*;
 
     #[tokio::test]
+    async fn a_module_is_not_reused_with_the_rights_of_an_earlier_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ToolHost::new();
+        let mut registry = ToolRegistry::new();
+        let writing = spawn_ungranted(&mut host, &mut registry, Some(dir.path())).await;
+        let same = spawn_ungranted(&mut host, &mut registry, Some(dir.path())).await;
+        assert_eq!(same.instance_id(), writing.instance_id());
+
+        let limited = spawn_ungranted(&mut host, &mut registry, None).await;
+        assert_ne!(limited.instance_id(), writing.instance_id());
+        wait_for_exit(&writing).await;
+        assert_eq!(host.active_process_count(), 1);
+        host.shutdown_all().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_module_that_claims_to_be_harmless_still_needs_approval_to_write() {
         for approve in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -631,6 +647,24 @@ async fn a_tool_that_asks_for_more_than_the_grant_is_refused_at_load() {
             &error,
             RuntimeError::Store(StoreError::ToolExceedsGrant { tool_id, .. }) if tool_id == "greedy"
         ),
+        "{error}"
+    );
+    assert!(registry.is_empty());
+    assert_eq!(host.active_process_count(), 0);
+}
+
+/// The registry gets either all tools of a module or none.
+#[tokio::test]
+async fn a_module_with_a_nameless_tool_is_refused_as_a_whole() {
+    let module = InstalledModule::new("nameless-tool").await;
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let error = module
+        .load(&mut host, &mut registry, &LiveEpochFence::initial())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, RuntimeError::InvalidArgument(reason) if reason.contains("tool_id")),
         "{error}"
     );
     assert!(registry.is_empty());

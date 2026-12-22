@@ -167,33 +167,21 @@ impl ToolRegistry {
         Ok(())
     }
 
-    /// Register a tool exposed by an active [`ConfinedRpcToolHandle`].
-    pub fn register_confined(
-        &mut self,
-        descriptor: ToolDescriptor,
-        handle: Arc<ConfinedRpcToolHandle>,
-    ) -> Result<(), RuntimeError> {
-        if descriptor.tool_id.trim().is_empty() {
-            return Err(RuntimeError::InvalidArgument(
-                "confined tool_id must not be empty".to_owned(),
-            ));
+    /// Register all tools of a running module. Their names were checked when it was started.
+    pub(super) fn register_confined(&mut self, handle: &Arc<ConfinedRpcToolHandle>) {
+        for descriptor in handle.discovered_tools() {
+            self.tools.insert(
+                descriptor.tool_id.clone(),
+                RegisteredTool {
+                    descriptor: descriptor.clone(),
+                    module_digest: handle.module_identity().artifact_digest.clone(),
+                    trust_class: TrustClass::ConfinedNative,
+                    authorization_domain: Some(handle.authorization_domain().clone()),
+                    grant: Some(Arc::clone(handle.grant())),
+                    backend: ToolBackend::ConfinedRpc(Arc::clone(handle)),
+                },
+            );
         }
-        let tool_id = descriptor.tool_id.clone();
-        let module_digest = handle.module_identity().artifact_digest.clone();
-        let auth_domain = handle.authorization_domain().clone();
-        let grant = Arc::clone(handle.grant());
-        self.tools.insert(
-            tool_id,
-            RegisteredTool {
-                descriptor,
-                module_digest,
-                trust_class: TrustClass::ConfinedNative,
-                authorization_domain: Some(auth_domain),
-                grant: Some(grant),
-                backend: ToolBackend::ConfinedRpc(handle),
-            },
-        );
-        Ok(())
     }
 
     /// Register a tool of the WebAssembly component with the digest `module_digest`. Its name was

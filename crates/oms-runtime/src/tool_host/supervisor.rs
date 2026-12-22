@@ -75,12 +75,19 @@ struct ConfinedModule {
     host_caps: Arc<dyn HostCapProxy>,
 }
 
+/// A running process and how it was started.
+struct SupervisedProcess {
+    handle: Arc<ConfinedRpcToolHandle>,
+    policy: ConfinementPolicy,
+    args: Vec<OsString>,
+}
+
 /// Supervisor managing OS-confined Protobuf RPC tool subprocesses with strict
 /// authorization-domain isolation and pre-spawn store integrity verification.
 pub struct ToolHost {
     deadlines: WireDeadlines,
     next_instance_id: ModuleInstanceId,
-    processes: HashMap<DomainProcessKey, Arc<ConfinedRpcToolHandle>>,
+    processes: HashMap<DomainProcessKey, SupervisedProcess>,
 }
 
 #[expect(
@@ -227,9 +234,9 @@ impl ToolHost {
             .await
     }
 
-    /// Spawn (or reuse within the EXACT same `(module_id, artifact_digest, authorization_domain)`)
-    /// a `ConfinedNative` RPC tool binary with **zero direct filesystem paths**,
-    /// `allow_network = false`, `allow_subprocess = false`, and brokered `host_caps`.
+    /// Spawn a `ConfinedNative` RPC tool binary with **zero direct filesystem paths**,
+    /// `allow_network = false`, `allow_subprocess = false`, and brokered `host_caps`. Reuses a
+    /// running process under the same rules as [`Self::spawn_confined_binary_with_policy`].
     ///
     /// The binary runs without a host grant: calls of tools that need a capability are denied.
     pub async fn spawn_confined_binary(
@@ -256,10 +263,13 @@ impl ToolHost {
         .await
     }
 
-    /// Spawn (or reuse within the EXACT same `(module_id, artifact_digest, authorization_domain)`)
-    /// a `ConfinedNative` RPC tool binary under the mandatory sandbox of the operating
+    /// Spawn a `ConfinedNative` RPC tool binary under the mandatory sandbox of the operating
     /// system (`oms-confinement`) with `configure_policy` applied to the default-deny
     /// [`ConfinementPolicy`] (`allow_network = false`, `allow_subprocess = false`).
+    ///
+    /// A running process is reused only for the same module, artifact digest and authorization
+    /// domain, and only if its grant, policy and arguments are the same. If one of the latter
+    /// differs, the running process is stopped and replaced.
     ///
     /// The binary runs without a host grant: calls of tools that need a capability are denied.
     #[expect(
@@ -309,55 +319,56 @@ impl ToolHost {
             .map(|arg| arg.as_ref().to_os_string())
             .collect();
         let auth_domain = &module.authorization_domain;
+        let policy = configure_policy(base_policy(
+            &module.entrypoint_path,
+            &module.identity.artifact_digest,
+            auth_domain,
+        ));
         let pool_key = DomainProcessKey {
             module_id: module.identity.module_id.as_str().to_owned(),
             artifact_digest: module.identity.artifact_digest.as_hex().to_owned(),
             authorization_domain: auth_domain.as_str().to_owned(),
         };
 
-        // Reuse ONLY if the exact same `(module_id, artifact_digest, authorization_domain)`
-        // process is already running with an open connection and the same grant (strictly zero
-        // cross-domain reuse!).
-        if let Some(existing) = self.processes.get(&pool_key).cloned() {
-            if existing.matches_domain(auth_domain)
-                && existing.stop_reason().is_none()
-                && existing.grant().capabilities() == module.grant.capabilities()
-                && existing.is_alive().await
+        if let Some(existing) = self.processes.get(&pool_key) {
+            let handle = Arc::clone(&existing.handle);
+            if handle.stop_reason().is_none()
+                && handle.grant().capabilities() == module.grant.capabilities()
+                && existing.policy == policy
+                && existing.args == args
+                && handle.is_alive().await
             {
-                for desc in existing.discovered_tools() {
-                    registry.register_confined(desc.clone(), Arc::clone(&existing))?;
-                }
-                return Ok(existing);
+                registry.register_confined(&handle);
+                return Ok(handle);
             }
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort cleanup of a process that cannot be reused and is replaced below"
             )]
-            let _ = existing.shutdown().await;
+            let _ = handle.shutdown().await;
             self.processes.remove(&pool_key);
         }
 
         let launch = ModuleLaunch {
             instance_id: self.allocate_instance_id()?,
-            policy: configure_policy(base_policy(
-                &module.entrypoint_path,
-                &module.identity.artifact_digest,
-                auth_domain,
-            )),
+            policy: policy.clone(),
             identity: module.identity,
             authorization_domain: module.authorization_domain,
-            args,
+            args: args.clone(),
             host_caps: module.host_caps,
             grant: module.grant,
             deadlines: self.deadlines.clone(),
         };
         let handle = Arc::new(launch.start().await?);
-
-        for desc in handle.discovered_tools() {
-            registry.register_confined(desc.clone(), Arc::clone(&handle))?;
-        }
-
-        self.processes.insert(pool_key, Arc::clone(&handle));
+        registry.register_confined(&handle);
+        self.processes.insert(
+            pool_key,
+            SupervisedProcess {
+                handle: Arc::clone(&handle),
+                policy,
+                args,
+            },
+        );
         Ok(handle)
     }
 
@@ -480,15 +491,12 @@ impl ToolHost {
     /// Always attempts cleanup of every handle even when an earlier one returns an error, and
     /// returns the first error after all handles have been shut down.
     pub async fn shutdown_all(&mut self) -> Result<(), RuntimeError> {
-        let handles: Vec<Arc<ConfinedRpcToolHandle>> =
-            self.processes.drain().map(|(_, handle)| handle).collect();
-        let mut seen: Vec<Arc<ConfinedRpcToolHandle>> = Vec::with_capacity(handles.len());
-        for handle in handles {
-            if !seen.iter().any(|existing| Arc::ptr_eq(existing, &handle)) {
-                seen.push(handle);
-            }
-        }
-        shutdown_all_collect_first_error(seen, |handle| async move { handle.shutdown().await })
+        let handles: Vec<Arc<ConfinedRpcToolHandle>> = self
+            .processes
+            .drain()
+            .map(|(_, process)| process.handle)
+            .collect();
+        shutdown_all_collect_first_error(handles, |handle| async move { handle.shutdown().await })
             .await
     }
 }

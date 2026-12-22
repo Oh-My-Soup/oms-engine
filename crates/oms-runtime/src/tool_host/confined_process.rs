@@ -1,6 +1,6 @@
 //! A running tool process under OS confinement.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use oms_confinement::{AppliedConfinement, ConfinedChild};
 use oms_contracts::{
@@ -18,6 +18,9 @@ use super::{
     supervision::StderrTail,
 };
 use crate::error::RuntimeError;
+
+/// Longest wait for the end of the error output of a module that has stopped.
+const STDERR_END_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Why a call of a tool returned no output, and whether the tool can have started.
 #[derive(Debug)]
@@ -87,13 +90,6 @@ impl ConfinedRpcToolHandle {
         &self.authorization_domain
     }
 
-    /// Returns `true` iff this process belongs strictly to `domain`.
-    ///
-    /// Prevents reusing an untrusted process across incompatible authorization domains.
-    pub fn matches_domain(&self, domain: &AuthorizationDomain) -> bool {
-        &self.authorization_domain == domain
-    }
-
     /// Verified OS confinement metadata applied to the running child.
     pub fn applied_confinement(&self) -> &AppliedConfinement {
         &self.applied_confinement
@@ -146,9 +142,13 @@ impl ConfinedRpcToolHandle {
         self.stderr.text()
     }
 
-    /// Invoke a tool over the confined RPC connection and await its terminal [`ToolOutput`].
-    pub async fn invoke_tool(&self, invocation: ToolInvocation) -> Result<ToolOutput, SdkError> {
-        self.client.invoke_tool(invocation).await
+    /// Like [`Self::stderr_tail`], but if the module has stopped, first wait until its last words
+    /// are read. They arrive on another pipe than the end of the connection.
+    pub(crate) async fn last_stderr(&self) -> String {
+        if self.client.endpoint().is_closed() {
+            self.stderr.wait_for_end(STDERR_END_TIMEOUT).await;
+        }
+        self.stderr.text()
     }
 
     /// Run one call to its terminal outcome and report its progress to `progress`. If the returned
