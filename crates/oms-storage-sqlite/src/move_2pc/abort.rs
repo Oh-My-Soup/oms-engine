@@ -98,19 +98,21 @@ pub fn abort_two_phase_move(
         .ok_or(SessionMoveError::SessionNotFound(session_id))?;
     let dst_obs = inspect_node_session_state(dest, session_id, false)?;
 
-    // Astra `H16`: Handle pre-prepare `Reserved` coordinator rows cleanly!
-    // - If participant preparation never started for `tx_id`, trivially mark the reservation
-    //   `Abort` in coordinator WAL without touching `source` (even if a newer move is active!)
-    //   and return the current source header.
-    // - If `source` WAS already prepared for THIS `tx_id` before `register_pending_move`, adopt
-    //   the real `(snapshot_revision, snapshot_digest)` from `source`'s move metadata and run
-    //   normal conservative abort!
+    let source_frozen_by_tx = src_obs.move_state == MoveState::PreparingMove
+        && src_obs.move_tx_id == Some(tx_id.as_u64())
+        && src_obs.move_meta.as_ref().is_some_and(|meta| {
+            meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64())
+        });
+    // The source can be frozen after the abort was recorded: recovery ran while the move was
+    // between two of its steps, or the ID of an aborted move was used again. The recorded epoch is
+    // then no longer above the one of the source, so this freeze needs an abort of its own.
+    let frozen_after_abort = source_frozen_by_tx
+        && coord_existing.as_ref().is_some_and(|rec| {
+            rec.decision == CoordinatorDecision::Abort
+                && src_obs.lease_epoch >= rec.source_lease_epoch
+        });
+
     if coord_is_reserved {
-        let src_prepared_for_this_tx = src_obs.move_state == MoveState::PreparingMove
-            && src_obs.move_tx_id == Some(tx_id.as_u64())
-            && src_obs.move_meta.as_ref().is_some_and(|meta| {
-                meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64())
-            });
         let dst_prepared_for_this_tx = dst_obs.as_ref().is_some_and(|observed| {
             observed.move_state == MoveState::PreparedInbound
                 && observed.move_tx_id == Some(tx_id.as_u64())
@@ -119,7 +121,9 @@ pub fn abort_two_phase_move(
                 })
         });
 
-        if !src_prepared_for_this_tx && !dst_prepared_for_this_tx {
+        // The move never started. Record the abort and leave the source alone, because a newer
+        // move can be active there.
+        if !source_frozen_by_tx && !dst_prepared_for_this_tx {
             record_abort_in_coordinator(
                 coordinator,
                 tx_id.as_u64(),
@@ -135,12 +139,13 @@ pub fn abort_two_phase_move(
             let header = load_session_header_sync(source, session_id)?;
             return Ok(header);
         }
+    }
 
+    // The coordinator does not have the revision and the digest of this freeze yet.
+    if source_frozen_by_tx && (coord_is_reserved || frozen_after_abort) {
         if let Some(meta) = &src_obs.move_meta {
-            if meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64()) {
-                expected_rev = meta.snapshot_revision;
-                expected_digest = meta.snapshot_digest;
-            }
+            expected_rev = meta.snapshot_revision;
+            expected_digest = meta.snapshot_digest;
         }
     }
 
@@ -186,7 +191,7 @@ pub fn abort_two_phase_move(
 
     // Determine target restored epoch & writer (idempotent if coordinator already recorded `Abort`!).
     let (target_restored_epoch, effective_writer) = match &coord_existing {
-        Some(rec) if rec.decision == CoordinatorDecision::Abort => {
+        Some(rec) if rec.decision == CoordinatorDecision::Abort && !frozen_after_abort => {
             let writer = rec.restored_writer.unwrap_or(restored_source_writer);
             if writer != restored_source_writer {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
@@ -194,7 +199,7 @@ pub fn abort_two_phase_move(
             (rec.source_lease_epoch, writer)
         }
         _ => {
-            // Fresh conservative abort from `CoordinatorDecision::Pending`!
+            // Fresh conservative abort: nothing is decided yet, or the source was frozen again.
             let dst_staged_for_tx = dst_obs.as_ref().filter(|observed| {
                 observed.move_state == MoveState::PreparedInbound
                     && (observed.move_tx_id.is_none()
@@ -206,12 +211,8 @@ pub fn abort_two_phase_move(
             });
 
             let mut machine = if src_obs.move_state == MoveState::PreparingMove {
-                // Astra `C3`: NEVER abort/restore a `PreparingMove` owned by a DIFFERENT `tx_id`!
-                let src_matches_tx = src_obs.move_tx_id == Some(tx_id.as_u64())
-                    && src_obs.move_meta.as_ref().is_some_and(|meta| {
-                        meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64())
-                    });
-                if !src_matches_tx {
+                // Never restore a source that another transaction froze.
+                if !source_frozen_by_tx {
                     return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
                 }
 
@@ -510,8 +511,7 @@ fn restore_source_after_abort(
 
     match move_state {
         MoveState::PreparingMove => {
-            // Astra `C3`: Verify BOTH `sessions.move_tx_id` AND `session_move_node_state.active_tx_id`
-            // match the exact `tx_id` being restored — NEVER clobber a newer prepared move!
+            // Both rows must name this transaction, so that a newer prepared move is never undone.
             let meta_matches = meta_opt.as_ref().is_some_and(|meta| {
                 meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id)
             });

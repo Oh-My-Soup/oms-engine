@@ -12,7 +12,9 @@ use oms_move_kernel::{
     WriterId,
 };
 use oms_sdk::SdkError;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use super::{
     bundle::{PreparedSourceMove, decode_digest_hex_32},
@@ -102,7 +104,7 @@ impl TwoPhaseMoveCoordinator {
     }
 
     /// Atomically allocate `MAX(tx_id) + 1` and persist a `Reserved` coordinator transaction row
-    /// inside a single `BEGIN IMMEDIATE` transaction BEFORE participant preparation (Astra `H16`).
+    /// inside a single `BEGIN IMMEDIATE` transaction BEFORE participant preparation.
     ///
     /// Eliminates race conditions between concurrent move callers probing for free transaction IDs.
     /// Crashes after reservation and before participant preparation are cleanly abortable via
@@ -137,12 +139,6 @@ impl TwoPhaseMoveCoordinator {
             ));
         }
 
-        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-        let src_node_i64 = u64_to_i64(source_node_id.as_u64(), "source_node_id")?;
-        let dst_node_i64 = u64_to_i64(dest_node_id.as_u64(), "dest_node_id")?;
-        let now_i64 = u64_to_i64(now_unix_ms(), "created_at")?;
-        let zero_digest_hex = "0".repeat(64);
-
         let mut conn = self.conn.lock().map_err(|_| {
             SdkError::Internal("coordinator sqlite connection mutex poisoned".to_owned())
         })?;
@@ -160,27 +156,71 @@ impl TwoPhaseMoveCoordinator {
         let allocated_tx_id = i64_to_u64(max_tx_i64, "tx_id")?
             .checked_add(1)
             .ok_or(SdkError::Contract(ContractError::IdOverflow("tx_id")))?;
-        let next_tx_i64 = u64_to_i64(allocated_tx_id, "tx_id")?;
-
-        tx.execute(
-            "INSERT INTO move_2pc_transactions (
-                tx_id, session_id, source_node_id, dest_node_id, expected_revision,
-                snapshot_digest_hex, decision, new_dest_writer, restored_writer,
-                source_lease_epoch, dest_lease_epoch, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, 0, ?5, 'Reserved', NULL, NULL, 1, 0, ?6, ?6)",
-            params![
-                next_tx_i64,
-                session_id_i64,
-                src_node_i64,
-                dst_node_i64,
-                zero_digest_hex,
-                now_i64
-            ],
-        )
-        .map_err(sqlite_err)?;
+        insert_reserved_tx(
+            &tx,
+            allocated_tx_id,
+            session_id,
+            source_node_id,
+            dest_node_id,
+        )?;
 
         tx.commit().map_err(sqlite_err)?;
         Ok(MoveTxId::new(allocated_tx_id))
+    }
+
+    /// Make sure that `tx_id` stands for this move, and reserve it if it is new.
+    ///
+    /// Fails if the ID belongs to a move of another session or between other nodes, or if the move
+    /// was aborted.
+    pub(super) fn claim_move_tx(
+        &self,
+        tx_id: MoveTxId,
+        session_id: SessionId,
+        source_node_id: NodeId,
+        dest_node_id: NodeId,
+    ) -> Result<(), SessionMoveError> {
+        if tx_id.as_u64() == 0 {
+            return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+        }
+        if source_node_id.as_u64() == 0 || dest_node_id.as_u64() == 0 {
+            return Err(SessionMoveError::InvalidBundle(
+                "source_node_id and dest_node_id must be >= 1".to_owned(),
+            ));
+        }
+        if source_node_id == dest_node_id {
+            return Err(SessionMoveError::Kernel(
+                MoveKernelError::DistinctNodesRequired,
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+        match load_coordinator_tx_conn(&tx, tx_id.as_u64())? {
+            Some(existing)
+                if existing.session_id != session_id
+                    || existing.source_node_id != source_node_id.as_u64()
+                    || existing.dest_node_id != dest_node_id.as_u64() =>
+            {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
+            Some(existing) if existing.decision == CoordinatorDecision::Abort => {
+                return Err(SessionMoveError::AbortAlreadyDecided {
+                    tx_id: tx_id.as_u64(),
+                });
+            }
+            Some(_) => {}
+            None => insert_reserved_tx(
+                &tx,
+                tx_id.as_u64(),
+                session_id,
+                source_node_id,
+                dest_node_id,
+            )?,
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
     }
 
     /// Return `true` iff `tx_id` exists in the coordinator log and is still in the pre-prepare
@@ -209,7 +249,7 @@ impl TwoPhaseMoveCoordinator {
     }
 
     /// Idempotently register a `Pending` 2PC move transaction in the coordinator WAL after
-    /// `prepare_source_move_out`.
+    /// `prepare_source_move_out`. Fails if the move was aborted.
     pub fn register_pending_move(
         &self,
         prepared_source: &PreparedSourceMove,
@@ -274,6 +314,11 @@ impl TwoPhaseMoveCoordinator {
                 return Ok(rec);
             }
 
+            if existing.decision == CoordinatorDecision::Abort {
+                return Err(SessionMoveError::AbortAlreadyDecided {
+                    tx_id: prepared_source.tx_id,
+                });
+            }
             if existing.session_id != prepared_source.session_id
                 || existing.source_node_id != prepared_source.source_node_id
                 || existing.dest_node_id != prepared_source.dest_node_id
@@ -342,44 +387,49 @@ impl TwoPhaseMoveCoordinator {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        if let Some(existing) = load_coordinator_tx_conn(&tx, tx_id.as_u64())? {
-            if existing.session_id != session_id {
-                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
-            }
-            match existing.decision {
-                CoordinatorDecision::Abort => {
-                    return Err(SessionMoveError::AbortAlreadyDecided {
-                        tx_id: tx_id.as_u64(),
-                    });
+        let registered_nodes =
+            if let Some(existing) = load_coordinator_tx_conn(&tx, tx_id.as_u64())? {
+                if existing.session_id != session_id {
+                    return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
                 }
-                CoordinatorDecision::Commit => {
-                    if existing.new_dest_writer != Some(new_dest_writer) {
-                        return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+                match existing.decision {
+                    CoordinatorDecision::Abort => {
+                        return Err(SessionMoveError::AbortAlreadyDecided {
+                            tx_id: tx_id.as_u64(),
+                        });
                     }
-                    let mut machine = build_committed_machine_view(
-                        &existing,
-                        src_obs.as_ref(),
-                        dst_obs.as_ref(),
-                        new_dest_writer,
-                    );
-                    ensure_machine_inv(&machine)?;
-                    machine
-                        .decide_commit(WriterId::new(new_dest_writer.as_u64()))
-                        .map_err(|error| {
-                            SessionMoveError::from_kernel_err(
-                                error,
-                                Some(tx_id.as_u64()),
-                                Some(session_id),
-                                None,
-                            )
-                        })?;
-                    ensure_machine_inv(&machine)?;
-                    tx.commit().map_err(sqlite_err)?;
-                    return Ok(existing);
+                    CoordinatorDecision::Commit => {
+                        if existing.new_dest_writer != Some(new_dest_writer) {
+                            return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+                        }
+                        let mut machine = build_committed_machine_view(
+                            &existing,
+                            src_obs.as_ref(),
+                            dst_obs.as_ref(),
+                            new_dest_writer,
+                        );
+                        ensure_machine_inv(&machine)?;
+                        machine
+                            .decide_commit(WriterId::new(new_dest_writer.as_u64()))
+                            .map_err(|error| {
+                                SessionMoveError::from_kernel_err(
+                                    error,
+                                    Some(tx_id.as_u64()),
+                                    Some(session_id),
+                                    None,
+                                )
+                            })?;
+                        ensure_machine_inv(&machine)?;
+                        tx.commit().map_err(sqlite_err)?;
+                        return Ok(existing);
+                    }
+                    CoordinatorDecision::Pending => {
+                        Some((existing.source_node_id, existing.dest_node_id))
+                    }
                 }
-                CoordinatorDecision::Pending => {}
-            }
-        }
+            } else {
+                None
+            };
 
         let src = src_obs.ok_or(SessionMoveError::SessionNotFound(session_id))?;
         if src.move_state != MoveState::PreparingMove {
@@ -399,6 +449,12 @@ impl TwoPhaseMoveCoordinator {
                 .peer_node_id
                 .ok_or(SessionMoveError::Kernel(MoveKernelError::TxMismatch))?,
         );
+        // A decision for other nodes could be neither carried out nor aborted.
+        if registered_nodes
+            .is_some_and(|nodes| nodes != (source_node_id.as_u64(), dest_node_id.as_u64()))
+        {
+            return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+        }
 
         let Some(inbound) = dst_obs else {
             // Destination is still Unallocated (`p1` in Move2pcMachine::inv); drive kernel for
@@ -580,6 +636,33 @@ impl TwoPhaseMoveCoordinator {
         .map_err(sqlite_err)?;
         Ok(())
     }
+}
+
+/// Insert the row of a move whose participants are not prepared yet.
+fn insert_reserved_tx(
+    tx: &Transaction<'_>,
+    tx_id: u64,
+    session_id: SessionId,
+    source_node_id: NodeId,
+    dest_node_id: NodeId,
+) -> Result<(), SdkError> {
+    tx.execute(
+        "INSERT INTO move_2pc_transactions (
+            tx_id, session_id, source_node_id, dest_node_id, expected_revision,
+            snapshot_digest_hex, decision, new_dest_writer, restored_writer,
+            source_lease_epoch, dest_lease_epoch, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, 0, ?5, 'Reserved', NULL, NULL, 1, 0, ?6, ?6)",
+        params![
+            u64_to_i64(tx_id, "tx_id")?,
+            u64_to_i64(session_id.as_u64(), "session_id")?,
+            u64_to_i64(source_node_id.as_u64(), "source_node_id")?,
+            u64_to_i64(dest_node_id.as_u64(), "dest_node_id")?,
+            "0".repeat(64),
+            u64_to_i64(now_unix_ms(), "created_at")?
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
 }
 
 type CoordinatorTxRow = (
