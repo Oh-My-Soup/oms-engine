@@ -25,12 +25,15 @@ use oms_contracts::{
     SecretHandleId,
 };
 use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
-use oms_sdk::{HostCapProxy, HostFsListRequest, HostFsReadRequest, HttpCredentialBroker, SdkError};
+use oms_sdk::{
+    HostCapProxy, HostFsListRequest, HostFsReadRequest, HostFsRemoveRequest, HostFsRenameRequest,
+    HostFsWriteRequest, HttpCredentialBroker, SdkError,
+};
 use oms_security_runtime::{
     BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES,
-    LiveEpochFence, LiveEpochs, ProtectedSecret, RedactorError, ScopedHttpCredentialBroker,
-    StreamingLiteralRedactor, canonical_origin, parse_canonical_origin, path_matches_prefixes,
-    redact_whole,
+    DEFAULT_MAX_WRITE_BYTES, LiveEpochFence, LiveEpochs, ProtectedSecret, RedactorError,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin, parse_canonical_origin,
+    path_matches_prefixes, redact_whole,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -1472,8 +1475,7 @@ async fn scenarios_7_and_10_fs_broker_confined_read_list_escape_symlink_and_stal
 }
 
 #[tokio::test]
-async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mid_redirect_revocation()
- {
+async fn http_broker_rejects_smuggled_credential_and_caller_headers_and_mid_redirect_revocation() {
     // 1. Forbidden `credential_header` names (`host`, `cookie`, `content-length`,
     //    `transfer-encoding`, `connection`, `upgrade`, `te`) fail closed with 0 hits.
     let srv = MockHttpServer::start(|_req| MockHttpResponse::ok("ok")).await;
@@ -1901,10 +1903,6 @@ fn an_encoded_slash_is_allowed_only_in_a_path_that_is_listed_exactly() {
 
 #[tokio::test]
 async fn fs_broker_write_remove_rename_enforces_readonly_default_epochs_and_caps() {
-    use oms_contracts::RelativeResourcePath;
-    use oms_sdk::{HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest};
-    use oms_security_runtime::DEFAULT_MAX_WRITE_BYTES;
-
     let tmp = std::env::temp_dir().join(format!(
         "oms-sec-rt-write-test-{}-{}",
         std::process::id(),
