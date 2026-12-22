@@ -167,9 +167,37 @@ impl ToolRegistry {
         Ok(())
     }
 
-    /// Register all tools of a running module. Their names were checked when it was started.
-    pub(super) fn register_confined(&mut self, handle: &Arc<ConfinedRpcToolHandle>) {
-        for descriptor in handle.discovered_tools() {
+    fn ensure_no_builtin_collision<'a>(
+        &self,
+        tool_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), RuntimeError> {
+        for tool_id in tool_ids {
+            if self
+                .tools
+                .get(tool_id)
+                .is_some_and(|existing| existing.trust_class == TrustClass::TrustedStatic)
+            {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "module tool `{tool_id}` cannot replace built-in tool `{tool_id}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Register all tools of a running module. Their names were checked when it was started, and
+    /// none may replace a built-in (`TrustedStatic`) tool.
+    pub(super) fn register_confined(
+        &mut self,
+        handle: &Arc<ConfinedRpcToolHandle>,
+    ) -> Result<(), RuntimeError> {
+        let descriptors = handle.discovered_tools();
+        self.ensure_no_builtin_collision(
+            descriptors
+                .iter()
+                .map(|descriptor| descriptor.tool_id.as_str()),
+        )?;
+        for descriptor in descriptors {
             self.tools.insert(
                 descriptor.tool_id.clone(),
                 RegisteredTool {
@@ -182,29 +210,38 @@ impl ToolRegistry {
                 },
             );
         }
+        Ok(())
     }
 
-    /// Register a tool of the WebAssembly component with the digest `module_digest`. Its name was
-    /// checked when the component was loaded. `grant` is the verified grant of a component from a
-    /// store.
-    pub(super) fn register_wasm(
+    /// Register all tools of a WebAssembly component with the digest `module_digest`. Their names
+    /// were checked when the component was loaded, and none may replace a built-in
+    /// (`TrustedStatic`) tool. `grant` is the verified grant of a component from a store.
+    pub(super) fn register_wasm_batch(
         &mut self,
-        tool: Arc<WasmComponentTool>,
-        module_digest: ArtifactDigest,
-        grant: Option<Arc<ModuleGrant>>,
-    ) {
-        let descriptor = tool.descriptor();
-        self.tools.insert(
-            descriptor.tool_id.clone(),
-            RegisteredTool {
-                descriptor,
-                module_digest,
-                trust_class: TrustClass::ConfinedComponent,
-                authorization_domain: None,
-                grant,
-                backend: ToolBackend::ConfinedWasm(tool),
-            },
-        );
+        tools: &[Arc<WasmComponentTool>],
+        module_digest: &ArtifactDigest,
+        grant: Option<&Arc<ModuleGrant>>,
+    ) -> Result<(), RuntimeError> {
+        let descriptors: Vec<ToolDescriptor> = tools.iter().map(|tool| tool.descriptor()).collect();
+        self.ensure_no_builtin_collision(
+            descriptors
+                .iter()
+                .map(|descriptor| descriptor.tool_id.as_str()),
+        )?;
+        for (tool, descriptor) in tools.iter().zip(descriptors) {
+            self.tools.insert(
+                descriptor.tool_id.clone(),
+                RegisteredTool {
+                    descriptor,
+                    module_digest: module_digest.clone(),
+                    trust_class: TrustClass::ConfinedComponent,
+                    authorization_domain: None,
+                    grant: grant.map(Arc::clone),
+                    backend: ToolBackend::ConfinedWasm(Arc::clone(tool)),
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Look up a registered tool by `tool_id`.
@@ -247,5 +284,64 @@ impl ToolRegistry {
         }
         shutdown_all_collect_first_error(seen, |handle| async move { handle.shutdown().await })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use oms_contracts::{
+        ApprovalSeverity, MountMode, SchedulingClass, SpeculationClass, ToolInvocation, ToolOutput,
+    };
+    use oms_sdk::ToolExecutionContext;
+
+    use super::*;
+
+    struct DummyBuiltinTool(&'static str);
+
+    #[async_trait]
+    impl Tool for DummyBuiltinTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                tool_id: self.0.to_owned(),
+                description: "built-in test tool".to_owned(),
+                input_schema_json: json!({"type": "object"}),
+                scheduling_class: SchedulingClass::Read,
+                conflict_footprint: None,
+                approval_severity: ApprovalSeverity::Low,
+                speculation_class: SpeculationClass::None,
+                mount_mode: MountMode::TopLevel,
+                required_capabilities: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _invocation: ToolInvocation,
+            _ctx: ToolExecutionContext,
+        ) -> Result<ToolOutput, SdkError> {
+            Ok(ToolOutput {
+                content_blocks: Vec::new(),
+                artifacts: Vec::new(),
+                details_json: json!({}),
+                is_error: false,
+            })
+        }
+    }
+
+    #[test]
+    fn module_tool_cannot_shadow_builtin_static_tool() {
+        let mut registry = ToolRegistry::new();
+        registry
+            .register_static(Arc::new(DummyBuiltinTool("read_file")))
+            .unwrap();
+        let err = registry
+            .ensure_no_builtin_collision(["custom_tool", "read_file"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot replace built-in tool"), "{err}");
+        registry
+            .ensure_no_builtin_collision(["custom_tool", "other_tool"])
+            .unwrap();
     }
 }

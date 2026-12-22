@@ -338,7 +338,7 @@ impl ToolHost {
                 && existing.args == args
                 && handle.is_alive().await
             {
-                registry.register_confined(&handle);
+                registry.register_confined(&handle)?;
                 return Ok(handle);
             }
             #[expect(
@@ -360,7 +360,14 @@ impl ToolHost {
             deadlines: self.deadlines.clone(),
         };
         let handle = Arc::new(launch.start().await?);
-        registry.register_confined(&handle);
+        if let Err(error) = registry.register_confined(&handle) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "returning the primary registration rejection error after stopping the child"
+            )]
+            let _ = handle.shutdown().await;
+            return Err(error);
+        }
         self.processes.insert(
             pool_key,
             SupervisedProcess {
@@ -388,12 +395,8 @@ impl ToolHost {
         let module_digest = ArtifactDigest::sha256_of(wasm_bytes);
         let host = WasmComponentHost::from_bytes(wasm_bytes, config)?;
         let tools = host.load_tools_with_caps(cap_resolver).await?;
-        let mut registered = Vec::with_capacity(tools.len());
-        for tool in tools {
-            let arc_tool = Arc::new(tool);
-            registry.register_wasm(Arc::clone(&arc_tool), module_digest.clone(), None);
-            registered.push(arc_tool);
-        }
+        let registered: Vec<Arc<WasmComponentTool>> = tools.into_iter().map(Arc::new).collect();
+        registry.register_wasm_batch(&registered, &module_digest, None)?;
         Ok(registered)
     }
 
@@ -460,16 +463,13 @@ impl ToolHost {
                 let tools = host
                     .load_tools_with_caps(|_| grant.capabilities().to_vec())
                     .await?;
-                let mut registered = Vec::with_capacity(tools.len());
-                for tool in tools {
-                    let arc_tool = Arc::new(tool);
-                    registry.register_wasm(
-                        Arc::clone(&arc_tool),
-                        report.identity.artifact_digest.clone(),
-                        Some(Arc::clone(&grant)),
-                    );
-                    registered.push(arc_tool);
-                }
+                let registered: Vec<Arc<WasmComponentTool>> =
+                    tools.into_iter().map(Arc::new).collect();
+                registry.register_wasm_batch(
+                    &registered,
+                    &report.identity.artifact_digest,
+                    Some(&grant),
+                )?;
                 Ok(LoadedStoreModule::ConfinedComponent {
                     identity: report.identity,
                     tools: registered,
