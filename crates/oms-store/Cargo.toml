@@ -11,7 +11,7 @@ oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-wire = { path = "../../../oms-contracts/crates/oms-wire" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
-oms-confinement = { path = "../oms-confinement" }
+oms-confinement = { path = "../../../oms-platform/crates/oms-confinement" }
 oms-store-kernel = { path = "../oms-store-kernel" }
 
 async-trait = "0.1"

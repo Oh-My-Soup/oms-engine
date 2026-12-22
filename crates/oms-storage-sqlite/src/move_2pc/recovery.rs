@@ -1,0 +1,416 @@
+//! Complete moves, and recovery of a move that a crash interrupted.
+
+use oms_contracts::{EngineId, LeaseEpoch, SessionHeader, SessionId};
+use oms_move_kernel::{CoordinatorDecision, MoveKernelError, MoveTxId, NodeId, PayloadDigest256};
+use oms_sdk::SdkError;
+
+use super::{
+    abort::abort_two_phase_move,
+    commit::{commit_dest_move_in, finalize_source_moved_out},
+    coordinator::TwoPhaseMoveCoordinator,
+    error::SessionMoveError,
+    node_state::inspect_node_session_state,
+    prepare::{prepare_dest_move_in, prepare_source_move_out},
+};
+use crate::{schema::MoveState, store::SqliteSessionStore};
+
+/// Summary report returned upon successful completion of a distributed 2PC session move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedSessionMoveReport {
+    pub tx_id: u64,
+    pub session_id: SessionId,
+    pub source_node_id: u64,
+    pub dest_node_id: u64,
+    pub committed_revision: u64,
+    pub snapshot_digest: PayloadDigest256,
+    pub snapshot_digest_hex: String,
+    pub source_final_epoch: LeaseEpoch,
+    pub staged_dest_prepare_epoch: LeaseEpoch,
+    pub dest_active_epoch: LeaseEpoch,
+    pub dest_lease_holder: EngineId,
+    pub dest_header: SessionHeader,
+    pub coordinator_decision: CoordinatorDecision,
+}
+
+/// Crash-recovery outcome returned by [`recover_two_phase_session_move`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveRecoveryOutcome {
+    /// Coordinator had durably decided `Commit`; recovery idempotently rolled forward
+    /// `dest -> Active` and `source -> MovedOut` with zero duplicate rows.
+    RolledForwardCommit(CompletedSessionMoveReport),
+    /// Coordinator had NOT decided `Commit` (`Pending` or `Abort`); recovery conservatively
+    /// aborted inbound staging on `dest` (`AbortedInbound` / `lease_valid = 0`) and restored
+    /// `source -> Active` with a monotonically bumped `lease_epoch`.
+    AbortedBackToSource {
+        tx_id: u64,
+        session_id: SessionId,
+        restored_source_header: SessionHeader,
+        dest_move_state: Option<MoveState>,
+    },
+}
+
+/// Execute a complete end-to-end distributed 2PC session move from `source` to `dest` across
+/// `coordinator` (`prepare_source` -> `register_pending` -> `prepare_dest` -> `record_commit` ->
+/// `commit_dest` -> `finalize_source_moved_out`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public API; the three stores and the move identities are independent inputs"
+)]
+pub fn execute_two_phase_session_move(
+    coordinator: &TwoPhaseMoveCoordinator,
+    source: &SqliteSessionStore,
+    dest: &SqliteSessionStore,
+    tx_id: MoveTxId,
+    session_id: SessionId,
+    source_node_id: NodeId,
+    dest_node_id: NodeId,
+    new_dest_writer: EngineId,
+) -> Result<CompletedSessionMoveReport, SessionMoveError> {
+    let prepared_src =
+        prepare_source_move_out(source, tx_id, session_id, source_node_id, dest_node_id)?;
+    coordinator.register_pending_move(&prepared_src)?;
+    let prepared_dst = prepare_dest_move_in(dest, tx_id, &prepared_src.bundle)?;
+    let coord_rec =
+        coordinator.record_commit_decision(source, dest, tx_id, session_id, new_dest_writer)?;
+    let dest_header = commit_dest_move_in(coordinator, dest, tx_id, session_id, new_dest_writer)?;
+    finalize_source_moved_out(coordinator, source, dest, tx_id, session_id)?;
+
+    Ok(CompletedSessionMoveReport {
+        tx_id: tx_id.as_u64(),
+        session_id,
+        source_node_id: source_node_id.as_u64(),
+        dest_node_id: dest_node_id.as_u64(),
+        committed_revision: dest_header.revision,
+        snapshot_digest: prepared_src.snapshot_digest(),
+        snapshot_digest_hex: prepared_src.snapshot_digest_hex,
+        source_final_epoch: prepared_src.source_lease_epoch,
+        staged_dest_prepare_epoch: prepared_dst.dest_lease_epoch,
+        dest_active_epoch: dest_header.lease_epoch,
+        dest_lease_holder: dest_header.lease_holder,
+        dest_header,
+        coordinator_decision: coord_rec.decision,
+    })
+}
+
+/// Reconcile a mid-move crash for `tx_id`:
+/// - If `coordinator` durably recorded `CoordinatorDecision::Commit`, idempotently rolls forward
+///   `dest -> Active` and `source -> MovedOut` with zero duplicate rows.
+/// - If `coordinator` was still `Pending` (or not yet written) or `Abort`, conservatively aborts
+///   inbound staging on `dest` (`AbortedInbound` / `lease_valid = 0`) and restores
+///   `source -> Active` with a strictly higher `lease_epoch` fencing pre-move writers.
+pub fn recover_two_phase_session_move(
+    coordinator: &TwoPhaseMoveCoordinator,
+    source: &SqliteSessionStore,
+    dest: &SqliteSessionStore,
+    tx_id: MoveTxId,
+    fallback_restored_source_writer: EngineId,
+) -> Result<MoveRecoveryOutcome, SessionMoveError> {
+    if tx_id.as_u64() == 0 {
+        return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+    }
+
+    if let Some(coord_rec) = coordinator.load_transaction(tx_id)? {
+        if coord_rec.decision == CoordinatorDecision::Commit {
+            let new_dest_writer = coord_rec.new_dest_writer.ok_or_else(|| {
+                SessionMoveError::InvalidBundle(format!(
+                    "committed coordinator tx {} missing new_dest_writer",
+                    tx_id.as_u64()
+                ))
+            })?;
+            let dest_pre_obs = inspect_node_session_state(dest, coord_rec.session_id, false)?;
+            let staged_prepare_epoch = match &dest_pre_obs {
+                Some(observed) if observed.move_state == MoveState::PreparedInbound => {
+                    LeaseEpoch::new(observed.lease_epoch)
+                }
+                Some(observed) => LeaseEpoch::new(observed.lease_epoch.saturating_sub(1).max(1)),
+                None => LeaseEpoch::new(coord_rec.dest_lease_epoch.max(1)),
+            };
+
+            let dest_header = commit_dest_move_in(
+                coordinator,
+                dest,
+                tx_id,
+                coord_rec.session_id,
+                new_dest_writer,
+            )?;
+            finalize_source_moved_out(coordinator, source, dest, tx_id, coord_rec.session_id)?;
+
+            let src_post = inspect_node_session_state(source, coord_rec.session_id, false)?;
+            let source_final_epoch = LeaseEpoch::new(
+                src_post
+                    .map_or(coord_rec.source_lease_epoch, |observed| {
+                        observed.lease_epoch
+                    })
+                    .max(1),
+            );
+
+            return Ok(MoveRecoveryOutcome::RolledForwardCommit(
+                CompletedSessionMoveReport {
+                    tx_id: tx_id.as_u64(),
+                    session_id: coord_rec.session_id,
+                    source_node_id: coord_rec.source_node_id,
+                    dest_node_id: coord_rec.dest_node_id,
+                    committed_revision: dest_header.revision,
+                    snapshot_digest: coord_rec.snapshot_digest,
+                    snapshot_digest_hex: coord_rec.snapshot_digest_hex,
+                    source_final_epoch,
+                    staged_dest_prepare_epoch: staged_prepare_epoch,
+                    dest_active_epoch: dest_header.lease_epoch,
+                    dest_lease_holder: dest_header.lease_holder,
+                    dest_header,
+                    coordinator_decision: CoordinatorDecision::Commit,
+                },
+            ));
+        }
+    }
+
+    // Coordinator decision is `Pending` (or not yet logged) or `Abort` -> conservative abort!
+    let effective_writer = coordinator
+        .load_transaction(tx_id)?
+        .and_then(|record| record.restored_writer)
+        .unwrap_or(fallback_restored_source_writer);
+
+    let restored_source_header =
+        abort_two_phase_move(coordinator, source, dest, tx_id, effective_writer)?;
+    let session_id = restored_source_header.session_id;
+    let dest_move_state = match dest.move_state(session_id) {
+        Ok(ms) => Some(ms),
+        Err(SdkError::NotFound(_)) => None,
+        Err(error) => return Err(SessionMoveError::Storage(error)),
+    };
+
+    Ok(MoveRecoveryOutcome::AbortedBackToSource {
+        tx_id: tx_id.as_u64(),
+        session_id,
+        restored_source_header,
+        dest_move_state,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{
+        ArtifactDigest, BranchId, ContentDigest, DeliveryState, EffectId, ExecutionContextScope,
+        InjectionReceipt, PromptRegion, StorageFence,
+    };
+    use rusqlite::params;
+    use semver::Version;
+
+    use super::*;
+    use crate::{
+        move_2pc::bundle::{SessionMoveBundle, SnapshotVersion},
+        schema::blob_ref_for_digest,
+    };
+
+    const TX_ID: MoveTxId = MoveTxId::new(1);
+    const SOURCE_NODE: NodeId = NodeId::new(1);
+    const DEST_NODE: NodeId = NodeId::new(2);
+    const SESSION: SessionId = SessionId::new(7);
+    const EFFECT: EffectId = EffectId::new(5);
+    const SOURCE_WRITER: EngineId = EngineId::new(11);
+    const DEST_WRITER: EngineId = EngineId::new(22);
+
+    struct OldMove {
+        coordinator: TwoPhaseMoveCoordinator,
+        source: SqliteSessionStore,
+        dest: SqliteSessionStore,
+        bundle: SessionMoveBundle,
+    }
+
+    fn overwrite_recorded_digest(store: &SqliteSessionStore, digest_hex: &str) {
+        let changed = store
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE session_move_node_state SET snapshot_digest_hex = ?1",
+                params![digest_hex],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    impl OldMove {
+        /// A move that a build with version 1 digests prepared on the source and registered as
+        /// `Pending`. The session has one receipt that is bound to [`EFFECT`].
+        fn prepared_on_source() -> Self {
+            let branch_id = BranchId::new(1);
+            let epoch = LeaseEpoch::new(1);
+            let context_scope = ExecutionContextScope::Session {
+                session_id: SESSION,
+                branch_id,
+            };
+            let source = SqliteSessionStore::open_in_memory().unwrap();
+            source
+                .create_session(
+                    SessionHeader {
+                        session_id: SESSION,
+                        active_branch_id: branch_id,
+                        revision: 0,
+                        lease_holder: SOURCE_WRITER,
+                        lease_epoch: epoch,
+                        context_scope: context_scope.clone(),
+                        schema_version: Version::new(0, 1, 0),
+                        created_at_unix_ms: 1_700_100_000_000,
+                        updated_at_unix_ms: 1_700_100_000_000,
+                    },
+                    SOURCE_WRITER,
+                    epoch,
+                )
+                .unwrap();
+            let content = b"remembered";
+            let digest = ContentDigest::sha256_of(content);
+            source
+                .store_frozen_receipt_for_effect(
+                    &StorageFence {
+                        session_id: SESSION,
+                        branch_id,
+                        writer_id: SOURCE_WRITER,
+                        expected_rev: 0,
+                        expected_lease_epoch: epoch,
+                    },
+                    &InjectionReceipt {
+                        injection_id: "inj-old".to_owned(),
+                        module_digest: ArtifactDigest::sha256_of(b"module"),
+                        config_digest: ContentDigest::sha256_of(b"config"),
+                        renderer_version: Version::new(0, 1, 0),
+                        placement: PromptRegion::SessionStartMemory,
+                        ordering_key: "02:0:oms-memory-local:inj-old".to_owned(),
+                        rendered_content_ref: blob_ref_for_digest(&digest).unwrap(),
+                        rendered_content_digest: digest,
+                        visibility_scope: context_scope,
+                        delivery_state: DeliveryState::Frozen,
+                        delivered_at_unix_ms: None,
+                    },
+                    content,
+                    Some(EFFECT),
+                )
+                .unwrap();
+
+            let mut prepared =
+                prepare_source_move_out(&source, TX_ID, SESSION, SOURCE_NODE, DEST_NODE).unwrap();
+            for record in &mut prepared.bundle.injection_receipts {
+                record.provider_effect_id = None;
+            }
+            let v1_digest = prepared.bundle.compute_digest(SnapshotVersion::V1).unwrap();
+            let v1_hex = hex::encode(v1_digest.as_bytes());
+            prepared.bundle.snapshot_digest_bytes = *v1_digest.as_bytes();
+            prepared.bundle.snapshot_digest_hex.clone_from(&v1_hex);
+            prepared.snapshot_digest_bytes = *v1_digest.as_bytes();
+            prepared.snapshot_digest_hex.clone_from(&v1_hex);
+            overwrite_recorded_digest(&source, &v1_hex);
+
+            let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+            coordinator.register_pending_move(&prepared).unwrap();
+            Self {
+                coordinator,
+                source,
+                dest: SqliteSessionStore::open_in_memory().unwrap(),
+                bundle: prepared.bundle,
+            }
+        }
+
+        /// Stage the rows on the destination as the older build did.
+        fn stage_on_dest(&self) {
+            let mut bundle = self.bundle.clone();
+            let digest = bundle.compute_canonical_digest().unwrap();
+            bundle.snapshot_digest_bytes = *digest.as_bytes();
+            bundle.snapshot_digest_hex = hex::encode(digest.as_bytes());
+            prepare_dest_move_in(&self.dest, TX_ID, &bundle).unwrap();
+            overwrite_recorded_digest(&self.dest, &self.bundle.snapshot_digest_hex);
+        }
+    }
+
+    #[test]
+    fn move_prepared_by_older_build_fails_closed_and_can_be_aborted() {
+        let old = OldMove::prepared_on_source();
+
+        let error = prepare_source_move_out(&old.source, TX_ID, SESSION, SOURCE_NODE, DEST_NODE)
+            .unwrap_err();
+        assert!(matches!(error, SessionMoveError::OutdatedSnapshot(SESSION)));
+        assert!(error.to_string().contains("older version of OMS"));
+
+        assert!(matches!(
+            prepare_dest_move_in(&old.dest, TX_ID, &old.bundle),
+            Err(SessionMoveError::OutdatedSnapshot(SESSION))
+        ));
+        assert!(matches!(
+            old.dest.move_state(SESSION),
+            Err(SdkError::NotFound(_))
+        ));
+
+        old.stage_on_dest();
+        assert!(matches!(
+            prepare_dest_move_in(&old.dest, TX_ID, &old.bundle),
+            Err(SessionMoveError::OutdatedSnapshot(SESSION))
+        ));
+        assert!(matches!(
+            old.coordinator.record_commit_decision(
+                &old.source,
+                &old.dest,
+                TX_ID,
+                SESSION,
+                DEST_WRITER
+            ),
+            Err(SessionMoveError::OutdatedSnapshot(SESSION))
+        ));
+
+        abort_two_phase_move(
+            &old.coordinator,
+            &old.source,
+            &old.dest,
+            TX_ID,
+            SOURCE_WRITER,
+        )
+        .unwrap();
+        assert_eq!(old.source.move_state(SESSION).unwrap(), MoveState::Active);
+
+        execute_two_phase_session_move(
+            &old.coordinator,
+            &old.source,
+            &old.dest,
+            MoveTxId::new(2),
+            SESSION,
+            SOURCE_NODE,
+            DEST_NODE,
+            DEST_WRITER,
+        )
+        .unwrap();
+        assert_eq!(
+            old.dest
+                .load_receipts_for_effect(SESSION, EFFECT)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn commit_decided_by_older_build_rolls_forward() {
+        let old = OldMove::prepared_on_source();
+        old.stage_on_dest();
+        old.coordinator
+            .lock_conn()
+            .unwrap()
+            .execute(
+                "UPDATE move_2pc_transactions SET decision = 'Commit', new_dest_writer = ?1",
+                params![DEST_WRITER.as_u64()],
+            )
+            .unwrap();
+
+        let outcome = recover_two_phase_session_move(
+            &old.coordinator,
+            &old.source,
+            &old.dest,
+            TX_ID,
+            SOURCE_WRITER,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            outcome,
+            MoveRecoveryOutcome::RolledForwardCommit(_)
+        ));
+        assert_eq!(old.source.move_state(SESSION).unwrap(), MoveState::MovedOut);
+        assert_eq!(old.dest.move_state(SESSION).unwrap(), MoveState::Active);
+    }
+}

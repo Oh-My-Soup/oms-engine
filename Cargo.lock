@@ -12,12 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "adler2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -81,7 +75,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -92,7 +86,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -587,12 +581,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "data-encoding"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
-
-[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -748,8 +736,6 @@ version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
- "crc32fast",
- "miniz_oxide",
  "zlib-rs",
 ]
 
@@ -881,18 +867,6 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
-dependencies = [
- "cfg-if",
- "libc",
- "r-efi 5.3.0",
- "wasip2",
-]
-
-[[package]]
-name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
@@ -900,7 +874,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 7.2.0",
+ "r-efi",
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
@@ -1379,16 +1353,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "miniz_oxide"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
-dependencies = [
- "adler2",
- "simd-adler32",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1425,6 +1389,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-admin"
+version = "0.2.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "oms-contracts",
+ "oms-daemon",
+ "oms-move-kernel",
+ "oms-profile-builder",
+ "oms-sdk",
+ "oms-storage-sqlite",
+ "oms-store",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "oms-beads-kernel"
 version = "0.1.0"
 dependencies = [
@@ -1443,23 +1425,17 @@ name = "oms-cli"
 version = "0.2.0"
 dependencies = [
  "clap",
- "ed25519-dalek",
- "hex",
- "oms-confinement",
+ "oms-admin",
  "oms-contracts",
- "oms-daemon",
  "oms-frontend-tui",
- "oms-kernel",
  "oms-memory-local",
- "oms-move-kernel",
- "oms-profile-builder",
+ "oms-model-catalog",
  "oms-provider-openai",
  "oms-runtime",
  "oms-sdk",
  "oms-security-runtime",
  "oms-storage-sqlite",
  "oms-store",
- "oms-wire",
  "serde",
  "serde_json",
  "tokio",
@@ -1510,69 +1486,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oms-e2e-acceptance"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "crossterm",
- "ed25519-dalek",
- "futures-util",
- "hex",
- "oms-board-kernel",
- "oms-compaction-kernel",
- "oms-confinement",
- "oms-contracts",
- "oms-daemon",
- "oms-frontend-acp",
- "oms-frontend-tui",
- "oms-kernel",
- "oms-memory-local",
- "oms-memory-mnemopi",
- "oms-middleware-core",
- "oms-mnemopi-kernel",
- "oms-move-kernel",
- "oms-observer-observational",
- "oms-profile-builder",
- "oms-provider-anthropic",
- "oms-provider-google",
- "oms-provider-openai",
- "oms-redaction-kernel",
- "oms-runtime",
- "oms-sdk",
- "oms-security-runtime",
- "oms-storage-sqlite",
- "oms-store",
- "oms-store-kernel",
- "oms-tool-board",
- "oms-tool-desktop",
- "oms-tool-mcp-bridge",
- "oms-tool-re-disasm",
- "oms-tool-shell",
- "oms-wasm-host",
- "oms-wire",
- "semver",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
- "uuid",
-]
-
-[[package]]
-name = "oms-frontend-acp"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "oms-contracts",
- "oms-kernel",
- "oms-sdk",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "oms-frontend-tui"
 version = "0.1.0"
 dependencies = [
@@ -1610,42 +1523,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "oms-memory-mnemopi"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "hex",
- "oms-contracts",
- "oms-mnemopi-kernel",
- "oms-sdk",
- "rusqlite",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "oms-middleware-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "oms-compaction-kernel",
- "oms-contracts",
- "oms-sdk",
- "regex",
- "semver",
- "serde",
- "serde_json",
- "thiserror",
  "tokio",
 ]
 
@@ -1657,27 +1534,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-model-catalog"
+version = "0.1.0"
+dependencies = [
+ "oms-contracts",
+ "oms-provider-openai",
+ "oms-sdk",
+ "oms-security-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "oms-move-kernel"
 version = "0.1.0"
 dependencies = [
  "vstd",
-]
-
-[[package]]
-name = "oms-observer-observational"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-util",
- "oms-contracts",
- "oms-sdk",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
- "tokio-tungstenite",
- "uuid",
 ]
 
 [[package]]
@@ -1695,8 +1570,6 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "oms-contracts",
- "rand_core 0.6.4",
- "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -1706,47 +1579,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "oms-provider-anthropic"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "oms-contracts",
- "oms-sdk",
- "semver",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "oms-provider-google"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "oms-contracts",
- "oms-sdk",
- "semver",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "oms-provider-openai"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
- "oms-security-runtime",
  "semver",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
- "url",
+]
+
+[[package]]
+name = "oms-provider-support"
+version = "0.1.0"
+dependencies = [
+ "oms-contracts",
+ "oms-sdk",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1767,8 +1622,6 @@ dependencies = [
  "oms-contracts",
  "oms-kernel",
  "oms-memory-local",
- "oms-platform-fs-safe",
- "oms-provider-openai",
  "oms-sdk",
  "oms-security-runtime",
  "oms-storage-sqlite",
@@ -1776,7 +1629,6 @@ dependencies = [
  "oms-wasm-host",
  "oms-wire",
  "semver",
- "serde",
  "serde_json",
  "sha2",
  "tempfile",
@@ -1792,7 +1644,6 @@ dependencies = [
  "oms-contracts",
  "oms-wire",
  "serde",
- "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -1870,94 +1721,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oms-tool-board"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "ed25519-dalek",
- "hex",
- "oms-beads-kernel",
- "oms-board-kernel",
- "oms-contracts",
- "oms-sdk",
- "oms-wire",
- "rand_core 0.6.4",
- "rusqlite",
- "semver",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "oms-tool-desktop"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "crc32fast",
- "flate2",
- "oms-compaction-kernel",
- "oms-contracts",
- "oms-sdk",
- "oms-wire",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "oms-tool-mcp-bridge"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "oms-confinement",
- "oms-contracts",
- "oms-kernel",
- "oms-sdk",
- "oms-wire",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "oms-tool-re-disasm"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "hex",
- "oms-contracts",
- "oms-sdk",
- "oms-wire",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "oms-tool-shell"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "oms-confinement",
- "oms-contracts",
- "oms-sdk",
- "oms-wire",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "oms-wasm-host"
 version = "0.1.0"
 dependencies = [
@@ -2025,7 +1788,7 @@ dependencies = [
  "libc",
  "redox_syscall",
  "smallvec",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -2092,15 +1855,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
  "zerovec",
-]
-
-[[package]]
-name = "ppv-lite86"
-version = "0.2.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
-dependencies = [
- "zerocopy",
 ]
 
 [[package]]
@@ -2289,7 +2043,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.4",
  "lru-slab",
- "rand 0.10.5",
+ "rand",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -2327,25 +2081,9 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
-version = "5.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
-
-[[package]]
-name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
-
-[[package]]
-name = "rand"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41"
-dependencies = [
- "rand_chacha",
- "rand_core 0.9.5",
-]
 
 [[package]]
 name = "rand"
@@ -2359,31 +2097,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rand_chacha"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
-dependencies = [
- "ppv-lite86",
- "rand_core 0.9.5",
-]
-
-[[package]]
 name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 dependencies = [
  "getrandom 0.2.17",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
-dependencies = [
- "getrandom 0.3.4",
 ]
 
 [[package]]
@@ -2729,17 +2448,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest",
-]
-
-[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2795,12 +2503,6 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "rand_core 0.6.4",
 ]
-
-[[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simdutf8"
@@ -3055,18 +2757,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-tungstenite"
-version = "0.26.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a9daff607c6d2bf6c16fd681ccb7eecc83e4e2cdc1ca067ffaadfca5de7f084"
-dependencies = [
- "futures-util",
- "log",
- "tokio",
- "tungstenite",
-]
-
-[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3200,23 +2890,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "tungstenite"
-version = "0.26.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4793cb5e56680ecbb1d843515b23b6de9a75eb04b66643e256a396d43be33c13"
-dependencies = [
- "bytes",
- "data-encoding",
- "http",
- "httparse",
- "log",
- "rand 0.9.5",
- "sha1",
- "thiserror",
- "utf-8",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3276,12 +2949,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "utf-8"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
-
-[[package]]
 name = "utf8_iter"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3301,18 +2968,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "uuid"
-version = "1.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
-dependencies = [
- "getrandom 0.4.4",
- "js-sys",
- "serde_core",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "vcpkg"
@@ -3405,15 +3060,6 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
-
-[[package]]
-name = "wasip2"
-version = "1.0.4+wasi-0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
-dependencies = [
- "wit-bindgen",
-]
 
 [[package]]
 name = "wasm-bindgen"
@@ -3742,7 +3388,7 @@ dependencies = [
  "bytes",
  "futures",
  "libc",
- "rand 0.10.5",
+ "rand",
  "rustix 1.1.6",
  "rustix-linux-procfs",
  "thiserror",
@@ -3834,12 +3480,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
-name = "windows-link"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
-
-[[package]]
 name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3854,16 +3494,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
-dependencies = [
- "windows-link 0.101.0",
+ "windows-link",
 ]
 
 [[package]]
@@ -3938,12 +3569,6 @@ checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
 dependencies = [
  "memchr",
 ]
-
-[[package]]
-name = "wit-bindgen"
-version = "0.57.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wit-component"

@@ -17,23 +17,23 @@ The kernels are verified on Linux with these pinned versions, independent of the
 
 ## Kernel inventory
 
-All 1,315 items verify with 0 errors.
+All 1,315 items verify with 0 errors. `scripts/verify-kernels.sh` checks them and fails if a count differs from this table. CI runs it for every change to a kernel.
 
-| Kernel | Verified items | Script | Covers |
-| --- | ---: | --- | --- |
-| `crates/oms-kernel` | 585 | `scripts/verify-kernel.sh` | Calls, queue, scheduling, permissions, session history, retries |
-| `crates/oms-redaction-kernel` | 62 | `scripts/verify-phase2-kernels.sh` | Streaming secret redaction |
-| `crates/oms-store-kernel` | 124 | `scripts/verify-phase2-kernels.sh` | TUF state, archive limits, grants and shadowing |
-| `crates/oms-move-kernel` | 92 | `scripts/verify-phase3-kernels.sh` | Two-phase session moves |
-| `crates/oms-board-kernel` | 136 | `scripts/verify-phase4-kernels.sh` | Shared board rules and bead dependencies |
-| `crates/oms-beads-kernel` | 131 | `scripts/verify-phase4-kernels.sh` | Standalone task graph, claims, priorities and paging |
-| `crates/oms-mnemopi-kernel` | 106 | `scripts/verify-phase4-kernels.sh` | Belief revision, reward scores and recall ranking |
-| `crates/oms-compaction-kernel` | 79 | `scripts/verify-phase4-kernels.sh` | Context compaction, screen coordinates and ring indexes |
-| Total | 1,315 | All four scripts | |
+| Kernel | Verified items | Covers |
+| --- | ---: | --- |
+| `crates/oms-kernel` | 585 | Calls, queue, scheduling, permissions, session history, retries |
+| `crates/oms-redaction-kernel` | 62 | Streaming secret redaction |
+| `crates/oms-store-kernel` | 124 | TUF state, archive limits, grants and shadowing |
+| `crates/oms-move-kernel` | 92 | Two-phase session moves |
+| `crates/oms-board-kernel` | 136 | Shared board rules and bead dependencies |
+| `crates/oms-beads-kernel` | 131 | Standalone task graph, claims, priorities and paging |
+| `crates/oms-mnemopi-kernel` | 106 | Belief revision, reward scores and recall ranking |
+| `crates/oms-compaction-kernel` | 79 | Context compaction, screen coordinates and ring indexes |
+| Total | 1,315 | |
 
 ## Proof rules
 
-The four scripts check these rules in the source of each kernel they cover:
+`scripts/verify-kernels.sh` checks these rules in the source of each kernel:
 
 - The crate root has `#![forbid(unsafe_code)]`, and there are no `unsafe` blocks.
 - There is no `assume(...)` or `admit()`.
@@ -379,9 +379,9 @@ These are assumed correct: `rustc 1.100.1`, LLVM code generation, the VIR loweri
 
 ### Native process confinement
 
-`ConfinedNative` modules rely on `oms-confinement` and `oms-platform-fs-safe`, and on these Linux features:
+`ConfinedNative` modules rely on `oms-confinement` and `oms-platform-fs-safe` from `oms-platform`, and on these Linux features:
 
-- Landlock ABI v1 or later.
+- Landlock ABI v1 or later. Below v6 (before Linux 6.12), a module can send signals to other processes of the same user.
 - `PR_SET_NO_NEW_PRIVS`.
 - A seccomp-BPF filter. Among the blocked calls and flags are `pidfd_open`, `pidfd_getfd`, `pidfd_send_signal`, `open_by_handle_at`, `name_to_handle_at`, `kcmp`, `process_madvise`, `process_mrelease`, `setsid`, `setpgid` and `CLONE_NEWTIME`.
 - A filter on `arg0` of `prctl` that blocks `PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE` and `PR_SET_PTRACER`.
@@ -461,7 +461,7 @@ Legacy marketplace plugins (`oms-store::marketplace`):
 
 All 9 model provider repos default to `RedirectPolicy::DenyAll`. They also accept `SameOriginOnly` and refuse `AllowListedOrigins`. The providers are OpenAI (Responses and Chat Completions), Anthropic Messages, Google Gemini, Amazon Bedrock, Ollama, Azure OpenAI, Google Vertex AI, OpenRouter and xAI Grok.
 
-`oms-provider-openai::oms_catalog` reads `~/.oms/agent/{config.yml, models.yml}`:
+`oms-model-catalog` reads `~/.oms/agent/{config.yml, models.yml}`:
 
 - It rejects symlinked files.
 - It parses YAML under `#![forbid(unsafe_code)]` and never repeats source lines in errors.
@@ -492,7 +492,9 @@ The terminal UI is `oms-frontend-tui`, started by `oms-cli` with `oms` or `oms t
 - It rejects symlinks, directives that use `..` or absolute paths to leave the crate, and untrusted store archives.
 - It also rejects a directive whose path is not one plain string literal, such as `include!(concat!(...))`, a directive that names no audited file, and source it cannot split into tokens. Crates that include generated code from `OUT_DIR` are therefore refused.
 - `#![forbid(unsafe_code)]` counts only among the attributes at the start of the crate root.
-- The audit does not expand macros. It refuses a crate whose own `macro_rules!` macros use variables and contain or receive the word `include` or `path`. The word `target` is refused there too if a source file next to `Cargo.toml` loads other files. The fragment type in `$name:path` is allowed.
+- The audit does not expand macros. It refuses a crate with macro variables if a macro of that crate writes the word `include` or `path`, or receives it in a call. The word `target` is refused there too if a source file next to `Cargo.toml` loads other files. The input side of a rule and variables that the rule declares, such as `$path`, do not count.
+- If a macro of the crate could define or rename a macro under a name that the audit cannot read, or if an identifier is not ASCII, the rule covers every macro call in the crate.
+- Crates that name an unstable macro feature such as `macro_metavar_expr_concat`, or have a `macro_rules!` rule that is not of the form `(...) => {...}`, are refused.
 - Not covered: directives that a macro from another crate creates, including procedural macros, and data files outside the crate that `include_str!` or `include_bytes!` reads.
 - `audit_crate_tcb` and `verify_static_module_against_opt_in` link a `TrustedStatic` module only if the operator's `tcb-opt-in.toml` (`TcbOptInManifest`) approves `(profile_name, module_id, crate_name, approved_tree_sha256)`. The generated binary has `#![forbid(unsafe_code)]`.
 - `rust_constructor_expr` must match the grammar `ident (:: ident)* ("()")?` and equal `approved_constructor_expr`.
@@ -512,7 +514,7 @@ The tools are `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`, and `board
 
 ## Runtime obligations
 
-The kernels only decide. The runtime crates must call them correctly: `oms-runtime`, `oms-security-runtime`, `oms-store`, `oms-storage-sqlite`, `oms-profile-builder`, `oms-wasm-host`, `oms-daemon`, `oms-cli`, and the provider, memory, middleware and frontend modules.
+The kernels only decide. The runtime crates must call them correctly: `oms-runtime`, `oms-security-runtime`, `oms-store`, `oms-storage-sqlite`, `oms-profile-builder`, `oms-wasm-host`, `oms-daemon`, `oms-admin`, `oms-cli`, and the provider, memory, middleware and frontend modules.
 
 ### One writer per session
 
@@ -579,7 +581,7 @@ The code is in `oms-storage-sqlite::move_2pc`.
 
 ### Keys in the UI
 
-`oms-next` and `oms-cli` connect `oms-provider-openai::oms_catalog` (`ScopedHttpCredentialBroker`, `StreamingLiteralRedactor`) and `oms-frontend-tui::InteractiveTuiSession` (`TrustedTuiApprovalChannel`, `R16`) to `SessionCoordinator`. API keys must not reach stdout, stderr, thinking streams, UI frames or SQLite transcripts. The `run` commands also remove terminal control sequences from model and tool text before they print it.
+`oms-next` and `oms-cli` connect `oms-model-catalog` (`ScopedHttpCredentialBroker`, `StreamingLiteralRedactor`) and `oms-frontend-tui::InteractiveTuiSession` (`TrustedTuiApprovalChannel`, `R16`) to `SessionCoordinator`. API keys must not reach stdout, stderr, thinking streams, UI frames or SQLite transcripts. The `run` commands also remove terminal control sequences from model and tool text before they print it.
 
 ## Runtime integration
 
@@ -588,7 +590,7 @@ Core kernels are always linked into `oms-next`. The others are linked when the n
 | Kernel | Linked | Called from |
 | --- | --- | --- |
 | `oms-kernel` | Core | `oms-runtime`, `oms-daemon`, `oms-next`, `oms-frontend-acp`, `oms-tool-dap`, `oms-tool-lsp`, `oms-tool-mcp-bridge` |
-| `oms-move-kernel` | Core | `oms-storage-sqlite`. `oms-cli` and `oms-next` use its ID types |
+| `oms-move-kernel` | Core | `oms-storage-sqlite`. `oms-admin` uses its ID types |
 | `oms-redaction-kernel` | Core | `oms-security-runtime` |
 | `oms-store-kernel` | Core | `oms-store` |
 | `oms-compaction-kernel` | Core | `oms-runtime`, and optionally `oms-middleware-core` (`ShakeCompaction`, `HandoffCompaction`) and `oms-tool-desktop` (`coords`) |

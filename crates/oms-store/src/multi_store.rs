@@ -28,8 +28,8 @@ use oms_store_kernel::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    clock::{now_unix_ms, now_unix_secs},
     error::StoreError,
-    fs_util::{now_unix_ms, now_unix_secs},
     grants::{HostGrantStore, capability_is_satisfied_by, execution_context_key},
     installer::{InstalledModule, StoreManager},
     trust::{SignedTargetEntry, TrustedStoreRoot, current_target_triple},

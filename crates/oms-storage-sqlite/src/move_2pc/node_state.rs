@@ -1,0 +1,254 @@
+//! Move metadata that each node stores for a session.
+
+use oms_contracts::SessionId;
+use oms_move_kernel::PayloadDigest256;
+use oms_sdk::SdkError;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use super::{
+    bundle::{SnapshotVersion, decode_digest_hex_32},
+    error::SessionMoveError,
+    snapshot::compute_session_snapshot_from_conn,
+};
+use crate::{
+    schema::{MoveState, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64},
+    store::SqliteSessionStore,
+};
+
+type NodeMoveMetaRow = (i64, String, Option<i64>, Option<i64>, i64, String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NodeRole {
+    Source,
+    Destination,
+}
+
+impl NodeRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::Destination => "Destination",
+        }
+    }
+
+    fn from_db_str(raw: &str) -> Result<Self, SdkError> {
+        match raw {
+            "Source" => Ok(Self::Source),
+            "Destination" => Ok(Self::Destination),
+            other => Err(SdkError::Internal(format!(
+                "corrupt role in session_move_node_state: `{other}`"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct NodeMoveMeta {
+    pub(super) local_node_id: u64,
+    pub(super) role: NodeRole,
+    pub(super) active_tx_id: Option<u64>,
+    pub(super) peer_node_id: Option<u64>,
+    pub(super) snapshot_revision: u64,
+    pub(super) snapshot_digest: PayloadDigest256,
+    pub(super) snapshot_digest_hex: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ObservedNodeSession {
+    pub(super) revision: u64,
+    pub(super) lease_holder: u64,
+    pub(super) lease_epoch: u64,
+    pub(super) lease_valid: bool,
+    pub(super) move_state: MoveState,
+    pub(super) move_tx_id: Option<u64>,
+    pub(super) move_meta: Option<NodeMoveMeta>,
+    pub(super) live_digest: Option<PayloadDigest256>,
+}
+
+pub(super) fn load_node_move_meta_conn(
+    conn: &Connection,
+    session_id_i64: i64,
+) -> Result<Option<NodeMoveMeta>, SessionMoveError> {
+    let row: Option<NodeMoveMetaRow> = conn
+        .query_row(
+            "SELECT local_node_id, role, active_tx_id, peer_node_id, snapshot_revision, snapshot_digest_hex
+             FROM session_move_node_state WHERE session_id = ?1",
+            params![session_id_i64],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let Some((local_i64, role_str, active_tx_opt, peer_opt, rev_i64, digest_hex)) = row else {
+        return Ok(None);
+    };
+
+    let digest_bytes = decode_digest_hex_32(&digest_hex)?;
+    let active_tx_id = match active_tx_opt {
+        Some(active_id) => Some(i64_to_u64(active_id, "active_tx_id")?),
+        None => None,
+    };
+    let peer_node_id = match peer_opt {
+        Some(peer_id) => Some(i64_to_u64(peer_id, "peer_node_id")?),
+        None => None,
+    };
+
+    Ok(Some(NodeMoveMeta {
+        local_node_id: i64_to_u64(local_i64, "local_node_id")?,
+        role: NodeRole::from_db_str(&role_str)?,
+        active_tx_id,
+        peer_node_id,
+        snapshot_revision: i64_to_u64(rev_i64, "snapshot_revision")?,
+        snapshot_digest: PayloadDigest256::new(digest_bytes),
+        snapshot_digest_hex: digest_hex,
+    }))
+}
+
+pub(super) fn find_node_meta_by_active_tx(
+    store: &SqliteSessionStore,
+    tx_id: u64,
+) -> Result<Option<(SessionId, NodeMoveMeta)>, SessionMoveError> {
+    let tx_id_i64 = u64_to_i64(tx_id, "tx_id")?;
+    let conn = store.lock_conn()?;
+    let sid_opt: Option<i64> = conn
+        .query_row(
+            "SELECT session_id FROM session_move_node_state
+             WHERE active_tx_id = ?1
+             ORDER BY session_id ASC LIMIT 1",
+            params![tx_id_i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let Some(sid_i64) = sid_opt else {
+        return Ok(None);
+    };
+    let session_id = SessionId::new(i64_to_u64(sid_i64, "session_id")?);
+    let Some(meta) = load_node_move_meta_conn(&conn, sid_i64)? else {
+        return Ok(None);
+    };
+    Ok(Some((session_id, meta)))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument after the transaction is one column of session_move_node_state"
+)]
+pub(super) fn upsert_node_move_meta_tx(
+    tx: &Transaction<'_>,
+    session_id_i64: i64,
+    local_node_id: u64,
+    role: NodeRole,
+    active_tx_id: Option<u64>,
+    peer_node_id: Option<u64>,
+    snapshot_revision: u64,
+    snapshot_digest_hex: &str,
+) -> Result<(), SdkError> {
+    let local_i64 = u64_to_i64(local_node_id, "local_node_id")?;
+    let active_tx_i64 = match active_tx_id {
+        Some(active_id) => Some(u64_to_i64(active_id, "active_tx_id")?),
+        None => None,
+    };
+    let peer_i64 = match peer_node_id {
+        Some(peer_id) => Some(u64_to_i64(peer_id, "peer_node_id")?),
+        None => None,
+    };
+    let rev_i64 = u64_to_i64(snapshot_revision, "snapshot_revision")?;
+    let now_i64 = u64_to_i64(now_unix_ms(), "updated_at")?;
+
+    tx.execute(
+        "INSERT INTO session_move_node_state (
+            session_id, local_node_id, role, active_tx_id, peer_node_id,
+            snapshot_revision, snapshot_digest_hex, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(session_id) DO UPDATE SET
+            local_node_id = excluded.local_node_id,
+            role = excluded.role,
+            active_tx_id = excluded.active_tx_id,
+            peer_node_id = excluded.peer_node_id,
+            snapshot_revision = excluded.snapshot_revision,
+            snapshot_digest_hex = excluded.snapshot_digest_hex,
+            updated_at = excluded.updated_at",
+        params![
+            session_id_i64,
+            local_i64,
+            role.as_str(),
+            active_tx_i64,
+            peer_i64,
+            rev_i64,
+            snapshot_digest_hex,
+            now_i64
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+pub(super) fn inspect_node_session_state(
+    store: &SqliteSessionStore,
+    session_id: SessionId,
+    compute_live_digest: bool,
+) -> Result<Option<ObservedNodeSession>, SessionMoveError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let conn = store.lock_conn()?;
+    let row: Option<(i64, i64, i64, i64, String, Option<i64>)> = conn
+        .query_row(
+            "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state, move_tx_id
+             FROM sessions WHERE session_id = ?1",
+            params![session_id_i64],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let Some((rev_i64, holder_i64, epoch_i64, lease_valid, move_state_str, move_tx_id_opt)) = row
+    else {
+        return Ok(None);
+    };
+
+    let move_state = MoveState::from_db_str(&move_state_str)?;
+    let move_tx_id = match move_tx_id_opt {
+        Some(stored_tx_id) => Some(i64_to_u64(stored_tx_id, "move_tx_id")?),
+        None => None,
+    };
+    let move_meta = load_node_move_meta_conn(&conn, session_id_i64)?;
+    let live_digest = if compute_live_digest
+        && matches!(
+            move_state,
+            MoveState::PreparingMove | MoveState::PreparedInbound
+        ) {
+        Some(compute_session_snapshot_from_conn(&conn, session_id, SnapshotVersion::V2)?.1)
+    } else {
+        None
+    };
+
+    Ok(Some(ObservedNodeSession {
+        revision: i64_to_u64(rev_i64, "revision")?,
+        lease_holder: i64_to_u64(holder_i64, "lease_holder")?,
+        lease_epoch: i64_to_u64(epoch_i64, "lease_epoch")?,
+        lease_valid: lease_valid == 1,
+        move_state,
+        move_tx_id,
+        move_meta,
+        live_digest,
+    }))
+}

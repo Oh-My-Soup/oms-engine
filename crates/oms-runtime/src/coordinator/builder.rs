@@ -1,0 +1,382 @@
+//! Configuration of a session, and the start of a new one.
+
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::AtomicU64},
+};
+
+use oms_contracts::{
+    ArtifactDigest, AuthorizationDomain, BatchId, BranchId, EffectId, EngineEvent, EngineId,
+    ExecutionContextScope, LogicalCallId, RunId, SESSION_SCHEMA_VERSION, SessionHeader, SessionId,
+    TurnId,
+};
+use oms_kernel::{
+    AuthorityLayers, ContributionIdAllocator,
+    LogicalCallIdAllocator as KernelLogicalCallIdAllocator, NativeCorrelationPolicy,
+};
+use oms_memory_local::{LocalMemorySystem, PromptPlanner};
+use oms_sdk::{
+    HostCapProxy, MemorySystem, Middleware, Provider, TrajectoryObserver, TrustedApprovalChannel,
+};
+use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
+use oms_storage_sqlite::{SessionIdCounters, SqliteSessionStore};
+use semver::Version;
+use tokio::sync::broadcast;
+
+use super::{
+    approval::{ApprovalPolicyConfig, DenyAllApprovalChannel},
+    contribution_blobs::ContributionBlobLoader,
+    events::publish_event,
+    session::{SessionCoordinator, now_unix_ms},
+};
+use crate::{
+    error::{CrashFaultPoint, RuntimeError},
+    kernel_bridge::unbounded_authority_layers,
+    tool_host::ToolRegistry,
+};
+
+/// Default prompt byte budget for [`PromptPlanner::plan`].
+pub const DEFAULT_PROMPT_BUDGET_BYTES: usize = 256 * 1024;
+
+/// Default maximum multi-turn provider/tool loop steps per [`SessionCoordinator::run_turn`].
+pub const DEFAULT_MAX_TURN_STEPS: usize = 16;
+
+/// Default broadcast channel capacity for public [`EngineEvent`] subscribers.
+pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Optional deterministic test hook invoked immediately after durable `DispatchCommitted`
+/// and immediately before broker pre-I/O revalidation (e.g. for Scenario 10 lease takeover tests).
+pub type PreToolIoHook = Arc<dyn Fn(LogicalCallId) + Send + Sync>;
+
+/// Core configuration for constructing or recovering a [`SessionCoordinator`].
+#[derive(Debug, Clone)]
+pub struct SessionCoordinatorConfig {
+    pub engine_id: EngineId,
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub context_scope: ExecutionContextScope,
+    pub authorization_domain: AuthorizationDomain,
+    pub model: String,
+    pub system_instructions: String,
+    pub prompt_budget_bytes: usize,
+    pub max_turn_steps: usize,
+    pub native_correlation_policy: NativeCorrelationPolicy,
+    /// When `false` (default), resumed sessions replay frozen adopted `InjectionReceipt`s
+    /// without re-querying `MemorySystem::retrieve_contributions` (RFC-0001 Scenario 11).
+    pub retrieve_memory_on_resume: bool,
+    pub approval_policy: ApprovalPolicyConfig,
+}
+
+impl SessionCoordinatorConfig {
+    /// Construct a default configuration for `(engine_id, session_id, branch_id)`.
+    pub fn new(
+        engine_id: EngineId,
+        session_id: SessionId,
+        branch_id: BranchId,
+        model: impl Into<String>,
+    ) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "the formatted domain is non-empty ASCII without NUL and far below the 256-byte limit"
+        )]
+        let auth_domain = AuthorizationDomain::new(format!(
+            "session:{}:branch:{}",
+            session_id.as_u64(),
+            branch_id.as_u64()
+        ))
+        .expect("formatted AuthorizationDomain is valid");
+        Self {
+            engine_id,
+            session_id,
+            branch_id,
+            context_scope: ExecutionContextScope::Session {
+                session_id,
+                branch_id,
+            },
+            authorization_domain: auth_domain,
+            model: model.into(),
+            system_instructions: String::new(),
+            prompt_budget_bytes: DEFAULT_PROMPT_BUDGET_BYTES,
+            max_turn_steps: DEFAULT_MAX_TURN_STEPS,
+            native_correlation_policy: NativeCorrelationPolicy::RequireUniqueNonEmpty,
+            retrieve_memory_on_resume: false,
+            approval_policy: ApprovalPolicyConfig::default(),
+        }
+    }
+}
+
+/// Fluent builder for constructing or recovering a [`SessionCoordinator`].
+pub struct SessionCoordinatorBuilder {
+    pub(super) config: SessionCoordinatorConfig,
+    pub(super) store: SqliteSessionStore,
+    provider: Arc<dyn Provider>,
+    pub(super) epochs: LiveEpochFence,
+    memory: Option<Arc<dyn MemorySystem>>,
+    contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
+    planner: PromptPlanner,
+    middlewares: Vec<Arc<dyn Middleware>>,
+    post_approval_middlewares: Vec<Arc<dyn Middleware>>,
+    observers: Vec<Arc<dyn TrajectoryObserver>>,
+    approval_channel: Arc<dyn TrustedApprovalChannel>,
+    authority_layers: AuthorityLayers,
+    redactor: Option<StreamingLiteralRedactor>,
+    event_tx: Option<broadcast::Sender<EngineEvent>>,
+    tools: ToolRegistry,
+    host_caps: Option<Arc<dyn HostCapProxy>>,
+    crash_hook: Option<CrashFaultPoint>,
+    pre_tool_io_hook: Option<PreToolIoHook>,
+    revoked_scopes: Vec<ExecutionContextScope>,
+}
+
+impl SessionCoordinatorBuilder {
+    /// Start building a [`SessionCoordinator`] backed by `store` and `provider`.
+    pub fn new(
+        config: SessionCoordinatorConfig,
+        store: SqliteSessionStore,
+        provider: Arc<dyn Provider>,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            provider,
+            epochs: LiveEpochFence::initial(),
+            memory: None,
+            contribution_loader: None,
+            planner: PromptPlanner::default(),
+            middlewares: Vec::new(),
+            post_approval_middlewares: Vec::new(),
+            observers: Vec::new(),
+            approval_channel: Arc::new(DenyAllApprovalChannel::default()),
+            authority_layers: unbounded_authority_layers(),
+            redactor: None,
+            event_tx: None,
+            tools: ToolRegistry::new(),
+            host_caps: None,
+            crash_hook: None,
+            pre_tool_io_hook: None,
+            revoked_scopes: Vec::new(),
+        }
+    }
+
+    pub fn with_epochs(mut self, epochs: LiveEpochFence) -> Self {
+        self.epochs = epochs;
+        self
+    }
+
+    pub fn with_memory(
+        mut self,
+        memory: Arc<dyn MemorySystem>,
+        loader: Option<Arc<dyn ContributionBlobLoader>>,
+    ) -> Self {
+        self.memory = Some(memory);
+        self.contribution_loader = loader;
+        self
+    }
+
+    pub fn with_contribution_loader(mut self, loader: Arc<dyn ContributionBlobLoader>) -> Self {
+        self.contribution_loader = Some(loader);
+        self
+    }
+
+    /// Convenience helper wiring a [`LocalMemorySystem`] as both [`MemorySystem`] and
+    /// [`ContributionBlobLoader`].
+    pub fn with_local_memory(mut self, memory: Arc<LocalMemorySystem>) -> Self {
+        let loader: Arc<dyn ContributionBlobLoader> =
+            Arc::clone(&memory) as Arc<dyn ContributionBlobLoader>;
+        let mem: Arc<dyn MemorySystem> = memory;
+        self.memory = Some(mem);
+        self.contribution_loader = Some(loader);
+        self
+    }
+
+    pub fn with_planner(mut self, planner: PromptPlanner) -> Self {
+        self.planner = planner;
+        self
+    }
+
+    pub fn with_middleware(mut self, middleware: Arc<dyn Middleware>) -> Self {
+        self.middlewares.push(middleware);
+        self
+    }
+
+    /// Register a post-approval middleware hook evaluated AFTER `ApprovalBinding::mint(...)`
+    /// to enforce TOCTOU invalidation via `oms_kernel::ApprovalBinding::revalidate` (Scenario 5).
+    pub fn with_post_approval_middleware(mut self, middleware: Arc<dyn Middleware>) -> Self {
+        self.post_approval_middlewares.push(middleware);
+        self
+    }
+
+    /// Attach a Slot 2 companion [`TrajectoryObserver`] (such as `ObservationalObserver`)
+    /// receiving non-blocking redacted [`TrajectoryEvent`]s on every turn.
+    ///
+    /// [`TrajectoryEvent`]: oms_contracts::TrajectoryEvent
+    pub fn with_observer(mut self, observer: Arc<dyn TrajectoryObserver>) -> Self {
+        self.observers.push(observer);
+        self
+    }
+
+    pub fn with_approval_channel(mut self, channel: Arc<dyn TrustedApprovalChannel>) -> Self {
+        self.approval_channel = channel;
+        self
+    }
+
+    pub fn with_authority_layers(mut self, layers: AuthorityLayers) -> Self {
+        self.authority_layers = layers;
+        self
+    }
+
+    pub fn with_redactor(mut self, redactor: StreamingLiteralRedactor) -> Self {
+        self.redactor = Some(redactor);
+        self
+    }
+
+    pub fn with_event_sender(mut self, event_tx: broadcast::Sender<EngineEvent>) -> Self {
+        self.event_tx = Some(event_tx);
+        self
+    }
+
+    pub fn with_tools(mut self, tools: ToolRegistry) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn with_host_caps(mut self, host_caps: Arc<dyn HostCapProxy>) -> Self {
+        self.host_caps = Some(host_caps);
+        self
+    }
+
+    pub fn with_crash_hook(mut self, crash_hook: CrashFaultPoint) -> Self {
+        self.crash_hook = Some(crash_hook);
+        self
+    }
+
+    pub fn with_pre_tool_io_hook(mut self, hook: PreToolIoHook) -> Self {
+        self.pre_tool_io_hook = Some(hook);
+        self
+    }
+
+    pub fn with_revoked_scopes(mut self, scopes: Vec<ExecutionContextScope>) -> Self {
+        self.revoked_scopes = scopes;
+        self
+    }
+
+    /// Create a brand-new durable session in SQLite WAL and return a ready [`SessionCoordinator`].
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "public async signature that callers in other crates await"
+    )]
+    pub async fn create_session(self) -> Result<SessionCoordinator, RuntimeError> {
+        let now = now_unix_ms();
+        let initial_lease = self.epochs.current().lease_epoch;
+        let schema_version =
+            Version::parse(SESSION_SCHEMA_VERSION).unwrap_or_else(|_| Version::new(0, 1, 0));
+
+        let header = SessionHeader {
+            session_id: self.config.session_id,
+            active_branch_id: self.config.branch_id,
+            revision: 0,
+            lease_holder: self.config.engine_id,
+            lease_epoch: initial_lease,
+            context_scope: self.config.context_scope.clone(),
+            schema_version,
+            created_at_unix_ms: now,
+            updated_at_unix_ms: now,
+        };
+
+        let created = self
+            .store
+            .create_session(header, self.config.engine_id, initial_lease)?;
+        let id_counters = self
+            .store
+            .load_session_id_counters(self.config.session_id)?;
+
+        let coordinator = self.into_coordinator(&created, &id_counters);
+
+        publish_event(
+            &coordinator.event_tx,
+            EngineEvent::SessionReady {
+                session_id: coordinator.session_id,
+                branch_id: coordinator.branch_id,
+                lease_epoch: coordinator.writer_lease_epoch,
+            },
+        );
+
+        Ok(coordinator)
+    }
+
+    /// Build the coordinator that holds the lease in `header`, with a session that has no
+    /// transcript or journal yet. Recovery replaces those parts.
+    pub(super) fn into_coordinator(
+        self,
+        header: &SessionHeader,
+        id_counters: &SessionIdCounters,
+    ) -> SessionCoordinator {
+        let event_tx = self
+            .event_tx
+            .unwrap_or_else(|| broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY).0);
+        let host_caps = self.host_caps.unwrap_or_else(|| {
+            Arc::new(ConfinedFsCapBroker::new(self.epochs.clone())) as Arc<dyn HostCapProxy>
+        });
+
+        SessionCoordinator {
+            engine_id: self.config.engine_id,
+            session_id: self.config.session_id,
+            branch_id: self.config.branch_id,
+            context_scope: self.config.context_scope,
+            authorization_domain: self.config.authorization_domain,
+            model: self.config.model,
+            system_instructions: self.config.system_instructions,
+            prompt_budget_bytes: self.config.prompt_budget_bytes,
+            max_turn_steps: self.config.max_turn_steps,
+            native_correlation_policy: self.config.native_correlation_policy,
+            retrieve_memory_on_resume: self.config.retrieve_memory_on_resume,
+            store: self.store,
+            epochs: self.epochs,
+            writer_lease_epoch: header.lease_epoch,
+            observed_rev: header.revision,
+            memory: self.memory,
+            contribution_loader: self.contribution_loader,
+            planner: self.planner,
+            provider: self.provider,
+            middlewares: self.middlewares,
+            post_approval_middlewares: self.post_approval_middlewares,
+            observers: self.observers,
+            approval_channel: self.approval_channel,
+            authority_layers: self.authority_layers,
+            approval_policy: self.config.approval_policy,
+            redactor: self.redactor,
+            event_tx,
+            tools: self.tools,
+            host_caps,
+            continuation: None,
+            replay_attachments: Vec::new(),
+            crash_hook: self.crash_hook,
+            pre_tool_io_hook: self.pre_tool_io_hook,
+            revoked_scopes: self.revoked_scopes,
+            transcript: Vec::new(),
+            active_compacted_transcript: None,
+            last_replay: None,
+            session_start_memory_retrieved: false,
+            resumed_from_storage: false,
+            historical_middleware_injection_ids: BTreeSet::new(),
+            active_run: Arc::new(std::sync::Mutex::new(None)),
+            next_run_id: RunId::new(id_counters.next_run_id),
+            next_turn_id: TurnId::initial(),
+            next_attempt_id: oms_contracts::AttemptId::new(id_counters.next_attempt_id),
+            next_batch_id: BatchId::new(id_counters.next_batch_id),
+            next_effect_id: EffectId::initial(),
+            logical_call_id_alloc: KernelLogicalCallIdAllocator::starting_at_one(),
+            contribution_id_alloc: ContributionIdAllocator::starting_at_one(),
+            next_entry_id: 1,
+            last_entry_id: None,
+            next_journal_seq: 1,
+            next_trajectory_event_id: AtomicU64::new(id_counters.next_trajectory_seq),
+        }
+    }
+}
+
+/// Convenience helper constructing an [`ArtifactDigest`] for custom in-process modules.
+pub fn static_module_digest(label: &str) -> ArtifactDigest {
+    ArtifactDigest::sha256_of(format!("oms-static-module:{label}").as_bytes())
+}

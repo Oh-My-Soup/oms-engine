@@ -12,14 +12,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use oms_contracts::{
     CapabilityEpoch, CapabilitySpec, LeaseEpoch, MAX_TOOLS_PER_MODULE, PolicyEpoch,
     RelativeResourcePath, ResourceHandleId, ToolInvocation,
 };
 use oms_sdk::{
-    CancelSignal, HostCapProxy, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, SdkError,
+    CancelSignal, DenyAllHostCapProxy, HostCapProxy, HostFsReadRequest, SdkError,
+    fs_grant::{authorize_fs_read, scrub_stale_epoch},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -125,137 +124,6 @@ impl WasmInvocationContext {
             granted_capabilities: invocation.granted_capabilities.clone(),
             cancel,
         })
-    }
-}
-
-const SCRUBBED_STALE_EPOCH_MESSAGE: &str = "stale authorization epoch";
-
-fn sanitize_guest_broker_error(err: &SdkError) -> (String, SdkError) {
-    if matches!(err, SdkError::StaleEpoch(_)) {
-        return (
-            SCRUBBED_STALE_EPOCH_MESSAGE.to_owned(),
-            SdkError::StaleEpoch(SCRUBBED_STALE_EPOCH_MESSAGE.to_owned()),
-        );
-    }
-    let msg = err.to_string();
-    if !matches!(err, SdkError::NotFound(_) | SdkError::InvalidArgument(_)) {
-        let lower = msg.to_ascii_lowercase();
-        if lower.contains("epoch fence")
-            || lower.contains("epoch mismatch")
-            || lower.contains("lease_epoch")
-            || lower.contains("policy_epoch")
-            || lower.contains("capability_epoch")
-            || lower.contains("stale epoch")
-            || lower.contains("stale_epoch")
-        {
-            return (
-                SCRUBBED_STALE_EPOCH_MESSAGE.to_owned(),
-                SdkError::StaleEpoch(SCRUBBED_STALE_EPOCH_MESSAGE.to_owned()),
-            );
-        }
-    }
-    (msg, err.clone())
-}
-
-fn relative_path_within_prefix<'a>(
-    subpath: Option<&RelativeResourcePath>,
-    req_path: &'a RelativeResourcePath,
-) -> Option<&'a str> {
-    match subpath {
-        None => Some(req_path.as_str()),
-        Some(prefix) if prefix.is_root() => Some(req_path.as_str()),
-        Some(prefix) => {
-            let req = req_path.as_str();
-            let pref = prefix.as_str();
-            if req == pref {
-                Some("")
-            } else {
-                req.strip_prefix(pref)
-                    .and_then(|rest| rest.strip_prefix('/'))
-            }
-        }
-    }
-}
-
-fn matches_allowed_extension(path: &RelativeResourcePath, allowed_extensions: &[String]) -> bool {
-    if allowed_extensions.is_empty() {
-        return true;
-    }
-    let file_name = path.as_str().rsplit('/').next().unwrap_or("");
-    let Some(ext) = Path::new(file_name)
-        .extension()
-        .and_then(|extension| extension.to_str())
-    else {
-        return false;
-    };
-    if ext.is_empty() {
-        return false;
-    }
-    allowed_extensions.iter().any(|allowed| {
-        let normalized = allowed.strip_prefix('.').unwrap_or(allowed.as_str());
-        !normalized.is_empty() && ext.eq_ignore_ascii_case(normalized)
-    })
-}
-
-fn authorize_fs_read(
-    granted_capabilities: &[CapabilitySpec],
-    req_root: &ResourceHandleId,
-    req_path: &RelativeResourcePath,
-    req_max_bytes: u64,
-) -> bool {
-    for cap in granted_capabilities {
-        let CapabilitySpec::FsRead {
-            root_handle,
-            subpath,
-            constraints,
-        } = cap
-        else {
-            continue;
-        };
-
-        if root_handle != req_root {
-            continue;
-        }
-
-        let Some(rel_below) = relative_path_within_prefix(subpath.as_ref(), req_path) else {
-            continue;
-        };
-
-        if !constraints.allow_subdirectories && rel_below.contains('/') {
-            continue;
-        }
-
-        if !matches_allowed_extension(req_path, &constraints.allowed_extensions) {
-            continue;
-        }
-
-        if let Some(limit) = constraints.max_read_bytes {
-            // Reject over-budget reads AND zero-byte requests before touching the broker.
-            if req_max_bytes == 0 || req_max_bytes > limit {
-                continue;
-            }
-        }
-
-        return true;
-    }
-    false
-}
-
-/// Fail-closed capability proxy used during `list_tools` discovery (zero host authority).
-struct DenyAllHostCapProxy;
-
-#[async_trait]
-impl HostCapProxy for DenyAllHostCapProxy {
-    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
-        Err(SdkError::CapabilityDenied(
-            "host capabilities are disabled during component discovery".to_owned(),
-        ))
-    }
-
-    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
-        Err(SdkError::CapabilityDenied(
-            "host capabilities are disabled during component discovery".to_owned(),
-        ))
     }
 }
 
@@ -409,7 +277,7 @@ impl host_caps::Host for HostState {
                 truncated: !resp.eof,
             })),
             Err(sdk_err) => {
-                let (guest_msg, scrubbed_err) = sanitize_guest_broker_error(&sdk_err);
+                let (scrubbed_err, guest_msg) = scrub_stale_epoch(sdk_err);
                 self.last_broker_error = Some(scrubbed_err);
                 Ok(Err(guest_msg))
             }
@@ -694,7 +562,9 @@ impl WasmComponentHost {
     /// and enforces both [`MAX_TOOLS_PER_MODULE`] and `config.max_output_bytes`.
     pub async fn list_tools(&self) -> Result<Vec<WasmToolDescriptor>, WasmHostError> {
         let ctx = WasmInvocationContext::new(
-            Arc::new(DenyAllHostCapProxy),
+            Arc::new(DenyAllHostCapProxy::new(
+                "host capabilities are disabled during component discovery",
+            )),
             LeaseEpoch::initial(),
             PolicyEpoch::initial(),
             CapabilityEpoch::initial(),

@@ -9,7 +9,7 @@ description = "Session runtime for OMS"
 [dependencies]
 oms-kernel = { path = "../oms-kernel" }
 oms-compaction-kernel = { path = "../oms-compaction-kernel" }
-oms-confinement = { path = "../oms-confinement" }
+oms-confinement = { path = "../../../oms-platform/crates/oms-confinement" }
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }
 oms-security-runtime = { path = "../oms-security-runtime" }
@@ -18,12 +18,10 @@ oms-wasm-host = { path = "../oms-wasm-host" }
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-wire = { path = "../../../oms-contracts/crates/oms-wire" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
-oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
 
 async-trait = "0.1"
 hex = "0.4"
 semver = { version = "1", features = ["serde"] }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
@@ -40,7 +38,6 @@ tokio = { version = "1", features = [
 ] }
 
 [dev-dependencies]
-oms-provider-openai = { path = "../../../oms-provider-openai" }
 tempfile = "3"
 
 [[bin]]

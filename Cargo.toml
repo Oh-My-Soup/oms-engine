@@ -1,16 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/oms-admin",
     "crates/oms-beads-kernel",
     "crates/oms-board-kernel",
     "crates/oms-cli",
     "crates/oms-compaction-kernel",
-    "crates/oms-confinement",
     "crates/oms-daemon",
-    "crates/oms-e2e-acceptance",
     "crates/oms-kernel",
     "crates/oms-memory-local",
     "crates/oms-mnemopi-kernel",
+    "crates/oms-model-catalog",
     "crates/oms-move-kernel",
     "crates/oms-profile-builder",
     "crates/oms-redaction-kernel",

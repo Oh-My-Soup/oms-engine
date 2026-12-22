@@ -24,7 +24,7 @@ pub use fs_broker::{
 pub use http_broker::{
     BrokerSecretEntry, DEFAULT_CREDENTIAL_HEADER, DEFAULT_MAX_REDIRECTS,
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_MS, ScopedHttpCredentialBroker, canonical_origin,
-    parse_canonical_origin,
+    parse_canonical_origin, path_matches_prefixes,
 };
 pub use redactor::{
     DEFAULT_MAX_PATTERN_BYTES, MIN_REDACTED_KEY_BYTES, ProtectedSecret, RedactorError,

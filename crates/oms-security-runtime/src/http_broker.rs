@@ -156,7 +156,12 @@ fn contains_encoded_path_traversal(path: &str) -> bool {
     lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
 }
 
-fn path_matches_prefixes(path: &str, allowed_prefixes: &[String]) -> bool {
+/// Check whether a URL path is inside one of `allowed_prefixes`. An empty list allows every path.
+///
+/// A prefix matches whole segments: `/v1` allows `/v1` and `/v1/chat`, but not `/v10`. A prefix
+/// that does not start with `/` matches nothing. If the list is not empty, a path with a `..`
+/// segment or a percent-encoded `.`, `/` or `\` is rejected.
+pub fn path_matches_prefixes(path: &str, allowed_prefixes: &[String]) -> bool {
     if allowed_prefixes.is_empty() {
         return true;
     }

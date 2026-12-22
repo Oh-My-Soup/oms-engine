@@ -17,8 +17,9 @@
 
 #![forbid(unsafe_code)]
 
+mod clock;
+mod durable_files;
 pub mod error;
-mod fs_util;
 pub mod grants;
 pub mod installer;
 pub mod lockfile;

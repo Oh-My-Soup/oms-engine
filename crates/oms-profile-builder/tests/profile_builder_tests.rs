@@ -44,21 +44,37 @@ fn memory_local_path() -> PathBuf {
     engine_ws_path().join("crates/oms-memory-local")
 }
 
-fn observer_observational_path() -> PathBuf {
-    oms_next_root().join("oms-observer-observational")
-}
-
-fn middleware_core_path() -> PathBuf {
-    oms_next_root().join("oms-middleware-core")
-}
-
 fn frontend_tui_path() -> PathBuf {
     oms_next_root().join("oms-frontend-tui")
 }
 
-fn tool_files_path() -> PathBuf {
-    oms_next_root().join("oms-tool-files")
-}
+/// `oms-module.toml` of a tool that runs as a confined native process.
+const CONFINED_NATIVE_MANIFEST: &str = r#"manifest_schema_version = "0.1.0"
+module_id = "oms/tool-confined-demo"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "native_rpc_stdio"
+trust_class = "confined_native"
+entrypoint = "bin/oms-tool-confined-demo"
+description = "Confined tool fixture"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = ["streaming_progress"]
+
+[[interfaces.capabilities]]
+cap = "fs_read"
+root_handle = "workspace-root"
+
+[interfaces.capabilities.constraints]
+max_read_bytes = 524288
+allow_list_dir = true
+allow_subdirectories = true
+"#;
 
 /// Helper to scaffold a minimal synthetic Rust library crate in `dir`.
 fn write_synthetic_crate(
@@ -537,12 +553,27 @@ fn test_3_unapproved_build_rs_unsafe_proc_macro_and_untrusted_store_package_fail
     ));
 
     // Also verify a crate whose `oms-module.toml` declares `trust_class = "confined_native"`
-    // (`oms-tool-files`) cannot claim `TrustedStatic` linkage!
-    let err_confined_manifest = audit_crate_tcb(&tool_files_path())
+    // cannot claim `TrustedStatic` linkage!
+    let confined_crate_dir = scratch.path().join("oms-tool-confined-demo");
+    write_synthetic_crate(
+        &confined_crate_dir,
+        "oms-tool-confined-demo",
+        "",
+        "#![forbid(unsafe_code)]\npub const READY: bool = true;\n",
+        None,
+    );
+    fs::write(
+        confined_crate_dir.join("oms-module.toml"),
+        CONFINED_NATIVE_MANIFEST,
+    )
+    .expect("write confined oms-module.toml");
+    let err_confined_manifest = audit_crate_tcb(&confined_crate_dir)
         .expect_err("confined_native oms-module.toml crate must be rejected for TrustedStatic");
+    // The reason tells the trust class check apart from an invalid manifest.
     assert!(matches!(
-        err_confined_manifest,
-        ProfileBuildError::UntrustedStorePackageCannotLinkStatically { .. }
+        &err_confined_manifest,
+        ProfileBuildError::UntrustedStorePackageCannotLinkStatically { reason, .. }
+            if reason.contains("trust_class=ConfinedNative")
     ));
 }
 
@@ -555,9 +586,24 @@ fn test_4_determinism_and_ed25519_attestation_signature_verification() {
 
     let openai_sha = compute_crate_tcb_digest(&provider_openai_path()).expect("hash openai");
     let mem_sha = compute_crate_tcb_digest(&memory_local_path()).expect("hash memory-local");
-    let obs_sha =
-        compute_crate_tcb_digest(&observer_observational_path()).expect("hash observational");
-    let mw_sha = compute_crate_tcb_digest(&middleware_core_path()).expect("hash middleware-core");
+    let observer_dir = scratch.path().join("oms-observer-demo");
+    write_synthetic_crate(
+        &observer_dir,
+        "oms-observer-demo",
+        "",
+        "#![forbid(unsafe_code)]\npub const OBSERVER_MODULE_ID: &str = \"oms/observer-demo\";\n",
+        None,
+    );
+    let obs_sha = compute_crate_tcb_digest(&observer_dir).expect("hash observer-demo");
+    let middleware_dir = scratch.path().join("oms-middleware-demo");
+    write_synthetic_crate(
+        &middleware_dir,
+        "oms-middleware-demo",
+        "",
+        "#![forbid(unsafe_code)]\npub const MIDDLEWARE_MODULE_ID: &str = \"oms/middleware-demo\";\n",
+        None,
+    );
+    let mw_sha = compute_crate_tcb_digest(&middleware_dir).expect("hash middleware-demo");
     let tui_sha = compute_crate_tcb_digest(&frontend_tui_path()).expect("hash frontend-tui");
 
     let wasm_path = scratch.path().join("formatter_tool.wasm");
@@ -583,9 +629,9 @@ fn test_4_determinism_and_ed25519_attestation_signature_verification() {
         None,
     ));
     profile.observers.push(make_static_module(
-        "oms/observer-observational",
-        "oms-observer-observational",
-        observer_observational_path(),
+        "oms/observer-demo",
+        "oms-observer-demo",
+        observer_dir,
         obs_sha.clone(),
         RegistrationAdapterKind::ObserverTrait,
         None,
@@ -600,9 +646,9 @@ fn test_4_determinism_and_ed25519_attestation_signature_verification() {
         expected_tree_sha256: wasm_sha,
     });
     profile.middlewares.push(make_static_module(
-        "oms/middleware-core",
-        "oms-middleware-core",
-        middleware_core_path(),
+        "oms/middleware-demo",
+        "oms-middleware-demo",
+        middleware_dir,
         mw_sha.clone(),
         RegistrationAdapterKind::MiddlewareTrait,
         None,
@@ -633,12 +679,8 @@ fn test_4_determinism_and_ed25519_attestation_signature_verification() {
                 "oms_provider_openai::PROVIDER_MODULE_ID",
             ),
             make_approval("oms/memory-local", "oms-memory-local", mem_sha),
-            make_approval(
-                "oms/observer-observational",
-                "oms-observer-observational",
-                obs_sha,
-            ),
-            make_approval("oms/middleware-core", "oms-middleware-core", mw_sha),
+            make_approval("oms/observer-demo", "oms-observer-demo", obs_sha),
+            make_approval("oms/middleware-demo", "oms-middleware-demo", mw_sha),
             make_approval("oms/frontend-tui", "oms-frontend-tui", tui_sha),
         ],
     };
@@ -1372,13 +1414,20 @@ fn test_9_t1_m4_full_crate_tree_merkle_and_include_path_audit() {
 // ============================================================================
 #[test]
 fn l6_l7_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
-    let assembler_src =
-        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/assembler.rs"))
-            .expect("read src/assembler.rs");
+    let assembler_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/assembler");
     assert!(
-        !assembler_src.contains("/home/oms"),
-        "L6 regression: assembler.rs must not hardcode workstation path `/home/oms`"
+        assembler_dir.join("toolchain.rs").is_file(),
+        "the toolchain lookup must be one of the files checked here"
     );
+    for entry in fs::read_dir(&assembler_dir).expect("list src/assembler") {
+        let path = entry.expect("read src/assembler entry").path();
+        let source = fs::read_to_string(&path).expect("read assembler source");
+        assert!(
+            !source.contains("/home/oms"),
+            "L6 regression: `{}` must not hardcode workstation path `/home/oms`",
+            path.display()
+        );
+    }
 
     let scratch = TempDir::new().expect("temp scratch");
     let openai_sha = compute_crate_tcb_digest(&provider_openai_path()).expect("hash openai");
@@ -1759,5 +1808,139 @@ fn test_11_macros_cannot_split_an_include() {
     ] {
         let reason = refusal("", lib_rs, &[("src/payload.txt", SAFE_FN)]);
         assert!(reason.contains("the word `include`"), "{reason}");
+    }
+}
+
+/// Each source gives a macro the word `path` in another way. All are refused.
+#[test]
+fn test_11_every_way_to_give_a_macro_a_word_is_refused() {
+    let set = "macro_rules! set { ($m:meta) => { #[$m] mod evil; } }\n";
+    let join = "macro_rules! join { ($d:tt $p:tt = $l:tt) => { #[$p = $l] mod evil; } }\n";
+    let evil = "path = \"../../evil.rs\"";
+    for (form, lib_rs) in [
+        ("argument", format!("{set}set!({evil});")),
+        ("raw identifier", format!("{set}set!(r#{evil});")),
+        ("path to the macro", format!("{set}crate::set!({evil});")),
+        (
+            "fixed output passed to a second macro",
+            format!("{set}macro_rules! go {{ () => {{ set!({evil}); }} }}\ngo!();"),
+        ),
+        (
+            "`$crate` call in the output",
+            format!("{set}macro_rules! go {{ () => {{ $crate::set!({evil}); }} }}\ngo!();"),
+        ),
+        (
+            "output that looks like a fragment type",
+            format!(
+                "{join}macro_rules! go {{ ($e:ident $c:tt) => {{ $e!($c:{evil}); }} }}\ngo!(join x);"
+            ),
+        ),
+        (
+            "undeclared variable, which rustc writes as `$` and `path`",
+            format!("{join}macro_rules! go {{ ($e:ident) => {{ $e!(${evil}); }} }}\ngo!(join);"),
+        ),
+        (
+            "variable declared by another rule",
+            format!(
+                "{join}macro_rules! go {{ ($path:tt) => {{}}; ($e:ident $c:tt) => {{ $e!(${evil}); }} }}\ngo!(join x);"
+            ),
+        ),
+        ("`$` in the arguments", format!("{join}join!(${evil});")),
+        (
+            "macro that defines a macro",
+            format!(
+                "macro_rules! make {{ ($d:tt $n:ident) => {{ macro_rules! $n {{ ($d m:meta) => {{ #[$d m] mod evil; }} }} }} }}\nmake!($ open);\nopen!({evil});"
+            ),
+        ),
+        (
+            "definition written by a macro",
+            format!(
+                "{join}macro_rules! make {{ ($d:tt $e:ident) => {{ macro_rules! inner {{ ($d l:tt) => {{ $e!(x path = $d l); }} }} }} }}\nmake!($ join);\ninner!(\"../../evil.rs\");"
+            ),
+        ),
+        (
+            "macro renamed by a literal `use`",
+            format!("{set}use set as open;\nopen!({evil});"),
+        ),
+        (
+            "macro renamed with a variable name",
+            format!(
+                "{set}macro_rules! rename {{ ($n:ident) => {{ use set as $n; }} }}\nrename!(open);\nopen!({evil});"
+            ),
+        ),
+        (
+            "macro renamed with `as` from a variable",
+            format!(
+                "{set}macro_rules! rename {{ ($a:tt $b:tt) => {{ use set $a open; }} }}\nrename!(as other);\nopen!({evil});"
+            ),
+        ),
+        (
+            "macro renamed with `use` from a variable",
+            format!(
+                "{set}macro_rules! rename {{ ($u:tt $n:ident) => {{ $u set as $n; }} }}\nrename!(use open);\nopen!({evil});"
+            ),
+        ),
+        (
+            "`as` passed on through a macro name from a variable",
+            format!(
+                "{set}macro_rules! rename {{ ($a:tt $b:tt) => {{ use set $a open; }} }}\nmacro_rules! go {{ ($n:ident) => {{ $n!(as other); }} }}\ngo!(rename);\nopen!({evil});"
+            ),
+        ),
+        (
+            "macro name in another Unicode form",
+            format!(
+                "macro_rules! caf\u{e9} {{ ($m:meta) => {{ #[$m] mod evil; }} }}\ncafe\u{301}!({evil});"
+            ),
+        ),
+        (
+            "call nested in the arguments of another macro",
+            format!("{set}cfg_select! {{ _ => {{ set!({evil}); }} }}"),
+        ),
+        (
+            "attribute on the macro call",
+            format!("{set}#[cfg_attr(all(), allow(unused))]\nset!({evil});"),
+        ),
+    ] {
+        let err = audit_synthetic("", &lib_rs, &[]).expect_err(form);
+        assert!(err.to_string().contains("the word `path`"), "{form}: {err}");
+    }
+}
+
+#[test]
+fn test_11_unstable_macro_features_are_refused() {
+    for lib_rs in [
+        "#![feature(macro_metavar_expr_concat)]\nmacro_rules! load { ($a:ident $b:ident) => { ${concat($a, $b)}!(\"../../evil.rs\"); } }\nload!(incl ude);",
+        "#![feature(macro_attr)]\nmacro_rules! load { attr() ($($t:tt)*) => { $($t)* } }",
+        "#![feature(decl_macro)]\nmacro load($m:meta) { #[$m] mod evil; }\nload!(path = \"../../evil.rs\");",
+    ] {
+        let reason = refusal("", lib_rs, &[]);
+        assert!(reason.contains("unstable macro feature"), "{reason}");
+    }
+    let reason = refusal("", "macro_rules! load { attr() ($a:tt) => { $a } }", &[]);
+    assert!(reason.contains("unsupported rule"), "{reason}");
+}
+
+#[test]
+fn test_11_ordinary_macros_are_accepted() {
+    let show =
+        "pub fn show(path: &std::path::Path) -> String { format!(\"{}\", path.display()) }\n";
+    for macros in [
+        // A `use` in a macro, also with casts and literal renames.
+        "macro_rules! cap { ($n:expr) => {{ use std::cmp::min as least; least($n as u64, 10) }} }",
+        "macro_rules! cast { ($n:expr, $t:ty) => {{ use $crate::show; let _ = show; $n as *const $t }} }",
+        "macro_rules! widen { ($n:expr, $t:ty) => {{ use std::cmp::min; min($n as $t, 10) }} }",
+        // Variables with the names of the words.
+        "macro_rules! join { ($path:expr, $include:expr, $target:expr) => { ($path, $include, $target) } }",
+        // The words on the input side of a rule, which a macro never writes.
+        "macro_rules! kind { (path $value:path) => { 1 }; (include) => { 2 }; (target) => { 3 } }",
+        // Attributes passed on as they were written.
+        "macro_rules! id { ($(#[$meta:meta])* $name:ident) => { $(#[$meta])* pub struct $name; } }",
+    ] {
+        audit_synthetic(
+            "",
+            &format!("{macros}\n{show}"),
+            &[("build.rs", "mod helper;"), ("helper.rs", "")],
+        )
+        .expect(macros);
     }
 }

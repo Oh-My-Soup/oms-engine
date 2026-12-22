@@ -24,7 +24,7 @@ use oms_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{error::StoreError, fs_util::atomic_write_file, trust::SignedTargetEntry};
+use crate::{durable_files::atomic_write_file, error::StoreError, trust::SignedTargetEntry};
 
 /// Current schema version of `oms.lock`.
 pub const LOCKFILE_SCHEMA_VERSION: u32 = 1;

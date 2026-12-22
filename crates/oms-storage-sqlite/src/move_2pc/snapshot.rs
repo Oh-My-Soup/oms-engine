@@ -1,0 +1,540 @@
+//! Reading, staging and removing the rows of a moved session.
+
+use std::collections::{BTreeSet, HashSet};
+
+use oms_contracts::{
+    BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt, JournalEntry,
+    RetentionRecord, RetentionStatus, SessionHeader, SessionId,
+};
+use oms_move_kernel::PayloadDigest256;
+use oms_sdk::SdkError;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use sha2::{Digest, Sha256};
+
+use super::{
+    bundle::{
+        SessionMoveBlob, SessionMoveBundle, SessionMoveReceiptRecord, SnapshotVersion,
+        compute_canonical_snapshot_digest,
+    },
+    error::SessionMoveError,
+};
+use crate::{
+    schema::{
+        UNSCOPED_BLOB_SCOPE, context_blob_scope, i64_to_u64, session_blob_scope, sqlite_err,
+        u64_to_i64, verify_digest_and_blob_ref,
+    },
+    session_rows::{
+        StoredBlob, TranscriptWriter, collect_referenced_blob_refs, collect_scope_blob_refs,
+        insert_journal_row_tx, insert_retention_row_tx, load_blob_in_scopes,
+    },
+    store::{insert_injection_receipt_for_effect_tx, verify_blob_persisted_tx},
+    transcript_arena::{TranscriptArenaRow, load_transcript_arena_conn},
+};
+
+type AuthoritativeSessionState = (
+    SessionHeader,
+    Option<String>,
+    Vec<TranscriptArenaRow>,
+    Vec<JournalEntry>,
+    Vec<SessionMoveReceiptRecord>,
+    Vec<RetentionRecord>,
+    Vec<SessionMoveBlob>,
+);
+
+pub(super) fn export_session_move_bundle_conn(
+    conn: &Connection,
+    session_id: SessionId,
+    tx_id: u64,
+    source_node_id: u64,
+    dest_node_id: u64,
+    source_pre_prepare_epoch: u64,
+) -> Result<SessionMoveBundle, SessionMoveError> {
+    let (
+        header,
+        title,
+        transcript_arena,
+        execution_journal,
+        injection_receipts,
+        retention_outbox,
+        blobs,
+    ) = read_authoritative_session_state_conn(conn, session_id)?;
+
+    let digest = compute_canonical_snapshot_digest(
+        SnapshotVersion::V2,
+        &header,
+        title.as_deref(),
+        &transcript_arena,
+        &execution_journal,
+        &injection_receipts,
+        &retention_outbox,
+        &blobs,
+    )?;
+    let snapshot_digest_bytes = *digest.as_bytes();
+    let snapshot_digest_hex = hex::encode(snapshot_digest_bytes);
+
+    Ok(SessionMoveBundle {
+        tx_id,
+        source_node_id,
+        dest_node_id,
+        source_pre_prepare_epoch,
+        header,
+        title,
+        transcript_arena,
+        execution_journal,
+        injection_receipts,
+        retention_outbox,
+        blobs,
+        snapshot_digest_bytes,
+        snapshot_digest_hex,
+    })
+}
+
+pub(super) fn compute_session_snapshot_from_conn(
+    conn: &Connection,
+    session_id: SessionId,
+    version: SnapshotVersion,
+) -> Result<(u64, PayloadDigest256), SessionMoveError> {
+    let (
+        header,
+        title,
+        transcript_arena,
+        execution_journal,
+        injection_receipts,
+        retention_outbox,
+        blobs,
+    ) = read_authoritative_session_state_conn(conn, session_id)?;
+
+    let digest = compute_canonical_snapshot_digest(
+        version,
+        &header,
+        title.as_deref(),
+        &transcript_arena,
+        &execution_journal,
+        &injection_receipts,
+        &retention_outbox,
+        &blobs,
+    )?;
+    Ok((header.revision, digest))
+}
+
+fn read_authoritative_session_state_conn(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<AuthoritativeSessionState, SessionMoveError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let session_row: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT header_json, title, revision
+             FROM sessions WHERE session_id = ?1",
+            params![session_id_i64],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let Some((header_json, title, revision_i64)) = session_row else {
+        return Err(SessionMoveError::SessionNotFound(session_id));
+    };
+    let mut header: SessionHeader = serde_json::from_str(&header_json)
+        .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
+    header.revision = i64_to_u64(revision_i64, "revision")?;
+
+    // 1. Canonical transcript arena rows.
+    let transcript_arena = load_transcript_arena_conn(conn, session_id_i64)?;
+
+    // 2. Complete execution journal rows ordered by `journal_seq ASC`.
+    let mut execution_journal: Vec<JournalEntry> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT entry_json FROM execution_journal
+                 WHERE session_id = ?1
+                 ORDER BY journal_seq ASC, seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        for row in rows {
+            let json = row.map_err(sqlite_err)?;
+            let entry: JournalEntry = serde_json::from_str(&json)
+                .map_err(|error| SdkError::Internal(format!("corrupt entry_json: {error}")))?;
+            execution_journal.push(entry);
+        }
+    }
+
+    // 3. Complete injection receipts (ALL delivery states + erasure status) ordered deterministically.
+    let mut injection_receipts: Vec<SessionMoveReceiptRecord> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT branch_id, receipt_json, erased, erased_at, provider_effect_id
+                 FROM injection_receipts
+                 WHERE session_id = ?1
+                 ORDER BY branch_id ASC, ordering_key ASC, injection_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![session_id_i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+        for row in rows {
+            let (branch_i64, json, erased_int, erased_at_opt, effect_id_opt) =
+                row.map_err(sqlite_err)?;
+            let branch_id = BranchId::new(i64_to_u64(branch_i64, "branch_id")?);
+            let receipt: InjectionReceipt = serde_json::from_str(&json)
+                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
+            let erased_at_unix_ms = match erased_at_opt {
+                Some(ts) => Some(i64_to_u64(ts, "erased_at")?),
+                None => None,
+            };
+            let provider_effect_id = match effect_id_opt {
+                Some(id) => Some(EffectId::new(i64_to_u64(id, "provider_effect_id")?)),
+                None => None,
+            };
+            injection_receipts.push(SessionMoveReceiptRecord {
+                branch_id,
+                receipt,
+                erased: erased_int != 0,
+                erased_at_unix_ms,
+                provider_effect_id,
+            });
+        }
+    }
+
+    // 4. Complete retention outbox rows ordered deterministically by `idempotency_key ASC`.
+    let mut retention_outbox: Vec<RetentionRecord> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT record_json FROM retention_outbox
+                 WHERE session_id = ?1
+                 ORDER BY idempotency_key ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        for row in rows {
+            let json = row.map_err(sqlite_err)?;
+            let record: RetentionRecord = serde_json::from_str(&json)
+                .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
+            retention_outbox.push(record);
+        }
+    }
+
+    // 5. Authorized content-addressed blobs for this session, verified against SHA-256!
+    let sess_scope = session_blob_scope(session_id);
+    let ctx_scope = context_blob_scope(&header.context_scope);
+    let allowed_scopes = [sess_scope.as_str(), ctx_scope.as_str(), UNSCOPED_BLOB_SCOPE];
+
+    let mut candidate_blob_refs: BTreeSet<String> = BTreeSet::new();
+    collect_scope_blob_refs(conn, &sess_scope, &mut candidate_blob_refs)?;
+    if matches!(
+        &header.context_scope,
+        ExecutionContextScope::Session {
+            session_id: sid,
+            ..
+        } if *sid == session_id
+    ) {
+        collect_scope_blob_refs(conn, &ctx_scope, &mut candidate_blob_refs)?;
+    }
+    collect_referenced_blob_refs(
+        injection_receipts
+            .iter()
+            .filter(|rec| !rec.erased)
+            .map(|rec| &rec.receipt),
+        transcript_arena.iter().map(|row| &row.message),
+        &retention_outbox,
+        &mut candidate_blob_refs,
+    );
+
+    let mut blobs: Vec<SessionMoveBlob> = Vec::new();
+    for blob_ref_str in candidate_blob_refs {
+        let Some(StoredBlob {
+            sha256_hex,
+            scopes,
+            bytes,
+        }) = load_blob_in_scopes(conn, &blob_ref_str, &allowed_scopes)?
+        else {
+            continue;
+        };
+
+        let digest = ContentDigest::from_hex(&sha256_hex).map_err(SdkError::from)?;
+        let Ok((canonical_ref, computed_hex)) = verify_digest_and_blob_ref(&digest, &bytes) else {
+            let actual = hex::encode(Sha256::digest(&bytes));
+            return Err(SessionMoveError::DigestMismatch {
+                context: format!("stored blob `{blob_ref_str}`"),
+                expected: sha256_hex,
+                actual,
+            });
+        };
+        if canonical_ref.as_str() != blob_ref_str {
+            return Err(SessionMoveError::DigestMismatch {
+                context: format!("blob_ref `{blob_ref_str}`"),
+                expected: blob_ref_str,
+                actual: canonical_ref.as_str().to_owned(),
+            });
+        }
+
+        blobs.push(SessionMoveBlob {
+            blob_ref: canonical_ref,
+            sha256_hex: computed_hex,
+            scopes,
+            bytes,
+        });
+    }
+
+    // Confirm every non-erased injection receipt's frozen content blob is present & verified.
+    let exported_set: HashSet<&str> = blobs.iter().map(|blob| blob.blob_ref.as_str()).collect();
+    for rec in &injection_receipts {
+        if !rec.erased && !exported_set.contains(rec.receipt.rendered_content_ref.as_str()) {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "missing or unauthorized frozen content blob `{}` for receipt `{}`",
+                rec.receipt.rendered_content_ref, rec.receipt.injection_id
+            )));
+        }
+    }
+    // Confirm every non-deleted retention outbox record's payload blob is present & verified (Astra `H13`).
+    for ret in &retention_outbox {
+        if ret.status != RetentionStatus::Deleted
+            && !exported_set.contains(ret.payload_ref.as_str())
+        {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "missing or unauthorized retention payload blob `{}` for retention record `{}`",
+                ret.payload_ref, ret.idempotency_key
+            )));
+        }
+    }
+
+    Ok((
+        header,
+        title,
+        transcript_arena,
+        execution_journal,
+        injection_receipts,
+        retention_outbox,
+        blobs,
+    ))
+}
+
+pub(super) fn stage_transcript_arena_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    arena_rows: &[TranscriptArenaRow],
+) -> Result<(), SessionMoveError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let mut transcript = TranscriptWriter::new(tx, session_id_i64, arena_rows)?;
+    let mut prev_seq: Option<u64> = None;
+
+    for row in arena_rows {
+        if row.seq == 0 || row.entry_id == 0 || row.branch_id.as_u64() == 0 {
+            return Err(SessionMoveError::InvalidBundle(
+                "transcript arena seq, entry_id, and branch_id must be >= 1".to_owned(),
+            ));
+        }
+        if let Some(prev) = prev_seq {
+            if row.seq <= prev {
+                return Err(SessionMoveError::InvalidBundle(format!(
+                    "transcript arena rows must have strictly increasing seq ({prev} >= {})",
+                    row.seq
+                )));
+            }
+        }
+        prev_seq = Some(row.seq);
+
+        if let Some(ps) = row.parent_seq {
+            if ps >= row.seq || !transcript.has_written(ps) {
+                return Err(SessionMoveError::InvalidBundle(format!(
+                    "invalid parent_seq {ps} for transcript seq {}",
+                    row.seq
+                )));
+            }
+        }
+        if let Some(pe) = row.parent_entry_id {
+            if pe >= row.entry_id {
+                return Err(SessionMoveError::InvalidBundle(format!(
+                    "invalid parent_entry_id {pe} >= entry_id {}",
+                    row.entry_id
+                )));
+            }
+        }
+
+        transcript.insert(row)?;
+    }
+
+    Ok(())
+}
+
+pub(super) fn stage_execution_journal_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    entries: &[JournalEntry],
+) -> Result<(), SessionMoveError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    for entry in entries {
+        if entry.session_id != session_id || entry.journal_seq == 0 {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "invalid journal entry for session {session_id} (seq={})",
+                entry.journal_seq
+            )));
+        }
+        insert_journal_row_tx(tx, session_id_i64, entry)?;
+    }
+    Ok(())
+}
+
+pub(super) fn stage_injection_receipts_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    receipts: &[SessionMoveReceiptRecord],
+) -> Result<(), SessionMoveError> {
+    for rec in receipts {
+        rec.receipt
+            .validate_delivery_invariants()
+            .map_err(SdkError::from)?;
+        if !rec.erased {
+            verify_blob_persisted_tx(
+                tx,
+                &rec.receipt.rendered_content_ref,
+                rec.receipt.rendered_content_digest.as_hex(),
+            )?;
+        }
+        let receipt_json = serde_json::to_string(&rec.receipt).map_err(|error| {
+            SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
+        })?;
+        insert_injection_receipt_for_effect_tx(
+            tx,
+            session_id,
+            rec.branch_id,
+            &rec.receipt,
+            &receipt_json,
+            rec.provider_effect_id,
+        )?;
+        if rec.erased {
+            let erased_at_i64 = match rec.erased_at_unix_ms {
+                Some(ts) => Some(u64_to_i64(ts, "erased_at_unix_ms")?),
+                None => None,
+            };
+            tx.execute(
+                "UPDATE injection_receipts
+                 SET erased = 1, erased_at = ?1
+                 WHERE injection_id = ?2",
+                params![erased_at_i64, rec.receipt.injection_id],
+            )
+            .map_err(sqlite_err)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn stage_retention_outbox_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    records: &[RetentionRecord],
+) -> Result<(), SessionMoveError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    for record in records {
+        if record.session_id != session_id {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "retention record `{}` session_id {} does not match bundle session {session_id}",
+                record.idempotency_key, record.session_id
+            )));
+        }
+        if record.status == RetentionStatus::BackendAcknowledged
+            && record.acknowledged_at_unix_ms.is_none()
+        {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "retention record `{}` is BackendAcknowledged without acknowledged_at_unix_ms",
+                record.idempotency_key
+            )));
+        }
+        insert_retention_row_tx(tx, session_id_i64, record)?;
+    }
+    Ok(())
+}
+
+pub(super) fn purge_session_child_rows_and_blobs_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+) -> Result<(), SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let sess_scope = session_blob_scope(session_id);
+
+    let mut scoped_refs: Vec<String> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT blob_ref FROM blob_scopes WHERE session_scope = ?1")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![sess_scope], |row| row.get::<_, String>(0))
+            .map_err(sqlite_err)?;
+        for row in rows {
+            scoped_refs.push(row.map_err(sqlite_err)?);
+        }
+    }
+
+    tx.execute(
+        "DELETE FROM canonical_transcript WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM execution_journal WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM injection_receipts WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM retention_outbox WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+
+    tx.execute(
+        "DELETE FROM blob_scopes WHERE session_scope = ?1",
+        params![sess_scope],
+    )
+    .map_err(sqlite_err)?;
+
+    for blob_ref in scoped_refs {
+        let remaining: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM blob_scopes WHERE blob_ref = ?1",
+                params![blob_ref],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        if remaining == 0 {
+            tx.execute("DELETE FROM blobs WHERE blob_ref = ?1", params![blob_ref])
+                .map_err(sqlite_err)?;
+        }
+    }
+
+    Ok(())
+}
+
+pub(super) fn purge_session_rows_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+) -> Result<(), SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    purge_session_child_rows_and_blobs_tx(tx, session_id)?;
+    tx.execute(
+        "DELETE FROM sessions WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}

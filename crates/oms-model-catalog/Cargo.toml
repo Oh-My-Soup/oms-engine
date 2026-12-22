@@ -1,0 +1,24 @@
+[package]
+name = "oms-model-catalog"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+description = "Loads the OMS model catalog and sets up the credential broker for the chosen model"
+
+[dependencies]
+oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
+oms-provider-openai = { path = "../../../oms-provider-openai" }
+oms-security-runtime = { path = "../oms-security-runtime" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+
+[lints]
+workspace = true

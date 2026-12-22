@@ -1,0 +1,410 @@
+//! The coordinator itself: its state, accessors, ID counters, fence and commits.
+
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use oms_contracts::{
+    AuthorizationDomain, BatchId, BranchId, CanonicalMessage, Continuation, EffectId,
+    EffectLifecycleState, EngineEvent, EngineId, ExecutionContextScope, JournalEntry, LeaseEpoch,
+    LogicalCallId, MessageRole, ReplayAttachment, RunId, SessionHeader, SessionId, StorageFence,
+    TurnId,
+};
+use oms_kernel::{
+    AuthorityLayers, ContributionIdAllocator, KernelError,
+    LogicalCallIdAllocator as KernelLogicalCallIdAllocator, NativeCorrelationPolicy,
+};
+use oms_memory_local::{PromptPlanner, ReplayResult};
+use oms_sdk::{
+    HostCapProxy, MemorySystem, Middleware, Provider, TrajectoryObserver, TrustedApprovalChannel,
+};
+use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
+use oms_storage_sqlite::{GroupedExchangeCommit, SessionIdCounters, SqliteSessionStore};
+use serde_json::Value;
+use tokio::sync::broadcast;
+
+use super::{
+    approval::ApprovalPolicyConfig,
+    builder::{PreToolIoHook, SessionCoordinatorBuilder, SessionCoordinatorConfig},
+    contribution_blobs::ContributionBlobLoader,
+};
+use crate::{
+    error::{CrashFaultPoint, RuntimeError},
+    kernel_bridge::content_digest_from_json,
+    tool_host::ToolRegistry,
+};
+
+/// Live snapshot of the coordinator's currently executing `(run_id, turn_id)` (`H19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveRunHandle {
+    pub run_id: RunId,
+    pub turn_id: TurnId,
+}
+
+/// Single serialized mutation authority governing one active OMS v2 session.
+///
+/// All state transitions flow through the Verus-verified `oms-kernel` reducer
+/// (`TurnBatch`, `FrontierScheduler`, `AuthorityLayers`, `ApprovalBinding`,
+/// `ContributionRecord`), while external tool I/O executes concurrently in Tokio tasks
+/// outside the reducer.
+pub struct SessionCoordinator {
+    pub(super) engine_id: EngineId,
+    pub(super) session_id: SessionId,
+    pub(super) branch_id: BranchId,
+    pub(super) context_scope: ExecutionContextScope,
+    pub(super) authorization_domain: AuthorizationDomain,
+    pub(super) model: String,
+    pub(super) system_instructions: String,
+    pub(super) prompt_budget_bytes: usize,
+    pub(super) max_turn_steps: usize,
+    pub(super) native_correlation_policy: NativeCorrelationPolicy,
+    pub(super) retrieve_memory_on_resume: bool,
+
+    pub(super) store: SqliteSessionStore,
+    pub(super) epochs: LiveEpochFence,
+    pub(super) writer_lease_epoch: LeaseEpoch,
+    pub(super) observed_rev: u64,
+
+    pub(super) memory: Option<Arc<dyn MemorySystem>>,
+    pub(super) contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
+    pub(super) planner: PromptPlanner,
+    pub(super) provider: Arc<dyn Provider>,
+    pub(super) middlewares: Vec<Arc<dyn Middleware>>,
+    pub(super) post_approval_middlewares: Vec<Arc<dyn Middleware>>,
+    pub(super) observers: Vec<Arc<dyn TrajectoryObserver>>,
+    pub(super) approval_channel: Arc<dyn TrustedApprovalChannel>,
+    pub(super) authority_layers: AuthorityLayers,
+    pub(super) approval_policy: ApprovalPolicyConfig,
+    pub(super) redactor: Option<StreamingLiteralRedactor>,
+    pub(super) event_tx: broadcast::Sender<EngineEvent>,
+    pub(super) tools: ToolRegistry,
+    pub(super) host_caps: Arc<dyn HostCapProxy>,
+
+    pub(super) continuation: Option<Continuation>,
+    pub(super) replay_attachments: Vec<ReplayAttachment>,
+    pub(super) crash_hook: Option<CrashFaultPoint>,
+    pub(super) pre_tool_io_hook: Option<PreToolIoHook>,
+    pub(super) revoked_scopes: Vec<ExecutionContextScope>,
+
+    pub(super) transcript: Vec<CanonicalMessage>,
+    pub(super) active_compacted_transcript: Option<Vec<CanonicalMessage>>,
+    pub(super) last_replay: Option<ReplayResult>,
+    pub(super) session_start_memory_retrieved: bool,
+    pub(super) resumed_from_storage: bool,
+    pub(super) historical_middleware_injection_ids: BTreeSet<String>,
+    pub(super) active_run: Arc<std::sync::Mutex<Option<ActiveRunHandle>>>,
+
+    pub(super) next_run_id: RunId,
+    pub(super) next_turn_id: TurnId,
+    pub(super) next_attempt_id: oms_contracts::AttemptId,
+    pub(super) next_batch_id: BatchId,
+    pub(super) next_effect_id: EffectId,
+    pub(super) logical_call_id_alloc: KernelLogicalCallIdAllocator,
+    pub(super) contribution_id_alloc: ContributionIdAllocator,
+    pub(super) next_entry_id: u64,
+    pub(super) last_entry_id: Option<u64>,
+    pub(super) next_journal_seq: u64,
+    pub(super) next_trajectory_event_id: AtomicU64,
+}
+
+impl SessionCoordinator {
+    /// Start constructing a [`SessionCoordinator`] via [`SessionCoordinatorBuilder`].
+    pub fn builder(
+        config: SessionCoordinatorConfig,
+        store: SqliteSessionStore,
+        provider: Arc<dyn Provider>,
+    ) -> SessionCoordinatorBuilder {
+        SessionCoordinatorBuilder::new(config, store, provider)
+    }
+
+    /// Atomically replace the active session write lease in SQLite WAL AND advance the
+    /// shared [`LiveEpochFence`], immediately fencing any prior writer at BOTH broker
+    /// pre-I/O revalidation and SQLite storage commits (RFC-0001 Scenario 10).
+    pub fn take_over_lease(
+        store: &SqliteSessionStore,
+        session_id: SessionId,
+        new_writer_id: EngineId,
+        new_lease_epoch: LeaseEpoch,
+        epochs: &LiveEpochFence,
+    ) -> Result<SessionHeader, RuntimeError> {
+        let header = store.replace_lease(session_id, new_writer_id, new_lease_epoch)?;
+        epochs.advance_lease(new_lease_epoch);
+        Ok(header)
+    }
+
+    pub fn engine_id(&self) -> EngineId {
+        self.engine_id
+    }
+
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    pub fn branch_id(&self) -> BranchId {
+        self.branch_id
+    }
+
+    pub fn context_scope(&self) -> &ExecutionContextScope {
+        &self.context_scope
+    }
+
+    pub fn authorization_domain(&self) -> &AuthorizationDomain {
+        &self.authorization_domain
+    }
+
+    pub fn writer_lease_epoch(&self) -> LeaseEpoch {
+        self.writer_lease_epoch
+    }
+
+    pub fn observed_rev(&self) -> u64 {
+        self.observed_rev
+    }
+
+    pub fn store(&self) -> &SqliteSessionStore {
+        &self.store
+    }
+
+    pub fn epochs(&self) -> &LiveEpochFence {
+        &self.epochs
+    }
+
+    pub fn planner(&self) -> &PromptPlanner {
+        &self.planner
+    }
+
+    pub fn tools(&self) -> &ToolRegistry {
+        &self.tools
+    }
+
+    pub fn tools_mut(&mut self) -> &mut ToolRegistry {
+        &mut self.tools
+    }
+
+    pub fn continuation(&self) -> Option<&Continuation> {
+        self.continuation.as_ref()
+    }
+
+    pub fn set_continuation(&mut self, continuation: Option<Continuation>) {
+        self.continuation = continuation;
+    }
+
+    pub fn replay_attachments(&self) -> &[ReplayAttachment] {
+        &self.replay_attachments
+    }
+
+    pub fn transcript(&self) -> &[CanonicalMessage] {
+        &self.transcript
+    }
+
+    /// Borrow the active compacted transcript overlay if [`Self::compact_session`] has been applied (`H27`).
+    pub fn active_compacted_transcript(&self) -> Option<&[CanonicalMessage]> {
+        self.active_compacted_transcript.as_deref()
+    }
+
+    /// Snapshot the coordinator's live executing `(run_id, turn_id)` if a turn is currently running (`H19`).
+    pub fn active_run(&self) -> Option<ActiveRunHandle> {
+        *self
+            .active_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Shared lock-free-from-coordinator slot tracking the active `(run_id, turn_id)` (`H19`).
+    ///
+    /// Frontends such as ACP/TUI can read the live `(run_id, turn_id)` without acquiring the
+    /// coordinator mutex.
+    pub fn active_run_tracker(&self) -> Arc<std::sync::Mutex<Option<ActiveRunHandle>>> {
+        Arc::clone(&self.active_run)
+    }
+
+    pub fn last_replay(&self) -> Option<&ReplayResult> {
+        self.last_replay.as_ref()
+    }
+
+    pub fn authority_layers(&self) -> &AuthorityLayers {
+        &self.authority_layers
+    }
+
+    pub fn set_authority_layers(&mut self, layers: AuthorityLayers) {
+        self.authority_layers = layers;
+    }
+
+    pub fn set_crash_hook(&mut self, hook: Option<CrashFaultPoint>) {
+        self.crash_hook = hook;
+    }
+
+    pub fn set_pre_tool_io_hook(&mut self, hook: Option<PreToolIoHook>) {
+        self.pre_tool_io_hook = hook;
+    }
+
+    /// Borrow all configured [`TrajectoryObserver`]s attached to this coordinator.
+    pub fn observers(&self) -> &[Arc<dyn TrajectoryObserver>] {
+        &self.observers
+    }
+
+    pub(super) fn set_active_run(&self, handle: Option<ActiveRunHandle>) {
+        *self
+            .active_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
+    }
+
+    pub(super) fn current_id_counters(&self) -> SessionIdCounters {
+        SessionIdCounters {
+            next_run_id: self.next_run_id.as_u64(),
+            next_attempt_id: self.next_attempt_id.as_u64(),
+            next_batch_id: self.next_batch_id.as_u64(),
+            next_trajectory_seq: self.next_trajectory_event_id.load(Ordering::Acquire).max(1),
+        }
+    }
+
+    pub(super) async fn commit_grouped_exchange_atomic_async(
+        &self,
+        commit: GroupedExchangeCommit,
+    ) -> Result<u64, RuntimeError> {
+        let store = self.store.clone();
+        let res = tokio::task::spawn_blocking(move || store.commit_grouped_exchange_atomic(commit))
+            .await
+            .map_err(|error| {
+                RuntimeError::Internal(format!("storage grouped commit task failed: {error}"))
+            })?;
+        res.map_err(RuntimeError::from)
+    }
+
+    pub(super) async fn persist_id_counters_best_effort(&self) {
+        let store = self.store.clone();
+        let session_id = self.session_id;
+        let fence = self.storage_fence();
+        let counters = self.current_id_counters();
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort counter update that must not replace the turn result"
+        )]
+        let _ = tokio::task::spawn_blocking(move || {
+            store.advance_session_id_counters(session_id, &fence, counters)
+        })
+        .await;
+    }
+
+    pub(super) fn push_transcript_message(&mut self, msg: CanonicalMessage) {
+        if let Some(ref mut overlay) = self.active_compacted_transcript {
+            overlay.push(msg.clone());
+        }
+        self.transcript.push(msg);
+    }
+
+    /// Build the read-only transcript projection sent in [`ProviderRequestPlan::messages`].
+    ///
+    /// Uses `active_compacted_transcript` when compaction is active (`H27`), and strips
+    /// inline `injection_receipts` on projected `Assistant` copies (leaving SQLite and
+    /// `self.transcript` intact!) because assistant message text does NOT embed frozen
+    /// contribution bytes — providers resolve contributions authoritatively via
+    /// `ProviderRequestPlan::rendered_contributions`.
+    ///
+    /// [`ProviderRequestPlan::messages`]: oms_contracts::ProviderRequestPlan::messages
+    pub(super) fn project_messages_for_provider(&self) -> Vec<CanonicalMessage> {
+        let base = self
+            .active_compacted_transcript
+            .as_deref()
+            .unwrap_or(&self.transcript);
+        base.iter()
+            .map(|msg| {
+                if msg.role == MessageRole::Assistant && !msg.injection_receipts.is_empty() {
+                    let mut projected = msg.clone();
+                    projected.injection_receipts.clear();
+                    projected
+                } else {
+                    msg.clone()
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn storage_fence(&self) -> StorageFence {
+        StorageFence {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+            writer_id: self.engine_id,
+            expected_rev: self.observed_rev,
+            expected_lease_epoch: self.writer_lease_epoch,
+        }
+    }
+
+    pub(super) fn make_journal_entry(
+        &mut self,
+        turn_id: TurnId,
+        effect_id: Option<EffectId>,
+        logical_call_id: Option<LogicalCallId>,
+        state: EffectLifecycleState,
+        payload_json: Value,
+    ) -> Result<JournalEntry, RuntimeError> {
+        let seq = self.next_journal_seq;
+        self.next_journal_seq = seq
+            .checked_add(1)
+            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+        let payload_digest = content_digest_from_json(&payload_json);
+        Ok(JournalEntry {
+            journal_seq: seq,
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+            turn_id,
+            effect_id,
+            logical_call_id,
+            state,
+            payload_digest,
+            payload_json,
+            recorded_at_unix_ms: now_unix_ms(),
+        })
+    }
+
+    pub(super) fn allocate_run_id(&mut self) -> Result<RunId, RuntimeError> {
+        let id = self.next_run_id;
+        self.next_run_id = id.checked_next()?;
+        Ok(id)
+    }
+
+    pub(super) fn allocate_turn_id(&mut self) -> Result<TurnId, RuntimeError> {
+        let id = self.next_turn_id;
+        self.next_turn_id = id.checked_next()?;
+        Ok(id)
+    }
+
+    pub(super) fn allocate_attempt_id(&mut self) -> Result<oms_contracts::AttemptId, RuntimeError> {
+        let id = self.next_attempt_id;
+        self.next_attempt_id = id.checked_next()?;
+        Ok(id)
+    }
+
+    pub(super) fn allocate_batch_id(&mut self) -> Result<BatchId, RuntimeError> {
+        let id = self.next_batch_id;
+        self.next_batch_id = id.checked_next()?;
+        Ok(id)
+    }
+
+    pub(super) fn allocate_effect_id(&mut self) -> Result<EffectId, RuntimeError> {
+        let id = self.next_effect_id;
+        self.next_effect_id = id.checked_next()?;
+        Ok(id)
+    }
+
+    pub(super) fn allocate_entry_id(&mut self) -> Result<u64, RuntimeError> {
+        let id = self.next_entry_id;
+        self.next_entry_id = id
+            .checked_add(1)
+            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+        Ok(id)
+    }
+}
+
+pub(super) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}

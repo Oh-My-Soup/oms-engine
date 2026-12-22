@@ -8,7 +8,7 @@
 use std::sync::{Arc, RwLock};
 
 use oms_contracts::{CapabilityEpoch, LeaseEpoch, PolicyEpoch};
-use oms_sdk::SdkError;
+use oms_sdk::{EpochProvider, EpochSnapshot, SdkError};
 use serde::{Deserialize, Serialize};
 
 /// Snapshot of the three live monotonic fencing epochs enforced at broker boundaries.
@@ -195,6 +195,17 @@ impl LiveEpochFence {
             )));
         }
         Ok(())
+    }
+}
+
+impl EpochProvider for LiveEpochFence {
+    fn current_epochs(&self) -> EpochSnapshot {
+        let current = self.current();
+        EpochSnapshot {
+            lease_epoch: current.lease_epoch,
+            policy_epoch: current.policy_epoch,
+            capability_epoch: current.capability_epoch,
+        }
     }
 }
 

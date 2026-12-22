@@ -18,12 +18,13 @@
 mod jsonl_migration;
 pub mod move_2pc;
 mod schema;
+mod session_rows;
 mod store;
+mod transcript_arena;
 
 pub use jsonl_migration::{
     JSONL_V3_SESSION_VERSION, JSONL_V3_TITLE_SLOT_BYTES, JSONL_V4_HEADER_TYPE,
-    JSONL_V4_SCHEMA_VERSION, JsonlMigrationError, TranscriptArenaRow, V3ImportReport,
-    format_v3_title_slot,
+    JSONL_V4_SCHEMA_VERSION, JsonlMigrationError, V3ImportReport, format_v3_title_slot,
 };
 pub use move_2pc::{
     CompletedSessionMoveReport, CoordinatorTxRecord, MoveRecoveryOutcome, PreparedDestMove,
@@ -42,3 +43,4 @@ pub use store::{
     GroupedExchangeCommit, SessionForkLineage, SessionIdCounters, SessionListItem,
     SqliteSessionStore, StoredInjectionReceipt,
 };
+pub use transcript_arena::TranscriptArenaRow;

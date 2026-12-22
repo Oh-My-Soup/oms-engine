@@ -389,22 +389,7 @@ pub fn session_blob_scope(session_id: SessionId) -> String {
 
 /// Canonical execution context scope key for scoped blobs & receipt authorization.
 pub fn context_blob_scope(scope: &ExecutionContextScope) -> String {
-    match scope {
-        ExecutionContextScope::UserGlobal => "scope:user_global".to_owned(),
-        ExecutionContextScope::Profile { profile_id } => format!("scope:profile:{profile_id}"),
-        ExecutionContextScope::Project {
-            project_fingerprint,
-            ..
-        } => format!("scope:project:{}", project_fingerprint.as_hex()),
-        ExecutionContextScope::Session {
-            session_id,
-            branch_id,
-        } => format!(
-            "scope:session:{}:branch:{}",
-            session_id.as_u64(),
-            branch_id.as_u64()
-        ),
-    }
+    format!("scope:{}", scope.scope_key())
 }
 
 /// Build the canonical content-addressed [`BlobRef`] (`blob:sha256:<hex>`).

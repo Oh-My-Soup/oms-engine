@@ -1,0 +1,167 @@
+//! Resolved model profile, and the bundle of profile, credential broker and redactor that the
+//! loader returns.
+
+use std::{fmt, sync::Arc};
+
+use oms_contracts::{ProviderAccountAffinity, RedirectPolicy, SecretHandleId};
+use oms_provider_openai::{
+    AnyOpenAiProvider, ChatCompletionsCompat, OpenAiApiKind, OpenAiChatCompletionsConfig,
+    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
+};
+use oms_sdk::{EpochProvider, HttpCredentialBroker};
+use oms_security_runtime::{
+    LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::credentials::sanitize_bounded_id;
+
+/// Secret-safe resolved live model profile discovered from `~/.oms/agent/{config.yml, models.yml}`
+/// or environment fallback (`OPENAI_API_KEY` + `OPENAI_BASE_URL` / `OMS_MODEL`).
+///
+/// Never stores raw API keys; holds only an opaque [`SecretHandleId`] registered inside the
+/// companion [`ScopedHttpCredentialBroker`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedLiveModelProfile {
+    pub provider_id: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub thinking_effort: String,
+    pub context_window_tokens: u64,
+    pub max_output_tokens: u64,
+    pub api_kind: OpenAiApiKind,
+    pub endpoint_url: String,
+    pub compat: ChatCompletionsCompat,
+    pub secret_handle: SecretHandleId,
+}
+
+impl fmt::Debug for ResolvedLiveModelProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedLiveModelProfile")
+            .field("provider_id", &self.provider_id)
+            .field("model_id", &self.model_id)
+            .field("display_name", &self.display_name)
+            .field("thinking_effort", &self.thinking_effort)
+            .field("context_window_tokens", &self.context_window_tokens)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("api_kind", &self.api_kind)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("compat", &self.compat)
+            .field("secret_handle", &self.secret_handle)
+            .field("api_key", &"<redacted>")
+            .finish()
+    }
+}
+
+impl ResolvedLiveModelProfile {
+    /// Derive a bounded [`ProviderAccountAffinity`] scoped to `provider_id`.
+    pub fn account_affinity(&self) -> Result<ProviderAccountAffinity, OpenAiError> {
+        let sanitized = sanitize_bounded_id(&format!("oms-catalog-{}", self.provider_id));
+        Ok(ProviderAccountAffinity::new(sanitized)?)
+    }
+
+    /// Build a validated [`OpenAiChatCompletionsConfig`] from this resolved profile.
+    pub fn to_chat_completions_config(&self) -> Result<OpenAiChatCompletionsConfig, OpenAiError> {
+        let max_out = u32::try_from(self.max_output_tokens).unwrap_or(u32::MAX);
+        let mut cfg = OpenAiChatCompletionsConfig::new(
+            self.endpoint_url.clone(),
+            self.model_id.clone(),
+            self.account_affinity()?,
+            self.secret_handle.clone(),
+        )
+        .with_compat(self.compat.clone())
+        .with_max_output_tokens(max_out)
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+
+        if !self.thinking_effort.trim().is_empty() {
+            // Preserve catalog-defined `self.compat` verbatim (including `supportsReasoningEffort: false`)
+            // rather than auto-enabling reasoning_effort on catalog entries that did not opt in.
+            cfg.reasoning_effort = Some(self.thinking_effort.trim().to_owned());
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Build a validated [`OpenAiResponsesConfig`] from this resolved profile.
+    pub fn to_responses_config(&self) -> Result<OpenAiResponsesConfig, OpenAiError> {
+        let max_out = u32::try_from(self.max_output_tokens).unwrap_or(u32::MAX);
+        let mut cfg = OpenAiResponsesConfig::new(
+            self.endpoint_url.clone(),
+            self.model_id.clone(),
+            self.account_affinity()?,
+            self.secret_handle.clone(),
+        )
+        .with_max_output_tokens(max_out)
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+        if !self.thinking_effort.trim().is_empty() {
+            cfg = cfg.with_reasoning_effort(self.thinking_effort.trim());
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Instantiate the matching [`AnyOpenAiProvider`] (`Responses` or `ChatCompletions`)
+    /// over a caller-supplied [`HttpCredentialBroker`].
+    pub fn build_provider(
+        &self,
+        http_broker: Arc<dyn HttpCredentialBroker>,
+    ) -> Result<AnyOpenAiProvider, OpenAiError> {
+        match self.api_kind {
+            OpenAiApiKind::ChatCompletions => {
+                let cfg = self.to_chat_completions_config()?;
+                let provider = OpenAiChatCompletionsProvider::new(cfg, http_broker)?;
+                Ok(AnyOpenAiProvider::ChatCompletions(provider))
+            }
+            OpenAiApiKind::Responses => {
+                let cfg = self.to_responses_config()?;
+                let provider = OpenAiResponsesProvider::new(cfg, http_broker)?;
+                Ok(AnyOpenAiProvider::Responses(provider))
+            }
+        }
+    }
+}
+
+/// Complete brokered bundle returned when loading `~/.oms/agent/{config.yml, models.yml}`
+/// or environment fallback credentials.
+pub struct LoadedLiveModelProfile {
+    pub profile: ResolvedLiveModelProfile,
+    pub http_broker: Arc<ScopedHttpCredentialBroker>,
+    pub redactor: StreamingLiteralRedactor,
+    pub protected_secret: ProtectedSecret,
+    pub epochs: LiveEpochFence,
+}
+
+impl fmt::Debug for LoadedLiveModelProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedLiveModelProfile")
+            .field("profile", &self.profile)
+            .field("http_broker", &self.http_broker)
+            .field("redactor", &self.redactor)
+            .field("protected_secret", &"<redacted>")
+            .field("epochs", &self.epochs)
+            .finish()
+    }
+}
+
+impl LoadedLiveModelProfile {
+    /// Construct a ready-to-stream [`AnyOpenAiProvider`] wired to this bundle's
+    /// [`ScopedHttpCredentialBroker`] and [`LiveEpochFence`].
+    pub fn build_provider(&self) -> Result<AnyOpenAiProvider, OpenAiError> {
+        let epoch_provider: Arc<dyn EpochProvider> = Arc::new(self.epochs.clone());
+        let broker: Arc<dyn HttpCredentialBroker> = Arc::clone(&self.http_broker) as _;
+        match self.profile.api_kind {
+            OpenAiApiKind::ChatCompletions => {
+                let cfg = self.profile.to_chat_completions_config()?;
+                let provider = OpenAiChatCompletionsProvider::new(cfg, broker)?
+                    .with_epoch_provider(epoch_provider);
+                Ok(AnyOpenAiProvider::ChatCompletions(provider))
+            }
+            OpenAiApiKind::Responses => {
+                let cfg = self.profile.to_responses_config()?;
+                let provider =
+                    OpenAiResponsesProvider::new(cfg, broker)?.with_epoch_provider(epoch_provider);
+                Ok(AnyOpenAiProvider::Responses(provider))
+            }
+        }
+    }
+}

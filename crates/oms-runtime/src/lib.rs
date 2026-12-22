@@ -27,6 +27,7 @@
 pub mod coordinator;
 pub mod error;
 pub mod kernel_bridge;
+pub mod receipt_contributions;
 pub mod tool_host;
 
 pub use coordinator::{
@@ -53,6 +54,7 @@ pub use kernel_bridge::{
     unbounded_authority_layers, validate_json_schema,
 };
 pub use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError};
+pub use receipt_contributions::SqliteContributionResolver;
 pub use tool_host::{
     ConfinedRpcToolHandle, LoadedStoreModule, RegisteredTool, ToolBackend, ToolHost, ToolRegistry,
 };

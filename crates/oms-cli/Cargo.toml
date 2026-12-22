@@ -13,23 +13,17 @@ path = "src/main.rs"
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
-oms-wire = { path = "../../../oms-contracts/crates/oms-wire" }
-oms-confinement = { path = "../oms-confinement" }
-oms-kernel = { path = "../oms-kernel" }
-oms-move-kernel = { path = "../oms-move-kernel" }
+oms-admin = { path = "../oms-admin" }
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }
+oms-model-catalog = { path = "../oms-model-catalog" }
 oms-security-runtime = { path = "../oms-security-runtime" }
 oms-store = { path = "../oms-store" }
-oms-daemon = { path = "../oms-daemon" }
-oms-profile-builder = { path = "../oms-profile-builder" }
 oms-runtime = { path = "../oms-runtime" }
 oms-provider-openai = { path = "../../../oms-provider-openai" }
 oms-frontend-tui = { path = "../../../oms-frontend-tui" }
 
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = "2"
-hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = [
