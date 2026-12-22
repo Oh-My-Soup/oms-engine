@@ -435,7 +435,7 @@ SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assu
 - The same filter denies changes of modes, owners, timestamps and extended attributes to a process without writable paths. A process with writable paths, such as a sandboxed shell command, can change them on every file that the user owns, because Landlock has no right for this.
 - A filter on `arg0` of `prctl` that blocks `PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE` and `PR_SET_PTRACER`.
 - A filter on `arg0` of `prlimit64` that allows only pid 0, the calling process. A module cannot read or change the resource limits of another process.
-- Process groups. `ConfinedChild` tracks `pgid_killed` separately from reaping the leader, so `kill_tree(-pgid)` and `Drop` also end orphaned grandchildren.
+- Process groups. `ConfinedChild` kills the whole group once, also if the leader was already reaped, so `kill_tree` and `Drop` also end orphaned grandchildren.
 - File access relative to an open folder, one path component at a time and without following links: `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux, `openat(O_NOFOLLOW)` on macOS, `NtCreateFile` relative to the parent handle on Windows.
 
 `ToolHost` in `oms-runtime` supervises each module process:
@@ -552,7 +552,7 @@ All 9 model provider repos default to `RedirectPolicy::DenyAll`. They also accep
 The terminal UI is `oms-frontend-tui`, started by `oms-cli` with `oms` or `oms tui`:
 
 - `InteractiveTuiSession` talks to `SessionCoordinator`. `TerminalGuard` restores raw mode and the alternate screen on exit or panic.
-- Paths are normalized before the `is_restricted_target` check.
+- Paths are normalized before `RestrictedPaths` compares them with the restricted folders.
 - `details_json`, `ToolOutcome`, `ToolProgress` and `provider_turn_error` are redacted recursively.
 - Shutdown uses a `watch` channel. It cancels a running turn, which records its outcome in the journal, and stops confined tools.
 - Approvals use the separate `TrustedTuiApprovalChannel`, which needs a `TrustedInputToken` (`R16`).
