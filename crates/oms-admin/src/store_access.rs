@@ -21,12 +21,12 @@ pub(crate) fn parse_trust_root_id(flag: &str, raw: &str) -> AdminResult<StoreTru
     StoreTrustRootId::new(raw.trim()).map_err(|error| format!("invalid {flag}: {error}"))
 }
 
-/// Open the grant store in `data_dir`, which must be outside `project_path`.
+/// Open the grant store of `data_dir`, which must be outside `project_path`.
 pub(crate) fn open_grant_store(
     data_dir: &Path,
     project_path: Option<&Path>,
 ) -> AdminResult<HostGrantStore> {
-    let grant_store = HostGrantStore::open(data_dir.join("grants.sqlite"))
+    let grant_store = HostGrantStore::open_for_data_dir(data_dir)
         .map_err(|error| format!("failed to open HostGrantStore: {error}"))?;
     if let Some(project) = project_path {
         grant_store

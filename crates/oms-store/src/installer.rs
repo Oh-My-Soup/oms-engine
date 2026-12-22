@@ -10,6 +10,8 @@
 //! 6. Validate staged `oms-module.toml` (`SHA-256 == target.manifest_sha256`), identity match, and entrypoint.
 //! 7. Run **Confined Handshake Smoke-Test** (`oms_confinement::spawn_confined` with ZERO FS paths,
 //!    `allow_network = false`, `allow_subprocess = false`, + `oms_sdk::RpcToolClient` with deny-all `HostCapProxy`).
+//!    A WebAssembly component is compiled and asked for its tools instead. The install is refused if a tool
+//!    asks for more than the grant.
 //! 8. Publish immutable read-only generation `generations/<artifact_digest>/` + host receipt
 //!    `manifests/<artifact_digest>.json`, and (iff authorized and activating) atomically update
 //!    BOTH the single authoritative activation pointer `active/<context_hash>/<module_key>.json`
@@ -17,14 +19,17 @@
 //!    the active pointer and the active context lockfile completely untouched.
 
 mod activation;
+mod component_check;
 mod handshake;
 mod integrity;
 mod layout;
+mod module_stderr;
 mod profile_summary;
 mod publication;
 mod records;
 mod sources;
 mod staging;
+mod store_locks;
 
 pub use layout::StoreManager;
 pub use records::{

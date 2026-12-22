@@ -8,10 +8,10 @@
 //!   TOCTOU-free `ApprovalBinding` revalidation, and contribution delivery lifecycle
 //!   executes directly on the Verus-verified `oms-kernel` reducer.
 //! - **Durable `MayHaveDispatched` Linearization**: Freezes prompt plans and rendered
-//!   contributions before dispatch, commits `DispatchCommitted` to SQLite WAL before
-//!   external I/O, reconciles crashed pending dispatches conservatively to
-//!   `OutcomeUnknown` without blind replay, and commits canonical exchanges + terminal
-//!   journal + retention outbox + adopted receipts atomically.
+//!   contributions, stores them with `DispatchCommitted` in SQLite WAL before external I/O,
+//!   reconciles crashed pending dispatches conservatively to `OutcomeUnknown` without blind
+//!   replay, adopts journaled provider responses on recovery, and commits canonical exchanges +
+//!   terminal journal + retention outbox + adopted receipts + replay attachments atomically.
 //! - **Confined RPC Tool Supervision**: Verifies installed store artifacts & context-bound
 //!   local grants prior to spawning, enforces zero-FS fail-closed Linux confinement
 //!   (`oms-confinement`) with strict authorization-domain isolation (`B5`), and mediates
@@ -28,15 +28,16 @@ pub mod coordinator;
 pub mod error;
 pub mod kernel_bridge;
 pub mod receipt_contributions;
+mod replay_payloads;
 pub mod tool_host;
 
 pub use coordinator::{
     ActiveRunHandle, ApprovalPolicyConfig, AutoApproveTrustedChannel, CompactionResult,
     ContributionBlobLoader, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_MAX_TURN_STEPS,
-    DEFAULT_PROMPT_BUDGET_BYTES, DenyAllApprovalChannel, InMemoryBlobLoader, PreToolIoHook,
-    RecoveredEffect, RecoveryReport, SessionCoordinator, SessionCoordinatorBuilder,
-    SessionCoordinatorConfig, TurnSummary, mint_kernel_approval, revalidate_approval_for_args,
-    static_module_digest,
+    DEFAULT_PROMPT_BUDGET_BYTES, DenyAllApprovalChannel, InMemoryBlobLoader, ObserverLosses,
+    PreToolIoHook, RecoveredEffect, RecoveryReport, SessionCoordinator, SessionCoordinatorBuilder,
+    SessionCoordinatorConfig, TurnSummary, UserMessageState, erase_memory_scope,
+    mint_kernel_approval, revalidate_approval_for_args, static_module_digest,
 };
 pub use error::{CrashFaultPoint, RuntimeError};
 pub use kernel_bridge::{
@@ -55,6 +56,8 @@ pub use kernel_bridge::{
 };
 pub use oms_wasm_host::{WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError};
 pub use receipt_contributions::SqliteContributionResolver;
+pub use replay_payloads::SqliteReplayPayloadStore;
 pub use tool_host::{
-    ConfinedRpcToolHandle, LoadedStoreModule, RegisteredTool, ToolBackend, ToolHost, ToolRegistry,
+    ConfinedRpcToolHandle, LoadedStoreModule, ModuleGrant, RegisteredTool, ToolBackend, ToolHost,
+    ToolRegistry,
 };

@@ -14,7 +14,7 @@ use super::{
     error::SessionMoveError,
     kernel_view::ensure_machine_inv,
     node_state::{NodeRole, inspect_node_session_state, load_node_move_meta_conn},
-    snapshot::compute_session_snapshot_from_conn,
+    snapshot::{compute_session_snapshot_from_conn, has_outdated_snapshot_digest},
 };
 use crate::{
     schema::{MoveState, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64},
@@ -181,7 +181,7 @@ pub fn commit_dest_move_in(
     }
 
     let (staged_rev, staged_digest) =
-        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V2)?;
+        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::CURRENT)?;
     if staged_rev != coord_rec.expected_revision {
         return Err(SessionMoveError::RevisionMismatch {
             session_id,
@@ -189,18 +189,16 @@ pub fn commit_dest_move_in(
             observed: staged_rev,
         });
     }
-    if staged_digest != coord_rec.snapshot_digest {
-        // A commit decided by an older build cannot be aborted, so refusing its version 1 digest
-        // would leave the session without a writable copy. Verify the staged rows against it.
-        let (_, v1_digest) =
-            compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V1)?;
-        if v1_digest != coord_rec.snapshot_digest {
-            return Err(SessionMoveError::DigestMismatch {
-                context: format!("commit_dest verification for session {session_id}"),
-                expected: coord_rec.snapshot_digest_hex.clone(),
-                actual: hex::encode(staged_digest.as_bytes()),
-            });
-        }
+    // A commit decided by an older build cannot be aborted, so refusing its outdated digest would
+    // leave the session without a writable copy. Verify the staged rows against it.
+    if staged_digest != coord_rec.snapshot_digest
+        && !has_outdated_snapshot_digest(&tx, session_id, &coord_rec.snapshot_digest)?
+    {
+        return Err(SessionMoveError::DigestMismatch {
+            context: format!("commit_dest verification for session {session_id}"),
+            expected: coord_rec.snapshot_digest_hex.clone(),
+            actual: hex::encode(staged_digest.as_bytes()),
+        });
     }
 
     let mut machine = Move2pcMachine {

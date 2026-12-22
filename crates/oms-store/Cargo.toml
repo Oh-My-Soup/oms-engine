@@ -13,6 +13,7 @@ oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
 oms-confinement = { path = "../../../oms-platform/crates/oms-confinement" }
 oms-store-kernel = { path = "../oms-store-kernel" }
+oms-wasm-host = { path = "../oms-wasm-host" }
 
 async-trait = "0.1"
 ed25519-dalek = { version = "2", features = ["rand_core"] }

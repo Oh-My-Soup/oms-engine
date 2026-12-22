@@ -1,68 +1,17 @@
-//! Prompt contributions: planning, receipts and erasure of a memory scope.
+//! Prompt contributions: planning and receipts.
 
-use oms_contracts::{
-    DeliveryState, EffectId, EffectLifecycleState, ExecutionContextScope, InjectionReceipt,
-};
-use oms_kernel::{ContributionRecord, KernelError};
-use oms_memory_local::PromptPlanner;
+use std::collections::BTreeSet;
+
+use oms_contracts::{ContentDigest, DeliveryState, EffectId, InjectionReceipt, PromptRegion};
+use oms_kernel::ContributionRecord;
 use oms_storage_sqlite::{
-    GroupedExchangeCommit, UNSCOPED_BLOB_SCOPE, context_blob_scope, session_blob_scope,
+    MODE_GATE_KEY_MARKER, UNSCOPED_BLOB_SCOPE, context_blob_scope, session_blob_scope,
 };
-use serde_json::json;
 
 use super::session::SessionCoordinator;
 use crate::{error::RuntimeError, kernel_bridge::digest256_from_content_digest};
 
 impl SessionCoordinator {
-    /// Honor a user deletion override for `scope`: deletes from the memory backend, erases
-    /// frozen receipt blobs in SQLite, invalidates any cached continuation, and bumps the
-    /// prompt cache epoch (RFC-0001 §4.4 Slot 2).
-    pub async fn erase_memory_scope(
-        &mut self,
-        scope: &ExecutionContextScope,
-    ) -> Result<Vec<String>, RuntimeError> {
-        if let Some(ref mem) = self.memory {
-            mem.delete_scope(scope).await?;
-        }
-        let erased = self.store.erase_receipts_for_scope(scope)?;
-        if !self.revoked_scopes.contains(scope) {
-            self.revoked_scopes.push(scope.clone());
-        }
-        self.continuation = None;
-        let mut cfg = self.planner.config().clone();
-        cfg.cache_epoch = cfg
-            .cache_epoch
-            .checked_add(1)
-            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
-        self.planner = PromptPlanner::new(cfg);
-
-        // Best-effort persist continuation invalidation in SQLite.
-        if let Ok(erase_journal) = self.make_journal_entry(
-            self.next_turn_id,
-            None,
-            None,
-            EffectLifecycleState::Recorded,
-            json!({
-                "kind": "memory_scope_erased",
-                "erased_count": erased.len(),
-            }),
-        ) {
-            let commit = GroupedExchangeCommit {
-                fence: self.storage_fence(),
-                terminal_journal_entries: vec![erase_journal],
-                canonical_messages: Vec::new(),
-                adopted_injection_ids: Vec::new(),
-                retention_records: Vec::new(),
-                continuation_update: Some(None),
-                id_counters: Some(self.current_id_counters()),
-            };
-            if let Ok(new_rev) = self.commit_grouped_exchange_atomic_async(commit).await {
-                self.observed_rev = new_rev;
-            }
-        }
-        Ok(erased)
-    }
-
     pub(super) fn is_middleware_receipt(&self, receipt: &InjectionReceipt) -> bool {
         if self
             .historical_middleware_injection_ids
@@ -72,7 +21,7 @@ impl SessionCoordinator {
         }
         // Backwards compatibility for legacy DBs created before `middleware_injection_ids`
         // journal tracking: identify `ModeGateMiddleware` receipts by ordering key suffix.
-        receipt.ordering_key.contains(":mode-gate-")
+        receipt.ordering_key.contains(MODE_GATE_KEY_MARKER)
     }
 
     pub(super) fn plan_contributions_for_session(
@@ -122,8 +71,9 @@ impl SessionCoordinator {
     ) -> Result<String, RuntimeError> {
         if let Some(existing) = self.store.load_injection_receipt(&receipt.injection_id)? {
             let existing_id = existing.injection_id.clone();
+            let is_erased = self.store.is_receipt_erased(&existing_id)?;
             match existing.delivery_state {
-                DeliveryState::CanonicallyAdopted => {
+                DeliveryState::CanonicallyAdopted if !is_erased => {
                     if !reused_receipts
                         .iter()
                         .any(|reused| reused.injection_id == existing_id)
@@ -132,7 +82,7 @@ impl SessionCoordinator {
                     }
                     return Ok(existing_id);
                 }
-                DeliveryState::Frozen => {
+                DeliveryState::Frozen if !is_erased => {
                     let cid = self.contribution_id_alloc.allocate()?;
                     let k_rec = ContributionRecord::freeze(
                         cid,
@@ -141,23 +91,9 @@ impl SessionCoordinator {
                     active_frozen_contributions.push((existing, k_rec));
                     return Ok(existing_id);
                 }
-                DeliveryState::Acknowledged => {
-                    // Prior failed attempt left this exact receipt `Acknowledged` (`H11`);
-                    // reuse its content cleanly in the request plan without re-inserting or
-                    // mutating the prior attempt's audit record.
-                    if !reused_receipts
-                        .iter()
-                        .any(|reused| reused.injection_id == existing_id)
-                    {
-                        reused_receipts.push(existing);
-                    }
-                    return Ok(existing_id);
-                }
-                DeliveryState::Submitted
-                | DeliveryState::NotDelivered
-                | DeliveryState::DeliveryUnknown => {
-                    // Preserve the prior failed/cancelled attempt's immutable audit row and
-                    // mint a distinct attempt-scoped ID for this retry!
+                _ => {
+                    // The earlier attempt failed, or its content was erased. Preserve its
+                    // immutable audit row and mint a distinct attempt-scoped ID for this one!
                     let suffix = provider_effect_id.map_or(0, EffectId::as_u64);
                     receipt.injection_id = format!("{}:e{suffix}", receipt.injection_id);
                 }
@@ -182,25 +118,51 @@ impl SessionCoordinator {
         Ok(staged_id)
     }
 
-    pub(super) fn cancel_frozen_contributions_before_dispatch(
-        &mut self,
-        active_frozen_contributions: &mut [(InjectionReceipt, ContributionRecord)],
-        provider_effect_id: Option<EffectId>,
-    ) {
-        for (receipt, _k_rec) in active_frozen_contributions.iter_mut() {
-            if receipt.delivery_state == DeliveryState::Frozen {
-                let fence = self.storage_fence();
-                if let Ok((new_rev, updated)) = self.store.transition_injection_receipt_for_effect(
-                    &fence,
-                    &receipt.injection_id,
-                    DeliveryState::NotDelivered,
-                    None,
-                    provider_effect_id,
-                ) {
-                    self.observed_rev = new_rev;
-                    *receipt = updated;
-                }
-            }
-        }
+    /// Load the adopted memory receipts that a request repeats: session memory always, and recall
+    /// for one turn only if the current run added it (`run_injection_ids`).
+    pub(super) fn repeated_memory_receipts(
+        &self,
+        run_injection_ids: &BTreeSet<String>,
+    ) -> Result<Vec<InjectionReceipt>, RuntimeError> {
+        let mut receipts = self
+            .store
+            .load_adopted_receipts(self.session_id, self.branch_id)?;
+        receipts.retain(|receipt| {
+            !self.is_middleware_receipt(receipt)
+                && (!is_turn_local(receipt.placement)
+                    || run_injection_ids.contains(&receipt.injection_id))
+        });
+        Ok(receipts)
     }
+
+    /// Load the session memory that was sent before but never adopted, because its request failed
+    /// or a crash hid the outcome. A resend uses the same frozen bytes under a new ID.
+    pub(super) fn undelivered_session_memory(&self) -> Result<Vec<InjectionReceipt>, RuntimeError> {
+        let mut known: BTreeSet<(String, ContentDigest)> = self
+            .repeated_memory_receipts(&BTreeSet::new())?
+            .into_iter()
+            .map(|receipt| (receipt.ordering_key, receipt.rendered_content_digest))
+            .collect();
+        let mut receipts = self
+            .store
+            .load_undelivered_receipts(self.session_id, self.branch_id)?;
+        receipts.retain(|receipt| {
+            !is_turn_local(receipt.placement)
+                && !self.is_middleware_receipt(receipt)
+                && !self.revoked_scopes.contains(&receipt.visibility_scope)
+                && known.insert((
+                    receipt.ordering_key.clone(),
+                    receipt.rendered_content_digest.clone(),
+                ))
+        });
+        Ok(receipts)
+    }
+}
+
+/// Recall that belongs to the turn that asked for it, and not to later ones.
+pub(super) const fn is_turn_local(placement: PromptRegion) -> bool {
+    matches!(
+        placement,
+        PromptRegion::TurnLocalRecall | PromptRegion::VolatileTail
+    )
 }

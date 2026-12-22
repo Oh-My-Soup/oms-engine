@@ -171,6 +171,19 @@ fn multi_literal_validation_errors() {
 }
 
 #[test]
+fn ghost_state_is_erased_from_production_builds() {
+    // The ghost copies of the input and output streams must take no space.
+    assert_eq!(
+        size_of::<VerifiedLiteralRedactor>(),
+        3 * size_of::<Vec<u8>>() + size_of::<usize>()
+    );
+    assert_eq!(
+        size_of::<VerifiedMultiLiteralRedactor>(),
+        2 * size_of::<Vec<u8>>() + 2 * size_of::<usize>()
+    );
+}
+
+#[test]
 fn verified_non_vacuity_proof_witnesses_execute_cleanly() {
     oms_redaction_kernel::proof::single::verified_split_secret_non_vacuity_witness();
     oms_redaction_kernel::proof::multi::verified_multi_overlap_split_witness();

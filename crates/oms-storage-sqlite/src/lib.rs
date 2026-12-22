@@ -9,6 +9,12 @@
 //!   and scope-authorized content-addressed `blobs`.
 //! - Every mutation executes an atomic Fenced CAS inside `BEGIN IMMEDIATE` verifying
 //!   `lease_valid == 1 && lease_holder == writer_id && lease_epoch == expected_lease_epoch && move_state == 'Active' && revision == expected_rev`.
+//!   Acknowledging a retention record checks all of this except the revision, because deliveries
+//!   run beside the turns. Erasing a memory scope is authorized by the user: it advances the
+//!   lease epoch of every session in the scope, which fences off their writers.
+//! - A blob is collected only if it is older than a day and no record of its session names it.
+//! - Engine IDs and connection epochs come from counters in the database, and every session keeps
+//!   counters of its other IDs, so an ID is never used twice.
 //! - Atomic legacy `oh-my-soup` JSONL v3 session importer (`SqliteSessionStore::import_jsonl_v3`)
 //!   and lossless versioned JSONL v4 interchange exporter/importer
 //!   (`SqliteSessionStore::export_jsonl_v4` / `SqliteSessionStore::import_jsonl_v4`).
@@ -40,7 +46,8 @@ pub use schema::{
     MoveState, UNSCOPED_BLOB_SCOPE, blob_ref_for_digest, context_blob_scope, session_blob_scope,
 };
 pub use store::{
-    GroupedExchangeCommit, SessionForkLineage, SessionIdCounters, SessionListItem,
-    SqliteSessionStore, StoredInjectionReceipt,
+    BlobCollection, EffectStepCommit, GroupedExchangeCommit, MODE_GATE_KEY_MARKER, MemoryErasure,
+    ReceiptDeliveryUpdate, ScopedRetentionRecord, SessionForkLineage, SessionIdCounters,
+    SessionListItem, SqliteSessionStore, StoredInjectionReceipt, StoredReplayAttachment,
 };
 pub use transcript_arena::TranscriptArenaRow;

@@ -1,8 +1,7 @@
 //! Injection receipts: delivery states, adoption and content erasure.
 
 use oms_contracts::{
-    BranchId, ContractError, DeliveryState, EffectId, ExecutionContextScope, InjectionReceipt,
-    SessionId, StorageFence,
+    BranchId, ContractError, DeliveryState, EffectId, InjectionReceipt, SessionId, StorageFence,
 };
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -179,83 +178,61 @@ impl SqliteSessionStore {
         delivered_at_unix_ms: Option<u64>,
         provider_effect_id: Option<EffectId>,
     ) -> Result<(u64, InjectionReceipt), SdkError> {
-        let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
-        let branch_id_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
-        let effect_id_i64 = match provider_effect_id {
-            Some(eid) => Some(u64_to_i64(eid.as_u64(), "provider_effect_id")?),
-            None => None,
-        };
-
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
         let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
-
-        let row: Option<String> = tx
-            .query_row(
-                "SELECT receipt_json FROM injection_receipts
-                 WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
-                params![injection_id, session_id_i64, branch_id_i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
-
-        let current_json = row.ok_or_else(|| {
-            SdkError::NotFound(format!(
-                "injection receipt `{injection_id}` not found for session {} branch {}",
-                fence.session_id, fence.branch_id
-            ))
-        })?;
-
-        let mut receipt: InjectionReceipt = serde_json::from_str(&current_json)
-            .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
-
-        validate_delivery_transition(receipt.delivery_state, new_state)?;
-
-        let effective_delivered_at = match (receipt.delivery_state, new_state, delivered_at_unix_ms)
-        {
-            (DeliveryState::Acknowledged, DeliveryState::CanonicallyAdopted, None) => {
-                receipt.delivered_at_unix_ms
-            }
-            (_, _, ts) => ts,
-        };
-
-        receipt.delivery_state = new_state;
-        receipt.delivered_at_unix_ms = effective_delivered_at;
-        receipt.validate_delivery_invariants()?;
-
-        let updated_json = serde_json::to_string(&receipt).map_err(|error| {
-            SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
-        })?;
-        let delivered_at_i64 = match receipt.delivered_at_unix_ms {
-            Some(ts) => Some(u64_to_i64(ts, "delivered_at_unix_ms")?),
-            None => None,
-        };
-
-        tx.execute(
-            "UPDATE injection_receipts
-             SET receipt_json = ?1,
-                 delivery_state = ?2,
-                 delivered_at = ?3,
-                 provider_effect_id = COALESCE(?4, provider_effect_id)
-             WHERE injection_id = ?5 AND session_id = ?6 AND branch_id = ?7",
-            params![
-                updated_json,
-                delivery_state_to_db(new_state),
-                delivered_at_i64,
-                effect_id_i64,
-                injection_id,
-                session_id_i64,
-                branch_id_i64
-            ],
-        )
-        .map_err(sqlite_err)?;
+        let receipt = transition_receipt_tx(
+            &tx,
+            fence,
+            injection_id,
+            new_state,
+            delivered_at_unix_ms,
+            provider_effect_id,
+        )?;
 
         tx.commit().map_err(sqlite_err)?;
         Ok((new_rev, receipt))
+    }
+
+    /// Load the receipts of a branch that were sent to a provider but never adopted: their
+    /// request failed, or a crash hid its outcome. Erased receipts are left out.
+    ///
+    /// The oldest attempt of a contribution comes first.
+    pub fn load_undelivered_receipts(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+    ) -> Result<Vec<InjectionReceipt>, SdkError> {
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let branch_id_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT receipt_json
+                 FROM injection_receipts
+                 WHERE session_id = ?1
+                   AND branch_id = ?2
+                   AND erased = 0
+                   AND delivery_state IN ('Acknowledged', 'NotDelivered', 'DeliveryUnknown')
+                 ORDER BY ordering_key ASC, rowid ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![session_id_i64, branch_id_i64], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let json = row.map_err(sqlite_err)?;
+            let receipt: InjectionReceipt = serde_json::from_str(&json)
+                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
+            out.push(receipt);
+        }
+        Ok(out)
     }
 
     /// Load all [`InjectionReceipt`]s bound to `(session_id, provider_effect_id)`,
@@ -312,6 +289,20 @@ impl SqliteSessionStore {
                 .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}"))),
             None => Ok(None),
         }
+    }
+
+    /// Return whether the content of a receipt was erased. An unknown receipt was not.
+    pub fn is_receipt_erased(&self, injection_id: &str) -> Result<bool, SdkError> {
+        let conn = self.lock_conn()?;
+        let erased: Option<bool> = conn
+            .query_row(
+                "SELECT erased FROM injection_receipts WHERE injection_id = ?1",
+                params![injection_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        Ok(erased.unwrap_or(false))
     }
 
     /// Load all `CanonicallyAdopted` [`InjectionReceipt`]s for `(session_id, branch_id)`,
@@ -421,63 +412,120 @@ impl SqliteSessionStore {
 
     /// Erase a receipt's retained content bytes and revoke its session blob scope for
     /// user-requested deletion override (RFC-0001 §4.4 Slot 2).
-    pub fn erase_receipt_content(&self, injection_id: &str) -> Result<(), SdkError> {
+    ///
+    /// Returns the new session revision. Fails if the receipt belongs to another session.
+    pub fn erase_receipt_content(
+        &self,
+        fence: &StorageFence,
+        injection_id: &str,
+    ) -> Result<u64, SdkError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
+        let owned: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM injection_receipts WHERE injection_id = ?1 AND session_id = ?2",
+                params![
+                    injection_id,
+                    u64_to_i64(fence.session_id.as_u64(), "session_id")?
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if owned.is_none() {
+            return Err(SdkError::NotFound(format!(
+                "injection receipt `{injection_id}` not found for session {}",
+                fence.session_id
+            )));
+        }
         erase_receipt_content_tx(&tx, injection_id, now_unix_ms())?;
 
         tx.commit().map_err(sqlite_err)?;
-        Ok(())
+        Ok(new_rev)
     }
+}
 
-    /// Erase all injection receipts matching `visibility_scope` and purge unreferenced blobs.
-    ///
-    /// Returns the list of erased `injection_id`s in deterministic order.
-    pub fn erase_receipts_for_scope(
-        &self,
-        scope: &ExecutionContextScope,
-    ) -> Result<Vec<String>, SdkError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_err)?;
+/// Move one receipt along the delivery lifecycle. The caller has checked `fence` in `tx`.
+pub(super) fn transition_receipt_tx(
+    tx: &Transaction<'_>,
+    fence: &StorageFence,
+    injection_id: &str,
+    new_state: DeliveryState,
+    delivered_at_unix_ms: Option<u64>,
+    provider_effect_id: Option<EffectId>,
+) -> Result<InjectionReceipt, SdkError> {
+    let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+    let branch_id_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
+    let effect_id_i64 = match provider_effect_id {
+        Some(eid) => Some(u64_to_i64(eid.as_u64(), "provider_effect_id")?),
+        None => None,
+    };
 
-        let mut matching_ids = Vec::new();
-        {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT injection_id, receipt_json FROM injection_receipts
-                     WHERE erased = 0
-                     ORDER BY ordering_key ASC, injection_id ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(sqlite_err)?;
-            for row in rows {
-                let (id, json) = row.map_err(sqlite_err)?;
-                let receipt: InjectionReceipt = serde_json::from_str(&json).map_err(|error| {
-                    SdkError::Internal(format!("corrupt receipt_json: {error}"))
-                })?;
-                if &receipt.visibility_scope == scope {
-                    matching_ids.push(id);
-                }
-            }
+    let row: Option<String> = tx
+        .query_row(
+            "SELECT receipt_json FROM injection_receipts
+             WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
+            params![injection_id, session_id_i64, branch_id_i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let current_json = row.ok_or_else(|| {
+        SdkError::NotFound(format!(
+            "injection receipt `{injection_id}` not found for session {} branch {}",
+            fence.session_id, fence.branch_id
+        ))
+    })?;
+
+    let mut receipt: InjectionReceipt = serde_json::from_str(&current_json)
+        .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
+
+    validate_delivery_transition(receipt.delivery_state, new_state)?;
+
+    let effective_delivered_at = match (receipt.delivery_state, new_state, delivered_at_unix_ms) {
+        (DeliveryState::Acknowledged, DeliveryState::CanonicallyAdopted, None) => {
+            receipt.delivered_at_unix_ms
         }
+        (_, _, ts) => ts,
+    };
 
-        let ts = now_unix_ms();
-        for id in &matching_ids {
-            erase_receipt_content_tx(&tx, id, ts)?;
-        }
+    receipt.delivery_state = new_state;
+    receipt.delivered_at_unix_ms = effective_delivered_at;
+    receipt.validate_delivery_invariants()?;
 
-        tx.commit().map_err(sqlite_err)?;
-        Ok(matching_ids)
-    }
+    let updated_json = serde_json::to_string(&receipt).map_err(|error| {
+        SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
+    })?;
+    let delivered_at_i64 = match receipt.delivered_at_unix_ms {
+        Some(ts) => Some(u64_to_i64(ts, "delivered_at_unix_ms")?),
+        None => None,
+    };
+
+    tx.execute(
+        "UPDATE injection_receipts
+         SET receipt_json = ?1,
+             delivery_state = ?2,
+             delivered_at = ?3,
+             provider_effect_id = COALESCE(?4, provider_effect_id)
+         WHERE injection_id = ?5 AND session_id = ?6 AND branch_id = ?7",
+        params![
+            updated_json,
+            delivery_state_to_db(new_state),
+            delivered_at_i64,
+            effect_id_i64,
+            injection_id,
+            session_id_i64,
+            branch_id_i64
+        ],
+    )
+    .map_err(sqlite_err)?;
+
+    Ok(receipt)
 }
 
 fn insert_injection_receipt_tx(
@@ -619,23 +667,27 @@ pub(super) fn promote_inline_receipt_tx(
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let branch_id_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
 
-    verify_blob_persisted_tx(
-        tx,
-        &receipt.rendered_content_ref,
-        receipt.rendered_content_digest.as_hex(),
-    )?;
-
-    let existing_state: Option<String> = tx
+    let existing: Option<(String, bool)> = tx
         .query_row(
-            "SELECT delivery_state FROM injection_receipts
+            "SELECT delivery_state, erased FROM injection_receipts
              WHERE injection_id = ?1 AND session_id = ?2 AND branch_id = ?3",
             params![receipt.injection_id, session_id_i64, branch_id_i64],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    match existing_state.as_deref() {
+    // The content of an erased receipt is gone on purpose. That it was delivered stays true.
+    let is_erased = existing.as_ref().is_some_and(|(_, erased)| *erased);
+    if !is_erased {
+        verify_blob_persisted_tx(
+            tx,
+            &receipt.rendered_content_ref,
+            receipt.rendered_content_digest.as_hex(),
+        )?;
+    }
+
+    match existing.as_ref().map(|(state, _)| state.as_str()) {
         Some("Acknowledged" | "CanonicallyAdopted") => {
             receipt.delivery_state = DeliveryState::CanonicallyAdopted;
             receipt.validate_delivery_invariants()?;
@@ -725,7 +777,7 @@ pub(super) fn adopt_acknowledged_receipts_tx(
     Ok(())
 }
 
-fn erase_receipt_content_tx(
+pub(super) fn erase_receipt_content_tx(
     tx: &Transaction<'_>,
     injection_id: &str,
     erased_at_unix_ms: u64,

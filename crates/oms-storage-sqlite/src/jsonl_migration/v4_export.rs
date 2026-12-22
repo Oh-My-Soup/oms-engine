@@ -12,9 +12,9 @@ use serde::Serialize;
 
 use super::v4_format::{
     JSONL_V4_HEADER_TYPE, JSONL_V4_SCHEMA_VERSION, V4_BLOB_TYPE, V4_INJECTION_RECEIPT_TYPE,
-    V4_JOURNAL_ENTRY_TYPE, V4_RETENTION_RECORD_TYPE, V4_TRANSCRIPT_ENTRY_TYPE, V4BlobLine,
-    V4HeaderEnvelope, V4InjectionReceiptLine, V4JournalEntryLine, V4RetentionRecordLine,
-    V4TranscriptEntryLine,
+    V4_JOURNAL_ENTRY_TYPE, V4_REPLAY_ATTACHMENT_TYPE, V4_RETENTION_RECORD_TYPE,
+    V4_TRANSCRIPT_ENTRY_TYPE, V4BlobLine, V4HeaderEnvelope, V4InjectionReceiptLine,
+    V4JournalEntryLine, V4ReplayAttachmentLine, V4RetentionRecordLine, V4TranscriptEntryLine,
 };
 use crate::{
     schema::{
@@ -22,7 +22,7 @@ use crate::{
         sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
     },
     session_rows::{collect_referenced_blob_refs, collect_scope_blob_refs, load_blob_in_scopes},
-    store::SqliteSessionStore,
+    store::{SqliteSessionStore, load_replay_attachment_rows_conn, load_stored_id_counters_conn},
     transcript_arena::load_transcript_arena_conn,
 };
 
@@ -33,7 +33,8 @@ impl SqliteSessionStore {
     ///
     /// Preserves [`SessionHeader`], session title, `canonical_transcript` arena (`seq`, `parent_seq`),
     /// `CanonicallyAdopted` [`InjectionReceipt`]s (with verified frozen content blobs and erasure state),
-    /// [`RetentionRecord`] outbox metadata, and durable [`JournalEntry`] history.
+    /// [`RetentionRecord`] outbox metadata, durable [`JournalEntry`] history, replay attachments
+    /// with their payloads, and the ID counters.
     pub fn export_jsonl_v4(&self, session_id: SessionId) -> Result<String, SdkError> {
         let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let mut conn = self.lock_conn()?;
@@ -107,22 +108,29 @@ impl SqliteSessionStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "SELECT record_json FROM retention_outbox
+                    "SELECT record_json, scope_json FROM retention_outbox
                      WHERE session_id = ?1
                      ORDER BY created_at ASC, idempotency_key ASC",
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
+                .query_map(params![session_id_i64], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
                 .map_err(sqlite_err)?;
             for row in rows {
-                let json = row.map_err(sqlite_err)?;
+                let (json, scope_json) = row.map_err(sqlite_err)?;
                 let record: RetentionRecord = serde_json::from_str(&json)
                     .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
+                let scope = scope_json
+                    .map(|text| serde_json::from_str(&text))
+                    .transpose()
+                    .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?;
                 retention_lines.push(V4RetentionRecordLine {
                     record_type: V4_RETENTION_RECORD_TYPE.to_owned(),
                     schema_version: JSONL_V4_SCHEMA_VERSION,
                     record,
+                    scope,
                 });
             }
         }
@@ -222,9 +230,22 @@ impl SqliteSessionStore {
             }
         }
 
+        let replay_attachments = load_replay_attachment_rows_conn(&tx, session_id_i64)?;
+        for stored in &replay_attachments {
+            let payload_ref = &stored.attachment.payload_ref;
+            if !exported_blob_set.contains(payload_ref.as_str()) {
+                return Err(SdkError::NotFound(format!(
+                    "replay payload blob `{payload_ref}` missing or unauthorized for transcript entry {}",
+                    stored.entry_id
+                )));
+            }
+        }
+        let id_counters = load_stored_id_counters_conn(&tx, session_id_i64)?;
+
         tx.commit().map_err(sqlite_err)?;
 
-        // 6. Emit deterministic JSONL v4 lines: envelope header -> blobs -> arena -> receipts -> retention -> journal.
+        // 6. Emit deterministic JSONL v4 lines: envelope header -> blobs -> arena -> receipts -> retention -> journal
+        //    -> replay attachments.
         let mut out = String::new();
         let envelope = V4HeaderEnvelope {
             record_type: JSONL_V4_HEADER_TYPE.to_owned(),
@@ -233,6 +254,7 @@ impl SqliteSessionStore {
             header,
             title,
             move_state,
+            id_counters,
         };
         append_jsonl_line(&mut out, &envelope)?;
         for blob in &blob_lines {
@@ -260,6 +282,16 @@ impl SqliteSessionStore {
         }
         for j in &journal_lines {
             append_jsonl_line(&mut out, j)?;
+        }
+        for record in replay_attachments {
+            append_jsonl_line(
+                &mut out,
+                &V4ReplayAttachmentLine {
+                    record_type: V4_REPLAY_ATTACHMENT_TYPE.to_owned(),
+                    schema_version: JSONL_V4_SCHEMA_VERSION,
+                    record,
+                },
+            )?;
         }
 
         Ok(out)

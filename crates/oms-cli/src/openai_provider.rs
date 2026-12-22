@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 
-use oms_contracts::SessionId;
+use oms_contracts::{CapabilitySpec, NetworkProtocol, RedirectPolicy, SecretHandleId, SessionId};
 use oms_model_catalog::LoadedLiveModelProfile;
 use oms_provider_openai::{
     AnyOpenAiProvider, OpenAiApiKind, OpenAiChatCompletionsProvider, OpenAiResponsesProvider,
     ThinkingCallback, resolve_chat_completions_endpoint, resolve_responses_endpoint,
 };
-use oms_runtime::SqliteContributionResolver;
+use oms_runtime::{SqliteContributionResolver, SqliteReplayPayloadStore};
 use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker, Provider};
-use oms_security_runtime::{BrokerSecretEntry, LiveEpochFence, canonical_origin};
+use oms_security_runtime::{LiveEpochFence, canonical_origin};
 use oms_storage_sqlite::SqliteSessionStore;
 use url::Url;
 
@@ -64,38 +64,40 @@ pub(crate) fn apply_catalog_overrides(
     };
 
     if resolved_url != loaded.profile.endpoint_url {
-        let parsed = Url::parse(&resolved_url).map_err(|error| {
-            format!("invalid overridden endpoint URL `{resolved_url}`: {error}")
+        loaded.retarget_endpoint(&resolved_url).map_err(|error| {
+            format!("failed to use overridden endpoint `{resolved_url}`: {error}")
         })?;
-        let origin = canonical_origin(&parsed)
-            .map_err(|error| format!("invalid overridden endpoint origin: {error}"))?;
-        let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
-            vec![parsed.path().to_owned()]
-        } else {
-            Vec::new()
-        };
-        let secret_str = String::from_utf8(loaded.protected_secret.literal.clone())
-            .map_err(|_| "brokered API secret is not valid UTF-8".to_owned())?;
-        loaded
-            .http_broker
-            .register_secret(
-                BrokerSecretEntry::new(
-                    loaded.profile.secret_handle.clone(),
-                    secret_str,
-                    vec![origin],
-                    allowed_paths,
-                )
-                .map_err(|error| {
-                    format!("failed to re-register brokered secret for endpoint override: {error}")
-                })?,
-            )
-            .map_err(|error| {
-                format!("failed to update HTTP credential broker for endpoint override: {error}")
-            })?;
-        loaded.profile.endpoint_url = resolved_url;
     }
 
     Ok(())
+}
+
+/// What the provider needs for requests to `endpoint_url`. The runtime checks it before each
+/// request.
+pub(crate) fn provider_capabilities(
+    endpoint_url: &str,
+    secret_handle: &SecretHandleId,
+) -> CliResult<Vec<CapabilitySpec>> {
+    let parsed = Url::parse(endpoint_url)
+        .map_err(|error| format!("invalid provider endpoint URL `{endpoint_url}`: {error}"))?;
+    let origin = canonical_origin(&parsed)
+        .map_err(|error| format!("invalid provider endpoint origin `{endpoint_url}`: {error}"))?;
+    Ok(vec![
+        CapabilitySpec::NetworkConnect {
+            origin: origin.clone(),
+            protocol: if parsed.scheme() == "https" {
+                NetworkProtocol::Https
+            } else {
+                NetworkProtocol::Http
+            },
+            redirect_policy: RedirectPolicy::DenyAll,
+        },
+        CapabilitySpec::SecretUse {
+            secret_handle: secret_handle.clone(),
+            destination_origin: origin,
+            operation: "POST".to_owned(),
+        },
+    ])
 }
 
 pub(crate) fn build_any_openai_provider_from_loaded(
@@ -107,6 +109,10 @@ pub(crate) fn build_any_openai_provider_from_loaded(
     instructions_override: Option<String>,
 ) -> CliResult<Arc<dyn Provider>> {
     let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs);
+    let replay_store = Arc::new(
+        SqliteReplayPayloadStore::new(session_store.clone(), session_id)
+            .with_redactor(loaded.redactor.clone()),
+    );
     let contrib_resolver: Arc<dyn ContributionResolver> = Arc::new(
         SqliteContributionResolver::new(session_store, session_id, Some(loaded.redactor.clone())),
     );
@@ -123,7 +129,8 @@ pub(crate) fn build_any_openai_provider_from_loaded(
                     format!("failed to construct OpenAiChatCompletionsProvider: {error}")
                 })?
                 .with_epoch_provider(epoch_provider)
-                .with_contribution_resolver(contrib_resolver);
+                .with_contribution_resolver(contrib_resolver)
+                .with_replay_store(replay_store);
             if let Some(cb) = thinking_cb {
                 chat_provider = chat_provider.with_thinking_callback(cb);
             }
@@ -138,9 +145,47 @@ pub(crate) fn build_any_openai_provider_from_loaded(
             let responses_provider = OpenAiResponsesProvider::new(cfg, broker)
                 .map_err(|error| format!("failed to construct OpenAiResponsesProvider: {error}"))?
                 .with_epoch_provider(epoch_provider)
-                .with_contribution_resolver(contrib_resolver);
+                .with_contribution_resolver(contrib_resolver)
+                .with_replay_store(replay_store);
             AnyOpenAiProvider::Responses(responses_provider)
         }
     };
     Ok(any_provider.into_arc_provider())
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_model_catalog::load_live_model_from_yaml_strs;
+
+    use super::*;
+
+    #[test]
+    fn an_endpoint_override_moves_the_profile_and_the_declared_origin() {
+        let mut loaded = load_live_model_from_yaml_strs(
+            Some("modelRoles:\n  default: local/mock\n"),
+            "providers:\n  local:\n    baseUrl: \"http://127.0.0.1:1/v1\"\n    api: openai-completions\n    apiKey: \"sk-override-test\"\n    models:\n      - id: mock\n",
+            None,
+            None,
+        )
+        .unwrap();
+        apply_catalog_overrides(&mut loaded, Some("https://api.example.com/v1"), None).unwrap();
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://api.example.com/v1/chat/completions"
+        );
+
+        let capabilities =
+            provider_capabilities(&loaded.profile.endpoint_url, &loaded.profile.secret_handle)
+                .unwrap();
+        assert!(capabilities.iter().any(|capability| matches!(
+            capability,
+            CapabilitySpec::NetworkConnect { origin, protocol: NetworkProtocol::Https, .. }
+                if origin.starts_with("https://api.example.com")
+        )));
+        assert!(capabilities.iter().any(|capability| matches!(
+            capability,
+            CapabilitySpec::SecretUse { secret_handle, .. }
+                if *secret_handle == loaded.profile.secret_handle
+        )));
+    }
 }

@@ -836,17 +836,34 @@ async fn scenario_04_crash_at_may_have_dispatched_recovers_outcome_unknown_zero_
             "recovered DispatchCommitted entry must now be durably terminal"
         );
 
-        // Canonical transcript includes the durable OutcomeUnknown recovery notice!
+        // The interrupted exchange is in the transcript: the call, and its unknown outcome.
         let transcript = reopened_store
             .load_transcript(session_id, branch_id)
             .await
             .unwrap();
-        assert!(transcript.iter().any(|msg| {
-            msg.content.iter().any(|block| match block {
-                ContentBlock::Text { text } => text.contains("recovery:outcome_unknown"),
-                _ => false,
+        assert_eq!(
+            transcript
+                .iter()
+                .map(|message| message.role)
+                .collect::<Vec<_>>(),
+            [MessageRole::User, MessageRole::Assistant, MessageRole::Tool]
+        );
+        let result = transcript[2]
+            .content
+            .iter()
+            .find_map(|block| match block {
+                ContentBlock::ToolResult(result) => Some(result),
+                _ => None,
             })
-        }));
+            .expect("a tool message holds tool results");
+        assert_eq!(
+            result.provider_call_id,
+            Some(ProviderCallId::new("call_transfer").unwrap())
+        );
+        assert!(matches!(
+            &result.outcome,
+            ToolOutcome::OutcomeUnknown { reason, .. } if reason.contains("recovery:outcome_unknown")
+        ));
 
         // Session can cleanly continue with new turns after recovery!
         let summary = recovered.run_turn("What happened?").await.unwrap();
@@ -2674,6 +2691,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
                     previous_response_id: Some("resp_h11_1".to_owned()),
                     acknowledged_input: plan.messages.iter().map(|msg| msg.entry_id).collect(),
                     projection_digest: ContentDigest::sha256_of(b"c1-proj"),
+                    delivered_injection_ids: None,
                     expires_at_unix_ms: None,
                 });
                 return Ok(turn);
@@ -2685,6 +2703,7 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
                 previous_response_id: Some("resp_h11_2".to_owned()),
                 acknowledged_input: plan.messages.iter().map(|msg| msg.entry_id).collect(),
                 projection_digest: ContentDigest::sha256_of(b"c2-proj"),
+                delivered_injection_ids: None,
                 expires_at_unix_ms: None,
             });
             Ok(fin)
@@ -2808,21 +2827,32 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
         "H12: unrelated Acknowledged receipt from failed Turn 1 must NOT be blanket-adopted by Turn 2!"
     );
 
-    // Turn 2's own TurnLocalRecall receipt MUST be CanonicallyAdopted AND attached on assistant_msg!
+    // Turn 2 adopts its own TurnLocalRecall receipt and the session memory of Turn 1, which it
+    // sent again under a new ID. Both MUST be attached on assistant_msg!
     let adopted = store.load_adopted_receipts(sid, bid).unwrap();
-    assert_eq!(adopted.len(), 1);
-    assert_ne!(adopted[0].injection_id, turn1_receipt_id);
-    let transcript_after = store.load_transcript(sid, bid).await.unwrap();
-    assert!(
-        transcript_after.iter().any(|msg| {
-            msg.role == MessageRole::Assistant
-                && msg
-                    .injection_receipts
-                    .iter()
-                    .any(|receipt| receipt.injection_id == adopted[0].injection_id)
-        }),
-        "H12: adopted receipt must be attached to canonical assistant_msg.injection_receipts"
+    assert_eq!(adopted.len(), 2);
+    let resent = adopted
+        .iter()
+        .find(|receipt| receipt.placement == PromptRegion::SessionStartMemory)
+        .expect("turn 2 resends the session memory");
+    assert_ne!(resent.injection_id, turn1_receipt_id);
+    assert_eq!(
+        resent.rendered_content_digest,
+        turn1_receipt_after.rendered_content_digest
     );
+    let transcript_after = store.load_transcript(sid, bid).await.unwrap();
+    for receipt in &adopted {
+        assert!(
+            transcript_after.iter().any(|msg| {
+                msg.role == MessageRole::Assistant
+                    && msg
+                        .injection_receipts
+                        .iter()
+                        .any(|attached| attached.injection_id == receipt.injection_id)
+            }),
+            "H12: adopted receipt must be attached to canonical assistant_msg.injection_receipts"
+        );
+    }
 
     // C1: Terminal tool journal entry must contain the full reconstructible `ToolOutcome` JSON,
     // AND `provider_response_received` must contain the full `ProviderTurnResult` JSON!
@@ -2859,10 +2889,12 @@ async fn w2b_c1_c2_h11_h12_h13_atomic_commits_preserved_ack_exact_adoption_and_r
 
     // H13: Every RetentionRecord's `payload_ref` must resolve to real persisted canonical message
     // bytes in the session's scoped blob store!
+    coord.drain_pending_retention().await.unwrap();
     let all_retention = store.load_all_retention(sid).unwrap();
-    assert!(
-        all_retention.len() >= 3,
-        "expected assistant tool-call, tool-result, and final assistant retention records"
+    assert_eq!(
+        all_retention.len(),
+        5,
+        "two user messages, assistant tool call, tool result and final answer"
     );
     let sess_scope = session_blob_scope(sid);
     for rec in &all_retention {
@@ -3080,7 +3112,12 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
             Ok(Vec::new())
         }
 
-        async fn retain_exchange(&self, _record: RetentionRecord) -> Result<(), SdkError> {
+        async fn retain_exchange(
+            &self,
+            _record: RetentionRecord,
+            _payload: &[u8],
+            _scope: &ExecutionContextScope,
+        ) -> Result<(), SdkError> {
             Err(SdkError::Internal(
                 "backend A temporarily offline".to_owned(),
             ))
@@ -3127,8 +3164,9 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
             .unwrap();
         coord.run_turn("seed retention").await.unwrap();
     }
+    // One record for the user message and one for the answer.
     let pending_before = store.load_pending_retention(sid).unwrap();
-    assert_eq!(pending_before.len(), 1);
+    assert_eq!(pending_before.len(), 2);
     assert_eq!(pending_before[0].module_id.as_str(), "oms-memory-backend-a");
 
     // 2. Recover with backend B -> drain_pending_retention MUST leave backend A's record pending
@@ -3163,7 +3201,7 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
             saw_warn,
             "H14: expected RETENTION_BACKEND_UNAVAILABLE warning"
         );
-        assert_eq!(store.load_pending_retention(sid).unwrap().len(), 1);
+        assert_eq!(store.load_pending_retention(sid).unwrap().len(), 2);
     }
 
     // 3. Recover with real backend A -> drains & acknowledges cleanly!
@@ -3175,13 +3213,13 @@ async fn w2b_h14_destination_routed_retention_leaves_mismatched_backend_pending(
             .recover_session(true)
             .await
             .unwrap();
-        let acked = coord_a.drain_pending_retention().await.unwrap();
-        assert_eq!(acked, 1);
+        // The background task may already have delivered some of them.
+        coord_a.drain_pending_retention().await.unwrap();
         assert_eq!(
             store.load_pending_retention(sid).unwrap(),
             [] as [RetentionRecord; 0]
         );
-        assert_eq!(mem_a.retained_records(sid).unwrap().len(), 1);
+        assert_eq!(mem_a.retained_records(sid).unwrap().len(), 2);
     }
 }
 
@@ -3401,13 +3439,13 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
         previous_response_id: Some("resp_prev_h27".to_owned()),
         acknowledged_input: vec![1, 2],
         projection_digest: ContentDigest::sha256_of(b"h27"),
+        delivered_injection_ids: None,
         expires_at_unix_ms: None,
     };
     coord.set_continuation(Some(dummy_cont.clone()));
 
-    // 1. H32: Non-persisted `/btw` side question MUST NOT mutate transcript, observed_rev,
-    //    journal, continuation, or retention outbox, and MUST redact secrets!
-    let rev_before_btw = coord.observed_rev();
+    // 1. H32: `/btw` side question MUST NOT change the transcript, the continuation or the
+    //    retention outbox, and MUST redact secrets! Its request is journaled as an effect.
     let transcript_len_before_btw = store.load_transcript(sid, bid).await.unwrap().len();
     let journal_len_before_btw = store.load_journal(sid).await.unwrap().len();
     let retention_len_before_btw = store.load_all_retention(sid).unwrap().len();
@@ -3422,14 +3460,30 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
     );
     assert!(btw_answer.contains("[REDACTED]"));
 
-    assert_eq!(coord.observed_rev(), rev_before_btw);
     assert_eq!(
         store.load_transcript(sid, bid).await.unwrap().len(),
         transcript_len_before_btw
     );
+    let btw_journal = store
+        .load_journal(sid)
+        .await
+        .unwrap()
+        .split_off(journal_len_before_btw);
     assert_eq!(
-        store.load_journal(sid).await.unwrap().len(),
-        journal_len_before_btw
+        btw_journal
+            .iter()
+            .map(|entry| entry.state)
+            .collect::<Vec<_>>(),
+        [
+            EffectLifecycleState::DispatchCommitted,
+            EffectLifecycleState::Completed,
+            EffectLifecycleState::Recorded,
+        ]
+    );
+    assert!(
+        !serde_json::to_string(&btw_journal)
+            .unwrap()
+            .contains("Side answer")
     );
     assert_eq!(
         store.load_all_retention(sid).unwrap().len(),
@@ -3458,10 +3512,10 @@ async fn w2b_h27_h32_compaction_and_non_persisted_side_question() {
     assert!(store.load_continuation(sid).unwrap().is_none());
     assert!(coord.active_compacted_transcript().is_some());
 
-    // Canonical transcript in SQLite remains intact (append-only)!
+    // Canonical transcript in SQLite remains intact (append-only)! Only the epoch is added.
     assert_eq!(
         store.load_transcript(sid, bid).await.unwrap().len(),
-        transcript_len_before_btw
+        transcript_len_before_btw + 1
     );
     // Compaction marker journal entry was persisted!
     let journal = store.load_journal(sid).await.unwrap();

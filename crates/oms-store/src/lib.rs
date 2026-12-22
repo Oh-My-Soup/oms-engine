@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod clock;
+mod data_location;
 mod durable_files;
 pub mod error;
 pub mod grants;
@@ -26,13 +27,16 @@ pub mod lockfile;
 pub mod marketplace;
 pub mod multi_store;
 pub mod oci;
+mod private_dir;
 pub mod trust;
 pub mod tuf;
 
+pub use data_location::default_data_dir;
 pub use error::StoreError;
 pub use grants::{
     GrantCheck, HostGrantRecord, HostGrantStore, capability_is_satisfied_by, execution_context_key,
-    project_context_scope,
+    is_workspace_handle, limit_to_grant, project_context_scope, tools_exceeding_capabilities,
+    with_workspace_handle,
 };
 pub use installer::{
     ActiveModulePointer, GenerationReceipt, InstalledModule, LockfileAuditEntry,

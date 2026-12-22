@@ -1,17 +1,27 @@
 //! Publishes engine events, tool progress and trajectory records.
 
-use std::{sync::atomic::Ordering, time::Duration};
-
-use async_trait::async_trait;
-use oms_contracts::{
-    EffectLifecycleState, EngineEvent, LogicalCallId, ToolProgressUpdate, TrajectoryEvent, TurnId,
+use std::{
+    sync::{PoisonError, atomic::Ordering},
+    time::Duration,
 };
-use oms_sdk::{ProgressSink, SdkError};
-use oms_security_runtime::StreamingLiteralRedactor;
+
+use oms_contracts::{EffectLifecycleState, EngineEvent, LogicalCallId, TrajectoryEvent, TurnId};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
 use super::session::{SessionCoordinator, now_unix_ms};
+
+/// Longest time that one observer may take to accept an event.
+const OBSERVER_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// Trajectory events that attached observers did not take.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObserverLosses {
+    /// Events that an observer did not accept in time.
+    pub timed_out: u64,
+    /// Events that an observer answered with an error.
+    pub failed: u64,
+}
 
 #[expect(
     clippy::let_underscore_must_use,
@@ -25,6 +35,14 @@ impl SessionCoordinator {
     /// Subscribe to public [`EngineEvent`]s emitted by this session coordinator.
     pub fn subscribe_events(&self) -> broadcast::Receiver<EngineEvent> {
         self.event_tx.subscribe()
+    }
+
+    /// How many trajectory events observers did not take since this coordinator was built.
+    pub fn observer_losses(&self) -> ObserverLosses {
+        *self
+            .observer_losses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn emit_tool_status(
@@ -68,34 +86,21 @@ impl SessionCoordinator {
             timestamp_unix_ms: now_unix_ms(),
         };
         for obs in &self.observers {
-            // Bounded non-blocking delivery: observer slowness or errors never stall or fail a turn.
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "observer timeouts and errors must not fail the turn"
-            )]
-            let _ =
-                tokio::time::timeout(Duration::from_millis(25), obs.observe(event.clone())).await;
+            // Bounded non-blocking delivery: observer slowness or errors never stall or fail a
+            // turn. They are only counted.
+            let delivery = tokio::time::timeout(OBSERVER_TIMEOUT, obs.observe(event.clone())).await;
+            if matches!(delivery, Ok(Ok(()))) {
+                continue;
+            }
+            let mut losses = self
+                .observer_losses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let count = match delivery {
+                Ok(_) => &mut losses.failed,
+                Err(_) => &mut losses.timed_out,
+            };
+            *count = count.saturating_add(1);
         }
-    }
-}
-
-pub(super) struct BroadcastProgressSink {
-    pub(super) event_tx: broadcast::Sender<EngineEvent>,
-    pub(super) redactor: Option<StreamingLiteralRedactor>,
-}
-
-#[async_trait]
-impl ProgressSink for BroadcastProgressSink {
-    async fn report(
-        &self,
-        mut update: ToolProgressUpdate,
-        _chunk: Vec<u8>,
-    ) -> Result<(), SdkError> {
-        if let Some(ref redactor) = self.redactor {
-            let safe = redactor.redact_bytes(update.message.as_bytes());
-            update.message = String::from_utf8_lossy(&safe).into_owned();
-        }
-        publish_event(&self.event_tx, EngineEvent::ToolProgress(update));
-        Ok(())
     }
 }

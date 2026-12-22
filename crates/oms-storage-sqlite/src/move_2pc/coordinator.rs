@@ -15,11 +15,11 @@ use oms_sdk::SdkError;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use super::{
-    bundle::{PreparedSourceMove, SnapshotVersion, decode_digest_hex_32},
+    bundle::{PreparedSourceMove, decode_digest_hex_32},
     error::SessionMoveError,
     kernel_view::{build_committed_machine_view, build_pending_p1_machine, ensure_machine_inv},
     node_state::{NodeRole, inspect_node_session_state},
-    snapshot::compute_session_snapshot_from_conn,
+    snapshot::has_outdated_snapshot_digest,
 };
 use crate::{
     schema::{MoveState, configure_pragmas, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64},
@@ -455,9 +455,7 @@ impl TwoPhaseMoveCoordinator {
         }
         if live_src_digest != src_meta.snapshot_digest {
             let src_conn = source.lock_conn()?;
-            let (_, v1_digest) =
-                compute_session_snapshot_from_conn(&src_conn, session_id, SnapshotVersion::V1)?;
-            if v1_digest == src_meta.snapshot_digest {
+            if has_outdated_snapshot_digest(&src_conn, session_id, &src_meta.snapshot_digest)? {
                 return Err(SessionMoveError::OutdatedSnapshot(session_id));
             }
             return Err(SessionMoveError::DigestMismatch {

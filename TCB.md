@@ -17,11 +17,11 @@ The kernels are verified on Linux with these pinned versions, independent of the
 
 ## Kernel inventory
 
-All 1,315 items verify with 0 errors. `scripts/verify-kernels.sh` checks them and fails if a count differs from this table. CI runs it for every change to a kernel.
+All 1,329 items verify with 0 errors. `scripts/verify-kernels.sh` checks them and fails if a count differs from this table. CI runs it for every change to a kernel.
 
 | Kernel | Verified items | Covers |
 | --- | ---: | --- |
-| `crates/oms-kernel` | 585 | Calls, queue, scheduling, permissions, session history, retries |
+| `crates/oms-kernel` | 599 | Calls, queue, scheduling, permissions, session history, retries |
 | `crates/oms-redaction-kernel` | 62 | Streaming secret redaction |
 | `crates/oms-store-kernel` | 124 | TUF state, archive limits, grants and shadowing |
 | `crates/oms-move-kernel` | 92 | Two-phase session moves |
@@ -29,7 +29,7 @@ All 1,315 items verify with 0 errors. `scripts/verify-kernels.sh` checks them an
 | `crates/oms-beads-kernel` | 131 | Standalone task graph, claims, priorities and paging |
 | `crates/oms-mnemopi-kernel` | 106 | Belief revision, reward scores and recall ranking |
 | `crates/oms-compaction-kernel` | 79 | Context compaction, screen coordinates and ring indexes |
-| Total | 1,315 | |
+| Total | 1,329 | |
 
 ## Proof rules
 
@@ -40,7 +40,21 @@ All 1,315 items verify with 0 errors. `scripts/verify-kernels.sh` checks them an
 - There is no `#[verifier::external_body]`, `#[verifier::external]`, `external_fn_specification` or `external_type_specification`.
 - There is no `cfg(not(verus_only))`.
 
-Production builds (`cargo build`, `cargo test`) and verified builds (`cargo-verus verify`) run the same reducer code. `#[cfg(verus_only)]` is allowed only for ghost trait specifications and ghost spec re-exports.
+Production builds (`cargo build`, `cargo test`) and verified builds (`cargo-verus verify`) run the same reducer code. `#[cfg(verus_only)]` is allowed only for ghost trait specifications, ghost spec re-exports and imports of ghost items.
+
+### Ghost erasure
+
+`Ghost<T>` fields exist only for the proofs. In a production build `Ghost<T>` is a zero-sized type. The tests named `ghost_state_is_erased_from_production_builds` check this for `CheckedIdCounter`, its typed allocators and both redactors, which must be exactly as large as their executable fields.
+
+### `no_std`
+
+The kernels are ordinary `std` crates and are not checked in a `no_std` build. They cannot be built as `no_std` without source changes:
+
+- No crate root declares `#![no_std]`.
+- All kernels except `oms-move-kernel` use `Vec` from the `std` prelude. They would need `extern crate alloc` and `use alloc::vec::Vec`.
+- `vstd` is used with its default feature `std`. A `no_std` build needs `default-features = false` and the feature `alloc`.
+
+From reading the source, nothing else stands in the way: the kernels use no other part of `std`, no I/O and no hash maps.
 
 ## oms-kernel
 
@@ -63,12 +77,14 @@ Production builds (`cargo build`, `cargo test`) and verified builds (`cargo-veru
 
 - `Failed`, `Denied` and `Cancelled` can also be reached before the dispatch commit.
 - `Recorded` is final. A late reply returns `Err(AlreadyRecorded)` and never adds a second outcome.
-- `CancelAck` without `NonExecutionProof::ProvenNotStarted` must move to `OutcomeUnknown`.
-- `flush_canonical_publications` covers every host-owned call that needs a response, in canonical call order `0..n`, even when calls finish in reverse. It skips provider-owned calls.
+- `CancelAck` without `NonExecutionProof::ProvenNotStarted` must move to `OutcomeUnknown`. This is proven for `EffectCall::resolve_cancel_ack` and for `TurnBatch::resolve_cancel_ack_call`, which the runtime uses for tool calls. The latter states the resulting state, outcome and return value for every input.
+- `propose_batch` succeeds for valid input: correlation IDs that satisfy the policy, and enough unused `LogicalCallId` values. It fails with `MalformedNativeCorrelation` or `IdExhausted` otherwise.
+- A transition on one call of a batch changes no other call, and keeps the identity and owner of the call.
+- `flush_canonical_publications` covers every host-owned call that needs a response, in canonical call order `0..n`, even when calls finish in reverse. It skips provider-owned calls, and never passes a host-owned call that is still in flight. Once every host-owned call has ended, one flush publishes the whole batch.
 - Every error outcome satisfies `code_len > 0 && message_len > 0`.
 - In `ContributionRecord`, `delivered_at.is_some()` holds if and only if the state is `Acknowledged` or `CanonicallyAdopted`. It is never inferred from `Submitted` or `MayHaveDispatched`.
 - `ContributionRecord` never changes `frozen_content_digest`.
-- Proofs: `proof::turn::{lemma_reachable_success_trace, lemma_reachable_unknown_recovery, lemma_reachable_denied_trace, verified_single_call_end_to_end_trace, verified_contribution_lifecycle_trace}`.
+- Proofs: `proof::turn::{lemma_reachable_success_trace, lemma_reachable_unknown_recovery, lemma_reachable_denied_trace, verified_single_call_end_to_end_trace, verified_contribution_lifecycle_trace}`, `proof::traces::verified_batch_reverse_order_trace`.
 
 ### queue
 
@@ -101,18 +117,22 @@ Production builds (`cargo build`, `cargo test`) and verified builds (`cargo-veru
 - `RestrictedFolder` always produces `Prompt { cacheable: false, extension_answerable: false }`.
 - `ApprovalBinding` has 10 fields and rejects untrusted channels (`FrontendExtension`).
 - A mismatch in any `ApprovalBinding` field returns `Err(ApprovalInvalidated)`. This includes changed arguments (`finalized_op_digest`) and a stale `lease_epoch`.
-- `PublicEvent` has no raw secret fields and exposes secret handles only when authorized.
-- Proofs: `proof::authority::{lemma_capability_intersect_is_glb, lemma_effective_authority_exact_six_layer_meet, lemma_default_deny_when_any_layer_empty, lemma_delegation_non_amplification_transitive, lemma_arg_mutation_invalidates_approval, lemma_stale_lease_epoch_invalidates_approval, lemma_resource_or_epoch_change_invalidates_approval, verified_policy_precedence_witness, verified_public_event_projection_witness}`.
+- `project_public_event` returns exactly `project_public_event_spec`. A `PublicEvent` exposes a secret handle only when the viewer is authorized, and the value of an unauthorized handle does not influence the event.
+- `PublicEvent` has no field for raw secret bytes. That is a property of the type, checked by review and not by a theorem.
+- The runtime does not use this projection. It publishes `oms_contracts::EngineEvent`, which carries free text, so no kernel theorem covers it. Its safety rests on the redaction described under [Redaction](#redaction).
+- Proofs: `proof::authority::{lemma_capability_intersect_is_glb, lemma_effective_authority_exact_six_layer_meet, lemma_default_deny_when_any_layer_empty, lemma_delegation_non_amplification_transitive, lemma_arg_mutation_invalidates_approval, lemma_stale_lease_epoch_invalidates_approval, lemma_resource_or_epoch_change_invalidates_approval, lemma_public_event_hides_unauthorized_handle, verified_policy_precedence_witness, verified_public_event_projection_witness}`.
 
 ### session
 
 - `SessionArena` keeps `idx == i` and `parent < idx`, so the history has no cycles.
 - `walk_branch_oldest_first` terminates because the index decreases.
 - `check_fenced_cas` admits a mutation if and only if `observed_rev == expected_rev && lease.holder == writer_id && lease.epoch == expected_epoch && lease.is_valid && move_state.permits_mutation() && observed_rev < u64::MAX`.
-- `plan_compaction` rejects stale source revisions and stays on the selected branch.
-- `plan_compaction` never splits an exchange with a non-zero `exchange_group_id`, and keeps every `protected` entry.
-- `plan_compaction` meets the budget `5 * retained_cost <= 4 * context_limit` without overflow. It returns `CompactionBudgetInfeasible` when no valid cut fits.
-- Proofs: `proof::session::{lemma_session_arena_acyclic, lemma_fenced_cas_rejects_any_violation, lemma_compaction_budget_monotone, verified_session_arena_trace}`.
+- `plan_compaction` rejects stale source revisions and stays on the selected branch. A tip has exactly one branch.
+- `retained_indices` is exactly the entries after the cut plus every `protected` entry before it, in branch order. All other branch entries are counted in `compacted_entry_count`.
+- The cut never falls between two neighbours with the same non-zero `exchange_group_id`. Exchanges therefore stay whole if the entries of a group are adjacent on the branch and either all or none of them are `protected`. The kernel does not check these two conditions. See [Board, memory and compaction](#board-memory-and-compaction).
+- `retained_cost` is the real sum of the retained entries, plus the summary if anything is cut. It meets the budget `5 * retained_cost <= 4 * context_limit` without overflow.
+- `plan_compaction` returns a plan whenever a valid cut fits, and picks the first one. It returns `CompactionBudgetInfeasible` only when no valid cut fits.
+- Proofs: `proof::session::{lemma_session_arena_acyclic, lemma_fenced_cas_rejects_any_violation, lemma_compaction_budget_monotone, lemma_branch_chain_unique, lemma_compaction_plan_retains_exactly, lemma_compaction_plan_keeps_exchanges_whole, lemma_compaction_succeeds_when_a_cut_fits, verified_session_arena_trace}`, `proof::traces::verified_compaction_success_trace`.
 
 ### retry
 
@@ -377,17 +397,49 @@ The proofs are conditional (`R1`). They cover the executable reducers in the eig
 
 These are assumed correct: `rustc 1.100.1`, LLVM code generation, the VIR lowering in Verus `0.2026.12.13.c2ee748`, `vstd` and `z3 4.16.0`.
 
+### Kernel bridge
+
+`oms-runtime/src/kernel_bridge.rs` translates between the types of `oms-contracts` and the types of `oms-kernel`. It is not verified, so a theorem about a kernel value holds for the original value only if this translation is right. Review it like kernel code.
+
+These mappings lose nothing: session, branch, turn, batch, effect and logical call IDs, the three epochs, scheduling classes, execution owners, effect states and delivery states. Content and artifact digests keep all 256 bits. `InvocationId` is the logical call ID.
+
+These mappings lose information:
+
+| Mapping | What is lost | What is assumed |
+| --- | --- | --- |
+| Tool name to `ToolId`, resource handle and path to `ResourceId` and `ResourceScope::Single`, provider call ID to native call ID | They become the first 64 bits of a SHA-256 hash with a prefix per kind. The value 0 becomes 1 | Two different values never get the same 64 bits |
+| Provider call ID | Leading and trailing whitespace. An empty ID becomes `None` | IDs that differ only there are the same |
+| `CapabilitySpec` to `CapabilitySet` | Limits that have no kernel field: file constraints and write size, network protocol and redirects, secret operation, `delegatable` and `max_depth` | The brokers and grant checks enforce them |
+| A capability without a scope, such as `SessionRead` for any session or `ProcessSpawn` without programs | It maps to `ResourceScope::Empty`, which every scope contains | Admission checks only the permission flag. Limits on the resource are enforced elsewhere |
+| Error code and message to `ErrorPayload` | The text. The kernel keeps its lengths and a digest | The digest identifies the text. An empty code or message is replaced or rejected before it reaches the kernel |
+
+What a collision of 64-bit values would do:
+
+- Two resources with the same ID look the same to the capability check, so a grant for one would admit the other. Someone who can choose both names needs about 2^32 attempts to find such a pair. Matching the ID of a given resource takes about 2^64.
+- An approval for one call does not carry over to another call because of a collision. `ApprovalBinding` also holds the full 256-bit digest of the tool name and arguments.
+- Two provider call IDs with the same value make `propose_batch` reject the batch. Nothing runs.
+
+SHA-256 is assumed to be collision resistant, and `canonical_json_bytes` is assumed to give different bytes for different arguments.
+
 ### Native process confinement
 
 `ConfinedNative` modules rely on `oms-confinement` and `oms-platform-fs-safe` from `oms-platform`, and on these Linux features:
 
-- Landlock ABI v1 or later. Below v6 (before Linux 6.12), a module can send signals to other processes of the same user.
+- Landlock ABI v1 or later. Below v6 (before Linux 6.12), the seccomp filter keeps signals inside the sandbox, and below v3 (before Linux 6.2) it denies truncation that Landlock would miss.
 - `PR_SET_NO_NEW_PRIVS`.
 - A seccomp-BPF filter. Among the blocked calls and flags are `pidfd_open`, `pidfd_getfd`, `pidfd_send_signal`, `open_by_handle_at`, `name_to_handle_at`, `kcmp`, `process_madvise`, `process_mrelease`, `setsid`, `setpgid` and `CLONE_NEWTIME`.
+- The same filter denies changes of modes, owners, timestamps and extended attributes to a process without writable paths. A process with writable paths, such as a sandboxed shell command, can change them on every file that the user owns, because Landlock has no right for this.
 - A filter on `arg0` of `prctl` that blocks `PR_SET_PDEATHSIG`, `PR_SET_DUMPABLE` and `PR_SET_PTRACER`.
 - A filter on `arg0` of `prlimit64` that allows only pid 0, the calling process. A module cannot read or change the resource limits of another process.
 - Process groups. `ConfinedChild` tracks `pgid_killed` separately from reaping the leader, so `kill_tree(-pgid)` and `Drop` also end orphaned grandchildren.
 - File access through `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+
+`ToolHost` in `oms-runtime` supervises each module process:
+
+- A supervisor task kills the process group when the RPC connection closes for any reason, including a missed deadline or a bad frame. It also checks the grant of the module every second and kills the module when the grant was revoked, expired or was narrowed.
+- A stopped module is never used again. Its tools leave the tool list, and loading it again starts a new process.
+- Each process gets a new `ConnectionEpoch`, taken from the clock and always increasing within one host process.
+- The error output of a module is read all the time. The last 4 KiB are kept and added, after redaction, to the result of a call that lost its module.
 
 ### WebAssembly and RPC tools
 
@@ -398,6 +450,8 @@ These are assumed correct: `rustc 1.100.1`, LLVM code generation, the VIR loweri
 - Guests get no ambient WASI p2 authority: no preopened directories, environment, arguments, network or sockets, and clocks fixed at zero.
 - `WasmComponentHost` and `RpcToolClient` require an `AuthorizationBinding` owned by the host. A missing binding fails, and epochs sent by the guest are not trusted.
 - Both check `granted_capabilities` before calling `ConfinedFsCapBroker`: `root_handle`, `subpath`, `allow_subdirectories`, `allowed_extensions` and `max_read_bytes`.
+- The capabilities of a call come from the tool descriptor, limited by the grant in `grants.sqlite`. A tool that asks for more than the grant stops the load. A module started without a grant gets no capability.
+- Every host callback of a module with a grant reads the grant and both epochs from `grants.sqlite` again.
 - Both replace `StaleEpoch` details with `"stale authorization epoch"`, so a guest cannot learn the live epochs.
 - Both apply `max_output_bytes` to `Ok(response)` and `Err(message)`.
 
@@ -408,11 +462,27 @@ These are assumed correct: `rustc 1.100.1`, LLVM code generation, the VIR loweri
 TUF stores:
 
 - `oms store publish-tuf --key-in` keeps the entries of an existing `targets.json` only if the same key signed it. It copies an existing `1.root.json` to `--bootstrap-out` only if that key signed it, or if the same file is already there.
-- `TufStateStore` saves rotated roots and the marks `(high_water_root, high_water_timestamp, high_water_snapshot, high_water_targets)` in `tuf_state.sqlite`. A restart therefore cannot roll back `TufVerifierState`.
+- `TufStateStore` saves rotated roots and the marks `(high_water_root, high_water_timestamp, high_water_snapshot, high_water_targets)` in `tuf_state.sqlite`. A restart therefore cannot roll back `TufVerifierState`. The marks are saved as soon as the whole chain verifies, before an artifact is downloaded, so a failed install or a `store grant` also counts.
+- Expiry is checked against the system clock, which is trusted to be roughly right. A clock that runs slow accepts expired metadata, and one that runs fast refuses valid metadata. For each repository, `trusted_time_unix_secs` holds the latest time at which a chain was accepted, and no earlier time is used after that. Setting the clock back therefore does not make expired metadata valid again. On the first contact with a repository there is no such time.
+- Only the newest root must not be expired. The pinned `1.root.json` and the roots after it are walked without an expiry check, but each step still needs the signatures of the old and the new root.
 - That database uses SQLite WAL and mode `0o600`, and sits outside project directories.
 - `TufRemoteClient` follows no redirects (`reqwest::redirect::Policy::none()`, `RedirectPolicy::DenyAll`), limits response size and rejects remote URLs that are not TUF (`R20`).
 - `validate_archive_with_kernel` first runs `oms_platform_fs_safe::inspect_tar_gz_entries_bounded`, which limits the gzip stream and caps PAX headers at 64 KiB. It then applies `oms_store_kernel::ArchiveBudget`.
 - `inspect_tar_gz_entries_bounded` also rejects Windows device names such as `CON` and `NUL`. This check is outside the verified kernel.
+
+Installs (`oms-store::installer`):
+
+- The capabilities that a module's tools report must be covered by the grant, or by the signed manifest if there is no grant yet. A tool that states no byte limit gets the limit of the grant. `workspace-root` in a signed manifest and `workspace` in the host are the same root.
+- A module whose manifest needs other schema, interface or protocol versions is refused at install and when it is loaded.
+- A WebAssembly component is compiled and asked for its tools before it is published. It may be published for `wasm32-wasip2`.
+- `active/` decides which generation runs. If the process stops between the update of the pointer and of `oms.lock`, the copy in `pending/` proves it and the next check completes the lockfile. Any other mismatch is reported as tampering.
+- Every install first removes staging directories that crashed installs left behind. `flock` locks keep it away from running installs, so the data directory must be on a filesystem that supports them.
+
+Grants (`oms-store::grants`):
+
+- The default data directories of `oms` and `oms-next` share `$XDG_DATA_HOME/oms/grants.sqlite`, or `~/.local/share/oms/grants.sqlite`. The old file of each program is imported once and left in place. A data directory chosen with `--data-dir` has its own `grants.sqlite`.
+- The directories and databases that hold grants, modules and update state must belong to the current user and must not be writable by everyone.
+- `store revoke` ends the grants of a module in one context and raises `capability_epoch`.
 
 OCI v1.1 registries (`oms-store::oci`):
 
@@ -453,11 +523,11 @@ Legacy marketplace plugins (`oms-store::marketplace`):
 
 `ScopedHttpCredentialBroker` (`R19`):
 
-- It binds each secret to an origin and path.
+- It binds each secret to origins and paths, a provider instance and account (`CredentialScope`), HTTP methods, a widest redirect policy and an optional expiry. A request that does not match is refused before the first hop and at each redirect.
 - It refuses to put a credential in these headers: `host`, `cookie`, `content-length`, `transfer-encoding`, `connection`, `upgrade` and `te`.
 - Callers cannot set `host`, `transfer-encoding` or `content-length`. When a secret is used, they also cannot set `authorization`, `proxy-authorization`, `x-api-key`, `cookie` or the credential header.
-- It looks the secret up again on every redirect hop.
-- It raises `capability_epoch` when a secret is revoked or its scope is narrowed.
+- It looks the secret up again on every redirect hop. The method that a redirect leads to must be allowed too.
+- It raises `capability_epoch` when a secret is revoked or its scope, methods, redirects or lifetime are narrowed.
 
 All 9 model provider repos default to `RedirectPolicy::DenyAll`. They also accept `SameOriginOnly` and refuse `AllowListedOrigins`. The providers are OpenAI (Responses and Chat Completions), Anthropic Messages, Google Gemini, Amazon Bedrock, Ollama, Azure OpenAI, Google Vertex AI, OpenRouter and xAI Grok.
 
@@ -465,7 +535,7 @@ All 9 model provider repos default to `RedirectPolicy::DenyAll`. They also accep
 
 - It rejects symlinked files.
 - It parses YAML under `#![forbid(unsafe_code)]` and never repeats source lines in errors.
-- It registers each `apiKey` with `ScopedHttpCredentialBroker`, limited to one origin and path with `RedirectPolicy::DenyAll`.
+- It registers each `apiKey` with `ScopedHttpCredentialBroker`, limited to one origin and path, `POST`, the OpenAI provider and the account of the key, with `RedirectPolicy::DenyAll`.
 - It also registers each key of 8 bytes or more with `StreamingLiteralRedactor`. `max_pattern_bytes` grows to fit, so long OAuth2 or JWT tokens do not turn redaction off.
 - `ResolvedLiveModelProfile` exposes only `SecretHandleId` values, and its `Debug` output prints `<redacted>`.
 
@@ -527,18 +597,31 @@ The kernels only decide. The runtime crates must call them correctly: `oms-runti
 The runtime follows this order for each effect (`B1`):
 
 1. Freeze prompt and memory contributions with `ContributionRecord::freeze`. This includes `LocalMemorySystem` and `MnemopiMemorySystem`.
-2. Prepare the call with `prepare_call`, using the SHA-256 `finalized_op_digest` taken after middleware has run.
-3. Evaluate `evaluate_policy`.
-4. Create the `ApprovalBinding`, only through `TrustedApprovalChannel`.
-5. Commit `DispatchCommitted` (`MayHaveDispatched`) to SQLite WAL before any I/O.
-6. Check the live `(lease_epoch, policy_epoch, capability_epoch)` and `ApprovalBinding::revalidate` at the broker, just before I/O.
-7. Commit `flush_canonical_publications`, adopted receipts and the retention outbox together, under the fenced check.
+2. Prepare the call with `prepare_call`, using the SHA-256 `finalized_op_digest` taken after middleware has run. A built-in tool may derive the needed capabilities from the arguments with `Tool::invocation_capabilities`.
+3. Evaluate `evaluate_policy` once for each needed capability. The `module` layer is narrowed to the part of the host grant that covers it, and the `invocation` layer to what the call resolved to.
+4. Create the `ApprovalBinding`, through `TrustedApprovalChannel` or for a call that the policy allows without a prompt.
+5. Commit `DispatchCommitted` (`MayHaveDispatched`) to SQLite WAL before any I/O. For a provider request, the same transaction stores the frozen request plan, moves its contributions to `Submitted` and reserves the IDs that are in use.
+6. Read the policy and capability epochs from `grants.sqlite`, then check the live `(lease_epoch, policy_epoch, capability_epoch)`, the grant and `ApprovalBinding::revalidate`, just before I/O.
+7. Start the call when the scheduler allows it and no earlier call with a conflicting footprint is still running. Append its outcome to the journal as soon as it is known.
+8. Commit `flush_canonical_publications`, adopted receipts and the retention outbox together, under the fenced check.
 
-After a crash, an incomplete dispatch becomes `OutcomeUnknown` or `DeliveryUnknown`. It is never replayed blindly.
+A provider request is an effect like a tool call. Step 3 checks its origin and secret against the `admin` layer, with a `module` layer that holds only network and secret use. The user approves a provider by configuring it, so there is no prompt and the tool policy of the session does not apply. The frontend declares the origin and the secret with `SessionCoordinatorBuilder::with_provider_capabilities`. Without that declaration only the plan digest and the epochs are checked. A `/btw` side question follows the same steps with IDs of its own, and never enters the transcript.
+
+A prompt is needed if the call can write, start a program, use the network or a secret, append to a session, or delegate one of these. What the sandbox of a confined module allows counts too. The severity that a confined native module reports does not decide this. It can only raise the severity that the prompt shows. The severity of built-in tools and WebAssembly components is set by the host and can only add prompts.
+
+After dispatch, only an answer of the tool itself counts as a failure. A lost connection, a timeout, a cancellation, a panic or a result that cannot be sent ends that call as `OutcomeUnknown`, and the other calls go on. A module built for wire protocol version 1 reports a panic like a failure of the tool.
+
+If a run is dropped during a call, the host cancels the call and keeps listening until the cancel deadline. `observe_late_evidence` and the journal get the answer of the module, and the transcript keeps `OutcomeUnknown`.
+
+A provider error after dispatch never proves that the request was not sent, because a provider can fail after a redirect or a retry. The request becomes `OutcomeUnknown` and its contributions `DeliveryUnknown`, or `Acknowledged` if the provider had confirmed the request. Session memory that no completed exchange carried is sent again with the same frozen bytes under a new injection ID.
+
+A provider response is journaled with the acknowledgement of its contributions before a tool runs. After a crash, recovery builds the exchange from the journal: finished calls keep their outcome, calls that may have run become `OutcomeUnknown`, and calls that were never committed become `Cancelled`. Any other incomplete dispatch becomes `OutcomeUnknown` or `DeliveryUnknown`. Nothing is ever replayed blindly. The same reconciliation runs before the next turn if a turn ended with an error in between.
 
 ### Redaction
 
 - `StreamingLiteralRedactor` in `oms-security-runtime` calls `oms_redaction_kernel::{VerifiedLiteralRedactor, VerifiedMultiLiteralRedactor}`.
+- Clones of a `StreamingLiteralRedactor` share one rule set. `protect` adds a secret at run time for all of them, and a rule is never removed. A stream that is already running applies a new rule to the bytes it has not emitted yet, by starting a verified redactor with the new rules on them. The swap itself is unverified code.
+- The AWS credential chain registers every secret key and token it resolves before it is first used, so keys from a profile, SSO, STS or instance metadata are redacted like keys from the environment.
 - User prompts, prompt contributions, provider text, tool arguments, canonical blocks, journaled provider results and `TrajectoryEvent` payloads are scrubbed before they are stored, sent or emitted. A tool still runs with the original arguments, and `finalized_op_digest` covers those.
 - Contributions stored by older versions are scrubbed again when a provider loads them.
 - An approval prompt shows the tool arguments after the same redaction. Long values are cut one by one, to 4 KiB in total, with a note of how many bytes are missing. At most 64 arguments are shown, with a note of how many are left out. Further lines of a value are indented, and invisible characters are shown as U+FFFD.
@@ -549,6 +632,15 @@ After a crash, an incomplete dispatch becomes `OutcomeUnknown` or `DeliveryUnkno
 
 - `SignedTufRole::count_valid_signatures` in `oms-store` counts each signer once, by `key_id` and by normalized 32-byte Ed25519 public key. Only then does it pass `valid_sigs` to `TufVerifierState`.
 - `validate_archive_with_kernel` passes each tar entry's path components, decompressed size and `normalized_path_hash` to `oms_store_kernel::ArchiveBudget::admit_entry`. This happens before extraction with `openat2`.
+
+### Memory deletion
+
+`SqliteSessionStore::erase_memory_scope` deletes the memory of a scope from all sessions in one transaction.
+
+- It advances the lease epoch of every session of the scope except the caller's own. An open session fails at its next write and must be resumed.
+- A retention record keeps the scope that its session had when the exchange was made. Resuming a session in another project does not move its old exchanges there.
+- A provider response that recovery adopts from the journal keeps the time of its journal entry in its retention records. The backends refuse records from before the last deletion of the scope.
+- Contributions of middleware are instructions and are not deleted.
 
 ### Session moves
 
@@ -565,8 +657,8 @@ The code is in `oms-storage-sqlite::move_2pc`.
   - `abort_two_phase_move`
   - `recover_two_phase_session_move`
 - The commit decision is stored in `move_2pc_transactions`, in SQLite WAL with `PRAGMA synchronous = FULL`.
-- `SessionMoveBundle` hashes the whole session: `sessions` metadata, `canonical_transcript`, `execution_journal`, `injection_receipts` with their `provider_effect_id`, `retention_outbox` and scoped `blobs`.
-- Digests from older builds (version 1) do not cover `provider_effect_id`. A move that such a build prepared fails with `SessionMoveError::OutdatedSnapshot` and can only be aborted. If that build had already recorded the commit, recovery checks the staged rows against the version 1 digest and finishes the move.
+- `SessionMoveBundle` hashes the whole session: `sessions` metadata with the ID counters, `canonical_transcript`, `execution_journal`, `injection_receipts` with their `provider_effect_id`, `retention_outbox` with the scope of each record, `replay_attachments` and scoped `blobs`.
+- Digests from older builds (versions 1 and 2) do not cover replay attachments, ID counters and the scopes of retention records, and version 1 does not cover `provider_effect_id`. A move that such a build prepared fails with `SessionMoveError::OutdatedSnapshot` and can only be aborted. If that build had already recorded the commit, recovery checks the staged rows against the older digest and finishes the move.
 - The destination stores every blob and checks its SHA-256 before staging rows (`PreparedInbound`, `lease_valid = 0`).
 - `staged_digest` is computed again from the staged rows. A changed payload or blob fails with `SessionMoveError::DigestMismatch` and rolls back before activation.
 
@@ -575,7 +667,9 @@ The code is in `oms-storage-sqlite::move_2pc`.
 - `oms-tool-board` calls `oms-board-kernel` for board operations: `BoardGovernanceState::evaluate_may_write`, `WatermarkClock`, `scopes_overlap` and `validate_rollup_provenance`.
 - `oms-tool-board` calls `oms-beads-kernel` for bead operations: `BeadsGraphState`, `close_bead`, `atomic_claim_bead`, `check_edge_would_create_cycle`, `BeadsGraphState::compute_effective_priorities` and `compute_page_bounds`.
 - `oms-memory-mnemopi` calls `oms-mnemopi-kernel`: `BeliefLedgerState`, `RewardCounter::conservative_reward_score_bp`, `fuse_five_voices` and `rrf_term`. Superseded, contradicted and retracted beliefs must not appear in recall.
-- `SessionCoordinator` compaction in `oms-runtime` calls `select_minimal_shake_stage` and `find_valid_middle_cut` from `oms-compaction-kernel`.
+- `SessionCoordinator` compaction in `oms-runtime` calls `select_minimal_shake_stage` and `find_valid_middle_cut` from `oms-compaction-kernel`, and `plan_compaction` from `oms-kernel`.
+- `plan_compaction` keeps exchanges whole only if the entries of a group are adjacent and protected together. `exchange_group_ids`, `compute_protected_flags` and `protect_provider_spans` in the coordinator must build them that way. They also cover the `atomic_exchange_groups` and `protected_spans` of the provider. This is not verified.
+- The projection of the last compaction epoch is stored in the journal and used again after a resume. Rebuilding it is not verified.
 - `oms-middleware-core` uses the same kernel for `ShakeCompaction` and `HandoffCompaction`: `ShakeSpanItem`, `select_minimal_shake_stage`, `is_valid_exchange_cut` and `find_valid_middle_cut`.
 - `oms-tool-desktop` uses it in `coords`: `MAX_CAPTURE_W`, `MAX_CAPTURE_H`, `fit_standard_capture_dimensions` and `map_model_point_to_native`.
 

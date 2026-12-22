@@ -11,10 +11,13 @@ use oms_contracts::{ArtifactDigest, StoreTrustRootId};
 use oms_store_kernel::{
     Digest256, SnapshotMeta, StoreKernelError, TargetsMeta, TimestampMeta, TufVerifierState,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::{bootstrap::TufBootstrapRoot, roles::TufRootRole, signed_role::SignedTufRole};
-use crate::{durable_files::ensure_private_dir, error::StoreError};
+use crate::{
+    error::StoreError,
+    private_dir::{check_trusted, ensure_trusted_dir},
+};
 
 /// Snapshot of persisted TUF trust state, monotonic high-water marks, and offline metadata cache
 /// for a single `store_trust_root_id` inside [`TufStateStore`].
@@ -31,6 +34,9 @@ pub struct PersistedTufRepoState {
     pub cached_snapshot_json: Option<String>,
     pub cached_targets_json: Option<String>,
     pub updated_at_unix_secs: u64,
+    /// Latest time at which a metadata chain was accepted. Expiry is never checked against an
+    /// earlier time, so setting the clock back does not make expired metadata valid again.
+    pub trusted_time_unix_secs: u64,
 }
 
 /// Persistent SQLite WAL state store (`tuf_state.sqlite`) storing independently bootstrapped
@@ -76,15 +82,16 @@ impl TufStateStore {
                     db_path.display()
                 )));
             }
+            check_trusted(&db_path, &meta)?;
         }
 
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
-                ensure_private_dir(parent)?;
+                ensure_trusted_dir(parent)?;
             }
         }
 
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -104,7 +111,8 @@ impl TufStateStore {
                 cached_timestamp_json TEXT,
                 cached_snapshot_json TEXT,
                 cached_targets_json TEXT,
-                updated_at_unix_secs INTEGER NOT NULL
+                updated_at_unix_secs INTEGER NOT NULL,
+                trusted_time_unix_secs INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS tuf_cached_artifacts (
@@ -116,6 +124,7 @@ impl TufStateStore {
             );
             ",
         )?;
+        add_trusted_time_column(&mut conn)?;
 
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).map_err(|error| {
             StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), error)
@@ -149,8 +158,9 @@ impl TufStateStore {
 
     /// Ensure `bootstrap` is durably recorded for `bootstrap.trust_root_id`.
     ///
-    /// - On first bootstrap, validates `bootstrap` at `now_unix_secs` via
-    ///   [`oms_store_kernel::TufVerifierState::bootstrap`] and initializes high-water marks.
+    /// - On first bootstrap, validates the structure and signatures of `bootstrap` and
+    ///   initializes high-water marks. An expired root is accepted here, because a newer root may
+    ///   have replaced it. The client checks the expiry of the newest root.
     /// - On subsequent runs (including after restarts and `1.root -> N.root` rotations),
     ///   verifies that the configured `bootstrap` matches the originally bootstrapped root
     ///   while strictly preserving the rotated `current_root` and monotonic high-water marks.
@@ -172,7 +182,7 @@ impl TufStateStore {
             return Ok(existing);
         }
 
-        let initial_verifier = bootstrap.validate_at(now_unix_secs)?;
+        let initial_verifier = bootstrap.validate_at(0)?;
         let root_json = String::from_utf8(bootstrap.signed_root.to_pretty_json_bytes()?)
             .map_err(|error| StoreError::TufMetadataInvalid(format!("UTF-8 error: {error}")))?;
         let hw_root = u64_to_sql_i64(initial_verifier.high_water_root())?;
@@ -229,7 +239,8 @@ impl TufStateStore {
                        cached_timestamp_json,
                        cached_snapshot_json,
                        cached_targets_json,
-                       updated_at_unix_secs
+                       updated_at_unix_secs,
+                       trusted_time_unix_secs
                   FROM tuf_repository_state
                  WHERE store_trust_root_id = ?1
                 ",
@@ -247,6 +258,7 @@ impl TufStateStore {
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, Option<String>>(9)?,
                         row.get::<_, i64>(10)?,
+                        row.get::<_, i64>(11)?,
                     ))
                 },
             )
@@ -264,6 +276,7 @@ impl TufStateStore {
             cached_snap,
             cached_targets,
             updated_at,
+            trusted_time,
         )) = row_opt
         else {
             return Ok(None);
@@ -285,6 +298,7 @@ impl TufStateStore {
             cached_snapshot_json: cached_snap,
             cached_targets_json: cached_targets,
             updated_at_unix_secs: sql_i64_to_u64(updated_at)?,
+            trusted_time_unix_secs: sql_i64_to_u64(trusted_time)?,
         }))
     }
 
@@ -472,7 +486,8 @@ impl TufStateStore {
                    cached_timestamp_json = ?5,
                    cached_snapshot_json = ?6,
                    cached_targets_json = ?7,
-                   updated_at_unix_secs = ?8
+                   updated_at_unix_secs = ?8,
+                   trusted_time_unix_secs = MAX(trusted_time_unix_secs, ?8)
              WHERE store_trust_root_id = ?9
             ",
             params![
@@ -488,6 +503,24 @@ impl TufStateStore {
             ],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Record that a cached metadata chain was accepted at `now_unix_secs`. An earlier time than
+    /// the recorded one changes nothing.
+    pub(super) fn record_trusted_time(
+        &self,
+        trust_root_id: &StoreTrustRootId,
+        now_unix_secs: u64,
+    ) -> Result<(), StoreError> {
+        self.lock_conn().execute(
+            "
+            UPDATE tuf_repository_state
+               SET trusted_time_unix_secs = MAX(trusted_time_unix_secs, ?1)
+             WHERE store_trust_root_id = ?2
+            ",
+            params![u64_to_sql_i64(now_unix_secs)?, trust_root_id.as_str()],
+        )?;
         Ok(())
     }
 
@@ -555,6 +588,33 @@ impl TufStateStore {
     }
 }
 
+/// Add the column to a database of an older version. The last update of an accepted chain is the
+/// latest time that such a database knows.
+fn add_trusted_time_column(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let is_present: bool = tx.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM pragma_table_info('tuf_repository_state')
+              WHERE name = 'trusted_time_unix_secs'
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if !is_present {
+        tx.execute_batch(
+            "
+            ALTER TABLE tuf_repository_state
+                ADD COLUMN trusted_time_unix_secs INTEGER NOT NULL DEFAULT 0;
+            UPDATE tuf_repository_state
+               SET trusted_time_unix_secs = updated_at_unix_secs
+             WHERE high_water_timestamp > 0;
+            ",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn u64_to_sql_i64(value: u64) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| {
         StoreError::TufMetadataInvalid(format!("integer {value} exceeds SQLite i64 range"))
@@ -565,4 +625,57 @@ fn sql_i64_to_u64(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| {
         StoreError::TufMetadataInvalid(format!("negative integer {value} in TUF state store"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn a_database_without_the_trusted_time_is_migrated() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("tuf_state.sqlite");
+        Connection::open(&db_path)
+            .unwrap()
+            .execute_batch(
+                "
+                CREATE TABLE tuf_repository_state (
+                    store_trust_root_id TEXT PRIMARY KEY NOT NULL,
+                    bootstrap_root_json TEXT NOT NULL,
+                    current_root_json TEXT NOT NULL,
+                    high_water_root INTEGER NOT NULL,
+                    high_water_timestamp INTEGER NOT NULL,
+                    high_water_snapshot INTEGER NOT NULL,
+                    high_water_targets INTEGER NOT NULL,
+                    cached_timestamp_json TEXT,
+                    cached_snapshot_json TEXT,
+                    cached_targets_json TEXT,
+                    updated_at_unix_secs INTEGER NOT NULL
+                );
+                INSERT INTO tuf_repository_state VALUES
+                    ('accepted', '{}', '{}', 1, 4, 4, 4, NULL, NULL, NULL, 77),
+                    ('new', '{}', '{}', 1, 0, 0, 0, NULL, NULL, NULL, 88);
+                ",
+            )
+            .unwrap();
+
+        // Opening twice must work too.
+        TufStateStore::open(&db_path).unwrap();
+        let store = TufStateStore::open(&db_path).unwrap();
+        let trusted_time = |id: &str| -> i64 {
+            store
+                .lock_conn()
+                .query_row(
+                    "SELECT trusted_time_unix_secs FROM tuf_repository_state
+                      WHERE store_trust_root_id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(trusted_time("accepted"), 77);
+        assert_eq!(trusted_time("new"), 0);
+    }
 }

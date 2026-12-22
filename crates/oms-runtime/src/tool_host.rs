@@ -8,12 +8,25 @@
 //!   `authorization_domain_id` and are NEVER reused across incompatible domains (`B5`).
 //! - Pre-spawn artifact & context-bound grant verification via
 //!   `StoreManager::verify_installed_at_epoch`.
-//! - Clean shutdown + process-group `kill_tree()` cleanup on teardown or drop.
+//! - The verified grant is the module authority layer: a tool that asks for more is refused at
+//!   load, every call is limited to the grant, and a grant that ends stops the module.
+//! - Every spawned process gets a fresh `ConnectionEpoch`, and a supervisor task kills its process
+//!   group (`kill_tree()`) when the RPC endpoint closes for any reason.
 
 mod confined_process;
+mod late_reply;
+mod launch;
+mod module_grant;
+mod progress;
 mod registry;
+mod supervision;
 mod supervisor;
 
+pub(crate) use confined_process::CallError;
 pub use confined_process::ConfinedRpcToolHandle;
+pub(crate) use late_reply::{LateReply, LateReplySender};
+pub(crate) use module_grant::GrantedHostCaps;
+pub use module_grant::ModuleGrant;
+pub(crate) use progress::ProgressPublisher;
 pub use registry::{RegisteredTool, ToolBackend, ToolRegistry};
 pub use supervisor::{LoadedStoreModule, ToolHost};

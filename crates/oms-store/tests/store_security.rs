@@ -14,19 +14,20 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use oms_contracts::{
-    ArtifactDigest, CapabilitySpec, ContractSlot, ExecutionContextScope, FsConstraints,
-    InterfaceDeclaration, MANIFEST_SCHEMA_VERSION, ModuleId, ModuleManifest, ModuleTransport,
-    PolicyEpoch, PublisherId, RUST_SDK_VERSION, RelativeResourcePath, ResourceHandleId,
-    StoreTrustRootId, TrustClass,
+    ArtifactDigest, CapabilitySpec, ContractError, ContractSlot, ExecutionContextScope,
+    FsConstraints, InterfaceDeclaration, MANIFEST_SCHEMA_VERSION, ModuleId, ModuleIdentity,
+    ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId, RUST_SDK_VERSION,
+    RelativeResourcePath, ResourceHandleId, StoreTrustRootId, TargetTriple, TrustClass,
 };
 use oms_store::{
-    GrantCheck, HostGrantStore, LockedModuleEntry, ProjectLockfile, STORE_INDEX_FILENAME,
-    STORE_INDEX_SCHEMA_VERSION, StoreConfig, StoreError, StoreIndex, StoreKeypair, StoreManager,
-    TrustedStoreRoot, current_target_triple, package_module_tar_gz, project_context_scope,
-    sign_local_store, write_packaged_artifact_to_store,
+    GrantCheck, HostGrantStore, InstalledModule, LockedModuleEntry, ProjectLockfile,
+    STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION, StoreConfig, StoreError, StoreIndex,
+    StoreKeypair, StoreManager, TrustedStoreRoot, current_target_triple, package_module_tar_gz,
+    project_context_scope, sign_local_store, write_packaged_artifact_to_store,
 };
 use tempfile::TempDir;
 
@@ -68,6 +69,30 @@ impl Drop for ManagedTestEnv {
 fn test_tool_binary_bytes() -> Vec<u8> {
     let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_oms-store-test-tool"));
     fs::read(&bin_path).expect("read compiled oms-store-test-tool binary")
+}
+
+/// Build the guest component of `oms-wasm-host`, which exports several tools.
+fn guest_component_bytes() -> Vec<u8> {
+    let wasm_host = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oms-wasm-host");
+    let target_dir = wasm_host.join("target/guest-tool-build");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .arg("--manifest-path")
+        .arg(wasm_host.join("tests/guest-tool/Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .expect("run cargo for the guest component");
+    assert!(
+        output.status.success(),
+        "guest component build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::read(target_dir.join("wasm32-wasip2/release/oms_wasm_guest_tool.wasm"))
+        .expect("read the guest component")
 }
 
 fn sample_fs_read_capability() -> CapabilitySpec {
@@ -1181,22 +1206,15 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
         manifest
     };
 
-    let wasm_pkg_v1 = package_module_tar_gz(
-        &build_wasm_manifest("0.1.0"),
-        b"\0asm\x0d\x00\x01\x00wasm-v1",
-        &[],
-    )
-    .expect("package wasm v1");
+    let component_bytes = guest_component_bytes();
+    let wasm_pkg_v1 = package_module_tar_gz(&build_wasm_manifest("0.1.0"), &component_bytes, &[])
+        .expect("package wasm v1");
     let wasm_target_v1 =
         write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &wasm_pkg_v1)
             .expect("write wasm v1");
 
-    let wasm_pkg_v2 = package_module_tar_gz(
-        &build_wasm_manifest("0.2.0"),
-        b"\0asm\x0d\x00\x01\x00wasm-v2",
-        &[],
-    )
-    .expect("package wasm v2");
+    let wasm_pkg_v2 = package_module_tar_gz(&build_wasm_manifest("0.2.0"), &component_bytes, &[])
+        .expect("package wasm v2");
     let wasm_target_v2 =
         write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &wasm_pkg_v2)
             .expect("write wasm v2");
@@ -1286,4 +1304,280 @@ async fn h33_staging_new_version_preserves_active_lockfile_and_activate_updates_
         wasm_pkg_v2.artifact_digest
     );
     assert!(wasm_v2_verified.lockfile_verified);
+}
+
+// ============================================================================
+// Test 7: Install checks of tool capabilities, versions and components
+// ============================================================================
+
+/// Publish `manifest` with `entrypoint` as the only module of the store, grant what it requests
+/// and install it in `UserGlobal`.
+async fn grant_and_install(
+    env: &ManagedTestEnv,
+    manifest: &ModuleManifest,
+    entrypoint: &[u8],
+) -> Result<InstalledModule, StoreError> {
+    let trust_root_id = StoreTrustRootId::new("oms-store-t7").unwrap();
+    let packaged = package_module_tar_gz(manifest, entrypoint, &[]).unwrap();
+    let target =
+        write_packaged_artifact_to_store(&env.store_dir, &trust_root_id, &packaged).unwrap();
+    let (trusted_root, _, _) = sign_local_store(
+        &env.store_dir,
+        trust_root_id,
+        &StoreKeypair::generate(),
+        vec![target.clone()],
+        1_760_000_000,
+    )
+    .unwrap();
+    let context = ExecutionContextScope::UserGlobal;
+    env.manager
+        .grant_store()
+        .grant(
+            &target.module_identity(),
+            &context,
+            target.requested_capabilities,
+            PolicyEpoch::initial(),
+            None,
+        )
+        .unwrap();
+    env.manager
+        .install_from_local_store(
+            &trusted_root,
+            manifest.module_id.as_str(),
+            None,
+            &context,
+            PolicyEpoch::initial(),
+            false,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn install_refuses_a_tool_that_asks_for_more_than_the_grant() {
+    let env = ManagedTestEnv::new();
+    let binary = test_tool_binary_bytes();
+    let greedy = |capabilities: Vec<CapabilitySpec>| {
+        let mut manifest =
+            build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", capabilities);
+        manifest.entrypoint = Some(RelativeResourcePath::parse("bin/greedy-tool").unwrap());
+        manifest
+    };
+
+    // The tool wants to write, but the manifest requests only reading.
+    let manifest = greedy(vec![sample_fs_read_capability()]);
+    let error = grant_and_install(&env, &manifest, &binary)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, StoreError::ToolExceedsGrant { tool_id, .. } if tool_id == "store_echo"),
+        "{error:?}"
+    );
+    assert!(matches!(
+        env.manager
+            .active_module("oms-store-test-tool", &ExecutionContextScope::UserGlobal),
+        Err(StoreError::ModuleNotInstalled { .. })
+    ));
+
+    // The tool states no byte limit, so the limit of the grant applies.
+    let write_capability = CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: Some(1024),
+    };
+    let manifest = greedy(vec![write_capability]);
+    let installed = grant_and_install(&env, &manifest, &binary).await.unwrap();
+    assert!(installed.activated);
+}
+
+#[tokio::test]
+async fn error_output_does_not_block_the_install_check_and_is_part_of_its_error() {
+    let env = ManagedTestEnv::new();
+    let binary = test_tool_binary_bytes();
+    let named = |entrypoint: &str| {
+        let mut manifest =
+            build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", Vec::new());
+        manifest.entrypoint = Some(RelativeResourcePath::parse(entrypoint).unwrap());
+        manifest
+    };
+
+    let installed = grant_and_install(&env, &named("bin/chatty-tool"), &binary)
+        .await
+        .unwrap();
+    assert!(installed.activated);
+
+    let error = grant_and_install(&env, &named("bin/failing-tool"), &binary)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("cannot start: no license"), "{error}");
+    assert!(!error.contains('\x1b'), "{error:?}");
+}
+
+#[tokio::test]
+async fn install_refuses_a_module_for_other_interface_versions() {
+    let env = ManagedTestEnv::new();
+    let mut manifest = build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", Vec::new());
+    manifest.interfaces[0].version_range = semver::VersionReq::parse("^9.0").unwrap();
+    let error = grant_and_install(&env, &manifest, &test_tool_binary_bytes())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StoreError::Contract(ContractError::IncompatibleVersion { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn components_are_checked_at_install_and_found_by_their_portable_target() {
+    let env = ManagedTestEnv::new();
+    let component_manifest = |version: &str| {
+        let mut manifest = build_test_manifest("oms-wasm-tool", "oms-dev", version, Vec::new());
+        manifest.target_triple = TargetTriple::new("wasm32-wasip2").unwrap();
+        manifest.transport = ModuleTransport::WasmComponent;
+        manifest.trust_class = TrustClass::ConfinedComponent;
+        manifest.entrypoint = Some(RelativeResourcePath::parse("component/tool.wasm").unwrap());
+        manifest
+    };
+
+    let broken = grant_and_install(&env, &component_manifest("0.1.0"), b"\0asm not a component")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(broken, StoreError::ConfinementHandshakeFailed(_)),
+        "{broken:?}"
+    );
+
+    let installed = grant_and_install(&env, &component_manifest("0.2.0"), &guest_component_bytes())
+        .await
+        .unwrap();
+    assert!(installed.activated);
+    assert!(
+        installed
+            .discovered_tools
+            .iter()
+            .any(|tool| tool.tool_id == "wasm_read_file")
+    );
+    env.manager
+        .verify_installed("oms-wasm-tool", &ExecutionContextScope::UserGlobal)
+        .unwrap();
+}
+
+// ============================================================================
+// Test 8: Crash recovery of activations and staging directories
+// ============================================================================
+
+#[tokio::test]
+async fn an_interrupted_activation_is_completed_but_a_changed_lockfile_is_refused() {
+    let env = ManagedTestEnv::new();
+    let context = ExecutionContextScope::UserGlobal;
+    let module_id = "oms-store-test-tool";
+    let manifest_v1 = build_test_manifest(module_id, "oms-dev", "0.1.0", Vec::new());
+    let mut manifest_v2 = manifest_v1.clone();
+    manifest_v2.description = "second build".to_owned();
+    let binary = test_tool_binary_bytes();
+
+    grant_and_install(&env, &manifest_v1, &binary)
+        .await
+        .unwrap();
+    let lockfile_path = env.manager.lockfile_path_for_context(&context);
+    let old_lockfile = fs::read(&lockfile_path).unwrap();
+    let second = grant_and_install(&env, &manifest_v2, &binary)
+        .await
+        .unwrap();
+    let new_lockfile = fs::read(&lockfile_path).unwrap();
+    assert_ne!(old_lockfile, new_lockfile);
+
+    // The process stopped after it switched the pointer and before it wrote the lockfile.
+    let pointer_path = env.manager.active_pointer_path(module_id, &context);
+    let pending_path = env.data_root.join("pending").join(
+        pointer_path
+            .strip_prefix(env.data_root.join("active"))
+            .unwrap(),
+    );
+    assert!(!pending_path.exists());
+    fs::copy(&pointer_path, &pending_path).unwrap();
+    fs::write(&lockfile_path, &old_lockfile).unwrap();
+
+    let report = env.manager.verify_installed(module_id, &context).unwrap();
+    assert_eq!(report.identity, second.identity);
+    assert!(report.lockfile_verified);
+    assert_eq!(fs::read(&lockfile_path).unwrap(), new_lockfile);
+    assert!(!pending_path.exists());
+
+    // Without a trace of an interrupted activation, the same mismatch is tampering.
+    fs::write(&lockfile_path, &old_lockfile).unwrap();
+    assert!(matches!(
+        env.manager.verify_installed(module_id, &context),
+        Err(StoreError::DigestMismatch { .. })
+    ));
+}
+
+#[tokio::test]
+async fn an_install_collects_leftovers_but_not_those_of_a_running_install() {
+    let env = ManagedTestEnv::new();
+    let leftover = env.manager.staging_dir().join("stage-crashed-1");
+    fs::create_dir_all(&leftover).unwrap();
+
+    // A running install holds this lock.
+    let running = fs::File::create(env.data_root.join("staging.lock")).unwrap();
+    running.lock_shared().unwrap();
+    let manifest = build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", Vec::new());
+    let binary = test_tool_binary_bytes();
+    grant_and_install(&env, &manifest, &binary).await.unwrap();
+    assert!(leftover.exists());
+
+    drop(running);
+    grant_and_install(&env, &manifest, &binary).await.unwrap();
+    assert!(!leftover.exists());
+}
+
+#[test]
+fn revoking_a_module_ends_its_grants_and_advances_the_epoch() {
+    let env = ManagedTestEnv::new();
+    let store = env.manager.grant_store();
+    let context = ExecutionContextScope::UserGlobal;
+    let policy_epoch = PolicyEpoch::initial();
+    let manifest = build_test_manifest("oms-store-test-tool", "oms-dev", "0.1.0", Vec::new());
+    let identity = |build: &[u8]| {
+        manifest.into_identity(
+            StoreTrustRootId::new("oms-store-t8").unwrap(),
+            ArtifactDigest::sha256_of(build),
+        )
+    };
+    let mut other_module = identity(b"other");
+    other_module.module_id = ModuleId::new("other-tool").unwrap();
+    for granted in [&identity(b"one"), &identity(b"two"), &other_module] {
+        store
+            .grant(granted, &context, Vec::new(), policy_epoch, None)
+            .unwrap();
+    }
+
+    let epoch_before = store.current_capability_epoch().unwrap();
+    let revoked = store
+        .revoke_module("oms-store-test-tool", &context)
+        .unwrap();
+    assert_eq!(revoked.len(), 2);
+    assert!(store.current_capability_epoch().unwrap() > epoch_before);
+    let is_granted = |module: &ModuleIdentity| {
+        store
+            .is_authorized(module, &context, &[], policy_epoch)
+            .unwrap()
+            .is_authorized()
+    };
+    assert!(!is_granted(&identity(b"one")));
+    assert!(!is_granted(&identity(b"two")));
+    assert!(is_granted(&other_module));
+
+    // Nothing left to revoke, so running sessions keep their epoch.
+    let epoch_after = store.current_capability_epoch().unwrap();
+    assert_eq!(
+        store
+            .revoke_module("oms-store-test-tool", &context)
+            .unwrap(),
+        [] as [oms_store::HostGrantRecord; 0]
+    );
+    assert_eq!(store.current_capability_epoch().unwrap(), epoch_after);
 }

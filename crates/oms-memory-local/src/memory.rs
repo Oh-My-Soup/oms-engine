@@ -2,6 +2,7 @@
 //! scoped per [`ExecutionContextScope`] (RFC-0001 §4.4 Slot 2).
 
 mod database;
+mod retention;
 
 use std::{
     path::Path,
@@ -11,10 +12,11 @@ use std::{
 use async_trait::async_trait;
 use database::{
     configure_and_init, harden_sqlite_db_files, prepare_private_sqlite_file, sqlite_err,
+    truncate_wal,
 };
 use oms_contracts::{
-    ArtifactDigest, BlobRef, BranchId, ContentDigest, ExecutionContextScope, IdempotencyKey,
-    ModuleId, ModuleIdentity, ModuleTransport, PromptContribution, PromptRegion, PublisherId,
+    ArtifactDigest, BlobRef, BranchId, ContentDigest, ExecutionContextScope, ModuleId,
+    ModuleIdentity, ModuleTransport, PromptContribution, PromptRegion, PublisherId,
     RetentionRecord, SessionId, StoreTrustRootId, TargetTriple, TrustClass,
 };
 use oms_sdk::{MemorySystem, SdkError};
@@ -477,48 +479,6 @@ impl LocalMemorySystem {
         Ok(out)
     }
 
-    /// Check whether a retention outbox record with `idempotency_key` has been retained.
-    pub fn is_retained(&self, idempotency_key: &IdempotencyKey) -> Result<bool, SdkError> {
-        let conn = self.lock_conn()?;
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM retained_exchanges WHERE idempotency_key = ?1",
-                params![idempotency_key.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
-        Ok(found.is_some())
-    }
-
-    /// Load all retained exchange records for `session_id` in deterministic order.
-    pub fn retained_records(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Vec<RetentionRecord>, SdkError> {
-        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT record_json FROM retained_exchanges
-                 WHERE session_id = ?1
-                 ORDER BY exchange_entry_id ASC, idempotency_key ASC",
-            )
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![sid_i64], |row| row.get::<_, String>(0))
-            .map_err(sqlite_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let json = row.map_err(sqlite_err)?;
-            let rec: RetentionRecord = serde_json::from_str(&json).map_err(|error| {
-                SdkError::Internal(format!("corrupt retained record_json: {error}"))
-            })?;
-            out.push(rec);
-        }
-        Ok(out)
-    }
-
     fn retrieve_contributions_sync(
         &self,
         _session_id: SessionId,
@@ -561,50 +521,6 @@ impl LocalMemorySystem {
         Ok(contributions)
     }
 
-    fn retain_exchange_sync(&self, record: &RetentionRecord) -> Result<(), SdkError> {
-        if record.module_id != self.identity.module_id {
-            return Err(SdkError::InvalidArgument(format!(
-                "retention record `{}` addressed to module `{}`, but this LocalMemorySystem is `{}`",
-                record.idempotency_key,
-                record.module_id.as_str(),
-                self.identity.module_id.as_str()
-            )));
-        }
-        let sid_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
-        let bid_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
-        let entry_i64 = u64_to_i64(record.exchange_entry_id, "exchange_entry_id")?;
-        let retained_at_i64 = u64_to_i64(now_unix_ms(), "retained_at")?;
-        let record_json = serde_json::to_string(record).map_err(|error| {
-            SdkError::Internal(format!("failed to serialize RetentionRecord: {error}"))
-        })?;
-
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_err)?;
-
-        // Idempotent by IdempotencyKey: duplicate retention delivery is a no-op!
-        tx.execute(
-            "INSERT OR IGNORE INTO retained_exchanges
-                (idempotency_key, session_id, branch_id, exchange_entry_id, module_id, payload_ref, record_json, retained_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                record.idempotency_key.as_str(),
-                sid_i64,
-                bid_i64,
-                entry_i64,
-                record.module_id.as_str(),
-                record.payload_ref.as_str(),
-                record_json,
-                retained_at_i64
-            ],
-        )
-        .map_err(sqlite_err)?;
-
-        tx.commit().map_err(sqlite_err)?;
-        Ok(())
-    }
-
     fn delete_scope_sync(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
         let skey = scope_key(scope);
         let scope_json = serde_json::to_string(scope)
@@ -618,6 +534,11 @@ impl LocalMemorySystem {
 
         tx.execute(
             "DELETE FROM memory_notes WHERE scope_key = ?1",
+            params![skey],
+        )
+        .map_err(sqlite_err)?;
+        tx.execute(
+            "DELETE FROM retained_exchanges WHERE scope_key = ?1",
             params![skey],
         )
         .map_err(sqlite_err)?;
@@ -643,11 +564,17 @@ impl LocalMemorySystem {
             params![skey, scope_json, deleted_at_i64],
         )
         .map_err(sqlite_err)?;
+        tx.execute(
+            "INSERT INTO scope_erasures (scope_key, erased_at) VALUES (?1, ?2)
+             ON CONFLICT(scope_key) DO UPDATE SET erased_at = excluded.erased_at",
+            params![skey, deleted_at_i64],
+        )
+        .map_err(sqlite_err)?;
 
         prune_orphaned_blobs_tx(&tx)?;
 
         tx.commit().map_err(sqlite_err)?;
-        Ok(())
+        truncate_wal(&conn)
     }
 }
 
@@ -674,9 +601,16 @@ impl MemorySystem for LocalMemorySystem {
         .map_err(|error| SdkError::Internal(format!("memory blocking task failed: {error}")))?
     }
 
-    async fn retain_exchange(&self, record: RetentionRecord) -> Result<(), SdkError> {
+    async fn retain_exchange(
+        &self,
+        record: RetentionRecord,
+        payload: &[u8],
+        scope: &ExecutionContextScope,
+    ) -> Result<(), SdkError> {
         let mem = self.clone();
-        tokio::task::spawn_blocking(move || mem.retain_exchange_sync(&record))
+        let payload = payload.to_vec();
+        let scope = scope.clone();
+        tokio::task::spawn_blocking(move || mem.retain_exchange_sync(&record, &payload, &scope))
             .await
             .map_err(|error| SdkError::Internal(format!("memory blocking task failed: {error}")))?
     }

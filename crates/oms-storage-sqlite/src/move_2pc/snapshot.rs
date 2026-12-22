@@ -1,6 +1,6 @@
 //! Reading, staging and removing the rows of a moved session.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use oms_contracts::{
     BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt, JournalEntry,
@@ -27,7 +27,12 @@ use crate::{
         StoredBlob, TranscriptWriter, collect_referenced_blob_refs, collect_scope_blob_refs,
         insert_journal_row_tx, insert_retention_row_tx, load_blob_in_scopes,
     },
-    store::{insert_injection_receipt_for_effect_tx, verify_blob_persisted_tx},
+    store::{
+        SessionIdCounters, StoredReplayAttachment, advance_id_counters_tx,
+        insert_injection_receipt_for_effect_tx, insert_replay_attachment_tx,
+        load_replay_attachment_rows_conn, load_stored_id_counters_conn, validate_id_counters,
+        verify_blob_persisted_tx,
+    },
     transcript_arena::{TranscriptArenaRow, load_transcript_arena_conn},
 };
 
@@ -39,6 +44,9 @@ type AuthoritativeSessionState = (
     Vec<SessionMoveReceiptRecord>,
     Vec<RetentionRecord>,
     Vec<SessionMoveBlob>,
+    Vec<StoredReplayAttachment>,
+    Option<SessionIdCounters>,
+    BTreeMap<String, ExecutionContextScope>,
 );
 
 pub(super) fn export_session_move_bundle_conn(
@@ -57,10 +65,13 @@ pub(super) fn export_session_move_bundle_conn(
         injection_receipts,
         retention_outbox,
         blobs,
+        replay_attachments,
+        id_counters,
+        retention_scopes,
     ) = read_authoritative_session_state_conn(conn, session_id)?;
 
     let digest = compute_canonical_snapshot_digest(
-        SnapshotVersion::V2,
+        SnapshotVersion::CURRENT,
         &header,
         title.as_deref(),
         &transcript_arena,
@@ -68,6 +79,9 @@ pub(super) fn export_session_move_bundle_conn(
         &injection_receipts,
         &retention_outbox,
         &blobs,
+        &replay_attachments,
+        id_counters,
+        &retention_scopes,
     )?;
     let snapshot_digest_bytes = *digest.as_bytes();
     let snapshot_digest_hex = hex::encode(snapshot_digest_bytes);
@@ -84,9 +98,26 @@ pub(super) fn export_session_move_bundle_conn(
         injection_receipts,
         retention_outbox,
         blobs,
+        replay_attachments,
+        id_counters,
+        retention_scopes,
         snapshot_digest_bytes,
         snapshot_digest_hex,
     })
+}
+
+/// Return whether `digest` is what an older build computes for the stored rows of `session_id`.
+pub(super) fn has_outdated_snapshot_digest(
+    conn: &Connection,
+    session_id: SessionId,
+    digest: &PayloadDigest256,
+) -> Result<bool, SessionMoveError> {
+    for version in SnapshotVersion::OUTDATED {
+        if compute_session_snapshot_from_conn(conn, session_id, version)?.1 == *digest {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn compute_session_snapshot_from_conn(
@@ -102,6 +133,9 @@ pub(super) fn compute_session_snapshot_from_conn(
         injection_receipts,
         retention_outbox,
         blobs,
+        replay_attachments,
+        id_counters,
+        retention_scopes,
     ) = read_authoritative_session_state_conn(conn, session_id)?;
 
     let digest = compute_canonical_snapshot_digest(
@@ -113,6 +147,9 @@ pub(super) fn compute_session_snapshot_from_conn(
         &injection_receipts,
         &retention_outbox,
         &blobs,
+        &replay_attachments,
+        id_counters,
+        &retention_scopes,
     )?;
     Ok((header.revision, digest))
 }
@@ -211,21 +248,30 @@ fn read_authoritative_session_state_conn(
 
     // 4. Complete retention outbox rows ordered deterministically by `idempotency_key ASC`.
     let mut retention_outbox: Vec<RetentionRecord> = Vec::new();
+    let mut retention_scopes = BTreeMap::new();
     {
         let mut stmt = conn
             .prepare(
-                "SELECT record_json FROM retention_outbox
+                "SELECT record_json, scope_json FROM retention_outbox
                  WHERE session_id = ?1
                  ORDER BY idempotency_key ASC",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
+            .query_map(params![session_id_i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
             .map_err(sqlite_err)?;
         for row in rows {
-            let json = row.map_err(sqlite_err)?;
+            let (json, scope_json) = row.map_err(sqlite_err)?;
             let record: RetentionRecord = serde_json::from_str(&json)
                 .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
+            let scope = match scope_json {
+                Some(text) => serde_json::from_str(&text)
+                    .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?,
+                None => header.context_scope.clone(),
+            };
+            retention_scopes.insert(record.idempotency_key.as_str().to_owned(), scope);
             retention_outbox.push(record);
         }
     }
@@ -314,6 +360,19 @@ fn read_authoritative_session_state_conn(
         }
     }
 
+    // 6. Replay attachments and ID counters. The payloads are blobs in the session scope.
+    let replay_attachments = load_replay_attachment_rows_conn(conn, session_id_i64)?;
+    for stored in &replay_attachments {
+        let payload_ref = &stored.attachment.payload_ref;
+        if !exported_set.contains(payload_ref.as_str()) {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "missing or unauthorized replay payload blob `{payload_ref}` for transcript entry {}",
+                stored.entry_id
+            )));
+        }
+    }
+    let id_counters = load_stored_id_counters_conn(conn, session_id_i64)?;
+
     Ok((
         header,
         title,
@@ -322,6 +381,9 @@ fn read_authoritative_session_state_conn(
         injection_receipts,
         retention_outbox,
         blobs,
+        replay_attachments,
+        id_counters,
+        retention_scopes,
     ))
 }
 
@@ -439,6 +501,7 @@ pub(super) fn stage_retention_outbox_tx(
     tx: &Transaction<'_>,
     session_id: SessionId,
     records: &[RetentionRecord],
+    scopes: &BTreeMap<String, ExecutionContextScope>,
 ) -> Result<(), SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     for record in records {
@@ -456,7 +519,24 @@ pub(super) fn stage_retention_outbox_tx(
                 record.idempotency_key
             )));
         }
-        insert_retention_row_tx(tx, session_id_i64, record)?;
+        let scope = scopes.get(record.idempotency_key.as_str());
+        insert_retention_row_tx(tx, session_id_i64, record, scope)?;
+    }
+    Ok(())
+}
+
+pub(super) fn stage_replay_state_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    replay_attachments: &[StoredReplayAttachment],
+    id_counters: Option<SessionIdCounters>,
+) -> Result<(), SessionMoveError> {
+    for stored in replay_attachments {
+        insert_replay_attachment_tx(tx, session_id, stored)?;
+    }
+    if let Some(counters) = id_counters {
+        validate_id_counters(counters)?;
+        advance_id_counters_tx(tx, session_id, counters)?;
     }
     Ok(())
 }
@@ -498,6 +578,11 @@ pub(super) fn purge_session_child_rows_and_blobs_tx(
     .map_err(sqlite_err)?;
     tx.execute(
         "DELETE FROM retention_outbox WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM replay_attachments WHERE session_id = ?1",
         params![session_id_i64],
     )
     .map_err(sqlite_err)?;

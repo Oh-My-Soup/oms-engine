@@ -1,25 +1,30 @@
 //! Approval policy, the built-in approval channels and the resources that a call is approved for.
 
-use std::collections::BTreeSet;
+mod restricted_paths;
+
+use std::{collections::BTreeSet, path::PathBuf};
 
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, AuthorizationBinding, CapabilitySpec,
-    RelativeResourcePath, ResourceHandleId,
+    RelativeResourcePath, ResourceHandleId, TrustClass,
 };
 use oms_kernel::{
-    ApprovalBinding, ApprovalChannel, ApprovalMode, DenyReason, PolicyDecision, PolicyEvalInput,
-    admit_capability, evaluate_policy,
+    ApprovalBinding, ApprovalChannel, ApprovalMode, AuthorityLayers, CapabilitySet, DenyReason,
+    PolicyDecision, PolicyEvalInput, admit_capability, evaluate_policy,
 };
 use oms_sdk::{SdkError, TrustedApprovalChannel};
 use serde_json::Value;
 
+use self::restricted_paths::RestrictedPaths;
 use super::session::{SessionCoordinator, now_unix_ms};
 use crate::{
     error::RuntimeError,
     kernel_bridge::{
-        approval_context_from_binding, canonical_op_content_digest, capability_sets_from_specs,
+        approval_context_from_binding, authority_layers_for_request, canonical_op_content_digest,
+        capability_set_from_spec,
     },
+    tool_host::{ModuleGrant, RegisteredTool, ToolBackend},
 };
 
 /// Trusted approval channel that approves every request bound strictly to its exact
@@ -71,13 +76,23 @@ pub struct ApprovalPolicyConfig {
     pub mode: ApprovalMode,
     /// Origin channel tag passed to `oms_kernel::ApprovalBinding::mint` (must be `TrustedApprovalUi`).
     pub channel_kind: ApprovalChannel,
-    /// Restricted path prefixes that ALWAYS force an uncacheable prompt (even under `Yolo`).
+    /// Folders that ALWAYS force an uncacheable prompt (even under `Yolo`), relative to the
+    /// workspace root or absolute. The paths that a tool reports in its capabilities are checked,
+    /// and every string argument that is a path. A call of a sandboxed module that can use files
+    /// but names no path counts as restricted if this list is not empty. Symlinks are not followed, and the text of a
+    /// shell command is not searched for paths.
     pub restricted_paths: Vec<String>,
+    /// Absolute path of the workspace root. Needed to compare absolute paths with relative ones:
+    /// without it, a relative entry of `restricted_paths` restricts every absolute path.
+    pub workspace_root: Option<PathBuf>,
     /// Tools subject to hard `ToolDeny` (precedes everything).
     pub denied_tools: BTreeSet<String>,
     /// Tools subject to hard `UserDeny` (precedes capability check and `RestrictedFolder`).
     pub user_denied_tools: BTreeSet<String>,
-    /// Minimum [`ApprovalSeverity`] that triggers an interactive approval prompt under `Default` mode.
+    /// Lowest [`ApprovalSeverity`] at which a tool prompts under `Default` mode although its
+    /// capabilities alone do not require it. It counts only where the host sets the severity,
+    /// which is for built-in tools and WebAssembly components. The severity that a confined
+    /// native module reports never decides whether the user is asked.
     pub prompt_severity_threshold: ApprovalSeverity,
     /// When post-approval middleware mutates arguments (`KernelError::ApprovalInvalidated`):
     /// - `false` (default, fail-closed): deny the call immediately without dispatch.
@@ -91,6 +106,7 @@ impl Default for ApprovalPolicyConfig {
             mode: ApprovalMode::Default,
             channel_kind: ApprovalChannel::TrustedApprovalUi,
             restricted_paths: Vec::new(),
+            workspace_root: None,
             denied_tools: BTreeSet::new(),
             user_denied_tools: BTreeSet::new(),
             prompt_severity_threshold: ApprovalSeverity::Medium,
@@ -100,29 +116,54 @@ impl Default for ApprovalPolicyConfig {
 }
 
 impl SessionCoordinator {
-    pub(super) fn evaluate_kernel_policy_and_caps(
+    /// Decide a call through `oms_kernel::evaluate_policy`, once for each capability it needs.
+    ///
+    /// The configured authority layers are narrowed for each capability: the `module` layer to
+    /// the part of the host grant that covers it, and the `invocation` layer to what this call
+    /// resolved to.
+    pub(super) fn evaluate_call_policy(
         &self,
         tool_name: &str,
-        severity: ApprovalSeverity,
-        effective_caps: &[CapabilitySpec],
-        resolved_handles: &[ResourceHandleId],
-        resolved_path: Option<&str>,
+        registered: &RegisteredTool,
+        call: &ResolvedCall,
+        arguments: &Value,
     ) -> PolicyDecision {
         let tool_deny = self.approval_policy.denied_tools.contains(tool_name);
         let user_deny = self.approval_policy.user_denied_tools.contains(tool_name);
-        let restricted_folder = is_restricted_target(
-            &self.approval_policy.restricted_paths,
-            resolved_handles,
-            resolved_path,
+        let restricted_folder = RestrictedPaths {
+            folders: &self.approval_policy.restricted_paths,
+            workspace_root: self.approval_policy.workspace_root.as_deref(),
+        }
+        .restrict(
+            &call.handles,
+            &call.subpaths,
+            arguments,
+            uses_unreported_files(registered, call),
         );
-        let requires_prompt = severity >= self.approval_policy.prompt_severity_threshold;
+        let requires_prompt = self.requires_prompt(registered, call);
 
-        let cap_sets = capability_sets_from_specs(effective_caps);
+        let mut requests: Vec<(CapabilitySet, AuthorityLayers)> = call
+            .capabilities
+            .iter()
+            .map(|capability| {
+                let requested = capability_set_from_spec(capability);
+                let covered = registered
+                    .grant
+                    .as_ref()
+                    .is_none_or(|grant| grant.limit(capability).is_some());
+                let layers =
+                    authority_layers_for_request(&self.authority_layers, &requested, covered);
+                (requested, layers)
+            })
+            .collect();
+        if requests.is_empty() {
+            requests.push((CapabilitySet::empty(), self.authority_layers));
+        }
+
         let mut combined = PolicyDecision::Allow;
-
-        for requested in cap_sets {
+        for (requested, layers) in requests {
             let decision = evaluate_policy(&PolicyEvalInput {
-                layers: self.authority_layers,
+                layers,
                 requested,
                 tool_deny,
                 user_deny,
@@ -130,173 +171,172 @@ impl SessionCoordinator {
                 requires_prompt,
                 approval_mode: self.approval_policy.mode,
             });
-            match decision {
-                PolicyDecision::Deny { reason } => return PolicyDecision::Deny { reason },
-                PolicyDecision::Prompt {
-                    cacheable,
-                    extension_answerable,
-                } => {
-                    // Explicit defense-in-depth verification via `admit_capability`.
-                    if admit_capability(&self.authority_layers, &requested).is_err() {
-                        return PolicyDecision::Deny {
-                            reason: DenyReason::CapabilityDenied,
-                        };
-                    }
-                    combined = match combined {
-                        PolicyDecision::Prompt {
-                            cacheable: prev_cacheable,
-                            ..
-                        } => PolicyDecision::Prompt {
-                            cacheable: prev_cacheable && cacheable,
-                            extension_answerable: false,
-                        },
-                        _ => PolicyDecision::Prompt {
-                            cacheable,
-                            extension_answerable,
-                        },
-                    };
-                }
-                PolicyDecision::Allow => {
-                    if admit_capability(&self.authority_layers, &requested).is_err() {
-                        return PolicyDecision::Deny {
-                            reason: DenyReason::CapabilityDenied,
-                        };
-                    }
-                }
+            if let PolicyDecision::Deny { reason } = decision {
+                return PolicyDecision::Deny { reason };
+            }
+            // Explicit defense-in-depth verification via `admit_capability`.
+            if admit_capability(&layers, &requested).is_err() {
+                return PolicyDecision::Deny {
+                    reason: DenyReason::CapabilityDenied,
+                };
+            }
+            if let PolicyDecision::Prompt { cacheable, .. } = decision {
+                let all_cacheable = match combined {
+                    PolicyDecision::Prompt {
+                        cacheable: previous,
+                        ..
+                    } => previous && cacheable,
+                    _ => cacheable,
+                };
+                combined = PolicyDecision::Prompt {
+                    cacheable: all_cacheable,
+                    extension_answerable: false,
+                };
             }
         }
 
         combined
     }
-}
 
-pub(super) fn resolve_invocation_resources(
-    descriptor: &oms_contracts::ToolDescriptor,
-    args_json: &Value,
-) -> (Vec<ResourceHandleId>, Option<String>, Vec<CapabilitySpec>) {
-    let arg_root_handle = args_json
-        .get("root_handle")
-        .and_then(Value::as_str)
-        .and_then(|raw| ResourceHandleId::new(raw).ok());
-
-    let arg_path = args_json
-        .get("path")
-        .or_else(|| args_json.get("rel_path"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-
-    let mut handles: Vec<ResourceHandleId> = Vec::new();
-    let mut effective_caps: Vec<CapabilitySpec> =
-        Vec::with_capacity(descriptor.required_capabilities.len());
-
-    for cap in &descriptor.required_capabilities {
-        let resolved_cap = match cap {
-            CapabilitySpec::FsRead {
-                root_handle,
-                subpath,
-                constraints,
-            } => {
-                let effective_root = arg_root_handle
-                    .clone()
-                    .unwrap_or_else(|| root_handle.clone());
-                handles.push(effective_root.clone());
-                CapabilitySpec::FsRead {
-                    root_handle: effective_root,
-                    subpath: subpath.clone(),
-                    constraints: constraints.clone(),
-                }
+    /// Whether the user must be asked, from what the call can do and who vouches for the tool.
+    fn requires_prompt(&self, registered: &RegisteredTool, call: &ResolvedCall) -> bool {
+        if effect_severity(registered, call) > ApprovalSeverity::Low {
+            return true;
+        }
+        match registered.trust_class {
+            TrustClass::ConfinedNative => false,
+            TrustClass::TrustedStatic
+            | TrustClass::ConfinedComponent
+            | TrustClass::PrivilegedService => {
+                registered.descriptor.approval_severity
+                    >= self.approval_policy.prompt_severity_threshold
             }
-            CapabilitySpec::FsWrite {
-                root_handle,
-                subpath,
-                max_write_bytes,
-            } => {
-                let effective_root = arg_root_handle
-                    .clone()
-                    .unwrap_or_else(|| root_handle.clone());
-                handles.push(effective_root.clone());
-                CapabilitySpec::FsWrite {
-                    root_handle: effective_root,
-                    subpath: subpath.clone(),
-                    max_write_bytes: *max_write_bytes,
-                }
-            }
-            other => other.clone(),
-        };
-        effective_caps.push(resolved_cap);
-    }
-
-    if let Some(root_handle) = arg_root_handle {
-        if !handles.contains(&root_handle) {
-            handles.push(root_handle);
         }
     }
-
-    handles.sort();
-    handles.dedup();
-    (handles, arg_path, effective_caps)
 }
 
-fn canonicalize_restricted_path(raw: &str) -> Option<RelativeResourcePath> {
-    if raw.bytes().any(|byte| byte == 0) || raw.starts_with('/') || raw.contains('\\') {
-        return None;
-    }
-    if matches!(raw.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
-        return None;
-    }
-    let mut clean: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return None;
-        }
-        clean.push(seg);
-    }
-    let joined = clean.join("/");
-    RelativeResourcePath::parse(&joined).ok()
-}
-
-fn is_restricted_target(
-    restricted_paths: &[String],
-    handles: &[ResourceHandleId],
-    path: Option<&str>,
-) -> bool {
-    if restricted_paths.is_empty() {
-        return false;
-    }
-
-    let normalized_target = match path {
-        Some(raw_path) => match canonicalize_restricted_path(raw_path) {
-            Some(norm) => Some(norm),
-            // Any `..`, absolute path, backslash, NUL, or unparseable path fails closed as restricted!
-            None => return true,
-        },
-        None => None,
+/// Whether the call can use files, and its module cannot report which ones.
+fn uses_unreported_files(registered: &RegisteredTool, call: &ResolvedCall) -> bool {
+    let sandbox = match &registered.backend {
+        ToolBackend::TrustedStatic(_) => return false,
+        ToolBackend::ConfinedRpc(handle) => handle.sandbox_severity(),
+        ToolBackend::ConfinedWasm(_) => ApprovalSeverity::Low,
     };
+    sandbox > ApprovalSeverity::Low
+        || call.capabilities.iter().any(|capability| {
+            matches!(
+                capability,
+                CapabilitySpec::FsRead { .. } | CapabilitySpec::FsWrite { .. }
+            )
+        })
+}
 
-    for restricted in restricted_paths {
-        if let Some(ref target) = normalized_target {
-            let Some(norm_restricted) = canonicalize_restricted_path(restricted) else {
-                return true;
-            };
-            let target_path = target.as_str();
-            let prefix = norm_restricted.as_str();
-            if prefix.is_empty()
-                || target_path == prefix
-                || target_path.starts_with(&format!("{prefix}/"))
-            {
-                return true;
-            }
+/// Severity that an approval prompt shows. What the tool reports can raise it, but not lower it.
+pub(super) fn prompt_severity(
+    registered: &RegisteredTool,
+    call: &ResolvedCall,
+) -> ApprovalSeverity {
+    effect_severity(registered, call).max(registered.descriptor.approval_severity)
+}
+
+/// Severity of the worst thing that the call can do. Anything above `Low` changes something, runs
+/// a program, uses a secret or leaves the machine, so the user is asked.
+fn effect_severity(registered: &RegisteredTool, call: &ResolvedCall) -> ApprovalSeverity {
+    let sandbox = match &registered.backend {
+        ToolBackend::ConfinedRpc(handle) => handle.sandbox_severity(),
+        ToolBackend::TrustedStatic(_) | ToolBackend::ConfinedWasm(_) => ApprovalSeverity::Low,
+    };
+    sandbox.max(highest_severity(&call.capabilities))
+}
+
+fn highest_severity(capabilities: &[CapabilitySpec]) -> ApprovalSeverity {
+    capabilities
+        .iter()
+        .map(capability_severity)
+        .max()
+        .unwrap_or(ApprovalSeverity::Low)
+}
+
+fn capability_severity(capability: &CapabilitySpec) -> ApprovalSeverity {
+    match capability {
+        CapabilitySpec::FsRead { .. }
+        | CapabilitySpec::SessionRead { .. }
+        | CapabilitySpec::ArtifactRead { .. } => ApprovalSeverity::Low,
+        CapabilitySpec::FsWrite { .. }
+        | CapabilitySpec::NetworkConnect { .. }
+        | CapabilitySpec::SessionAppend { .. } => ApprovalSeverity::Medium,
+        CapabilitySpec::ProcessSpawn { .. } | CapabilitySpec::SecretUse { .. } => {
+            ApprovalSeverity::High
         }
-        for handle in handles {
-            if handle.as_str() == restricted {
-                return true;
+        CapabilitySpec::Delegate { delegatable, .. } => highest_severity(delegatable),
+    }
+}
+
+/// What one call touches and needs, resolved from its arguments without any I/O.
+#[derive(Debug, Clone)]
+pub(super) struct ResolvedCall {
+    pub(super) handles: Vec<ResourceHandleId>,
+    /// The path that the approval is bound to.
+    pub(super) path: Option<String>,
+    /// The paths that the needed capabilities name, relative to the workspace root.
+    subpaths: Vec<RelativeResourcePath>,
+    /// The needed capabilities, limited by the host grant as far as it covers them.
+    pub(super) capabilities: Vec<CapabilitySpec>,
+}
+
+impl ResolvedCall {
+    pub(super) fn new(
+        required: Vec<CapabilitySpec>,
+        grant: Option<&ModuleGrant>,
+        arguments: &Value,
+    ) -> Self {
+        let argument_root = arguments
+            .get("root_handle")
+            .and_then(Value::as_str)
+            .and_then(|raw| ResourceHandleId::new(raw).ok());
+        let path = arguments
+            .get("path")
+            .or_else(|| arguments.get("rel_path"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        let mut subpaths = Vec::new();
+        let mut handles = Vec::new();
+        let mut capabilities = Vec::with_capacity(required.len());
+        for mut capability in required {
+            if let CapabilitySpec::FsRead {
+                root_handle,
+                subpath,
+                ..
             }
+            | CapabilitySpec::FsWrite {
+                root_handle,
+                subpath,
+                ..
+            } = &mut capability
+            {
+                if let Some(root) = &argument_root {
+                    root_handle.clone_from(root);
+                }
+                handles.push(root_handle.clone());
+                if let Some(subpath) = subpath {
+                    subpaths.push(subpath.clone());
+                }
+            }
+            let limited = grant.and_then(|grant| grant.limit(&capability));
+            capabilities.push(limited.unwrap_or(capability));
+        }
+        handles.extend(argument_root);
+        handles.sort();
+        handles.dedup();
+
+        Self {
+            handles,
+            path,
+            subpaths,
+            capabilities,
         }
     }
-    false
 }
 
 /// Standalone audited helper for testing/verifying post-approval argument or resource mutation

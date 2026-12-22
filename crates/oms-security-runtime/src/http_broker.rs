@@ -7,7 +7,8 @@
 //! - Anti-header-smuggling checks rejecting caller-supplied `Host` and credential headers when a
 //!   [`SecretHandleId`] is in use.
 //! - Transport-boundary credential injection strictly scoped to canonical `scheme://host:port`
-//!   origins and segment-bounded path prefixes.
+//!   origins, segment-bounded path prefixes, and the [`CredentialBounds`] of the secret: provider
+//!   instance and account, methods, widest redirect policy and expiry.
 //! - Implicit redirects disabled (`reqwest::redirect::Policy::none()`) with explicit per-hop
 //!   [`RedirectPolicy`] enforcement and secret-scope reauthorization.
 //! - Diagnostic scrubbing through [`StreamingLiteralRedactor`] and registered secret literals so
@@ -21,7 +22,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId};
+use oms_contracts::{
+    CredentialScope, HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId,
+};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use reqwest::{
     Method,
@@ -30,6 +33,7 @@ use reqwest::{
 use url::Url;
 
 use crate::{
+    credential_bounds::CredentialBounds,
     epochs::LiveEpochFence,
     redactor::{ProtectedSecret, StreamingLiteralRedactor, redact_whole},
 };
@@ -58,11 +62,17 @@ pub struct BrokerSecretEntry {
     pub allowed_origins: Vec<String>,
     /// Allowed URL path prefixes on the authorized origins (empty means any path on allowed origins).
     pub allowed_path_prefixes: Vec<String>,
+    /// Provider instance, account, methods, redirects and expiry that the secret is bound to.
+    pub bounds: CredentialBounds,
 }
 
 impl BrokerSecretEntry {
     /// Construct and validate a [`BrokerSecretEntry`], normalizing all `allowed_origins` to
     /// canonical `scheme://host:port` form.
+    ///
+    /// The entry refuses every redirect, and is not bound to a provider instance, account, method
+    /// or time yet. A host that registers a real credential should bind it with the `with_*`
+    /// methods.
     pub fn new(
         handle: SecretHandleId,
         secret_value: impl Into<String>,
@@ -79,7 +89,37 @@ impl BrokerSecretEntry {
             secret_value: secret_value.into(),
             allowed_origins: normalized_origins,
             allowed_path_prefixes,
+            bounds: CredentialBounds::default(),
         })
+    }
+
+    /// Accept only requests that name this provider instance and account.
+    pub fn with_credential_scope(mut self, scope: CredentialScope) -> Self {
+        self.bounds.scope = Some(scope);
+        self
+    }
+
+    /// Accept only these HTTP methods, given in upper case. A redirect that changes the method is
+    /// checked too.
+    pub fn with_allowed_methods<I, M>(mut self, methods: I) -> Self
+    where
+        I: IntoIterator<Item = M>,
+        M: Into<String>,
+    {
+        self.bounds.allowed_methods = methods.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Accept requests with this redirect policy or a stricter one.
+    pub fn with_max_redirect_policy(mut self, policy: RedirectPolicy) -> Self {
+        self.bounds.max_redirect_policy = policy;
+        self
+    }
+
+    /// Refuse the secret from this time on.
+    pub fn with_expires_at_unix_ms(mut self, expires_at_unix_ms: u64) -> Self {
+        self.bounds.expires_at_unix_ms = Some(expires_at_unix_ms);
+        self
     }
 }
 
@@ -91,6 +131,7 @@ impl fmt::Debug for BrokerSecretEntry {
             .field("secret_len", &self.secret_value.len())
             .field("allowed_origins", &self.allowed_origins)
             .field("allowed_path_prefixes", &self.allowed_path_prefixes)
+            .field("bounds", &self.bounds)
             .finish()
     }
 }
@@ -160,9 +201,13 @@ fn contains_encoded_path_traversal(path: &str) -> bool {
 ///
 /// A prefix matches whole segments: `/v1` allows `/v1` and `/v1/chat`, but not `/v10`. A prefix
 /// that does not start with `/` matches nothing. If the list is not empty, a path with a `..`
-/// segment or a percent-encoded `.`, `/` or `\` is rejected.
+/// segment or a percent-encoded `.`, `/` or `\` must equal an entry, because a server can decode
+/// it to a path outside the prefix.
 pub fn path_matches_prefixes(path: &str, allowed_prefixes: &[String]) -> bool {
     if allowed_prefixes.is_empty() {
+        return true;
+    }
+    if path.starts_with('/') && allowed_prefixes.iter().any(|allowed| allowed == path) {
         return true;
     }
     if contains_encoded_path_traversal(path) || path.split('/').any(|seg| seg == "..") {
@@ -176,9 +221,7 @@ pub fn path_matches_prefixes(path: &str, allowed_prefixes: &[String]) -> bool {
         if prefix == "/" || prefix.ends_with('/') {
             path.starts_with(prefix.as_str())
         } else {
-            path == prefix.as_str()
-                || (path.starts_with(prefix.as_str())
-                    && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+            path.starts_with(prefix.as_str()) && path.as_bytes().get(prefix.len()) == Some(&b'/')
         }
     })
 }
@@ -211,6 +254,21 @@ fn authorize_url_for_secret(
     Ok(())
 }
 
+/// Check one hop of a request against everything that the secret is bound to.
+fn authorize_hop(
+    entry: &BrokerSecretEntry,
+    url: &Url,
+    origin: &str,
+    method: &Method,
+    scope: Option<&CredentialScope>,
+    redirect_policy: &RedirectPolicy,
+) -> Result<(), SdkError> {
+    authorize_url_for_secret(url, origin, entry)?;
+    entry
+        .bounds
+        .authorize(&entry.handle, scope, method.as_str(), redirect_policy)
+}
+
 fn is_scope_narrowed(old: &BrokerSecretEntry, new: &BrokerSecretEntry) -> bool {
     // Narrowed if any previously allowed origin is removed.
     if old
@@ -232,7 +290,7 @@ fn is_scope_narrowed(old: &BrokerSecretEntry, new: &BrokerSecretEntry) -> bool {
     {
         return true;
     }
-    false
+    old.bounds.is_narrowed_by(&new.bounds)
 }
 
 /// Scoped Host HTTP Credential Broker implementing [`oms_sdk::HttpCredentialBroker`].
@@ -320,7 +378,7 @@ impl ScopedHttpCredentialBroker {
     /// Register (or replace) a scoped secret entry in the broker registry.
     ///
     /// All `allowed_origins` are validated and normalized to canonical `scheme://host:port` form.
-    /// If overwriting an existing handle narrows its allowed origin or path scope, monotonically
+    /// If overwriting an existing handle narrows its origins, paths or bounds, monotonically
     /// bumps `capability_epoch` on [`LiveEpochFence`] so in-flight requests are fenced.
     pub fn register_secret(&self, mut entry: BrokerSecretEntry) -> Result<(), SdkError> {
         entry.allowed_origins = entry
@@ -578,7 +636,14 @@ impl ScopedHttpCredentialBroker {
                     ))
                 })?;
 
-                authorize_url_for_secret(&initial_url, &initial_origin, &entry)?;
+                authorize_hop(
+                    &entry,
+                    &initial_url,
+                    &initial_origin,
+                    &initial_method,
+                    req.credential_scope.as_ref(),
+                    &req.redirect_policy,
+                )?;
 
                 let prefix = req.credential_prefix.as_deref().unwrap_or("").to_owned();
                 let combined = format!("{prefix}{}", entry.secret_value);
@@ -621,7 +686,14 @@ impl ScopedHttpCredentialBroker {
                             "unknown or revoked secret handle '{handle}'"
                         ))
                     })?;
-                    authorize_url_for_secret(&current_url, &current_origin, &entry)?;
+                    authorize_hop(
+                        &entry,
+                        &current_url,
+                        &current_origin,
+                        &current_method,
+                        req.credential_scope.as_ref(),
+                        &req.redirect_policy,
+                    )?;
                     let combined = format!("{prefix}{}", entry.secret_value);
                     let cred_value = HeaderValue::from_str(&combined).map_err(|_| {
                         SdkError::InvalidArgument(
@@ -744,6 +816,13 @@ impl ScopedHttpCredentialBroker {
                             }
                         }
 
+                        // Standard HTTP redirect method handling.
+                        let becomes_get = status == 303
+                            || ((status == 301 || status == 302) && current_method == Method::POST);
+                        if becomes_get {
+                            current_method = Method::GET;
+                        }
+
                         // Re-fetch live secret entry & reauthorize redirect target on EVERY hop.
                         if let Some((ref handle, _, _)) = secret_binding {
                             let entry = self.lookup_secret(handle).ok_or_else(|| {
@@ -751,14 +830,17 @@ impl ScopedHttpCredentialBroker {
                                     "unknown or revoked secret handle '{handle}'"
                                 ))
                             })?;
-                            authorize_url_for_secret(&next_url, &next_origin, &entry)?;
+                            authorize_hop(
+                                &entry,
+                                &next_url,
+                                &next_origin,
+                                &current_method,
+                                req.credential_scope.as_ref(),
+                                &req.redirect_policy,
+                            )?;
                         }
 
-                        // Standard HTTP redirect method/body handling.
-                        if status == 303
-                            || ((status == 301 || status == 302) && current_method == Method::POST)
-                        {
-                            current_method = Method::GET;
+                        if becomes_get {
                             current_body.clear();
                             dropped_body_headers = true;
                         }
@@ -875,7 +957,11 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
 
             let mut total_bytes: usize = 0;
             loop {
-                let next_chunk = tokio::time::timeout(idle_timeout, response.chunk()).await;
+                // A cancelled turn drops the receiver, which must close the connection at once.
+                let next_chunk = tokio::select! {
+                    () = tx.closed() => break,
+                    chunk = tokio::time::timeout(idle_timeout, response.chunk()) => chunk,
+                };
                 match next_chunk {
                     Ok(Ok(Some(chunk))) => {
                         total_bytes = total_bytes.saturating_add(chunk.len());

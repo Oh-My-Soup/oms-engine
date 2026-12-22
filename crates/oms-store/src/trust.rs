@@ -13,6 +13,7 @@ pub use package::{
     package_module_tar_gz,
 };
 pub use publish::{sign_local_store, sign_store_index, write_packaged_artifact_to_store};
+pub(crate) use signed_index::newest_target_for;
 pub use signed_index::{
     STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION, STORE_INDEX_SIG_FILENAME, SignedTargetEntry,
     StoreIndex,

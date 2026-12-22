@@ -7,12 +7,13 @@ use std::{
 };
 
 use oms_contracts::{
-    CapabilitySpec, ContentDigest, ExecutionContextScope, ModuleIdentity, ModuleManifest,
-    ModuleTransport, PolicyEpoch, TrustClass,
+    CapabilitySpec, ContentDigest, ContractSlot, ExecutionContextScope, ModuleIdentity,
+    ModuleManifest, ModuleTransport, PolicyEpoch, TrustClass,
 };
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, extract_tar_gz_confined};
 
 use super::{
+    component_check::discover_component_tools,
     integrity::{hash_confined_tree, verify_generation_integrity},
     layout::StoreManager,
     records::{GenerationReceipt, InstalledModule},
@@ -20,11 +21,10 @@ use super::{
 };
 use crate::{
     clock::now_unix_secs,
-    durable_files::{
-        atomic_write_file, ensure_private_dir, make_tree_readonly, sync_dir, sync_tree,
-    },
+    durable_files::{atomic_write_file, make_tree_readonly, sync_dir, sync_tree},
     error::StoreError,
-    grants::{GrantCheck, execution_context_key},
+    grants::{GrantCheck, execution_context_key, tools_exceeding_capabilities},
+    private_dir::ensure_trusted_dir,
     trust::{SignedTargetEntry, collect_manifest_capabilities},
 };
 
@@ -93,10 +93,13 @@ impl StoreManager {
         let identity = target.module_identity();
 
         // ── Step 5: Extract into isolated staging directory via `oms-platform-fs-safe` ──
-        ensure_private_dir(&self.data_root)?;
-        ensure_private_dir(&self.staging_dir())?;
-        ensure_private_dir(&self.generations_dir())?;
-        ensure_private_dir(&self.manifests_dir())?;
+        ensure_trusted_dir(&self.data_root)?;
+        ensure_trusted_dir(&self.staging_dir())?;
+        ensure_trusted_dir(&self.generations_dir())?;
+        ensure_trusted_dir(&self.manifests_dir())?;
+        // Held until the generation is published, so that no other process collects the staging
+        // directory in the meantime.
+        let _staging_lock = self.begin_staging()?;
 
         let stage_id = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
         let stage_dir = self
@@ -168,13 +171,20 @@ impl StoreManager {
         // Hash every extracted file in staging so post-install verification can detect ANY tamper.
         let file_hashes = hash_confined_tree(&confined_stage)?;
 
-        // ── Step 7: Confined zero-capability handshake smoke-test (ConfinedNative) or component manifest check ──
+        // ── Step 7: Confined zero-capability handshake smoke-test (ConfinedNative), or compile the component and list its tools ──
         let discovered_tools = if target.trust_class == TrustClass::ConfinedNative {
             self.run_confined_handshake_smoke_test(&staged_entrypoint_path, &target)
                 .await?
         } else {
-            Vec::new()
+            discover_component_tools(&staged_entrypoint_path, &target).await?
         };
+        let allowed_capabilities = match &grant_check {
+            GrantCheck::Authorized { grant } => &grant.capabilities,
+            GrantCheck::CrossContextGrantDenied { .. } | GrantCheck::Denied { .. } => {
+                &target.requested_capabilities
+            }
+        };
+        tools_exceeding_capabilities(&discovered_tools, allowed_capabilities)?;
 
         // ── Step 8: Publish immutable content-addressed generation + receipt + lockfile + pointer ──
         let receipt = GenerationReceipt {
@@ -308,10 +318,19 @@ pub(super) fn enforce_store_trust_and_transport(
     }
 }
 
+/// Check that this host supports the versions that the module declares. Store modules provide
+/// tools, so the tool interface must fit even if another interface does.
+pub(super) fn check_host_versions(manifest: &ModuleManifest) -> Result<(), StoreError> {
+    manifest.check_host_compatibility()?;
+    manifest.compatible_interface(ContractSlot::Tool)?;
+    Ok(())
+}
+
 pub(super) fn validate_manifest_against_target(
     manifest: &ModuleManifest,
     target: &SignedTargetEntry,
 ) -> Result<(), StoreError> {
+    check_host_versions(manifest)?;
     if manifest.module_id != target.module_id {
         return Err(StoreError::ManifestMismatch {
             field: "module_id",

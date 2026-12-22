@@ -3,7 +3,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use oms_contracts::{
-    BranchId, CanonicalMessage, InjectionReceipt, JournalEntry, RetentionRecord, RetentionStatus,
+    BranchId, CanonicalMessage, ExecutionContextScope, InjectionReceipt, JournalEntry,
+    RetentionRecord, RetentionStatus,
 };
 use oms_sdk::SdkError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -216,11 +217,12 @@ pub(crate) fn insert_receipt_row_tx(
 }
 
 /// Insert a retention record. Unless the record is deleted, its payload blob must already be
-/// persisted.
+/// persisted. Without a `scope`, it gets the one of its session.
 pub(crate) fn insert_retention_row_tx(
     tx: &Transaction<'_>,
     session_id_i64: i64,
     record: &RetentionRecord,
+    scope: Option<&ExecutionContextScope>,
 ) -> Result<(), SdkError> {
     if record.status != RetentionStatus::Deleted {
         let expected_hex = sha256_hex_from_blob_ref(&record.payload_ref)?;
@@ -235,11 +237,18 @@ pub(crate) fn insert_retention_row_tx(
     let record_json = serde_json::to_string(record).map_err(|error| {
         SdkError::Internal(format!("failed to serialize RetentionRecord: {error}"))
     })?;
+    let scope_json = scope
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| {
+            SdkError::Internal(format!("failed to serialize retention scope: {error}"))
+        })?;
 
     tx.execute(
         "INSERT INTO retention_outbox
-            (idempotency_key, session_id, branch_id, module_id, record_json, status, created_at, acked_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (idempotency_key, session_id, branch_id, module_id, record_json, status, created_at, acked_at, scope_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+             COALESCE(?9, (SELECT json_extract(header_json, '$.context_scope') FROM sessions WHERE session_id = ?2)))",
         params![
             record.idempotency_key.as_str(),
             session_id_i64,
@@ -248,7 +257,8 @@ pub(crate) fn insert_retention_row_tx(
             record_json,
             retention_status_to_db(record.status),
             created_i64,
-            acked_i64
+            acked_i64,
+            scope_json
         ],
     )
     .map_err(sqlite_err)?;

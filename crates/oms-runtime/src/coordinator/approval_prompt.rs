@@ -1,5 +1,6 @@
 //! Text of an approval prompt: redacted, bounded and without hidden characters.
 
+use oms_contracts::{CapabilitySpec, wide_authority_notice};
 use serde_json::Value;
 
 use super::session::SessionCoordinator;
@@ -14,12 +15,18 @@ const MAX_APPROVAL_FIELDS: usize = 64;
 const MAX_APPROVAL_NAME_BYTES: usize = 128;
 
 impl SessionCoordinator {
-    /// Build the text of an approval prompt: `title`, then the redacted tool arguments.
+    /// Build the text of an approval prompt: what `capabilities` allow beyond the workspace,
+    /// `title`, then the redacted tool arguments.
     ///
     /// Only an argument name starts in the first column. Further lines of a value are indented,
     /// so a value cannot pass for another argument, and each value is cut on its own, so a long
     /// one cannot push another argument out of the prompt.
-    pub(super) fn approval_summary(&self, title: &str, arguments: &Value) -> String {
+    pub(super) fn approval_summary(
+        &self,
+        title: &str,
+        capabilities: &[CapabilitySpec],
+        arguments: &Value,
+    ) -> String {
         let (fields, hidden_fields) = match arguments {
             Value::Object(map) if !map.is_empty() => {
                 let fields: Vec<(String, String)> = map
@@ -45,7 +52,10 @@ impl SessionCoordinator {
         };
 
         let value_limit = fair_value_limit(fields.iter().map(|(_, value)| value.len()).collect());
-        let mut summary = title.to_owned();
+        let mut summary = match wide_authority_notice(capabilities) {
+            Some(notice) => format!("{notice}: {title}"),
+            None => title.to_owned(),
+        };
         for (label, value) in &fields {
             let (shown, hidden_bytes) = cut_at_char_boundary(value, value_limit);
             summary.push('\n');

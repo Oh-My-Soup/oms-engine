@@ -343,6 +343,16 @@ impl SessionArena {
                 &&& forall|i: int| 0 <= i < old(self).entries_view().len() ==>
                     final(self).entries_view()[i] == old(self).entries_view()[i]
             },
+            res.is_ok() ==> final(self).entries_view() == old(self).entries_view().push(ArenaEntry {
+                idx: res.unwrap(),
+                parent,
+                branch_id,
+                kind,
+                payload_digest,
+                token_cost,
+                exchange_group_id,
+                protected,
+            }),
             res.is_err() ==> (
                 final(self).entries_view() == old(self).entries_view()
                 && final(self).revision_spec() == old(self).revision_spec()
@@ -600,6 +610,45 @@ pub open spec fn total_retained_cost_spec(
         + if cut_idx > 0 { summary_cost as int } else { 0 }
 }
 
+/// Arena indices of the retained entries in `branch[0..prefix_len]`, in branch order.
+pub open spec fn retained_indices_prefix(
+    entries: Seq<ArenaEntry>,
+    branch: Seq<usize>,
+    cut_idx: int,
+    prefix_len: int,
+) -> Seq<usize>
+    decreases prefix_len,
+{
+    if prefix_len <= 0 || prefix_len > branch.len() {
+        Seq::<usize>::empty()
+    } else {
+        let prev = retained_indices_prefix(entries, branch, cut_idx, prefix_len - 1);
+        let k = prefix_len - 1;
+        if is_retained_position(entries, branch, cut_idx, k) {
+            prev.push(branch[k])
+        } else {
+            prev
+        }
+    }
+}
+
+/// Spec: `cut_idx` is a usable cut. It splits no exchange and its real cost fits the budget.
+pub open spec fn compaction_cut_feasible(
+    entries: Seq<ArenaEntry>,
+    branch: Seq<usize>,
+    cut_idx: int,
+    summary_cost: u64,
+    context_limit: u64,
+) -> bool {
+    &&& 0 <= cut_idx
+    &&& cut_idx <= branch.len()
+    &&& cut_respects_atomic_exchanges(entries, branch, cut_idx)
+    &&& fits_compaction_budget(
+        total_retained_cost_spec(entries, branch, cut_idx, summary_cost),
+        context_limit as int,
+    )
+}
+
 /// Verified compaction projection plan over a selected session branch.
 #[derive(Debug, Clone)]
 pub struct CompactionPlan {
@@ -611,6 +660,49 @@ pub struct CompactionPlan {
     pub retained_indices: Vec<usize>,
     pub retained_cost: u64,
     pub context_limit: u64,
+}
+
+/// Spec: `plan` is the exact projection of `branch` at the first usable cut.
+pub open spec fn compaction_plan_valid_spec(
+    entries: Seq<ArenaEntry>,
+    branch: Seq<usize>,
+    summary_cost: u64,
+    plan: CompactionPlan,
+) -> bool {
+    // The cut lies on the branch, splits no exchange and fits the budget.
+    &&& compaction_cut_feasible(entries, branch, plan.cut_idx as int, summary_cost, plan.context_limit)
+    // `retained_cost` is the real sum.
+    &&& (plan.retained_cost as int)
+        == total_retained_cost_spec(entries, branch, plan.cut_idx as int, summary_cost)
+    // The retained entries are the suffix after the cut plus every protected entry before it.
+    &&& plan.retained_indices@
+        == retained_indices_prefix(entries, branch, plan.cut_idx as int, branch.len() as int)
+    // Every other branch entry is counted as compacted.
+    &&& plan.retained_indices@.len() + plan.compacted_entry_count == branch.len()
+    // No smaller cut would do.
+    &&& forall|earlier: int| 0 <= earlier < plan.cut_idx ==>
+        !(#[trigger] compaction_cut_feasible(entries, branch, earlier, summary_cost, plan.context_limit))
+}
+
+/// Spec: `res` is a valid plan for `branch`, or no usable cut of `branch` exists.
+pub open spec fn compaction_outcome_spec(
+    entries: Seq<ArenaEntry>,
+    branch: Seq<usize>,
+    summary_cost: u64,
+    context_limit: u64,
+    res: Result<CompactionPlan, KernelError>,
+) -> bool {
+    match res {
+        Ok(plan) => {
+            &&& plan.context_limit == context_limit
+            &&& compaction_plan_valid_spec(entries, branch, summary_cost, plan)
+        },
+        Err(error) => {
+            &&& error == KernelError::CompactionBudgetInfeasible
+            &&& forall|cut_idx: int|
+                !(#[trigger] compaction_cut_feasible(entries, branch, cut_idx, summary_cost, context_limit))
+        },
+    }
 }
 
 /// Evaluates retained cost for a candidate `cut_idx` without arithmetic overflow.
@@ -720,6 +812,13 @@ fn build_retained_indices(
         forall|k: int| 0 <= k < branch@.len()
             && arena.entries_view()[#[trigger] branch@[k] as int].protected ==>
                 exists|j: int| 0 <= j < res.0@.len() && (#[trigger] res.0@[j]) == branch@[k],
+        // The result is exactly the retained part of the branch, in branch order.
+        res.0@ == retained_indices_prefix(
+            arena.entries_view(),
+            branch@,
+            cut_idx as int,
+            branch@.len() as int,
+        ),
 {
     let n = branch.len();
     let entries = arena.entries();
@@ -739,8 +838,15 @@ fn build_retained_indices(
             forall|i: int| 0 <= i < k
                 && arena.entries_view()[#[trigger] branch@[i] as int].protected ==>
                     exists|j: int| 0 <= j < retained_indices@.len() && (#[trigger] retained_indices@[j]) == branch@[i],
+            retained_indices@ == retained_indices_prefix(
+                arena.entries_view(),
+                branch@,
+                cut_idx as int,
+                k as int,
+            ),
         decreases n - k,
     {
+        let ghost kept_before = retained_indices@;
         let idx_in_arena = branch[k];
         if k >= cut_idx || entries[idx_in_arena].protected {
             let ghost old_len = retained_indices@.len();
@@ -761,6 +867,19 @@ fn build_retained_indices(
             }
         } else {
             compacted_count = compacted_count + 1;
+        }
+        proof {
+            let position = k as int;
+            assert(kept_before
+                == retained_indices_prefix(arena.entries_view(), branch@, cut_idx as int, position));
+            assert(retained_indices@
+                == if is_retained_position(arena.entries_view(), branch@, cut_idx as int, position) {
+                    kept_before.push(branch@[position])
+                } else {
+                    kept_before
+                });
+            assert(retained_indices@
+                == retained_indices_prefix(arena.entries_view(), branch@, cut_idx as int, position + 1));
         }
         k = k + 1;
     }
@@ -792,6 +911,7 @@ fn search_compaction_cut(
                 (#[trigger] plan.retained_indices@[j] as int) < arena.entries_view().len()
         },
         res.is_err() ==> res == Err::<CompactionPlan, KernelError>(KernelError::CompactionBudgetInfeasible),
+        compaction_outcome_spec(arena.entries_view(), branch@, summary_cost, context_limit, res),
 {
     let n = branch.len();
     let entries = arena.entries();
@@ -804,6 +924,11 @@ fn search_compaction_cut(
             n == branch@.len(),
             n > 0,
             forall|j: int| 0 <= j < n ==> (#[trigger] branch@[j] as int) < arena.entries_view().len(),
+            forall|c: int| 0 <= c < cut_idx ==>
+                !(#[trigger] compaction_cut_feasible(arena.entries_view(), branch@, c, summary_cost, context_limit)),
+        ensures
+            forall|c: int|
+                !(#[trigger] compaction_cut_feasible(arena.entries_view(), branch@, c, summary_cost, context_limit)),
         decreases n - cut_idx,
     {
         let respects_atomic = if cut_idx > 0 && cut_idx < n {
@@ -813,6 +938,10 @@ fn search_compaction_cut(
         } else {
             true
         };
+        proof {
+            assert(respects_atomic
+                == cut_respects_atomic_exchanges(arena.entries_view(), branch@, cut_idx as int));
+        }
 
         if respects_atomic {
             if let Some(retained_cost) =
@@ -820,6 +949,15 @@ fn search_compaction_cut(
             {
                 let (retained_indices, compacted_count) =
                     build_retained_indices(arena, branch, cut_idx);
+                proof {
+                    assert(compaction_cut_feasible(
+                        arena.entries_view(),
+                        branch@,
+                        cut_idx as int,
+                        summary_cost,
+                        context_limit,
+                    ));
+                }
 
                 return Ok(CompactionPlan {
                     source_revision: expected_source_rev,
@@ -831,6 +969,15 @@ fn search_compaction_cut(
                     context_limit,
                 });
             }
+        }
+        proof {
+            assert(!compaction_cut_feasible(
+                arena.entries_view(),
+                branch@,
+                cut_idx as int,
+                summary_cost,
+                context_limit,
+            ));
         }
         if cut_idx == n {
             break;
@@ -846,11 +993,15 @@ fn search_compaction_cut(
 /// Guarantees:
 /// 1. Rejects stale source revisions (`arena.revision() != expected_source_rev` -> `StaleSourceRevision`).
 /// 2. Compaction projection belongs strictly to the selected branch ancestry (`walk_branch_oldest_first`).
-/// 3. Never splits an atomic exchange group (`cut_respects_atomic_exchanges`).
-/// 4. Preserves all `protected` entries in `retained_indices`.
+/// 3. Never cuts between two neighbours of the same exchange group (`cut_respects_atomic_exchanges`).
+///    Exchanges stay whole when the caller keeps the entries of a group adjacent and protects all
+///    or none of them (`proof::session::lemma_compaction_plan_keeps_exchanges_whole`).
+/// 4. Preserves all `protected` entries in `retained_indices`, in branch order.
 /// 5. Terminates under strictly decreasing measure `branch.len() - cut_idx`.
-/// 6. Satisfies exact widened integer bound `5 * retained_cost <= 4 * context_limit`.
-/// 7. Returns typed `Err(KernelError::CompactionBudgetInfeasible)` when no valid cut fits the budget.
+/// 6. Satisfies exact widened integer bound `5 * retained_cost <= 4 * context_limit`, where
+///    `retained_cost` is the real sum of the retained entries and the summary.
+/// 7. Returns a plan whenever a valid cut fits the budget, and typed
+///    `Err(KernelError::CompactionBudgetInfeasible)` only when none does.
 pub fn plan_compaction(
     arena: &SessionArena,
     branch_tip: usize,
@@ -873,6 +1024,19 @@ pub fn plan_compaction(
             &&& forall|j: int| 0 <= j < plan.retained_indices@.len() ==>
                 (#[trigger] plan.retained_indices@[j] as int) < arena.entries_view().len()
         },
+        (arena.revision_spec() == expected_source_rev && branch_tip >= arena.entries_view().len()) ==>
+            res == Err::<CompactionPlan, KernelError>(KernelError::EmptyBranch),
+        // `lemma_branch_chain_unique` shows that a tip has only one such branch.
+        (arena.revision_spec() == expected_source_rev && branch_tip < arena.entries_view().len()) ==>
+            exists|branch: Seq<usize>|
+                (#[trigger] branch_chain_valid_spec(arena.entries_view(), branch, branch_tip))
+                    && compaction_outcome_spec(
+                    arena.entries_view(),
+                    branch,
+                    summary_cost,
+                    context_limit,
+                    res,
+                ),
 {
     if arena.revision() != expected_source_rev {
         return Err(KernelError::StaleSourceRevision);
@@ -881,6 +1045,9 @@ pub fn plan_compaction(
         Ok(b) => b,
         Err(e) => return Err(e),
     };
+    proof {
+        assert(branch_chain_valid_spec(arena.entries_view(), branch@, branch_tip));
+    }
     search_compaction_cut(
         arena,
         branch.as_slice(),

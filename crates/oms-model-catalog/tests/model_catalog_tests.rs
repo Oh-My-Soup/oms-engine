@@ -20,9 +20,9 @@ use std::{
 
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, ContentBlock, ContentDigest,
-    MessageRole, PromptCacheRoutingKey, ProviderAccountAffinity, ProviderEvent,
-    ProviderFinishReason, ProviderRequestPlan, RedirectPolicy, RunId, SecretHandleId, SessionId,
-    TurnId,
+    CredentialScope, HttpBrokerRequest, MessageRole, PromptCacheRoutingKey,
+    ProviderAccountAffinity, ProviderEvent, ProviderFinishReason, ProviderRequestPlan,
+    RedirectPolicy, RunId, SecretHandleId, SessionId, TurnId,
 };
 use oms_model_catalog::{
     load_live_model_from_agent_dir, load_live_model_from_agent_dir_with_env,
@@ -30,8 +30,9 @@ use oms_model_catalog::{
 };
 use oms_provider_openai::{
     MaxTokensField, OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
-    encode_chat_completions_request, encode_responses_request,
+    PROVIDER_MODULE_ID, encode_chat_completions_request, encode_responses_request,
 };
+use oms_sdk::{HttpCredentialBroker as _, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
     StreamingLiteralRedactor, canonical_origin,
@@ -113,7 +114,8 @@ fn build_scoped_broker_for_url(
                 vec![origin],
                 vec![parsed.path().to_owned()],
             )
-            .expect("secret entry"),
+            .expect("secret entry")
+            .with_max_redirect_policy(RedirectPolicy::SameOriginOnly),
         )
         .expect("register secret");
 
@@ -290,6 +292,102 @@ fn catalog_key_shorter_than_eight_bytes_is_not_a_redaction_rule() {
     assert_eq!(
         long.redactor.redact_bytes(b"key localxxx"),
         b"key [REDACTED]"
+    );
+}
+
+#[tokio::test]
+async fn catalog_key_is_bound_to_its_account_and_endpoint_and_can_be_retargeted() {
+    let load = |api_key: &str| {
+        let models_yml = format!(
+            "providers:\n  local:\n    baseUrl: https://llm.example.com/v1\n    api: openai-completions\n    apiKey: \"{api_key}\"\n    models:\n      - id: mock\n        name: Mock\n"
+        );
+        load_live_model_from_yaml_strs(
+            Some("modelRoles:\n  default: local/mock\n"),
+            &models_yml,
+            None,
+            None,
+        )
+        .expect("load catalog")
+    };
+    let mut loaded = load("sk-catalog-account-one");
+    let account = loaded.profile.account_affinity().unwrap();
+    assert_eq!(
+        account,
+        load("sk-catalog-account-one")
+            .profile
+            .account_affinity()
+            .unwrap()
+    );
+    assert_ne!(
+        account,
+        load("sk-catalog-account-two")
+            .profile
+            .account_affinity()
+            .unwrap(),
+        "two keys of one provider are two accounts"
+    );
+    assert!(!format!("{loaded:?} {account}").contains("sk-catalog"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    loaded.retarget_endpoint(&endpoint).unwrap();
+    assert_eq!(loaded.profile.endpoint_url, endpoint);
+
+    let epochs = loaded.epochs.current();
+    let request = HttpBrokerRequest {
+        method: "POST".to_owned(),
+        url: endpoint,
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        secret_handle: Some(loaded.profile.secret_handle.clone()),
+        credential_header: None,
+        credential_prefix: Some("Bearer ".to_owned()),
+        credential_scope: Some(CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account,
+        }),
+        redirect_policy: RedirectPolicy::DenyAll,
+        timeout_ms: 5_000,
+        lease_epoch: epochs.lease_epoch,
+        policy_epoch: epochs.policy_epoch,
+        capability_epoch: epochs.capability_epoch,
+    };
+    let refused = [
+        HttpBrokerRequest {
+            credential_scope: None,
+            ..request.clone()
+        },
+        HttpBrokerRequest {
+            method: "GET".to_owned(),
+            ..request.clone()
+        },
+        HttpBrokerRequest {
+            url: "https://llm.example.com/v1/chat/completions".to_owned(),
+            ..request.clone()
+        },
+    ];
+    for request in refused {
+        let err = loaded.http_broker.execute_http(request).await.unwrap_err();
+        assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    }
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let headers = read_request_headers(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        headers.get("authorization").cloned()
+    });
+    let response = loaded.http_broker.execute_http(request).await.unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        server.await.unwrap().as_deref(),
+        Some("Bearer sk-catalog-account-one")
     );
 }
 

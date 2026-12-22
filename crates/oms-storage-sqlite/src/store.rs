@@ -16,28 +16,44 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 
 use crate::schema::{
-    MoveState, UNSCOPED_BLOB_SCOPE, configure_pragmas, i64_to_u64, initialize_schema, sqlite_err,
-    u64_to_i64,
+    UNSCOPED_BLOB_SCOPE, configure_pragmas, i64_to_u64, initialize_schema, sqlite_err, u64_to_i64,
 };
 
 mod blobs;
+mod compaction_epoch;
 mod database_file;
+mod effect_step;
 mod exchange_commit;
 mod fork;
 mod id_counters;
 mod journal;
 mod lease;
+mod memory_erasure;
 mod pending_work;
 mod receipts;
+mod replay_attachments;
 mod retention;
+mod store_counters;
 
+pub use blobs::BlobCollection;
 pub(crate) use blobs::{persist_verified_blob_tx, verify_blob_persisted_tx};
 pub(crate) use database_file::{harden_sqlite_db_files, prepare_private_sqlite_path};
+pub use effect_step::{EffectStepCommit, ReceiptDeliveryUpdate};
 pub use exchange_commit::GroupedExchangeCommit;
 pub use fork::SessionForkLineage;
 pub use id_counters::SessionIdCounters;
+pub(crate) use id_counters::{
+    advance_id_counters_tx, load_stored_id_counters_conn, validate_id_counters,
+};
+use lease::check_and_bump_fence_tx;
+pub use memory_erasure::{MODE_GATE_KEY_MARKER, MemoryErasure};
 pub use receipts::StoredInjectionReceipt;
 pub(crate) use receipts::insert_injection_receipt_for_effect_tx;
+pub use replay_attachments::StoredReplayAttachment;
+pub(crate) use replay_attachments::{
+    insert_replay_attachment_tx, load_replay_attachment_rows_conn,
+};
+pub use retention::ScopedRetentionRecord;
 
 /// Paginated session summary returned by [`SqliteSessionStore::list_sessions`] (Astra `L2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +212,8 @@ impl SqliteSessionStore {
         }
     }
 
+    /// Create the session, or replace its header. For an existing session, the lease and the
+    /// revision in `header` are the fence, and the stored revision advances.
     fn upsert_header_sync(&self, header: &SessionHeader) -> Result<(), SdkError> {
         if header.lease_epoch.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
@@ -204,97 +222,54 @@ impl SqliteSessionStore {
         }
 
         let session_id_i64 = u64_to_i64(header.session_id.as_u64(), "session_id")?;
-        let revision_i64 = u64_to_i64(header.revision, "revision")?;
-        let lease_holder_i64 = u64_to_i64(header.lease_holder.as_u64(), "lease_holder")?;
-        let lease_epoch_i64 = u64_to_i64(header.lease_epoch.as_u64(), "lease_epoch")?;
-        let header_json = serde_json::to_string(header).map_err(|error| {
-            SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
-        })?;
 
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let existing: Option<(i64, i64, i64, i64, String)> = tx
+        let exists: Option<i64> = tx
             .query_row(
-                "SELECT revision, lease_holder, lease_epoch, lease_valid, move_state
-                 FROM sessions WHERE session_id = ?1",
+                "SELECT 1 FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
+                |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
 
-        match existing {
-            None => {
-                tx.execute(
-                    "INSERT INTO sessions
-                        (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
-                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, 1, 'Active')",
-                    params![
-                        session_id_i64,
-                        header_json,
-                        revision_i64,
-                        lease_holder_i64,
-                        lease_epoch_i64
-                    ],
-                )
-                .map_err(sqlite_err)?;
-            }
-            Some((obs_rev, obs_holder, obs_epoch, lease_valid, move_state_str)) => {
-                if lease_valid != 1 {
-                    return Err(SdkError::StaleEpoch(format!(
-                        "session {} lease is invalidated",
-                        header.session_id
-                    )));
-                }
-                if obs_holder != lease_holder_i64 || obs_epoch != lease_epoch_i64 {
-                    return Err(SdkError::StaleEpoch(format!(
-                        "upsert_header rejected for session {}: lease mismatch (holder={}, epoch={})",
-                        header.session_id, obs_holder, obs_epoch
-                    )));
-                }
-                let move_state = MoveState::from_db_str(&move_state_str)?;
-                if !move_state.permits_mutation() {
-                    return Err(SdkError::FenceConflict(format!(
-                        "session {} move_state is {}",
-                        header.session_id,
-                        move_state.as_str()
-                    )));
-                }
-                if revision_i64 < obs_rev {
-                    return Err(SdkError::FenceConflict(format!(
-                        "upsert_header stale revision for session {}: provided {}, observed {}",
-                        header.session_id, revision_i64, obs_rev
-                    )));
-                }
-                tx.execute(
-                    "UPDATE sessions
-                     SET header_json = ?1, revision = ?2
-                     WHERE session_id = ?3
-                       AND lease_holder = ?4
-                       AND lease_epoch = ?5
-                       AND lease_valid = 1
-                       AND move_state = 'Active'",
-                    params![
-                        header_json,
-                        revision_i64,
-                        session_id_i64,
-                        lease_holder_i64,
-                        lease_epoch_i64
-                    ],
-                )
-                .map_err(sqlite_err)?;
-            }
+        if exists.is_none() {
+            let header_json = header_to_json(header)?;
+            tx.execute(
+                "INSERT INTO sessions
+                    (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, 1, 'Active')",
+                params![
+                    session_id_i64,
+                    header_json,
+                    u64_to_i64(header.revision, "revision")?,
+                    u64_to_i64(header.lease_holder.as_u64(), "lease_holder")?,
+                    u64_to_i64(header.lease_epoch.as_u64(), "lease_epoch")?
+                ],
+            )
+            .map_err(sqlite_err)?;
+        } else {
+            let mut updated = header.clone();
+            updated.revision = check_and_bump_fence_tx(
+                &tx,
+                &StorageFence {
+                    session_id: header.session_id,
+                    branch_id: header.active_branch_id,
+                    writer_id: header.lease_holder,
+                    expected_rev: header.revision,
+                    expected_lease_epoch: header.lease_epoch,
+                },
+                true,
+            )?;
+            tx.execute(
+                "UPDATE sessions SET header_json = ?1 WHERE session_id = ?2",
+                params![header_to_json(&updated)?, session_id_i64],
+            )
+            .map_err(sqlite_err)?;
         }
 
         tx.commit().map_err(sqlite_err)?;
@@ -333,6 +308,11 @@ impl SqliteSessionStore {
         }
         Ok(out)
     }
+}
+
+fn header_to_json(header: &SessionHeader) -> Result<String, SdkError> {
+    serde_json::to_string(header)
+        .map_err(|error| SdkError::Internal(format!("failed to serialize SessionHeader: {error}")))
 }
 
 #[async_trait]

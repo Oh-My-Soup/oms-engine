@@ -1,7 +1,10 @@
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
-use crate::authority::{ApprovalBinding, ApprovalContext, DenyReason, PolicyDecision};
+use crate::authority::{
+    ApprovalBinding, ApprovalContext, DenyReason, PolicyDecision, project_public_event_spec,
+    secret_handle_visible_spec,
+};
 use crate::authority::{
     ApprovalMode, AuthorityLayers, CapabilitySet, InternalEvent, PolicyEvalInput, ResourceScope,
     evaluate_policy, project_public_event, project_unprivileged_public_event,
@@ -188,10 +191,27 @@ pub fn verified_policy_precedence_witness(
     }));
 }
 
+/// Proves that a public event does not depend on a secret handle that the viewer may not use:
+/// two internal events that differ only in such a handle look the same.
+pub proof fn lemma_public_event_hides_unauthorized_handle(
+    first: InternalEvent,
+    second: InternalEvent,
+    viewer_caps: CapabilitySet,
+)
+    requires
+        second == (InternalEvent { secret_handle: second.secret_handle, ..first }),
+        first.secret_handle.is_some(),
+        second.secret_handle.is_some(),
+        !secret_handle_visible_spec(first.secret_handle.unwrap(), viewer_caps),
+        !secret_handle_visible_spec(second.secret_handle.unwrap(), viewer_caps),
+    ensures
+        project_public_event_spec(first, viewer_caps) == project_public_event_spec(second, viewer_caps),
+{
+}
+
 /// Verified executable check of public event secret-stripping projection.
 pub fn verified_public_event_projection_witness(internal: InternalEvent) {
     let _pub_ev = project_unprivileged_public_event(&internal);
-    assert(!_pub_ev.contains_raw_secret_fields());
     assert(_pub_ev.authorized_secret_handle.is_none());
 
     let wrong_scope = CapabilitySet {
@@ -200,7 +220,6 @@ pub fn verified_public_event_projection_witness(internal: InternalEvent) {
         secret_scope: ResourceScope::Empty,
     };
     let _pub_ev2 = project_public_event(&internal, &wrong_scope);
-    assert(!_pub_ev2.contains_raw_secret_fields());
     assert(_pub_ev2.authorized_secret_handle.is_none());
 }
 

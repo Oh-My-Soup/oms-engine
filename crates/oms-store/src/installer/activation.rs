@@ -1,6 +1,6 @@
 //! Switches the active generation of a context together with its lockfile.
 
-use std::{fs, path::Path};
+use std::{fs, io::ErrorKind, path::Path};
 
 use oms_contracts::{ArtifactDigest, ExecutionContextScope, PolicyEpoch};
 
@@ -12,9 +12,11 @@ use super::{
 };
 use crate::{
     clock::now_unix_secs,
-    durable_files::{atomic_write_file, ensure_private_dir},
+    durable_files::atomic_write_file,
     error::StoreError,
+    grants::tools_exceeding_capabilities,
     lockfile::{LockedModuleEntry, ProjectLockfile},
+    private_dir::ensure_trusted_dir,
 };
 
 impl StoreManager {
@@ -46,12 +48,13 @@ impl StoreManager {
         verify_generation_integrity(&generation_dir, &receipt)?;
 
         // Require explicit context-bound local grant (R21, B5).
-        let _grant = self.grant_store.require_authorized(
+        let grant = self.grant_store.require_authorized(
             &receipt.identity,
             context,
             &receipt.target.requested_capabilities,
             policy_epoch,
         )?;
+        tools_exceeding_capabilities(&receipt.discovered_tools, &grant.capabilities)?;
         let grant_check = self.grant_store.is_authorized(
             &receipt.identity,
             context,
@@ -76,12 +79,18 @@ impl StoreManager {
 
     /// Consistently update BOTH the active module pointer and the active context's
     /// resolution-only `oms.lock` for a verified generation receipt.
+    ///
+    /// The new pointer is first written to `pending/`. If the process stops between the two
+    /// updates, [`Self::finish_interrupted_activation`] completes them from there.
     pub(super) fn activate_generation_in_context(
         &self,
         receipt: &GenerationReceipt,
         context: &ExecutionContextScope,
         policy_epoch: PolicyEpoch,
     ) -> Result<(), StoreError> {
+        ensure_trusted_dir(&self.data_root)?;
+        let _activation_lock = self.lock_activation()?;
+
         // Prepare and validate the updated resolution-only `oms.lock` in memory BEFORE
         // mutating either on-disk state file.
         let lockfile_path = self.lockfile_path_for_context(context);
@@ -101,7 +110,7 @@ impl StoreManager {
         };
 
         let active_dir = self.active_dir_for_context(context);
-        ensure_private_dir(&active_dir)?;
+        ensure_trusted_dir(&active_dir)?;
         let pointer_path = self.active_pointer_path(pointer.identity.module_id.as_str(), context);
         let previous_pointer_bytes = match fs::symlink_metadata(&pointer_path) {
             Ok(meta) if !meta.file_type().is_symlink() => {
@@ -121,7 +130,7 @@ impl StoreManager {
                     ),
                 });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(StoreError::io(
                     format!("lstat active pointer '{}'", pointer_path.display()),
@@ -130,7 +139,10 @@ impl StoreManager {
             }
         };
 
-        self.write_active_pointer(&pointer, context)?;
+        let pending_path = self.pending_pointer_path(pointer.identity.module_id.as_str(), context);
+        let pointer_bytes = serde_json::to_vec_pretty(&pointer)?;
+        atomic_write_file(&pending_path, &pointer_bytes, 0o600)?;
+        atomic_write_file(&pointer_path, &pointer_bytes, 0o600)?;
         if let Err(lock_err) = atomic_write_file(&lockfile_path, lockfile_toml.as_bytes(), 0o600) {
             // Best-effort rollback of the active pointer if persisting the lockfile fails.
             let rollback = match previous_pointer_bytes {
@@ -141,19 +153,48 @@ impl StoreManager {
             };
             return Err(lockfile_write_error(lock_err, &pointer_path, rollback));
         }
-        Ok(())
+        remove_if_exists(&pending_path)
     }
 
-    fn write_active_pointer(
+    /// Complete an activation of the module in `receipt` that stopped after the pointer was
+    /// switched but before `oms.lock` was written.
+    ///
+    /// Only the pointer that the interrupted activation left in `pending/` proves this. Without
+    /// it, a lockfile that disagrees with the pointer is reported as tampering.
+    pub(super) fn finish_interrupted_activation(
         &self,
-        pointer: &ActiveModulePointer,
+        receipt: &GenerationReceipt,
         context: &ExecutionContextScope,
     ) -> Result<(), StoreError> {
-        let active_dir = self.active_dir_for_context(context);
-        ensure_private_dir(&active_dir)?;
-        let pointer_path = self.active_pointer_path(pointer.identity.module_id.as_str(), context);
-        let bytes = serde_json::to_vec_pretty(pointer)?;
-        atomic_write_file(&pointer_path, &bytes, 0o600)
+        let module_id = receipt.identity.module_id.as_str();
+        let pending_path = self.pending_pointer_path(module_id, context);
+        if !pending_path.exists() {
+            return Ok(());
+        }
+        let _activation_lock = self.lock_activation()?;
+        // A running activation may have finished while this one waited for the lock.
+        if !pending_path.exists() {
+            return Ok(());
+        }
+        let pending: ActiveModulePointer = load_json_no_symlink(&pending_path)?;
+        let active = self.active_module(module_id, context)?;
+        if pending == active && active.identity == receipt.identity {
+            let lockfile_path = self.lockfile_path_for_context(context);
+            let mut lockfile = ProjectLockfile::load_or_new(&lockfile_path)?;
+            lockfile.upsert_entry(LockedModuleEntry::from_signed_target(&receipt.target));
+            atomic_write_file(&lockfile_path, lockfile.to_toml_string()?.as_bytes(), 0o600)?;
+        }
+        remove_if_exists(&pending_path)
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), StoreError> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(StoreError::io(
+            format!("remove '{}'", path.display()),
+            error,
+        )),
+        Ok(()) | Err(_) => Ok(()),
     }
 }
 
@@ -183,7 +224,7 @@ mod tests {
     fn disk_full(context: &str) -> StoreError {
         StoreError::io(
             context,
-            std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full"),
+            std::io::Error::new(ErrorKind::StorageFull, "disk full"),
         )
     }
 

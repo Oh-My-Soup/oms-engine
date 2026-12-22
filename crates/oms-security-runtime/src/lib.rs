@@ -7,16 +7,22 @@
 //! - [`epochs`]: Shared monotonic [`LiveEpochFence`] fencing stale writers at broker pre-I/O.
 //! - [`http_broker`]: [`ScopedHttpCredentialBroker`] injecting credentials at the transport
 //!   boundary with explicit per-hop [`oms_contracts::RedirectPolicy`] reauthorization.
+//! - [`credential_bounds`]: provider instance, account, methods, redirects and expiry that a
+//!   credential is bound to.
 //! - [`fs_broker`]: [`ConfinedFsCapBroker`] enforcing dispatch-time epoch + handle revalidation
 //!   over [`oms_platform_fs_safe::ConfinedRoot`] (`openat2` `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`).
 
 #![forbid(unsafe_code)]
 
+pub mod account_tag;
+pub mod credential_bounds;
 pub mod epochs;
 pub mod fs_broker;
 pub mod http_broker;
 pub mod redactor;
 
+pub use account_tag::account_tag;
+pub use credential_bounds::CredentialBounds;
 pub use epochs::{LiveEpochFence, LiveEpochs};
 pub use fs_broker::{
     BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES,
@@ -27,6 +33,6 @@ pub use http_broker::{
     parse_canonical_origin, path_matches_prefixes,
 };
 pub use redactor::{
-    DEFAULT_MAX_PATTERN_BYTES, MIN_REDACTED_KEY_BYTES, ProtectedSecret, RedactorError,
-    StreamingLiteralRedactor, redact_whole,
+    DEFAULT_MAX_PATTERN_BYTES, MAX_PROTECTED_SECRET_BYTES, MIN_REDACTED_KEY_BYTES, ProtectedSecret,
+    RedactorError, StreamingLiteralRedactor, redact_whole,
 };

@@ -21,6 +21,14 @@ pub enum CrashFaultPoint {
     /// Abort immediately after transitioning a tool call to `Dispatched` in SQLite,
     /// before observing or recording any terminal outcome.
     AfterToolDispatchedBeforeOutcome,
+    /// Abort immediately after a provider response and the acknowledgement of its contributions
+    /// are stored in the journal, before any tool runs and before the exchange is adopted.
+    AfterProviderResponseBeforeAdoption,
+    /// Abort immediately before the commit that adopts an exchange into the transcript.
+    BeforeExchangeCommit,
+    /// Abort immediately after the commit that adopts an exchange into the transcript, before
+    /// the coordinator updates its own state.
+    AfterExchangeCommit,
 }
 
 /// Unified fail-closed error surface for `oms-runtime`.

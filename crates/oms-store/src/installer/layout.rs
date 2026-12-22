@@ -11,7 +11,7 @@ use oms_platform_fs_safe::ExtractLimits;
 
 use super::{integrity::load_json_no_symlink, records::ActiveModulePointer};
 use crate::{
-    durable_files::remove_tree_best_effort,
+    durable_files::{TEMP_FILE_PREFIX, remove_tree_best_effort},
     error::StoreError,
     grants::{HostGrantStore, execution_context_key},
     tuf::TufStateStore,
@@ -152,27 +152,42 @@ impl StoreManager {
         load_json_no_symlink(&pointer_path)
     }
 
-    /// Crash-recovery garbage collection for abandoned staging directories under `staging/`.
-    /// Returns the number of staging directories removed.
+    /// Directory holding the pointer of an activation that is being written (`pending/`).
+    pub(super) fn pending_pointer_path(
+        &self,
+        module_id: &str,
+        context: &ExecutionContextScope,
+    ) -> PathBuf {
+        self.data_root
+            .join("pending")
+            .join(context_dir_slug(context))
+            .join(format!("{}.json", safe_module_key(module_id)))
+    }
+
+    /// Crash-recovery garbage collection for abandoned staging directories under `staging/`,
+    /// and for temporary files of interrupted writes. Every install runs it first.
+    ///
+    /// Returns the number of staging directories removed. Does nothing while another install is
+    /// running.
     pub fn gc_staging(&self) -> Result<usize, StoreError> {
-        let staging_root = self.staging_dir();
-        if !staging_root.exists() {
+        if !self.staging_dir().exists() {
             return Ok(0);
         }
+        let Some(_staging_lock) = self.try_lock_staging()? else {
+            return Ok(0);
+        };
         let mut removed = 0usize;
-        let entries = fs::read_dir(&staging_root).map_err(|error| {
-            StoreError::io(format!("read_dir '{}'", staging_root.display()), error)
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                StoreError::io(
-                    format!("read_dir entry '{}'", staging_root.display()),
-                    error,
-                )
-            })?;
-            let path = entry.path();
+        for path in dir_entries(&self.staging_dir())? {
             remove_tree_best_effort(&path)?;
             removed += 1;
+        }
+        remove_temp_files(&self.manifests_dir())?;
+
+        let _activation_lock = self.lock_activation()?;
+        for parent in ["active", "locks", "pending"] {
+            for context_dir in dir_entries(&self.data_root.join(parent))? {
+                remove_temp_files(&context_dir)?;
+            }
         }
         Ok(removed)
     }
@@ -192,6 +207,31 @@ impl StoreManager {
     pub fn remove_all_managed_data(&self) -> Result<(), StoreError> {
         remove_tree_best_effort(&self.data_root)
     }
+}
+
+/// Paths inside `dir`, or nothing if it does not exist.
+fn dir_entries(dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    fs::read_dir(dir)
+        .and_then(|entries| entries.map(|entry| Ok(entry?.path())).collect())
+        .map_err(|error| StoreError::io(format!("read_dir '{}'", dir.display()), error))
+}
+
+/// Remove what an interrupted atomic write left in `dir`.
+fn remove_temp_files(dir: &Path) -> Result<(), StoreError> {
+    for path in dir_entries(dir)? {
+        let is_temp_file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(TEMP_FILE_PREFIX));
+        if is_temp_file {
+            fs::remove_file(&path)
+                .map_err(|error| StoreError::io(format!("remove '{}'", path.display()), error))?;
+        }
+    }
+    Ok(())
 }
 
 fn context_dir_slug(context: &ExecutionContextScope) -> String {

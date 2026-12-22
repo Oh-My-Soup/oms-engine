@@ -32,7 +32,7 @@ use crate::{
     error::StoreError,
     grants::{HostGrantStore, capability_is_satisfied_by, execution_context_key},
     installer::{InstalledModule, StoreManager},
-    trust::{SignedTargetEntry, TrustedStoreRoot, current_target_triple},
+    trust::{SignedTargetEntry, TrustedStoreRoot, current_target_triple, newest_target_for},
     tuf::{
         TufRemoteClient, TufRemoteStoreConfig, TufStateStore, artifact_digest_to_kernel,
         sha256_bytes_to_kernel_digest,
@@ -909,19 +909,9 @@ impl MultiStoreResolver {
                         }
                         None => None,
                     };
-                    let mut matching: Vec<&SignedTargetEntry> = targets
-                        .iter()
-                        .filter(|target| {
-                            target.module_id.as_str() == module_id
-                                && &target.target_triple == host_target
-                                && requested_ver
-                                    .as_ref()
-                                    .is_none_or(|wanted| &target.version == wanted)
-                        })
-                        .collect();
-                    matching.sort_by(|left, right| left.version.cmp(&right.version));
-
-                    if let Some(target) = matching.pop() {
+                    let newest =
+                        newest_target_for(targets, module_id, requested_ver.as_ref(), host_target);
+                    if let Some(target) = newest {
                         let req = build_kernel_grant_request(
                             &target.module_identity(),
                             active_context,

@@ -4,6 +4,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    pin::pin,
     sync::{Arc, Mutex},
 };
 
@@ -13,8 +14,8 @@ use oms_admin::{
     terminal_text::{TerminalTextFilter, clean_terminal_text, escape_json_controls},
 };
 use oms_contracts::{
-    AuthorizationDomain, BranchId, EngineEvent, EngineId, LeaseEpoch, ProviderAccountAffinity,
-    RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId,
+    AuthorizationDomain, BranchId, CapabilitySpec, CredentialScope, EngineEvent, LeaseEpoch,
+    ProviderAccountAffinity, RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId,
 };
 use oms_memory_local::LocalMemorySystem;
 use oms_model_catalog::{
@@ -23,17 +24,20 @@ use oms_model_catalog::{
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, DEFAULT_OPENAI_RESPONSES_ENDPOINT, OpenAiApiKind,
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, ThinkingCallback, resolve_chat_completions_endpoint,
+    OpenAiResponsesProvider, PROVIDER_MODULE_ID, ThinkingCallback,
+    resolve_chat_completions_endpoint,
 };
 use oms_runtime::{
-    AutoApproveTrustedChannel, DenyAllApprovalChannel, SessionCoordinator,
-    SessionCoordinatorConfig, SqliteContributionResolver, ToolHost, ToolRegistry,
-    readonly_workspace_authority_layers,
+    AutoApproveTrustedChannel, DenyAllApprovalChannel, RuntimeError, SessionCoordinator,
+    SessionCoordinatorConfig, SqliteContributionResolver, SqliteReplayPayloadStore, ToolHost,
+    ToolRegistry, TurnSummary, WasmComponentConfig, readonly_workspace_authority_layers,
 };
-use oms_sdk::{ContributionResolver, EpochProvider, Provider, SdkError, SessionStore};
+use oms_sdk::{
+    CancelSignal, ContributionResolver, EpochProvider, Provider, SdkError, SessionStore,
+};
 use oms_security_runtime::{
     BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs,
-    ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, account_tag, canonical_origin,
 };
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{HostGrantStore, StoreManager, execution_context_key, project_context_scope};
@@ -42,10 +46,13 @@ use url::Url;
 
 use crate::{
     CliResult, RunArgs,
+    interrupt::wait_for_interrupt,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
+        provider_capabilities,
     },
     redaction::{build_cli_api_key_redactor, scrub_text_with_optional_redactor},
+    retention_flush::flush_retention,
 };
 
 #[derive(Debug, Serialize)]
@@ -66,6 +73,13 @@ struct RunSummaryOutput {
     replayed_receipt_ids: Vec<String>,
     recovered_effects_count: usize,
     loaded_modules: Vec<String>,
+}
+
+/// Whether `path` is `dir` or below it, with symlinks resolved.
+pub(crate) fn is_inside(path: &Path, dir: &Path) -> bool {
+    let real_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    real_path.starts_with(real_dir)
 }
 
 /// Refuse a workspace that would let tools read the home directory, which holds provider keys.
@@ -111,16 +125,25 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         LocalMemorySystem::open(args.data_dir.join("memory.sqlite"))
             .map_err(|error| format!("failed to open memory.sqlite: {error}"))?,
     );
-    let grant_store = HostGrantStore::open(args.data_dir.join("grants.sqlite"))
+    let grant_store = HostGrantStore::open_for_data_dir(&args.data_dir)
         .map_err(|error| format!("failed to open grants.sqlite: {error}"))?;
 
-    grant_store
-        .assert_outside_project(&args.workspace)
-        .map_err(|error| format!("unsafe data-dir inside workspace: {error}"))?;
-    if let Some(ref proj) = project_path {
+    // The grant store of the default data directory is in a shared directory next to it, so check
+    // both locations.
+    for project in [Some(&args.workspace), project_path.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if is_inside(&args.data_dir, project) {
+            return Err(format!(
+                "unsafe --data-dir `{}` is inside `{}`",
+                args.data_dir.display(),
+                project.display()
+            ));
+        }
         grant_store
-            .assert_outside_project(proj)
-            .map_err(|error| format!("unsafe data-dir inside project context: {error}"))?;
+            .assert_outside_project(project)
+            .map_err(|error| format!("unsafe grant store location: {error}"))?;
     }
 
     // 2. Seed optional `--memory-note KEY=VAL` entries for `context_scope`.
@@ -210,8 +233,9 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         }
     });
 
-    let (provider, effective_model, redactor): (
+    let (provider, provider_needs, effective_model, redactor): (
         Arc<dyn Provider>,
+        Vec<CapabilitySpec>,
         String,
         Option<StreamingLiteralRedactor>,
     ) = if args.oms_catalog {
@@ -250,8 +274,9 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
             Some(thinking_cb),
             Some(ws_instructions),
         )?;
-        let model_id = loaded.profile.model_id.clone();
-        (prov, model_id, Some(loaded.redactor))
+        let needs =
+            provider_capabilities(&loaded.profile.endpoint_url, &loaded.profile.secret_handle)?;
+        (prov, needs, loaded.profile.model_id, Some(loaded.redactor))
     } else {
         let raw_endpoint = args
             .endpoint
@@ -310,13 +335,17 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         let secret_handle = SecretHandleId::new("openai-api-key")
             .map_err(|error| format!("invalid secret handle: {error}"))?;
 
-        let redactor = Some(build_cli_api_key_redactor(&api_key)?);
+        let needs = provider_capabilities(&resolved_endpoint, &secret_handle)?;
+        // Another key is another account, whose signed provider state must not be mixed in.
+        let affinity = ProviderAccountAffinity::new(format!("oms-cli-{}", account_tag(&api_key)))
+            .map_err(|error| format!("invalid account affinity: {error}"))?;
 
-        let mut http_broker = ScopedHttpCredentialBroker::new(epochs.clone())
-            .map_err(|error| format!("failed to construct HTTP credential broker: {error}"))?;
-        if let Some(ref api_redactor) = redactor {
-            http_broker = http_broker.with_redactor(api_redactor.clone());
-        }
+        let active_redactor = build_cli_api_key_redactor(&api_key)?;
+        let redactor = Some(active_redactor.clone());
+
+        let http_broker = ScopedHttpCredentialBroker::new(epochs.clone())
+            .map_err(|error| format!("failed to construct HTTP credential broker: {error}"))?
+            .with_redactor(active_redactor.clone());
         http_broker
             .register_secret(
                 BrokerSecretEntry::new(
@@ -327,7 +356,12 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                 )
                 .map_err(|error| {
                     format!("failed to register provider secret on HTTP broker: {error}")
-                })?,
+                })?
+                .with_allowed_methods(["POST"])
+                .with_credential_scope(CredentialScope {
+                    provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                    account: affinity.clone(),
+                }),
             )
             .map_err(|error| format!("failed to register secret entry: {error}"))?;
         let http_broker = Arc::new(http_broker);
@@ -336,8 +370,10 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         let contrib_resolver: Arc<dyn ContributionResolver> = Arc::new(
             SqliteContributionResolver::new(session_store.clone(), session_id, redactor.clone()),
         );
-        let affinity = ProviderAccountAffinity::new("oms-cli-local")
-            .map_err(|error| format!("invalid account affinity: {error}"))?;
+        let replay_store = Arc::new(
+            SqliteReplayPayloadStore::new(session_store.clone(), session_id)
+                .with_redactor(active_redactor),
+        );
 
         let any_provider = match api_kind {
             OpenAiApiKind::Responses => {
@@ -354,7 +390,8 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                             format!("failed to construct OpenAiResponsesProvider: {error}")
                         })?
                         .with_epoch_provider(epoch_provider)
-                        .with_contribution_resolver(contrib_resolver);
+                        .with_contribution_resolver(contrib_resolver)
+                        .with_replay_store(replay_store);
                 AnyOpenAiProvider::Responses(responses_provider)
             }
             OpenAiApiKind::ChatCompletions => {
@@ -373,11 +410,17 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
                         })?
                         .with_epoch_provider(epoch_provider)
                         .with_contribution_resolver(contrib_resolver)
+                        .with_replay_store(replay_store)
                         .with_thinking_callback(thinking_cb);
                 AnyOpenAiProvider::ChatCompletions(chat_provider)
             }
         };
-        (any_provider.into_arc_provider(), model_name, redactor)
+        (
+            any_provider.into_arc_provider(),
+            needs,
+            model_name,
+            redactor,
+        )
     };
 
     // 7. Load any requested verified confined modules under real OS confinement (`ToolHost`).
@@ -391,17 +434,19 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let store_mgr = StoreManager::new(args.data_dir.clone(), grant_store);
     let mut tool_host = ToolHost::new();
     let mut tool_registry = ToolRegistry::new();
+    tool_registry.watch_grants(store_mgr.grant_store().clone());
     let mut loaded_modules = Vec::new();
 
     for module_id in &args.modules {
         match tool_host
-            .load_active_from_store(
+            .load_active_from_store_any(
                 &store_mgr,
                 module_id,
                 &context_scope,
                 policy_epoch,
                 &auth_domain,
                 Arc::clone(&fs_broker),
+                WasmComponentConfig::default(),
                 &mut tool_registry,
             )
             .await
@@ -421,7 +466,9 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     }
 
     // 8. Build or recover `SessionCoordinator`.
-    let engine_id = EngineId::new(u64::from(std::process::id()).max(1));
+    let engine_id = session_store
+        .allocate_engine_id()
+        .map_err(|error| format!("failed to allocate an engine ID: {error}"))?;
     let mut coord_cfg =
         SessionCoordinatorConfig::new(engine_id, session_id, branch_id, &effective_model);
     coord_cfg.context_scope = context_scope.clone();
@@ -434,6 +481,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
 
     let output_redactor = redactor.clone();
     let mut builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
+        .with_provider_capabilities(provider_needs)
         .with_epochs(epochs)
         .with_local_memory(memory)
         .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
@@ -582,15 +630,19 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     });
 
     // 10. Execute turn & ALWAYS shut down confined tool processes cleanly.
-    let turn_res = coordinator.run_turn(&args.prompt).await;
+    let turn_res = run_turn_until_interrupted(&mut coordinator, &args.prompt).await;
     let shutdown_tools_res = coordinator.tools().shutdown_confined_tools().await;
     let shutdown_host_res = tool_host.shutdown_all().await;
+    let retention_warning = flush_retention(&mut coordinator, output_redactor.as_ref()).await;
     drop(coordinator);
     #[expect(
         clippy::let_underscore_must_use,
         reason = "a printer task panic is already reported; the turn result takes priority"
     )]
     let _ = event_task.await;
+    if let Some(warning) = retention_warning.filter(|_| stream_human_stdout) {
+        eprintln!("warning: {warning}");
+    }
 
     let summary = turn_res.map_err(|error| {
         let raw_msg = format!("turn execution failed: {error}");
@@ -646,6 +698,28 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     }
 
     Ok(())
+}
+
+/// Run one turn. Ctrl-C or SIGTERM cancels it, so that it still records its outcome in the journal
+/// and the tool processes are stopped. A second signal stops waiting for that.
+async fn run_turn_until_interrupted(
+    coordinator: &mut SessionCoordinator,
+    prompt: &str,
+) -> Result<TurnSummary, RuntimeError> {
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let mut turn = pin!(coordinator.run_turn_cancellable(prompt, cancel_signal));
+    tokio::select! {
+        biased;
+        finished = &mut turn => finished,
+        () = wait_for_interrupt() => {
+            cancel_tx.send_replace(true);
+            tokio::select! {
+                biased;
+                finished = &mut turn => finished,
+                () = wait_for_interrupt() => Err(RuntimeError::Cancelled),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -6,9 +6,9 @@ use std::{
 };
 
 use oms_contracts::{
-    ArtifactDigest, AuthorizationDomain, BatchId, BranchId, EffectId, EngineEvent, EngineId,
-    ExecutionContextScope, LogicalCallId, RunId, SESSION_SCHEMA_VERSION, SessionHeader, SessionId,
-    TurnId,
+    ArtifactDigest, AuthorizationDomain, BatchId, BranchId, CapabilitySpec, EffectId, EngineEvent,
+    EngineId, ExecutionContextScope, LogicalCallId, RunId, SESSION_SCHEMA_VERSION, SessionHeader,
+    SessionId, TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator,
@@ -26,8 +26,10 @@ use tokio::sync::broadcast;
 use super::{
     approval::{ApprovalPolicyConfig, DenyAllApprovalChannel},
     contribution_blobs::ContributionBlobLoader,
-    events::publish_event,
-    session::{SessionCoordinator, now_unix_ms},
+    events::{ObserverLosses, publish_event},
+    late_evidence::LateEvidence,
+    retention::RetentionWorker,
+    session::{SessionCoordinator, UserMessageState, now_unix_ms},
 };
 use crate::{
     error::{CrashFaultPoint, RuntimeError},
@@ -110,6 +112,7 @@ pub struct SessionCoordinatorBuilder {
     pub(super) config: SessionCoordinatorConfig,
     pub(super) store: SqliteSessionStore,
     provider: Arc<dyn Provider>,
+    provider_capabilities: Vec<CapabilitySpec>,
     pub(super) epochs: LiveEpochFence,
     memory: Option<Arc<dyn MemorySystem>>,
     contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
@@ -139,6 +142,7 @@ impl SessionCoordinatorBuilder {
             config,
             store,
             provider,
+            provider_capabilities: Vec::new(),
             epochs: LiveEpochFence::initial(),
             memory: None,
             contribution_loader: None,
@@ -156,6 +160,16 @@ impl SessionCoordinatorBuilder {
             pre_tool_io_hook: None,
             revoked_scopes: Vec::new(),
         }
+    }
+
+    /// Declare which origin the provider connects to and which secret it uses, from the trusted
+    /// provider configuration. The kernel checks these before every request.
+    ///
+    /// Only `NetworkConnect` and `SecretUse` are admitted. With an empty list only the plan and
+    /// the epochs of a request are checked.
+    pub fn with_provider_capabilities(mut self, capabilities: Vec<CapabilitySpec>) -> Self {
+        self.provider_capabilities = capabilities;
+        self
     }
 
     pub fn with_epochs(mut self, epochs: LiveEpochFence) -> Self {
@@ -330,7 +344,6 @@ impl SessionCoordinatorBuilder {
             prompt_budget_bytes: self.config.prompt_budget_bytes,
             max_turn_steps: self.config.max_turn_steps,
             native_correlation_policy: self.config.native_correlation_policy,
-            retrieve_memory_on_resume: self.config.retrieve_memory_on_resume,
             store: self.store,
             epochs: self.epochs,
             writer_lease_epoch: header.lease_epoch,
@@ -339,6 +352,7 @@ impl SessionCoordinatorBuilder {
             contribution_loader: self.contribution_loader,
             planner: self.planner,
             provider: self.provider,
+            provider_capabilities: self.provider_capabilities,
             middlewares: self.middlewares,
             post_approval_middlewares: self.post_approval_middlewares,
             observers: self.observers,
@@ -358,15 +372,22 @@ impl SessionCoordinatorBuilder {
             active_compacted_transcript: None,
             last_replay: None,
             session_start_memory_retrieved: false,
-            resumed_from_storage: false,
+            retrieve_memory_every_run: true,
             historical_middleware_injection_ids: BTreeSet::new(),
             active_run: Arc::new(std::sync::Mutex::new(None)),
+            user_message_state: UserMessageState::NotCommitted,
+            needs_reconciliation: false,
+            observer_losses: std::sync::Mutex::new(ObserverLosses::default()),
+            retention: RetentionWorker::default(),
+            late_evidence: LateEvidence::default(),
             next_run_id: RunId::new(id_counters.next_run_id),
-            next_turn_id: TurnId::initial(),
+            next_turn_id: TurnId::new(id_counters.next_turn_id),
             next_attempt_id: oms_contracts::AttemptId::new(id_counters.next_attempt_id),
             next_batch_id: BatchId::new(id_counters.next_batch_id),
-            next_effect_id: EffectId::initial(),
-            logical_call_id_alloc: KernelLogicalCallIdAllocator::starting_at_one(),
+            next_effect_id: EffectId::new(id_counters.next_effect_id),
+            logical_call_id_alloc: KernelLogicalCallIdAllocator::new(
+                id_counters.next_logical_call_id,
+            ),
             contribution_id_alloc: ContributionIdAllocator::starting_at_one(),
             next_entry_id: 1,
             last_entry_id: None,

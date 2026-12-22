@@ -16,18 +16,21 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use oms_contracts::{
-    CapabilityEpoch, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy,
-    RelativeResourcePath, ResourceHandleId, SecretHandleId,
+    CapabilityEpoch, CredentialScope, HttpBrokerRequest, LeaseEpoch, PolicyEpoch,
+    ProviderAccountAffinity, RedirectPolicy, RelativeResourcePath, ResourceHandleId,
+    SecretHandleId,
 };
 use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use oms_sdk::{HostCapProxy, HostFsListRequest, HostFsReadRequest, HttpCredentialBroker, SdkError};
 use oms_security_runtime::{
     BrokerSecretEntry, BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES,
     LiveEpochFence, LiveEpochs, ProtectedSecret, RedactorError, ScopedHttpCredentialBroker,
-    StreamingLiteralRedactor, canonical_origin, parse_canonical_origin, redact_whole,
+    StreamingLiteralRedactor, canonical_origin, parse_canonical_origin, path_matches_prefixes,
+    redact_whole,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -314,6 +317,7 @@ fn base_http_request(
         secret_handle,
         credential_header: Some("authorization".to_owned()),
         credential_prefix: Some("Bearer ".to_owned()),
+        credential_scope: None,
         redirect_policy,
         timeout_ms: 5_000,
         lease_epoch: epochs.lease_epoch,
@@ -827,7 +831,10 @@ async fn http_broker_blocks_cross_origin_redirects_with_zero_evil_requests() {
                     "/v1/allowed".to_owned(),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .with_max_redirect_policy(RedirectPolicy::AllowListedOrigins {
+                origins: vec![allowed_srv.origin.clone(), evil_srv.origin.clone()],
+            }),
         )
         .unwrap();
 
@@ -960,7 +967,10 @@ async fn http_broker_allowlisted_cross_origin_redirect_and_hop_limit() {
                 vec![primary_srv.origin.clone(), secondary_srv.origin.clone()],
                 vec![],
             )
-            .unwrap(),
+            .unwrap()
+            .with_max_redirect_policy(RedirectPolicy::AllowListedOrigins {
+                origins: vec![primary_srv.origin.clone(), secondary_srv.origin.clone()],
+            }),
         )
         .unwrap();
 
@@ -1545,7 +1555,8 @@ async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mi
                 vec![redir_srv.origin.clone()],
                 vec!["/hop1".to_owned(), "/hop2".to_owned()],
             )
-            .unwrap(),
+            .unwrap()
+            .with_max_redirect_policy(RedirectPolicy::SameOriginOnly),
         )
         .unwrap();
 
@@ -1572,4 +1583,175 @@ async fn t1_h2_http_broker_rejects_smuggled_credential_and_caller_headers_and_mi
         0,
         "/hop2 must NEVER be contacted after mid-redirect secret revocation"
     );
+}
+
+fn credential_scope(provider_instance: &str, account: &str) -> CredentialScope {
+    CredentialScope {
+        provider_instance: provider_instance.to_owned(),
+        account: ProviderAccountAffinity::new(account).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn secret_is_refused_before_the_first_hop_outside_its_scope_method_redirect_and_lifetime() {
+    let srv = MockHttpServer::start(|_req| MockHttpResponse::ok("ok")).await;
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).unwrap();
+    let handle = SecretHandleId::new("bound_secret").unwrap();
+    let scope = credential_scope("oms/provider-a", "account-1");
+    let entry = BrokerSecretEntry::new(
+        handle.clone(),
+        "bound-secret-value",
+        vec![srv.origin.clone()],
+        vec!["/v1".to_owned()],
+    )
+    .unwrap()
+    .with_credential_scope(scope.clone())
+    .with_allowed_methods(["POST"])
+    .with_expires_at_unix_ms(u64::MAX);
+    broker.register_secret(entry.clone()).unwrap();
+
+    let request = |edit: &dyn Fn(&mut HttpBrokerRequest)| {
+        let mut req = base_http_request(
+            srv.url("/v1/messages"),
+            Some(handle.clone()),
+            RedirectPolicy::DenyAll,
+            fence.current(),
+        );
+        req.method = "POST".to_owned();
+        req.credential_scope = Some(scope.clone());
+        edit(&mut req);
+        req
+    };
+
+    let refused: [&dyn Fn(&mut HttpBrokerRequest); 5] = [
+        &|req| req.credential_scope = None,
+        &|req| req.credential_scope = Some(credential_scope("oms/provider-b", "account-1")),
+        &|req| req.credential_scope = Some(credential_scope("oms/provider-a", "account-2")),
+        &|req| req.method = "GET".to_owned(),
+        &|req| req.redirect_policy = RedirectPolicy::SameOriginOnly,
+    ];
+    for (index, edit) in refused.into_iter().enumerate() {
+        let err = broker.execute_http(request(edit)).await.unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "case {index}: {err:?}"
+        );
+        assert!(!err.to_string().contains("bound-secret-value"));
+        assert!(broker.execute_http_stream(request(edit)).await.is_err());
+    }
+    assert_eq!(srv.hit_count(), 0);
+
+    // The matching request works.
+    let resp = broker.execute_http(request(&|_| ())).await.unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(srv.hit_count(), 1);
+
+    // An expired secret is refused. Shortening the lifetime also raises the capability epoch.
+    let before = fence.current().capability_epoch;
+    broker
+        .register_secret(entry.with_expires_at_unix_ms(1))
+        .unwrap();
+    assert!(fence.current().capability_epoch > before);
+    let err = broker.execute_http(request(&|_| ())).await.unwrap_err();
+    assert!(err.to_string().contains("has expired"), "{err}");
+    assert_eq!(srv.hit_count(), 1);
+}
+
+#[tokio::test]
+async fn redirect_that_changes_the_method_is_checked_against_the_allowed_methods() {
+    let srv = MockHttpServer::start(|req| match req.path.as_str() {
+        "/v1/see-other" => MockHttpResponse::redirect(303, "/v1/final"),
+        "/v1/temporary" => MockHttpResponse::redirect(307, "/v1/final"),
+        _ => MockHttpResponse::ok("final"),
+    })
+    .await;
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).unwrap();
+    let handle = SecretHandleId::new("post_only").unwrap();
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                "post-only-secret",
+                vec![srv.origin.clone()],
+                vec!["/v1".to_owned()],
+            )
+            .unwrap()
+            .with_allowed_methods(["POST"])
+            .with_max_redirect_policy(RedirectPolicy::SameOriginOnly),
+        )
+        .unwrap();
+    let post = |path: &str| {
+        let mut req = base_http_request(
+            srv.url(path),
+            Some(handle.clone()),
+            RedirectPolicy::SameOriginOnly,
+            fence.current(),
+        );
+        req.method = "POST".to_owned();
+        req
+    };
+
+    let err = broker
+        .execute_http(post("/v1/see-other"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("not authorized for method 'GET'"),
+        "{err}"
+    );
+    assert_eq!(srv.hit_count(), 1);
+
+    let resp = broker.execute_http(post("/v1/temporary")).await.unwrap();
+    assert_eq!(resp.body, b"final");
+    assert_eq!(resp.redirect_count, 1);
+}
+
+#[tokio::test]
+async fn dropping_the_stream_receiver_closes_the_connection_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfirst")
+            .await
+            .unwrap();
+        // The client sends nothing more, so this ends when it closes the connection.
+        assert!(!matches!(socket.read(&mut request).await, Ok(1..)));
+    });
+
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).unwrap();
+    let mut req = base_http_request(url, None, RedirectPolicy::DenyAll, fence.current());
+    req.timeout_ms = 60_000;
+    let mut stream = broker.execute_http_stream(req).await.unwrap();
+    assert_eq!(stream.chunks.recv().await.unwrap().unwrap(), b"first");
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the connection must not wait for the idle timeout")
+        .unwrap();
+}
+
+#[test]
+fn an_encoded_slash_is_allowed_only_in_a_path_that_is_listed_exactly() {
+    let listed = "/model/arn%3Aaws%3Abedrock%3Aprofile%2Fabc/converse-stream";
+    let allowed = [listed.to_owned(), "/v1".to_owned()];
+    assert!(path_matches_prefixes(listed, &allowed));
+    for refused in [
+        format!("{listed}/more"),
+        "/v1/..%2Fadmin".to_owned(),
+        "/v1/../admin".to_owned(),
+        "/model/arn%3Aaws%3Abedrock%3Aprofile%2Fother/converse-stream".to_owned(),
+    ] {
+        assert!(!path_matches_prefixes(&refused, &allowed), "{refused}");
+    }
+    assert!(!path_matches_prefixes(
+        "v1%2Fchat",
+        &["v1%2Fchat".to_owned()]
+    ));
 }

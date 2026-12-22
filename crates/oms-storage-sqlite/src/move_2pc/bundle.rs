@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use oms_contracts::{
-    BlobRef, BranchId, ContentDigest, EffectId, InjectionReceipt, JournalEntry, LeaseEpoch,
-    RetentionRecord, SessionHeader, SessionId,
+    BlobRef, BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt,
+    JournalEntry, LeaseEpoch, RetentionRecord, SessionHeader, SessionId,
 };
 use oms_move_kernel::PayloadDigest256;
 use oms_sdk::SdkError;
@@ -15,23 +15,33 @@ use sha2::{Digest, Sha256};
 use super::error::SessionMoveError;
 use crate::{
     schema::{UNSCOPED_BLOB_SCOPE, verify_digest_and_blob_ref},
+    store::{SessionIdCounters, StoredReplayAttachment},
     transcript_arena::TranscriptArenaRow,
 };
 
 /// Domain separation prefix for 256-bit canonical session move snapshot digests.
-pub const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V2\0";
+pub const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
 
-/// Domain prefix of version 1 digests, which older builds may have left in a database.
+/// Domain prefixes of digests that older builds may have left in a database.
 const SNAPSHOT_DOMAIN_V1: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
+const SNAPSHOT_DOMAIN_V2: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V2\0";
 
 /// Which snapshot digest to compute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum SnapshotVersion {
-    /// Does not cover the `provider_effect_id` of injection receipts. Only used to recognize
-    /// moves that an older build started.
+    /// Does not cover the `provider_effect_id` of injection receipts.
     V1,
-    /// Covers every field of the bundle.
+    /// Does not cover replay attachments, ID counters and the scopes of retention records.
     V2,
+    /// Covers every field of the bundle.
+    V3,
+}
+
+impl SnapshotVersion {
+    /// The version that this build writes.
+    pub(super) const CURRENT: Self = Self::V3;
+    /// Versions that only serve to recognize moves that an older build started.
+    pub(super) const OUTDATED: [Self; 2] = [Self::V1, Self::V2];
 }
 
 /// Content-addressed scoped blob carried inside a [`SessionMoveBundle`].
@@ -73,6 +83,14 @@ pub struct SessionMoveBundle {
     pub injection_receipts: Vec<SessionMoveReceiptRecord>,
     pub retention_outbox: Vec<RetentionRecord>,
     pub blobs: Vec<SessionMoveBlob>,
+    /// Bundles from older builds do not have this field and the next two.
+    #[serde(default)]
+    pub replay_attachments: Vec<StoredReplayAttachment>,
+    #[serde(default)]
+    pub id_counters: Option<SessionIdCounters>,
+    /// Scope of each record in `retention_outbox`, by its idempotency key.
+    #[serde(default)]
+    pub retention_scopes: BTreeMap<String, ExecutionContextScope>,
     pub snapshot_digest_bytes: [u8; 32],
     pub snapshot_digest_hex: String,
 }
@@ -85,9 +103,23 @@ impl SessionMoveBundle {
 
     /// Deterministically recompute the canonical 256-bit SHA-256 digest over this bundle's
     /// complete logical state (`header`, `title`, `transcript_arena`, `execution_journal`,
-    /// `injection_receipts`, `retention_outbox`, and `blobs`).
+    /// `injection_receipts`, `retention_outbox` with `retention_scopes`, `blobs`,
+    /// `replay_attachments`, and `id_counters`).
     pub fn compute_canonical_digest(&self) -> Result<PayloadDigest256, SessionMoveError> {
-        self.compute_digest(SnapshotVersion::V2)
+        self.compute_digest(SnapshotVersion::CURRENT)
+    }
+
+    /// Return whether `digest` is what an older build computes for this bundle.
+    pub(super) fn has_outdated_digest(
+        &self,
+        digest: &PayloadDigest256,
+    ) -> Result<bool, SessionMoveError> {
+        for version in SnapshotVersion::OUTDATED {
+            if self.compute_digest(version)? == *digest {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn compute_digest(
@@ -103,6 +135,9 @@ impl SessionMoveBundle {
             &self.injection_receipts,
             &self.retention_outbox,
             &self.blobs,
+            &self.replay_attachments,
+            self.id_counters,
+            &self.retention_scopes,
         )
     }
 }
@@ -234,11 +269,15 @@ pub(super) fn compute_canonical_snapshot_digest(
     injection_receipts: &[SessionMoveReceiptRecord],
     retention_outbox: &[RetentionRecord],
     blobs: &[SessionMoveBlob],
+    replay_attachments: &[StoredReplayAttachment],
+    id_counters: Option<SessionIdCounters>,
+    retention_scopes: &BTreeMap<String, ExecutionContextScope>,
 ) -> Result<PayloadDigest256, SessionMoveError> {
     let mut hasher = Sha256::new();
     hasher.update(match version {
         SnapshotVersion::V1 => SNAPSHOT_DOMAIN_V1,
-        SnapshotVersion::V2 => SESSION_MOVE_SNAPSHOT_DOMAIN,
+        SnapshotVersion::V2 => SNAPSHOT_DOMAIN_V2,
+        SnapshotVersion::V3 => SESSION_MOVE_SNAPSHOT_DOMAIN,
     });
 
     // 1. Authoritative logical session metadata (excluding volatile per-node lease fields).
@@ -312,7 +351,7 @@ pub(super) fn compute_canonical_snapshot_digest(
         hash_u64(&mut hasher, rec.branch_id.as_u64());
         hasher.update([u8::from(rec.erased)]);
         hash_opt_u64(&mut hasher, rec.erased_at_unix_ms);
-        if version == SnapshotVersion::V2 {
+        if version >= SnapshotVersion::V2 {
             hash_opt_u64(&mut hasher, rec.provider_effect_id.map(EffectId::as_u64));
         }
         hash_canonical_value(
@@ -351,6 +390,25 @@ pub(super) fn compute_canonical_snapshot_digest(
             hash_bytes(&mut hasher, scope.as_bytes());
         }
         hash_bytes(&mut hasher, &blob.bytes);
+    }
+
+    // 7. Replay attachments (in commit order), ID counters and scopes of retention records.
+    if version >= SnapshotVersion::V3 {
+        hash_u64(&mut hasher, replay_attachments.len() as u64);
+        for stored in replay_attachments {
+            hash_canonical_value(
+                &mut hasher,
+                &serde_json::to_value(stored).map_err(|error| json_err(&error))?,
+            );
+        }
+        hash_canonical_value(
+            &mut hasher,
+            &serde_json::to_value(id_counters).map_err(|error| json_err(&error))?,
+        );
+        hash_canonical_value(
+            &mut hasher,
+            &serde_json::to_value(retention_scopes).map_err(|error| json_err(&error))?,
+        );
     }
 
     let digest_arr: [u8; 32] = hasher.finalize().into();

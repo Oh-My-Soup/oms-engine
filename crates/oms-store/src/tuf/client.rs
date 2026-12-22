@@ -106,25 +106,6 @@ impl TufRemoteClient {
         now_unix_secs: u64,
     ) -> Result<VerifiedTufCatalog, StoreError> {
         let chain = self.fetch_and_verify_metadata_chain(now_unix_secs).await?;
-
-        // Exercise `verify_targets_and_activate` on a cloned state against the targets metadata
-        // version, freshness, mix-and-match, rollback, and threshold signature invariants.
-        let probe_digest = match chain.signed_targets.signed.targets.first() {
-            Some(first) => artifact_digest_to_kernel(&first.artifact_digest)?,
-            None => Digest256::zero(),
-        };
-        let mut probe_verifier = chain.verifier.clone();
-        let _ = probe_verifier.verify_targets_and_activate(
-            TargetsMeta {
-                version: chain.signed_targets.signed.version,
-                expires_at: chain.signed_targets.signed.expires_at_unix_secs,
-                target_digest: probe_digest,
-            },
-            probe_digest,
-            chain.valid_targets_sigs,
-            now_unix_secs,
-        )?;
-
         Ok(VerifiedTufCatalog {
             current_root: chain.current_root,
             timestamp: chain.signed_timestamp,
@@ -154,23 +135,10 @@ impl TufRemoteClient {
         target_triple: &TargetTriple,
         now_unix_secs: u64,
     ) -> Result<VerifiedTufTargetArtifact, StoreError> {
+        // This also checks and records `targets.json` BEFORE resolving or downloading potentially
+        // large `.tar.gz` archives, so rollbacks & weak quorums fail closed immediately.
         let mut chain = self.fetch_and_verify_metadata_chain(now_unix_secs).await?;
-
-        // Check targets metadata version/rollback/expiry/signatures BEFORE resolving or
-        // downloading potentially large `.tar.gz` archives so rollbacks & weak quorums fail
-        // closed immediately even if target lists changed between versions.
-        let precheck_digest = Digest256::zero();
-        let mut precheck_verifier = chain.verifier.clone();
-        let _ = precheck_verifier.verify_targets_and_activate(
-            TargetsMeta {
-                version: chain.signed_targets.signed.version,
-                expires_at: chain.signed_targets.signed.expires_at_unix_secs,
-                target_digest: precheck_digest,
-            },
-            precheck_digest,
-            chain.valid_targets_sigs,
-            now_unix_secs,
-        )?;
+        let now_unix_secs = chain.checked_at_unix_secs;
 
         let target = chain
             .signed_targets
@@ -214,17 +182,8 @@ impl TufRemoteClient {
         // Pre-extraction Verus-verified lexical archive path & budget validation!
         let archive_budget = validate_archive_with_kernel(&archive_bytes, &self.extract_limits)?;
 
-        // Persist updated monotonic high-water marks + raw verified metadata + cached artifact
-        // atomically to `tuf_state.sqlite`.
+        // Cache the artifact for offline mode. The metadata was recorded when it verified.
         if !self.config.offline {
-            self.state_store.persist_verified_metadata(
-                &self.config.trust_root_id,
-                &chain.verifier,
-                &chain.timestamp_raw_json,
-                &chain.snapshot_raw_json,
-                &chain.targets_raw_json,
-                now_unix_secs,
-            )?;
             self.state_store.cache_verified_artifact(
                 &self.config.trust_root_id,
                 &target.artifact_digest,
@@ -242,6 +201,10 @@ impl TufRemoteClient {
         })
     }
 
+    /// Verify the whole metadata chain and record its versions, before any artifact is fetched.
+    ///
+    /// Expiry is checked against `now_unix_secs`, or against the latest time at which a chain of
+    /// this repository was accepted if that is later.
     async fn fetch_and_verify_metadata_chain(
         &self,
         now_unix_secs: u64,
@@ -249,6 +212,7 @@ impl TufRemoteClient {
         let persisted = self
             .state_store
             .ensure_bootstrapped(&self.config.bootstrap_root, now_unix_secs)?;
+        let now_unix_secs = now_unix_secs.max(persisted.trusted_time_unix_secs);
         let (mut verifier, mut current_root) = self
             .state_store
             .reconstruct_verifier_state(&self.config.trust_root_id)?;
@@ -276,7 +240,9 @@ impl TufRemoteClient {
                 (ts_raw, snap_raw, targets_raw)
             } else {
                 // Step 1: Sequential `N+1.root.json` rotations (checked by both old-root and new-root
-                // threshold quorums via `TufVerifierState::apply_root_rotation`).
+                // threshold quorums via `TufVerifierState::apply_root_rotation`). A root on the way
+                // may have expired since it was replaced, so expiry is not checked here (time 0).
+                // `verify_timestamp` below checks it for the newest root.
                 for _ in 0..MAX_TUF_ROOT_ROTATIONS {
                     let next_version = current_root.signed.version.checked_add(1).ok_or(
                         StoreError::StoreKernel(StoreKernelError::RootVersionOverflow),
@@ -313,7 +279,7 @@ impl TufRemoteClient {
                             candidate_kernel_meta.clone(),
                             valid_old_sigs,
                             0,
-                            now_unix_secs,
+                            0,
                         )?;
                     }
                     candidate_root.signed.validate()?;
@@ -327,7 +293,7 @@ impl TufRemoteClient {
                         candidate_kernel_meta,
                         valid_old_sigs,
                         valid_new_sigs,
-                        now_unix_secs,
+                        0,
                     )?;
 
                     self.state_store.persist_rotated_root(
@@ -438,6 +404,36 @@ impl TufRemoteClient {
             }
         }
 
+        // Step 5: Check the version, freshness, rollback and signature rules of `targets.json`.
+        // No artifact is involved yet, so both digests are the same placeholder.
+        let placeholder_digest = Digest256::zero();
+        let _ = verifier.verify_targets_and_activate(
+            TargetsMeta {
+                version: signed_targets.signed.version,
+                expires_at: signed_targets.signed.expires_at_unix_secs,
+                target_digest: placeholder_digest,
+            },
+            placeholder_digest,
+            valid_targets_sigs,
+            now_unix_secs,
+        )?;
+
+        // Step 6: Record the accepted versions now. A later failure, for example of the artifact
+        // download, must not let the repository go back to older metadata.
+        if self.config.offline {
+            self.state_store
+                .record_trusted_time(&self.config.trust_root_id, now_unix_secs)?;
+        } else {
+            self.state_store.persist_verified_metadata(
+                &self.config.trust_root_id,
+                &verifier,
+                &timestamp_raw_json,
+                &snapshot_raw_json,
+                &targets_raw_json,
+                now_unix_secs,
+            )?;
+        }
+
         Ok(VerifiedMetadataChain {
             verifier,
             current_root,
@@ -445,9 +441,7 @@ impl TufRemoteClient {
             signed_snapshot,
             signed_targets,
             valid_targets_sigs,
-            timestamp_raw_json,
-            snapshot_raw_json,
-            targets_raw_json,
+            checked_at_unix_secs: now_unix_secs,
         })
     }
 
@@ -509,9 +503,7 @@ struct VerifiedMetadataChain {
     signed_snapshot: SignedTufRole<TufSnapshotRole>,
     signed_targets: SignedTufRole<TufTargetsRole>,
     valid_targets_sigs: u64,
-    timestamp_raw_json: String,
-    snapshot_raw_json: String,
-    targets_raw_json: String,
+    checked_at_unix_secs: u64,
 }
 
 async fn read_response_bounded(

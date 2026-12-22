@@ -26,7 +26,7 @@ impl Drop for StagingGuard {
         if self.armed {
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "`drop` cannot return an error; a leftover directory stays under `staging/` until a caller runs `gc_staging`"
+                reason = "`drop` cannot return an error; the next install removes a leftover directory"
             )]
             let _ = remove_tree_best_effort(&self.dir);
         }

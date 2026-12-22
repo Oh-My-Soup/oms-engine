@@ -1,23 +1,31 @@
 //! Verifies, starts and stops confined tools.
 
-use std::{collections::HashMap, path::Path, sync::Arc};
-
-use oms_confinement::{ConfinementPolicy, spawn_confined};
-use oms_contracts::{
-    ArtifactDigest, AuthorizationDomain, CapabilitySpec, ConnectionEpoch, ContractSlot,
-    ExecutionContextScope, ModuleIdentity, ModuleInstanceId, ModuleTransport, PolicyEpoch,
-    TrustClass,
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    path::{Path, PathBuf},
+    sync::Arc,
 };
-use oms_sdk::{HostCapProxy, RpcToolClient, Tool, default_handshake_info};
+
+use oms_confinement::ConfinementPolicy;
+use oms_contracts::{
+    ArtifactDigest, AuthorizationDomain, CapabilitySpec, ExecutionContextScope, ModuleIdentity,
+    ModuleInstanceId, ModuleTransport, PolicyEpoch, ResourceHandleId, TrustClass,
+};
+use oms_sdk::{HostCapProxy, Tool};
 use oms_security_runtime::ConfinedFsCapBroker;
-use oms_store::{GrantCheck, StoreError, StoreManager, execution_context_key};
+use oms_store::{GrantCheck, HostGrantRecord, StoreError, StoreManager, execution_context_key};
 use oms_wasm_host::{
     WasmComponentConfig, WasmComponentHost, WasmComponentTool, WasmHostError, WasmToolDescriptor,
 };
 use oms_wire::{WireDeadlines, WireLimits};
-use tokio::sync::Mutex;
 
-use super::{confined_process::ConfinedRpcToolHandle, registry::ToolRegistry};
+use super::{
+    confined_process::ConfinedRpcToolHandle,
+    launch::{ModuleLaunch, base_policy},
+    module_grant::{GrantedHostCaps, ModuleGrant},
+    registry::ToolRegistry,
+};
 use crate::error::RuntimeError;
 
 /// Handle returned by [`ToolHost::load_active_from_store_any`] identifying the loaded
@@ -57,6 +65,15 @@ struct DomainProcessKey {
     module_id: String,
     artifact_digest: String,
     authorization_domain: String,
+}
+
+/// A module binary to start for one authorization domain.
+struct ConfinedModule {
+    entrypoint_path: PathBuf,
+    identity: ModuleIdentity,
+    authorization_domain: AuthorizationDomain,
+    grant: Arc<ModuleGrant>,
+    host_caps: Arc<dyn HostCapProxy>,
 }
 
 /// Supervisor managing OS-confined Protobuf RPC tool subprocesses with strict
@@ -126,9 +143,13 @@ impl ToolHost {
     /// zero-FS fail-closed OS confinement (`oms-confinement`) wired to `fs_broker`,
     /// discover its tools via RPC `tool.list`, and register them into `registry`.
     ///
+    /// The grant is the module authority layer of every call. `registry` watches the grant store
+    /// from now on, and the module is stopped when its grant ends.
+    ///
     /// Fails closed on:
     /// - Post-install artifact/manifest/lockfile tampering (`StoreError::DigestMismatch` / `TamperDetected`).
     /// - Missing or cross-context grants (`StoreError::CrossContextGrantDenied` / `GrantDenied`).
+    /// - A tool that asks for more than the grant (`StoreError::ToolExceedsGrant`).
     /// - Confinement enforcement failure (`ConfinementError`).
     /// - RPC handshake or `tool.list` failure (immediately kills the child process tree).
     #[expect(
@@ -152,8 +173,8 @@ impl ToolHost {
             policy_epoch,
             auth_domain,
             |policy| {
-                debug_assert_eq!(policy.read_only_paths, [] as [std::path::PathBuf; 0]);
-                debug_assert_eq!(policy.read_write_paths, [] as [std::path::PathBuf; 0]);
+                debug_assert_eq!(policy.read_only_paths, [] as [PathBuf; 0]);
+                debug_assert_eq!(policy.read_write_paths, [] as [PathBuf; 0]);
                 policy
             },
             std::iter::empty::<&str>(),
@@ -186,31 +207,13 @@ impl ToolHost {
     where
         F: FnOnce(ConfinementPolicy) -> ConfinementPolicy,
         I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
+        S: AsRef<OsStr>,
     {
         // 1. Re-hash every file in the immutable generation & verify context-bound grant FIRST.
         let report = store.verify_installed_at_epoch(module_id, context, policy_epoch)?;
 
         // 2. Enforce explicit context-bound local Host Grant Store admission (R21, B5, Scenario 14).
-        match report.grant_check {
-            GrantCheck::Authorized { .. } => {}
-            GrantCheck::CrossContextGrantDenied {
-                requested_context,
-                granted_contexts,
-            } => {
-                return Err(RuntimeError::Store(StoreError::CrossContextGrantDenied {
-                    module_id: report.identity.module_id.as_str().to_owned(),
-                    requested_context: execution_context_key(&requested_context),
-                    granted_contexts: granted_contexts.iter().map(execution_context_key).collect(),
-                }));
-            }
-            GrantCheck::Denied { reason, .. } => {
-                return Err(RuntimeError::Store(StoreError::GrantDenied {
-                    module_id: report.identity.module_id.as_str().to_owned(),
-                    reason,
-                }));
-            }
-        }
+        let record = authorized_grant(report.grant_check, &report.identity)?;
 
         if report.trust_class != TrustClass::ConfinedNative {
             return Err(RuntimeError::Store(StoreError::UnsupportedTrustClass {
@@ -220,22 +223,24 @@ impl ToolHost {
             }));
         }
 
-        let host_caps: Arc<dyn HostCapProxy> = fs_broker;
-        self.spawn_confined_binary_with_policy(
-            &report.entrypoint_path,
+        registry.watch_grants(store.grant_store().clone());
+        let module = granted_module(
+            store,
+            record,
+            report.entrypoint_path,
             report.identity,
             auth_domain,
-            configure_policy,
-            args,
-            host_caps,
-            registry,
-        )
-        .await
+            fs_broker,
+        )?;
+        self.start_or_reuse(module, configure_policy, args, registry)
+            .await
     }
 
     /// Spawn (or reuse within the EXACT same `(module_id, artifact_digest, authorization_domain)`)
     /// a `ConfinedNative` RPC tool binary with **zero direct filesystem paths**,
     /// `allow_network = false`, `allow_subprocess = false`, and brokered `host_caps`.
+    ///
+    /// The binary runs without a host grant: calls of tools that need a capability are denied.
     pub async fn spawn_confined_binary(
         &mut self,
         entrypoint_path: &Path,
@@ -249,8 +254,8 @@ impl ToolHost {
             identity,
             auth_domain,
             |policy| {
-                debug_assert_eq!(policy.read_only_paths, [] as [std::path::PathBuf; 0]);
-                debug_assert_eq!(policy.read_write_paths, [] as [std::path::PathBuf; 0]);
+                debug_assert_eq!(policy.read_only_paths, [] as [PathBuf; 0]);
+                debug_assert_eq!(policy.read_write_paths, [] as [PathBuf; 0]);
                 policy
             },
             std::iter::empty::<&str>(),
@@ -264,6 +269,8 @@ impl ToolHost {
     /// a `ConfinedNative` RPC tool binary under mandatory Linux Landlock + seccomp-BPF OS
     /// confinement (`oms-confinement`) with `configure_policy` applied to the default-deny
     /// [`ConfinementPolicy`] (`allow_network = false`, `allow_subprocess = false`).
+    ///
+    /// The binary runs without a host grant: calls of tools that need a capability are denied.
     #[expect(
         clippy::too_many_arguments,
         reason = "public signature that other crates can call"
@@ -281,18 +288,51 @@ impl ToolHost {
     where
         F: FnOnce(ConfinementPolicy) -> ConfinementPolicy,
         I: IntoIterator<Item = S>,
-        S: AsRef<std::ffi::OsStr>,
+        S: AsRef<OsStr>,
     {
+        let module = ConfinedModule {
+            entrypoint_path: entrypoint_path.to_path_buf(),
+            identity,
+            authorization_domain: auth_domain.clone(),
+            grant: Arc::new(ModuleGrant::nothing()),
+            host_caps,
+        };
+        self.start_or_reuse(module, configure_policy, args, registry)
+            .await
+    }
+
+    async fn start_or_reuse<F, I, S>(
+        &mut self,
+        module: ConfinedModule,
+        configure_policy: F,
+        args: I,
+        registry: &mut ToolRegistry,
+    ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError>
+    where
+        F: FnOnce(ConfinementPolicy) -> ConfinementPolicy,
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<OsString> = args
+            .into_iter()
+            .map(|arg| arg.as_ref().to_os_string())
+            .collect();
+        let auth_domain = &module.authorization_domain;
         let pool_key = DomainProcessKey {
-            module_id: identity.module_id.as_str().to_owned(),
-            artifact_digest: identity.artifact_digest.as_hex().to_owned(),
+            module_id: module.identity.module_id.as_str().to_owned(),
+            artifact_digest: module.identity.artifact_digest.as_hex().to_owned(),
             authorization_domain: auth_domain.as_str().to_owned(),
         };
 
         // Reuse ONLY if the exact same `(module_id, artifact_digest, authorization_domain)`
-        // process is already running and healthy (strictly zero cross-domain reuse!).
+        // process is already running with an open connection and the same grant (strictly zero
+        // cross-domain reuse!).
         if let Some(existing) = self.processes.get(&pool_key).cloned() {
-            if existing.matches_domain(auth_domain) && existing.is_alive().await {
+            if existing.matches_domain(auth_domain)
+                && existing.stop_reason().is_none()
+                && existing.grant().capabilities() == module.grant.capabilities()
+                && existing.is_alive().await
+            {
                 for desc in existing.discovered_tools() {
                     registry.register_confined(desc.clone(), Arc::clone(&existing))?;
                 }
@@ -300,78 +340,27 @@ impl ToolHost {
             }
             #[expect(
                 clippy::let_underscore_must_use,
-                reason = "best-effort cleanup of a process that failed its liveness check and is replaced below"
+                reason = "best-effort cleanup of a process that cannot be reused and is replaced below"
             )]
             let _ = existing.shutdown().await;
             self.processes.remove(&pool_key);
         }
 
-        // Strict fail-closed OS confinement policy (RFC-0001 §4.3).
-        let base_policy = ConfinementPolicy::new(entrypoint_path, auth_domain.as_str())
-            .with_allow_network(false)
-            .with_allow_subprocess(false);
-        let policy = configure_policy(base_policy);
-
-        let mut child = spawn_confined(&policy, args)?;
-        let applied_confinement = child.applied_confinement().clone();
-
-        let instance_id = self.allocate_instance_id()?;
-        let host_info = default_handshake_info(
-            "oms-runtime",
-            env!("CARGO_PKG_VERSION"),
-            TrustClass::TrustedStatic,
-            &[ContractSlot::Tool],
-            &self.limits,
-        );
-
-        // Each freshly spawned stdio subprocess owns a dedicated OS pipe pair starting at
-        // `ConnectionEpoch::initial()`, matching `oms-store` and `oms-tool-files`.
-        let client = match RpcToolClient::from_child(
-            child.inner_mut(),
-            ConnectionEpoch::initial(),
-            host_info,
-            host_caps,
-            self.limits.clone(),
-            self.deadlines.clone(),
-        )
-        .await
-        {
-            Ok(client) => Arc::new(client),
-            Err(err) => {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the RPC connect error is returned, and dropping child retries a failed kill"
-                )]
-                let _ = child.kill_tree().await;
-                return Err(RuntimeError::from(err));
-            }
+        let launch = ModuleLaunch {
+            instance_id: self.allocate_instance_id()?,
+            policy: configure_policy(base_policy(&module.entrypoint_path, auth_domain)),
+            identity: module.identity,
+            authorization_domain: module.authorization_domain,
+            args,
+            host_caps: module.host_caps,
+            grant: module.grant,
+            limits: self.limits.clone(),
+            deadlines: self.deadlines.clone(),
         };
+        let handle = Arc::new(launch.start().await?);
 
-        let discovered_tools = match client.list_tools().await {
-            Ok(tools) => tools,
-            Err(err) => {
-                client.shutdown();
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "the tool.list error is returned, and dropping child retries a failed kill"
-                )]
-                let _ = child.kill_tree().await;
-                return Err(RuntimeError::from(err));
-            }
-        };
-
-        let handle = Arc::new(ConfinedRpcToolHandle {
-            instance_id,
-            identity,
-            authorization_domain: auth_domain.clone(),
-            client,
-            child: Mutex::new(child),
-            discovered_tools: discovered_tools.clone(),
-            applied_confinement,
-        });
-
-        for desc in discovered_tools {
-            registry.register_confined(desc, Arc::clone(&handle))?;
+        for desc in handle.discovered_tools() {
+            registry.register_confined(desc.clone(), Arc::clone(&handle))?;
         }
 
         self.processes.insert(pool_key, Arc::clone(&handle));
@@ -443,35 +432,24 @@ impl ToolHost {
         registry: &mut ToolRegistry,
     ) -> Result<LoadedStoreModule, RuntimeError> {
         let report = store.verify_installed_at_epoch(module_id, context, policy_epoch)?;
-
-        let granted_capabilities = match report.grant_check {
-            GrantCheck::Authorized { grant } => grant.capabilities,
-            GrantCheck::CrossContextGrantDenied {
-                requested_context,
-                granted_contexts,
-            } => {
-                return Err(RuntimeError::Store(StoreError::CrossContextGrantDenied {
-                    module_id: report.identity.module_id.as_str().to_owned(),
-                    requested_context: execution_context_key(&requested_context),
-                    granted_contexts: granted_contexts.iter().map(execution_context_key).collect(),
-                }));
-            }
-            GrantCheck::Denied { reason, .. } => {
-                return Err(RuntimeError::Store(StoreError::GrantDenied {
-                    module_id: report.identity.module_id.as_str().to_owned(),
-                    reason,
-                }));
-            }
-        };
+        let record = authorized_grant(report.grant_check, &report.identity)?;
+        registry.watch_grants(store.grant_store().clone());
 
         match (report.trust_class, report.identity.transport) {
             (TrustClass::ConfinedNative, ModuleTransport::NativeRpcStdio) => {
+                let module = granted_module(
+                    store,
+                    record,
+                    report.entrypoint_path,
+                    report.identity,
+                    auth_domain,
+                    fs_broker,
+                )?;
                 let handle = self
-                    .spawn_confined_binary(
-                        &report.entrypoint_path,
-                        report.identity,
-                        auth_domain,
-                        fs_broker as Arc<dyn HostCapProxy>,
+                    .start_or_reuse(
+                        module,
+                        |policy| policy,
+                        std::iter::empty::<&str>(),
                         registry,
                     )
                     .await?;
@@ -484,16 +462,22 @@ impl ToolHost {
                         report.entrypoint_path.display()
                     )))
                 })?;
+                let grant = Arc::new(ModuleGrant::from_record(
+                    store.grant_store().clone(),
+                    record,
+                    host_workspace(&fs_broker)?,
+                ));
                 let host = WasmComponentHost::from_bytes(&wasm_bytes, wasm_config)?;
                 let tools = host
-                    .load_tools_with_caps(|_| granted_capabilities.clone())
+                    .load_tools_with_caps(|_| grant.capabilities().to_vec())
                     .await?;
                 let mut registered = Vec::with_capacity(tools.len());
                 for tool in tools {
                     let arc_tool = Arc::new(tool);
-                    registry.register_wasm_with_digest(
+                    registry.register_granted_wasm(
                         Arc::clone(&arc_tool),
                         report.identity.artifact_digest.clone(),
+                        Arc::clone(&grant),
                     )?;
                     registered.push(arc_tool);
                 }
@@ -529,6 +513,62 @@ impl ToolHost {
         shutdown_all_collect_first_error(seen, |handle| async move { handle.shutdown().await })
             .await
     }
+}
+
+/// The grant that authorizes the module, or the error that says why there is none.
+fn authorized_grant(
+    grant_check: GrantCheck,
+    identity: &ModuleIdentity,
+) -> Result<HostGrantRecord, RuntimeError> {
+    let module_id = identity.module_id.as_str().to_owned();
+    match grant_check {
+        GrantCheck::Authorized { grant } => Ok(grant),
+        GrantCheck::CrossContextGrantDenied {
+            requested_context,
+            granted_contexts,
+        } => Err(RuntimeError::Store(StoreError::CrossContextGrantDenied {
+            module_id,
+            requested_context: execution_context_key(&requested_context),
+            granted_contexts: granted_contexts.iter().map(execution_context_key).collect(),
+        })),
+        GrantCheck::Denied { reason, .. } => Err(RuntimeError::Store(StoreError::GrantDenied {
+            module_id,
+            reason,
+        })),
+    }
+}
+
+/// A module of `store` that runs under the verified grant `record`.
+fn granted_module(
+    store: &StoreManager,
+    record: HostGrantRecord,
+    entrypoint_path: PathBuf,
+    identity: ModuleIdentity,
+    auth_domain: &AuthorizationDomain,
+    fs_broker: Arc<ConfinedFsCapBroker>,
+) -> Result<ConfinedModule, RuntimeError> {
+    let grant = Arc::new(ModuleGrant::from_record(
+        store.grant_store().clone(),
+        record,
+        host_workspace(&fs_broker)?,
+    ));
+    let epochs = fs_broker.epochs().clone();
+    Ok(ConfinedModule {
+        entrypoint_path,
+        identity,
+        authorization_domain: auth_domain.clone(),
+        host_caps: Arc::new(GrantedHostCaps::new(fs_broker, epochs, Arc::clone(&grant))),
+        grant,
+    })
+}
+
+/// The name under which `broker` serves the workspace root.
+fn host_workspace(broker: &ConfinedFsCapBroker) -> Result<ResourceHandleId, RuntimeError> {
+    let manifest_name = ResourceHandleId::new("workspace-root")?;
+    if broker.has_root(&manifest_name) {
+        return Ok(manifest_name);
+    }
+    Ok(ResourceHandleId::new("workspace")?)
 }
 
 pub(super) async fn shutdown_all_collect_first_error<T, F, Fut>(

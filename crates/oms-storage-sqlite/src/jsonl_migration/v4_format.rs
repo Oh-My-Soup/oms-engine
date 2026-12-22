@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
     BlobRef, BranchId, CanonicalMessage, ContentDigest, ContractError, DeliveryState,
-    InjectionReceipt, JournalEntry, RetentionRecord, RetentionStatus, SESSION_SCHEMA_VERSION,
-    SessionHeader,
+    ExecutionContextScope, InjectionReceipt, JournalEntry, RetentionRecord, RetentionStatus,
+    SESSION_SCHEMA_VERSION, SessionHeader,
 };
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,7 @@ use super::{
 };
 use crate::{
     schema::{MoveState, sha256_hex_from_blob_ref, verify_digest_and_blob_ref},
+    store::{SessionIdCounters, StoredReplayAttachment},
     transcript_arena::TranscriptArenaRow,
 };
 
@@ -31,6 +32,7 @@ pub(super) const V4_TRANSCRIPT_ENTRY_TYPE: &str = "oms_transcript_entry_v4";
 pub(super) const V4_INJECTION_RECEIPT_TYPE: &str = "oms_injection_receipt_v4";
 pub(super) const V4_RETENTION_RECORD_TYPE: &str = "oms_retention_record_v4";
 pub(super) const V4_JOURNAL_ENTRY_TYPE: &str = "oms_journal_entry_v4";
+pub(super) const V4_REPLAY_ATTACHMENT_TYPE: &str = "oms_replay_attachment_v4";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct V4HeaderEnvelope {
@@ -44,6 +46,9 @@ pub(super) struct V4HeaderEnvelope {
     pub(super) title: Option<String>,
     #[serde(default = "default_active_move_state")]
     pub(super) move_state: MoveState,
+    /// Files from older builds do not have the ID counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) id_counters: Option<SessionIdCounters>,
 }
 
 fn default_oms_session_schema() -> String {
@@ -106,6 +111,9 @@ pub(super) struct V4RetentionRecordLine {
     pub(super) record_type: String,
     pub(super) schema_version: u32,
     pub(super) record: RetentionRecord,
+    /// Files from older builds do not have it. Their records belong to the scope of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) scope: Option<ExecutionContextScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +124,14 @@ pub(super) struct V4JournalEntryLine {
     pub(super) entry: JournalEntry,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct V4ReplayAttachmentLine {
+    #[serde(rename = "type")]
+    pub(super) record_type: String,
+    pub(super) schema_version: u32,
+    pub(super) record: StoredReplayAttachment,
+}
+
 #[derive(Debug)]
 pub(super) struct ParsedV4Document {
     pub(super) envelope: V4HeaderEnvelope,
@@ -124,6 +140,7 @@ pub(super) struct ParsedV4Document {
     pub(super) adopted_receipts: Vec<V4InjectionReceiptLine>,
     pub(super) retention_records: Vec<V4RetentionRecordLine>,
     pub(super) journal_entries: Vec<V4JournalEntryLine>,
+    pub(super) replay_attachments: Vec<StoredReplayAttachment>,
 }
 
 pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
@@ -196,6 +213,7 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
     let mut seen_retention_keys: HashSet<String> = HashSet::new();
     let mut journal_entries: Vec<V4JournalEntryLine> = Vec::new();
     let mut prev_journal_seq: u64 = 0;
+    let mut replay_attachments: Vec<StoredReplayAttachment> = Vec::new();
 
     for &(line_no, raw) in record_lines {
         let obj = parse_json_object(line_no, raw)?;
@@ -453,6 +471,24 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
                 journal_entries.push(j);
             }
 
+            V4_REPLAY_ATTACHMENT_TYPE => {
+                let line: V4ReplayAttachmentLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!("invalid `{V4_REPLAY_ATTACHMENT_TYPE}` record: {error}"),
+                    }
+                })?;
+                if line.record.branch_id.as_u64() == 0 || line.record.entry_id == 0 {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "replay attachment `branch_id` and `entry_id` must be >= 1"
+                            .to_owned(),
+                    }
+                    .into());
+                }
+                replay_attachments.push(line.record);
+            }
+
             other => {
                 return Err(JsonlMigrationError::InvalidFormat {
                     line: line_no,
@@ -519,6 +555,21 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
         }
     }
 
+    // Verify every replay attachment has its payload blob in the v4 bundle.
+    for stored in &replay_attachments {
+        let payload_ref = stored.attachment.payload_ref.as_str();
+        if !blob_hex_by_ref.contains_key(payload_ref) {
+            return Err(JsonlMigrationError::InvalidFormat {
+                line: 1,
+                reason: format!(
+                    "missing replay payload blob `{payload_ref}` for transcript entry {}",
+                    stored.entry_id
+                ),
+            }
+            .into());
+        }
+    }
+
     Ok(ParsedV4Document {
         envelope,
         blobs,
@@ -526,5 +577,6 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
         adopted_receipts,
         retention_records,
         journal_entries,
+        replay_attachments,
     })
 }

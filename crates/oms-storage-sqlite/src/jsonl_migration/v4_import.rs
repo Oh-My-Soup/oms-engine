@@ -10,7 +10,10 @@ use crate::{
     session_rows::{
         TranscriptWriter, insert_journal_row_tx, insert_receipt_row_tx, insert_retention_row_tx,
     },
-    store::{SqliteSessionStore, persist_verified_blob_tx, verify_blob_persisted_tx},
+    store::{
+        SqliteSessionStore, advance_id_counters_tx, insert_replay_attachment_tx,
+        persist_verified_blob_tx, validate_id_counters, verify_blob_persisted_tx,
+    },
 };
 
 impl SqliteSessionStore {
@@ -153,12 +156,25 @@ impl SqliteSessionStore {
 
         // Restore RetentionRecord outbox rows (verifying mandatory payload blobs exist, Astra `H13`).
         for ret_line in &parsed.retention_records {
-            insert_retention_row_tx(&tx, session_id_i64, &ret_line.record)?;
+            insert_retention_row_tx(
+                &tx,
+                session_id_i64,
+                &ret_line.record,
+                ret_line.scope.as_ref(),
+            )?;
         }
 
         // Restore execution_journal entries.
         for j_line in &parsed.journal_entries {
             insert_journal_row_tx(&tx, session_id_i64, &j_line.entry)?;
+        }
+
+        for stored in &parsed.replay_attachments {
+            insert_replay_attachment_tx(&tx, session_id, stored)?;
+        }
+        if let Some(counters) = parsed.envelope.id_counters {
+            validate_id_counters(counters)?;
+            advance_id_counters_tx(&tx, session_id, counters)?;
         }
 
         tx.commit().map_err(sqlite_err)?;

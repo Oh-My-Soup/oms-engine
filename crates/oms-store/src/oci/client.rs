@@ -122,7 +122,7 @@ impl OciStoreClient {
 
         // Step 2: Verify cryptographic authentication anchor & target triple match.
         let target = auth_anchor.verify_for_ref(&oci_ref)?;
-        if &target.target_triple != expected_target_triple {
+        if !target.runs_on(expected_target_triple) {
             return Err(StoreError::TargetNotFound {
                 module_id: target.module_id.as_str().to_owned(),
                 version: Some(target.version.to_string()),

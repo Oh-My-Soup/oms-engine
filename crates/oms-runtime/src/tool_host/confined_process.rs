@@ -4,28 +4,57 @@ use std::sync::Arc;
 
 use oms_confinement::{AppliedConfinement, ConfinedChild};
 use oms_contracts::{
-    AuthorizationDomain, EngineEvent, ModuleIdentity, ModuleInstanceId, ToolDescriptor,
-    ToolInvocation, ToolOutput,
+    ApprovalSeverity, AuthorizationDomain, ConnectionEpoch, EngineEvent, ModuleIdentity,
+    ModuleInstanceId, ToolDescriptor, ToolInvocation, ToolOutput,
 };
 use oms_sdk::{CancelSignal, RpcToolClient, SdkError, ToolStreamEvent};
 use oms_security_runtime::StreamingLiteralRedactor;
-use oms_wire::CancelOutcome;
+use oms_wire::WireError;
 use tokio::sync::{Mutex, broadcast};
 
+use super::{
+    late_reply::{LateReplySender, OpenCall},
+    module_grant::ModuleGrant,
+    progress::ProgressPublisher,
+    supervision::StderrTail,
+};
 use crate::error::RuntimeError;
+
+/// Why a call of a tool returned no output, and whether the tool can have started.
+#[derive(Debug)]
+pub(crate) enum CallError {
+    /// The invocation never left the host, so nothing ran.
+    NotSent(SdkError),
+    /// The tool had the invocation, or could have had it.
+    Sent(SdkError),
+}
+
+impl CallError {
+    fn into_sdk_error(self) -> SdkError {
+        match self {
+            Self::NotSent(error) | Self::Sent(error) => error,
+        }
+    }
+}
 
 /// Running OS-confined Protobuf RPC tool subprocess tagged with its [`AuthorizationDomain`].
 ///
-/// Dropping the final `Arc<ConfinedRpcToolHandle>` shuts down the RPC endpoint and kills
-/// the entire confined process group (`-pgid`) via `ConfinedChild::drop`.
+/// A supervisor task kills the entire confined process group (`-pgid`) when the RPC endpoint
+/// closes or the host grant ends. Dropping the final `Arc<ConfinedRpcToolHandle>` closes the
+/// endpoint.
 pub struct ConfinedRpcToolHandle {
     pub(super) instance_id: ModuleInstanceId,
+    pub(super) connection_epoch: ConnectionEpoch,
     pub(super) identity: ModuleIdentity,
     pub(super) authorization_domain: AuthorizationDomain,
     pub(super) client: Arc<RpcToolClient>,
-    pub(super) child: Mutex<ConfinedChild>,
+    pub(super) child: Arc<Mutex<ConfinedChild>>,
     pub(super) discovered_tools: Vec<ToolDescriptor>,
     pub(super) applied_confinement: AppliedConfinement,
+    pub(super) grant: Arc<ModuleGrant>,
+    pub(super) stderr: Arc<StderrTail>,
+    /// Severity of what the sandbox lets the process do without asking the host.
+    pub(super) sandbox_severity: ApprovalSeverity,
 }
 
 #[expect(
@@ -36,6 +65,7 @@ impl std::fmt::Debug for ConfinedRpcToolHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfinedRpcToolHandle")
             .field("instance_id", &self.instance_id)
+            .field("connection_epoch", &self.connection_epoch)
             .field("module_id", &self.identity.module_id)
             .field("artifact_digest", &self.identity.artifact_digest)
             .field("authorization_domain", &self.authorization_domain)
@@ -50,6 +80,11 @@ impl ConfinedRpcToolHandle {
     /// Checked unique monotonic [`ModuleInstanceId`] assigned to this spawned subprocess.
     pub fn instance_id(&self) -> ModuleInstanceId {
         self.instance_id
+    }
+
+    /// Epoch of the RPC connection. Every spawned process gets a new one.
+    pub fn connection_epoch(&self) -> ConnectionEpoch {
+        self.connection_epoch
     }
 
     /// Cryptographic identity of the confined module binary.
@@ -79,6 +114,16 @@ impl ConfinedRpcToolHandle {
         &self.discovered_tools
     }
 
+    /// The host grant that limits every call of this module.
+    pub fn grant(&self) -> &Arc<ModuleGrant> {
+        &self.grant
+    }
+
+    /// Severity of what the sandbox lets the process do without asking the host.
+    pub(crate) fn sandbox_severity(&self) -> ApprovalSeverity {
+        self.sandbox_severity
+    }
+
     /// Underlying multiplexed Protobuf RPC client.
     pub fn rpc_client(&self) -> &Arc<RpcToolClient> {
         &self.client
@@ -88,6 +133,32 @@ impl ConfinedRpcToolHandle {
     pub async fn is_alive(&self) -> bool {
         let mut child = self.child.lock().await;
         matches!(child.try_wait(), Ok(None))
+    }
+
+    /// Why this module takes no more calls, or `None` while it does. A stopped module never
+    /// starts again. Loading it once more starts a new process.
+    pub fn stop_reason(&self) -> Option<String> {
+        if let Some(reason) = self.grant.revocation() {
+            return Some(reason);
+        }
+        let endpoint = self.client.endpoint();
+        if !endpoint.is_closed() {
+            return None;
+        }
+        let cause = endpoint.close_reason().map_or_else(
+            || "its connection is closed".to_owned(),
+            |error| error.to_string(),
+        );
+        Some(format!(
+            "module `{}` has stopped: {cause}",
+            self.identity.module_id
+        ))
+    }
+
+    /// The end of what the module wrote to its error output. It comes from untrusted code and is
+    /// not redacted.
+    pub fn stderr_tail(&self) -> String {
+        self.stderr.text()
     }
 
     /// Invoke a tool over the confined RPC connection and await its terminal [`ToolOutput`].
@@ -132,15 +203,37 @@ impl ConfinedRpcToolHandle {
         invocation: ToolInvocation,
         event_tx: Option<&broadcast::Sender<EngineEvent>>,
         redactor: Option<&StreamingLiteralRedactor>,
-        mut cancel: CancelSignal,
+        cancel: CancelSignal,
     ) -> Result<ToolOutput, SdkError> {
+        let logical_call_id = invocation.logical_call_id;
+        let progress = ProgressPublisher::new(event_tx.cloned(), redactor.cloned());
+        let result = self.run_call(invocation, &progress, cancel, None).await;
+        progress.finish(logical_call_id);
+        result.map_err(CallError::into_sdk_error)
+    }
+
+    /// Run one call to its terminal outcome and report its progress to `progress`. If the returned
+    /// future is dropped before, the answer of the module goes to `late_replies`.
+    pub(crate) async fn run_call(
+        &self,
+        invocation: ToolInvocation,
+        progress: &ProgressPublisher,
+        mut cancel: CancelSignal,
+        late_replies: Option<LateReplySender>,
+    ) -> Result<ToolOutput, CallError> {
+        let logical_call_id = invocation.logical_call_id;
         if cancel.is_cancelled() {
-            return Err(SdkError::Cancelled(
+            return Err(CallError::NotSent(SdkError::Cancelled(
                 "confined RPC tool cancelled before invocation".to_owned(),
-            ));
+            )));
         }
 
-        let mut stream = self.client.invoke_tool_streaming(invocation).await?;
+        let stream = self
+            .client
+            .invoke_tool_streaming(invocation)
+            .await
+            .map_err(CallError::NotSent)?;
+        let mut call = OpenCall::new(logical_call_id, stream, late_replies);
         let mut cancel_sent = false;
 
         loop {
@@ -148,50 +241,32 @@ impl ConfinedRpcToolHandle {
                 biased;
                 () = cancel.cancelled(), if !cancel_sent => {
                     cancel_sent = true;
-                    match stream.cancel("turn cancelled").await {
-                        Ok(CancelOutcome::Acknowledged { detail, .. }) => {
-                            let reason = if detail.trim().is_empty() {
-                                "confined RPC tool cancelled".to_owned()
-                            } else {
-                                detail
-                            };
-                            return Err(SdkError::Cancelled(reason));
-                        }
-                        Ok(CancelOutcome::StreamAlreadyTerminated) => {
-                            // Stream already finished; fall through and read the terminal outcome.
-                        }
-                        Err(wire_err) => {
-                            return Err(SdkError::Cancelled(format!(
-                                "confined RPC tool cancellation failed: {wire_err}"
-                            )));
-                        }
+                    // An acknowledgement proves nothing about the effects of the call, so keep
+                    // reading until the terminal frame. The endpoint bounds that wait by the
+                    // cancel deadline and closes when it passes.
+                    if let Err(error) = call.cancel("turn cancelled").await {
+                        return Err(CallError::Sent(SdkError::Cancelled(format!(
+                            "confined RPC tool cancellation failed: {error}"
+                        ))));
                     }
                 }
-                maybe_ev = stream.next_event() => {
-                    match maybe_ev {
-                        Some(ToolStreamEvent::Progress { mut update, .. }) => {
-                            if let Some(redactor) = redactor {
-                                let safe = redactor.redact_bytes(update.message.as_bytes());
-                                update.message = String::from_utf8_lossy(&safe).into_owned();
-                            }
-                            if let Some(tx) = event_tx {
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "send fails only when no event subscriber is attached"
-                                )]
-                                let _ = tx.send(EngineEvent::ToolProgress(update));
-                            }
+                event = call.next_event() => {
+                    match event {
+                        Some(ToolStreamEvent::Progress { update, .. }) => progress.publish(update),
+                        Some(ToolStreamEvent::Terminal(result)) => {
+                            return result.map_err(CallError::Sent);
                         }
-                        Some(ToolStreamEvent::Terminal(res)) => return res,
+                        None if cancel_sent => {
+                            return Err(CallError::Sent(SdkError::Cancelled(
+                                "confined RPC tool stream closed after cancellation".to_owned(),
+                            )));
+                        }
                         None => {
-                            if cancel_sent {
-                                return Err(SdkError::Cancelled(
-                                    "confined RPC tool stream closed after cancellation".to_owned(),
-                                ));
-                            }
-                            return Err(SdkError::Wire(oms_wire::WireError::ConnectionClosed(
-                                "confined RPC tool stream closed without terminal outcome"
-                                    .to_owned(),
+                            return Err(CallError::Sent(SdkError::ConnectionLost(
+                                WireError::ConnectionClosed(
+                                    "confined RPC tool stream closed without terminal outcome"
+                                        .to_owned(),
+                                ),
                             )));
                         }
                     }

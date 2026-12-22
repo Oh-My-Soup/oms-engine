@@ -9,8 +9,15 @@
 //!    `max_holdback_bytes()` (`max_literal_len - 1 <= max_pattern_bytes - 1`).
 //! 3. **EOF Equivalence**: For every input and every arbitrary chunk partition,
 //!    `concat(push_chunk(...), finish()) == redact_whole(secrets, full_input)` byte-for-byte.
+//!
+//! The rule set can grow at run time with [`StreamingLiteralRedactor::protect`]. Clones share it. A
+//! stream that is already running applies a new rule to every byte it has not emitted yet, so the
+//! properties above hold for the rules of each `push_chunk` call.
 
-use std::fmt;
+use std::{
+    fmt, mem,
+    sync::{Arc, PoisonError, RwLock},
+};
 
 use oms_redaction_kernel::{
     LiteralRule, RedactionKernelError, VerifiedMultiLiteralRedactor, redact_multi_whole_exec,
@@ -25,6 +32,10 @@ pub const DEFAULT_MAX_PATTERN_BYTES: usize = 256;
 /// Local servers often use a placeholder key such as `local`. Replacing every occurrence of such
 /// a word would garble prompts, commands and approval text.
 pub const MIN_REDACTED_KEY_BYTES: usize = 8;
+
+/// Longest secret that [`StreamingLiteralRedactor::protect`] accepts, unless the redactor was built
+/// with a higher limit. It leaves room for AWS session tokens and large JWTs.
+pub const MAX_PROTECTED_SECRET_BYTES: usize = 16 * 1024;
 
 /// Error returned when constructing or invoking a bounded-literal redactor with invalid secrets.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -121,18 +132,49 @@ pub fn redact_whole(secrets: &[ProtectedSecret], input: &[u8]) -> Result<Vec<u8>
     })
 }
 
+/// Rules and their compiled form, which is never fed any input.
+struct RuleSet {
+    rules: Vec<LiteralRule>,
+    compiled: VerifiedMultiLiteralRedactor,
+}
+
+impl RuleSet {
+    fn compile(rules: Vec<LiteralRule>, max_pattern_bytes: usize) -> Result<Self, RedactorError> {
+        let compiled = VerifiedMultiLiteralRedactor::new(rules.clone(), max_pattern_bytes)
+            .map_err(|err| match err {
+                RedactionKernelError::EmptyPattern => RedactorError::EmptyLiteral {
+                    secret_id: String::new(),
+                },
+                RedactionKernelError::PatternTooLong
+                | RedactionKernelError::InvalidMaxPatternLen => RedactorError::PatternTooLong {
+                    secret_id: String::new(),
+                    len: max_pattern_bytes.saturating_add(1),
+                    max_pattern_bytes,
+                },
+            })?;
+        Ok(Self { rules, compiled })
+    }
+}
+
 /// Streaming bounded-literal secret redactor with Verus-verified prefix safety, bounded decision
 /// delay, and exact byte-for-byte EOF equivalence with [`redact_whole`].
+///
+/// Clones share one rule set, which [`Self::protect`] extends. Each clone has its own stream.
 #[derive(Clone)]
 pub struct StreamingLiteralRedactor {
+    shared: Arc<RwLock<Arc<RuleSet>>>,
+    /// Rule set that `kernel` was started with.
+    active: Arc<RuleSet>,
     kernel: VerifiedMultiLiteralRedactor,
+    /// Input that `kernel` holds back, kept so that a new rule set can take it over.
+    undecided: Vec<u8>,
 }
 
 impl fmt::Debug for StreamingLiteralRedactor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamingLiteralRedactor")
-            .field("secret_count", &self.kernel.rule_count())
-            .field("max_pattern_bytes", &self.kernel.max_pattern_len())
+            .field("secret_count", &self.current_rules().compiled.rule_count())
+            .field("max_pattern_bytes", &self.max_pattern_bytes())
             .field("max_holdback_bytes", &self.max_holdback_bytes())
             .field("buffered_len", &self.buffered_len())
             .field("buffer", &"<REDACTED>")
@@ -150,37 +192,16 @@ impl StreamingLiteralRedactor {
     ) -> Result<Self, RedactorError> {
         let mut rules = Vec::with_capacity(secrets.len());
         for secret in secrets {
-            let len = secret.literal.len();
-            if len == 0 {
-                return Err(RedactorError::EmptyLiteral {
-                    secret_id: secret.id,
-                });
-            }
-            if len > max_pattern_bytes {
-                return Err(RedactorError::PatternTooLong {
-                    secret_id: secret.id,
-                    len,
-                    max_pattern_bytes,
-                });
-            }
-            rules.push(LiteralRule::new(secret.literal, secret.replacement));
+            rules.push(literal_rule(secret, max_pattern_bytes)?);
         }
 
-        let kernel = VerifiedMultiLiteralRedactor::new(rules, max_pattern_bytes).map_err(
-            |err| match err {
-                RedactionKernelError::EmptyPattern => RedactorError::EmptyLiteral {
-                    secret_id: String::new(),
-                },
-                RedactionKernelError::PatternTooLong
-                | RedactionKernelError::InvalidMaxPatternLen => RedactorError::PatternTooLong {
-                    secret_id: String::new(),
-                    len: max_pattern_bytes.saturating_add(1),
-                    max_pattern_bytes,
-                },
-            },
-        )?;
-
-        Ok(Self { kernel })
+        let active = Arc::new(RuleSet::compile(rules, max_pattern_bytes)?);
+        Ok(Self {
+            shared: Arc::new(RwLock::new(Arc::clone(&active))),
+            kernel: active.compiled.clone(),
+            active,
+            undecided: Vec::new(),
+        })
     }
 
     /// Construct a new streaming redactor using [`DEFAULT_MAX_PATTERN_BYTES`].
@@ -188,15 +209,42 @@ impl StreamingLiteralRedactor {
         Self::new(secrets, DEFAULT_MAX_PATTERN_BYTES)
     }
 
-    /// Configured maximum literal length bound.
+    /// Protect one more secret in this redactor and all of its clones, for as long as they live.
+    ///
+    /// The pattern length limit grows to fit, up to [`MAX_PROTECTED_SECRET_BYTES`]. Protecting a
+    /// known literal again changes nothing. Bytes that a stream has already emitted stay as they
+    /// are, so call this before the secret is first used.
+    pub fn protect(&self, secret: ProtectedSecret) -> Result<(), RedactorError> {
+        let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+        let current_limit = shared.compiled.max_pattern_len();
+        let rule = literal_rule(secret, current_limit.max(MAX_PROTECTED_SECRET_BYTES))?;
+        if shared
+            .rules
+            .iter()
+            .any(|known| known.pattern == rule.pattern)
+        {
+            return Ok(());
+        }
+        let limit = current_limit.max(rule.pattern.len());
+        let mut rules = shared.rules.clone();
+        rules.push(rule);
+        *shared = Arc::new(RuleSet::compile(rules, limit)?);
+        Ok(())
+    }
+
+    fn current_rules(&self) -> Arc<RuleSet> {
+        Arc::clone(&self.shared.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Current maximum literal length bound. [`Self::protect`] can raise it.
     pub fn max_pattern_bytes(&self) -> usize {
-        self.kernel.max_pattern_len()
+        self.current_rules().compiled.max_pattern_len()
     }
 
     /// Maximum number of bytes that can ever remain held back between chunks
     /// (`max_literal_len - 1`, or `0` when no secrets are registered).
     pub fn max_holdback_bytes(&self) -> usize {
-        self.kernel.max_holdback_bytes()
+        self.current_rules().compiled.max_holdback_bytes()
     }
 
     /// Number of undecided bytes currently held in the streaming lookahead buffer.
@@ -207,27 +255,68 @@ impl StreamingLiteralRedactor {
     /// Push the next input chunk and return ONLY the provably safe prefix whose redaction
     /// cannot change under any future byte suffix.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let out = self.kernel.push_chunk(chunk);
+        let current = self.current_rules();
+        let out = if Arc::ptr_eq(&current, &self.active) {
+            self.undecided.extend_from_slice(chunk);
+            self.kernel.push_chunk(chunk)
+        } else {
+            self.kernel = current.compiled.clone();
+            self.active = current;
+            let mut input = mem::take(&mut self.undecided);
+            input.extend_from_slice(chunk);
+            let out = self.kernel.push_chunk(&input);
+            self.undecided = input;
+            out
+        };
+        // The kernel holds back a suffix of its input.
+        let decided = self
+            .undecided
+            .len()
+            .saturating_sub(self.kernel.buffered_len());
+        self.undecided.drain(..decided);
         debug_assert!(
-            self.buffered_len() <= self.max_holdback_bytes(),
+            self.kernel.buffered_len() <= self.kernel.max_holdback_bytes(),
             "held-back tail {} exceeded max_holdback_bytes {}",
-            self.buffered_len(),
-            self.max_holdback_bytes()
+            self.kernel.buffered_len(),
+            self.kernel.max_holdback_bytes()
         );
         out
     }
 
     /// Signal EOF, flushing all remaining buffered bytes cleanly according to [`redact_whole`]
     /// semantics.
-    pub fn finish(self) -> Vec<u8> {
-        self.kernel.finish()
+    pub fn finish(mut self) -> Vec<u8> {
+        // Moves the held-back bytes to the current rules first.
+        let mut out = self.push_chunk(&[]);
+        out.extend(self.kernel.finish());
+        out
     }
 
-    /// One-shot redaction helper using this redactor's compiled secret set without mutating its
-    /// internal streaming buffer.
+    /// One-shot redaction helper using the current rules without touching the internal streaming
+    /// buffer.
     pub fn redact_bytes(&self, input: &[u8]) -> Vec<u8> {
-        self.kernel.redact_bytes(input)
+        self.current_rules().compiled.redact_bytes(input)
     }
+}
+
+fn literal_rule(
+    secret: ProtectedSecret,
+    max_pattern_bytes: usize,
+) -> Result<LiteralRule, RedactorError> {
+    let len = secret.literal.len();
+    if len == 0 {
+        return Err(RedactorError::EmptyLiteral {
+            secret_id: secret.id,
+        });
+    }
+    if len > max_pattern_bytes {
+        return Err(RedactorError::PatternTooLong {
+            secret_id: secret.id,
+            len,
+            max_pattern_bytes,
+        });
+    }
+    Ok(LiteralRule::new(secret.literal, secret.replacement))
 }
 
 #[cfg(test)]
@@ -266,5 +355,71 @@ mod tests {
         }
 
         assert_eq!(runtime_redactor.finish(), kernel_redactor.finish());
+    }
+
+    fn secret(id: &str, literal: &[u8]) -> ProtectedSecret {
+        ProtectedSecret::new(id, literal.to_vec(), b"[REDACTED]".to_vec())
+    }
+
+    #[test]
+    fn a_secret_protected_later_is_hidden_by_every_clone_and_running_stream() {
+        let session =
+            StreamingLiteralRedactor::with_default_limit(vec![secret("first", b"first-key")])
+                .unwrap();
+        let mut stream = session.clone();
+        // The trailing "f" can start "first-key", so it is held back.
+        let mut out = stream.push_chunk(b"a f");
+        assert_eq!(out, b"a ");
+
+        let long_token = b"T".repeat(DEFAULT_MAX_PATTERN_BYTES * 8);
+        let broker = session.clone();
+        broker.protect(secret("late", b"fresh-key")).unwrap();
+        broker.protect(secret("token", &long_token)).unwrap();
+
+        for chunk in [b"resh-k".as_slice(), b"ey b first", b"-key c ", &long_token] {
+            out.extend(stream.push_chunk(chunk));
+        }
+        out.extend(stream.finish());
+        assert_eq!(out, b"a [REDACTED] b [REDACTED] c [REDACTED]");
+        assert_eq!(session.redact_bytes(b"x fresh-key"), b"x [REDACTED]");
+        assert_eq!(
+            session.clone().redact_bytes(b"first-key fresh-key"),
+            b"[REDACTED] [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn rules_added_between_chunks_apply_to_held_back_bytes_at_the_end_of_input() {
+        let session =
+            StreamingLiteralRedactor::with_default_limit(vec![secret("long", b"abcdef")]).unwrap();
+        let mut stream = session.clone();
+        assert_eq!(stream.push_chunk(b"xabc"), b"x");
+        session.protect(secret("short", b"abc")).unwrap();
+        assert_eq!(stream.finish(), b"[REDACTED]");
+    }
+
+    #[test]
+    fn protect_rejects_bad_literals_and_ignores_known_ones() {
+        let session =
+            StreamingLiteralRedactor::with_default_limit(vec![secret("key", b"first-key")])
+                .unwrap();
+        assert_eq!(
+            session.protect(secret("empty", b"")),
+            Err(RedactorError::EmptyLiteral {
+                secret_id: "empty".to_owned()
+            })
+        );
+        assert_eq!(
+            session.protect(secret("huge", &b"A".repeat(MAX_PROTECTED_SECRET_BYTES + 1))),
+            Err(RedactorError::PatternTooLong {
+                secret_id: "huge".to_owned(),
+                len: MAX_PROTECTED_SECRET_BYTES + 1,
+                max_pattern_bytes: MAX_PROTECTED_SECRET_BYTES,
+            })
+        );
+        session.protect(secret("again", b"first-key")).unwrap();
+        assert_eq!(session.current_rules().rules.len(), 1);
+        assert_eq!(session.max_pattern_bytes(), DEFAULT_MAX_PATTERN_BYTES);
+        assert_eq!(session.redact_bytes(b"first-key"), b"[REDACTED]");
     }
 }

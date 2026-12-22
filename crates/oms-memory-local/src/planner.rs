@@ -72,7 +72,7 @@ pub struct PromptPlannerConfig {
 impl Default for PromptPlannerConfig {
     fn default() -> Self {
         Self {
-            renderer_version: Version::new(0, 1, 0),
+            renderer_version: Version::new(0, 2, 0),
             trusted_system_modules: BTreeSet::new(),
             unauthorized_system_policy:
                 UnauthorizedSystemPlacementPolicy::DowngradeToSessionStartMemory,
@@ -150,7 +150,9 @@ pub fn canonical_ordering_key(
 /// Deterministically render a prompt contribution into canonical bytes.
 ///
 /// Untrusted memory contributions are framed explicitly as `<memory_contribution ...>` data
-/// blocks rather than raw system instructions.
+/// blocks rather than raw system instructions. The content cannot end its block or open another
+/// one: the `<` of every `memory_contribution` tag in it becomes `&lt;`. Header attributes are
+/// escaped completely.
 pub fn render_contribution_canonical(
     placement: PromptRegion,
     module_id: &ModuleId,
@@ -161,15 +163,49 @@ pub fn render_contribution_canonical(
     let header = format!(
         "<memory_contribution region=\"{}\" module=\"{}\" id=\"{}\" provenance=\"{}\">\n",
         region_label(placement),
-        module_id.as_str(),
-        contribution_id,
-        provenance
+        escape_attribute(module_id.as_str()),
+        escape_attribute(contribution_id),
+        escape_attribute(provenance)
     );
     let footer = b"\n</memory_contribution>\n";
     let mut out = Vec::with_capacity(header.len() + raw_content.len() + footer.len());
     out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(raw_content);
+    let mut rest = raw_content;
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'<' && starts_block_tag(tail) {
+            out.extend_from_slice(b"&lt;");
+        } else {
+            out.push(byte);
+        }
+        rest = tail;
+    }
     out.extend_from_slice(footer);
+    out
+}
+
+/// Whether `text`, which follows a `<`, makes it an opening or closing `memory_contribution` tag.
+/// A model also reads variants in other case or with spaces as such a tag.
+fn starts_block_tag(text: &[u8]) -> bool {
+    const TAG_NAME: &[u8] = b"memory_contribution";
+    let text = text.trim_ascii_start();
+    let text = text.strip_prefix(b"/").unwrap_or(text).trim_ascii_start();
+    text.get(..TAG_NAME.len())
+        .is_some_and(|name| name.eq_ignore_ascii_case(TAG_NAME))
+}
+
+fn escape_attribute(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            // A line break would end the header line.
+            _ if ch.is_control() => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
     out
 }
 

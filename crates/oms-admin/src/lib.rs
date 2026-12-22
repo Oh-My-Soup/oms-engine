@@ -9,6 +9,7 @@
 pub mod build_commands;
 pub mod context_scope;
 pub mod daemon_commands;
+pub mod git_status;
 pub mod grant_commands;
 mod input_file;
 mod installed_module;

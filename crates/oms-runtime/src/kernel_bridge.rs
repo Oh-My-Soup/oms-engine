@@ -524,6 +524,28 @@ pub fn readonly_workspace_authority_layers(root_handle: &ResourceHandleId) -> Au
     }
 }
 
+/// Narrow the `configured` layers of a session for one capability that a call requests.
+///
+/// The `module` layer keeps only the part of the host grant that covers the request, and nothing
+/// if `granted` is false. `ResourceScope` holds a single resource, so a grant of several
+/// capabilities is applied to one request at a time. The `invocation` layer keeps only what the
+/// call resolved to.
+pub fn authority_layers_for_request(
+    configured: &AuthorityLayers,
+    requested: &CapabilitySet,
+    granted: bool,
+) -> AuthorityLayers {
+    AuthorityLayers {
+        module: if granted {
+            configured.module.intersect(requested)
+        } else {
+            CapabilitySet::empty()
+        },
+        invocation: configured.invocation.intersect(requested),
+        ..*configured
+    }
+}
+
 // ============================================================================
 // Delegation Non-Amplification Helpers (RFC-0001 §4.3, Scenario 6)
 // ============================================================================
@@ -686,6 +708,7 @@ pub fn validate_json_schema(schema: &Value, instance: &Value) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
+    use oms_contracts::FsConstraints;
     use oms_kernel::{ApprovalBinding, ApprovalChannel};
     use serde_json::json;
 
@@ -766,6 +789,27 @@ mod tests {
             approved.revalidate(&ctx_stale_lease),
             Err(KernelError::ApprovalInvalidated)
         );
+    }
+
+    #[test]
+    fn a_request_gets_only_what_every_layer_and_the_grant_allow() {
+        let request = |root: &str| {
+            capability_set_from_spec(&CapabilitySpec::FsRead {
+                root_handle: ResourceHandleId::new(root).unwrap(),
+                subpath: None,
+                constraints: FsConstraints::default(),
+            })
+        };
+        let admits = |requested: &CapabilitySet, granted: bool| {
+            let workspace = ResourceHandleId::new("workspace").unwrap();
+            let configured = readonly_workspace_authority_layers(&workspace);
+            let layers = authority_layers_for_request(&configured, requested, granted);
+            assert!(layers.effective().subset_of(&configured.effective()));
+            oms_kernel::admit_capability(&layers, requested).is_ok()
+        };
+        assert!(admits(&request("workspace"), true));
+        assert!(!admits(&request("workspace"), false));
+        assert!(!admits(&request("other"), true));
     }
 
     #[test]

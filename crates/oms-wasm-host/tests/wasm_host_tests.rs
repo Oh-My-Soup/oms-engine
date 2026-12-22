@@ -273,6 +273,7 @@ async fn test_valid_brokered_fs_read_succeeds() {
         host_caps: broker.clone(),
         progress: ProgressReporter::noop(LogicalCallId::new(1)),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     };
     let tool_out = read_tool
         .execute(inv, tool_ctx)
@@ -437,6 +438,7 @@ async fn test_unauthorized_fs_and_stale_lease_denied() {
                 host_caps: broker.clone(),
                 progress: ProgressReporter::noop(LogicalCallId::new(2)),
                 cancel: CancelSignal::never(),
+                earlier_settled: oms_sdk::EarlierSettled::default(),
             },
         )
         .await
@@ -754,6 +756,7 @@ async fn test_epoch_deadline_interrupts_stall() {
         host_caps: broker.clone(),
         progress: ProgressReporter::noop(LogicalCallId::new(1)),
         cancel: CancelSignal::never(),
+        earlier_settled: oms_sdk::EarlierSettled::default(),
     };
     let tool_err = loop_tool
         .execute(inv, ctx)
@@ -848,6 +851,7 @@ async fn test_t1_c1_missing_authorization_binding_fails_closed() {
                 host_caps: spy.clone(),
                 progress: ProgressReporter::noop(LogicalCallId::new(99)),
                 cancel: CancelSignal::never(),
+                earlier_settled: oms_sdk::EarlierSettled::default(),
             },
         )
         .await

@@ -10,6 +10,9 @@ use std::{
 
 use crate::error::StoreError;
 
+/// Start of the names of the temporary files that [`atomic_write_file`] renames into place.
+pub(crate) const TEMP_FILE_PREFIX: &str = ".tmp-";
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Ensure directory exists with restricted permissions (`0o700`), rejecting symlinks at `dir`.
@@ -67,7 +70,7 @@ pub(crate) fn atomic_write_file(
         .unwrap_or("file");
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".tmp-{file_name}-{pid}-{seq}"));
+    let tmp_path = parent.join(format!("{TEMP_FILE_PREFIX}{file_name}-{pid}-{seq}"));
 
     let write_result = (|| -> Result<(), StoreError> {
         let mut file = OpenOptions::new()

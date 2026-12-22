@@ -38,6 +38,31 @@ impl TufBootstrapRoot {
         Ok(bootstrap)
     }
 
+    /// Load a `1.root.json` that the user trusts, and check its structure and signatures but not
+    /// its expiry.
+    ///
+    /// A repository may have replaced this root since, so an expired first root is normal. The
+    /// client checks the expiry of the newest root that it reaches from here.
+    pub fn from_trusted_path(
+        trust_root_id: StoreTrustRootId,
+        path: &Path,
+    ) -> Result<Self, StoreError> {
+        Self::from_trusted_json(trust_root_id, &read_root_file(path)?)
+    }
+
+    /// Same as [`Self::from_trusted_path`], for the content of the file.
+    pub fn from_trusted_json(
+        trust_root_id: StoreTrustRootId,
+        json_bytes: &[u8],
+    ) -> Result<Self, StoreError> {
+        let bootstrap = Self {
+            trust_root_id,
+            signed_root: serde_json::from_slice(json_bytes)?,
+        };
+        bootstrap.validate_structure_and_quorum()?;
+        Ok(bootstrap)
+    }
+
     /// Parse and self-verify an independently bootstrapped `1.root.json` byte slice.
     pub fn from_json_bytes(
         trust_root_id: StoreTrustRootId,
@@ -55,23 +80,11 @@ impl TufBootstrapRoot {
         path: &Path,
         now_unix_secs: u64,
     ) -> Result<Self, StoreError> {
-        let meta = fs::symlink_metadata(path).map_err(|error| {
-            StoreError::io(format!("lstat bootstrap root '{}'", path.display()), error)
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(StoreError::InvalidTrustRoot(format!(
-                "refusing symlink TUF bootstrap root '{}'",
-                path.display()
-            )));
-        }
-        let bytes = fs::read(path).map_err(|error| {
-            StoreError::io(format!("read bootstrap root '{}'", path.display()), error)
-        })?;
-        Self::from_json_bytes(trust_root_id, &bytes, now_unix_secs)
+        Self::from_json_bytes(trust_root_id, &read_root_file(path)?, now_unix_secs)
     }
 
     /// Validate structural invariants and threshold signatures without checking wall-clock
-    /// expiry (used when reloading an already-persisted historical `1.root.json` after rotation).
+    /// expiry (a newer root may have replaced this one).
     pub fn validate_structure_and_quorum(&self) -> Result<(), StoreError> {
         if self.signed_root.signed.store_trust_root_id != self.trust_root_id {
             return Err(StoreError::InvalidTrustRoot(format!(
@@ -108,4 +121,19 @@ impl TufBootstrapRoot {
         self.validate_structure_and_quorum()?;
         Ok(state)
     }
+}
+
+/// Read a root file, rejecting symlinks.
+fn read_root_file(path: &Path) -> Result<Vec<u8>, StoreError> {
+    let meta = fs::symlink_metadata(path).map_err(|error| {
+        StoreError::io(format!("lstat bootstrap root '{}'", path.display()), error)
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(StoreError::InvalidTrustRoot(format!(
+            "refusing symlink TUF bootstrap root '{}'",
+            path.display()
+        )));
+    }
+    fs::read(path)
+        .map_err(|error| StoreError::io(format!("read bootstrap root '{}'", path.display()), error))
 }

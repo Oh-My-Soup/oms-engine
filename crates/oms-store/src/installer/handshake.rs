@@ -1,7 +1,6 @@
 //! Starts a staged module in confinement and compares its handshake with the signed target.
 
 use std::{
-    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -12,7 +11,7 @@ use oms_contracts::{ConnectionEpoch, ContractSlot, ToolDescriptor, TrustClass};
 use oms_sdk::{DenyAllHostCapProxy, RpcToolClient, default_handshake_info};
 use oms_wire::{WireDeadlines, WireLimits, trust_class_to_wire};
 
-use super::layout::StoreManager;
+use super::{component_check::check_tool_ids, layout::StoreManager, module_stderr::ModuleStderr};
 use crate::{error::StoreError, trust::SignedTargetEntry};
 
 impl StoreManager {
@@ -42,6 +41,7 @@ impl StoreManager {
         debug_assert!(!policy.allow_subprocess);
 
         let mut child = spawn_confined(&policy, std::iter::empty::<&str>())?;
+        let stderr = child.take_stderr().map(ModuleStderr::read);
 
         let limits = WireLimits::default();
         let deadlines = WireDeadlines {
@@ -107,22 +107,7 @@ impl StoreManager {
                 client.shutdown();
                 drop(client);
 
-                // Validate tool descriptors (non-empty unique IDs).
-                let mut seen_ids = HashSet::new();
-                for tool in &tools {
-                    if tool.tool_id.trim().is_empty() {
-                        return Err(StoreError::ConfinementHandshakeFailed(
-                            "tool descriptor reported empty tool_id".to_owned(),
-                        ));
-                    }
-                    if !seen_ids.insert(tool.tool_id.clone()) {
-                        return Err(StoreError::ConfinementHandshakeFailed(format!(
-                            "duplicate tool_id '{}' reported during handshake",
-                            tool.tool_id
-                        )));
-                    }
-                }
-
+                check_tool_ids(&tools)?;
                 Ok(tools)
             })
             .await
@@ -140,6 +125,18 @@ impl StoreManager {
             reason = "best-effort teardown; the smoke-test result is what decides the install, and dropping `child` retries an unfinished kill"
         )]
         let _ = child.kill_tree().await;
-        smoke_result
+
+        let last_lines = match stderr {
+            Some(stderr) if smoke_result.is_err() => stderr.last_lines().await,
+            _ => String::new(),
+        };
+        smoke_result.map_err(|error| match error {
+            StoreError::ConfinementHandshakeFailed(reason) if !last_lines.is_empty() => {
+                StoreError::ConfinementHandshakeFailed(format!(
+                    "{reason}; last error output of the module:\n{last_lines}"
+                ))
+            }
+            other => other,
+        })
     }
 }

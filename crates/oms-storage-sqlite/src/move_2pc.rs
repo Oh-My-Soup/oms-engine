@@ -27,9 +27,9 @@
 //!    conservatively aborts back to `source = Active` with a strictly bumped `lease_epoch` (fencing
 //!    pre-move writers) and cleans/fences `dest = AbortedInbound` if coordinator remained `Pending`.
 //!
-//! A move that an older build prepared with a version 1 snapshot digest cannot continue and fails
-//! with [`SessionMoveError::OutdatedSnapshot`]. Recovery still aborts it, or rolls it forward if
-//! the older build had already recorded `Commit`.
+//! A move that an older build prepared with a version 1 or 2 snapshot digest cannot continue and
+//! fails with [`SessionMoveError::OutdatedSnapshot`]. Recovery still aborts it, or rolls it
+//! forward if the older build had already recorded `Commit`.
 //!
 //! [`Move2pcMachine::init_move`]: oms_move_kernel::Move2pcMachine::init_move
 //! [`Move2pcMachine::prepare_source`]: oms_move_kernel::Move2pcMachine::prepare_source

@@ -94,10 +94,10 @@ struct PublishTufOutput<'a> {
 pub(crate) fn tuf_remote_config(
     trust_root_id: StoreTrustRootId,
     remote: &TufRemoteOptions<'_>,
-    now: u64,
 ) -> AdminResult<TufRemoteStoreConfig> {
-    let bootstrap = TufBootstrapRoot::from_path(trust_root_id.clone(), remote.bootstrap_root, now)
-        .map_err(|error| format!("failed to load TUF --bootstrap-root: {error}"))?;
+    let bootstrap =
+        TufBootstrapRoot::from_trusted_path(trust_root_id.clone(), remote.bootstrap_root)
+            .map_err(|error| format!("failed to load TUF --bootstrap-root: {error}"))?;
     let config = TufRemoteStoreConfig::new(trust_root_id, remote.repo_url.trim(), bootstrap)
         .map_err(|error| format!("invalid TUF remote configuration: {error}"))?;
     Ok(config.with_offline(remote.offline))
@@ -210,8 +210,14 @@ fn existing_or_new_root(
                 existing_root_path.display()
             )
         })?;
-        let parsed = TufBootstrapRoot::from_json_bytes(trust_root_id.clone(), &bytes, now)
-            .map_err(|error| format!("existing 1.root.json failed validation: {error}"))?;
+        // Clients accept an expired first root only if a newer one replaces it.
+        let is_rotated = request.repo_dir.join("2.root.json").exists();
+        let parsed = if is_rotated {
+            TufBootstrapRoot::from_trusted_json(trust_root_id.clone(), &bytes)
+        } else {
+            TufBootstrapRoot::from_json_bytes(trust_root_id.clone(), &bytes, now)
+        }
+        .map_err(|error| format!("existing 1.root.json failed validation: {error}"))?;
         check_existing_root(
             signer,
             &parsed,
@@ -361,7 +367,7 @@ pub async fn install_tuf(request: &InstallTufRequest<'_>, json_output: bool) -> 
         bootstrap_root: request.bootstrap_root,
         offline: request.offline,
     };
-    let tuf_cfg = tuf_remote_config(trust_root_id, &remote, now)?;
+    let tuf_cfg = tuf_remote_config(trust_root_id, &remote)?;
 
     let installed = store_mgr
         .install_from_tuf_remote_at(

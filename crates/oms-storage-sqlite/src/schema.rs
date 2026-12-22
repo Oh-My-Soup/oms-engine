@@ -91,6 +91,7 @@ pub(crate) fn configure_pragmas(conn: &Connection, expect_wal: bool) -> Result<(
     conn.execute_batch(
         "PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
+         PRAGMA secure_delete = ON;
          PRAGMA busy_timeout = 5000;",
     )
     .map_err(sqlite_err)?;
@@ -128,6 +129,9 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             next_attempt_id     INTEGER NOT NULL DEFAULT 1 CHECK (next_attempt_id >= 1),
             next_batch_id       INTEGER NOT NULL DEFAULT 1 CHECK (next_batch_id >= 1),
             next_trajectory_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_trajectory_seq >= 1),
+            next_turn_id         INTEGER NOT NULL DEFAULT 1 CHECK (next_turn_id >= 1),
+            next_effect_id       INTEGER NOT NULL DEFAULT 1 CHECK (next_effect_id >= 1),
+            next_logical_call_id INTEGER NOT NULL DEFAULT 1 CHECK (next_logical_call_id >= 1),
             continuation_json   TEXT,
             parent_session_id   INTEGER CHECK (parent_session_id IS NULL OR parent_session_id >= 1),
             fork_from_branch_id INTEGER CHECK (fork_from_branch_id IS NULL OR fork_from_branch_id >= 1),
@@ -193,6 +197,7 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             status          TEXT NOT NULL CHECK (status IN ('Requested', 'Acknowledged', 'Deleted')),
             created_at      INTEGER NOT NULL,
             acked_at        INTEGER,
+            scope_json      TEXT,
             FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE,
             CHECK (status != 'Acknowledged' OR acked_at IS NOT NULL)
         );
@@ -243,6 +248,7 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
         CREATE TABLE IF NOT EXISTS blob_scopes (
             blob_ref        TEXT NOT NULL,
             session_scope   TEXT NOT NULL,
+            stored_at       INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (blob_ref, session_scope),
             FOREIGN KEY (blob_ref) REFERENCES blobs(blob_ref) ON DELETE CASCADE
         );
@@ -257,6 +263,27 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             snapshot_revision   INTEGER NOT NULL CHECK (snapshot_revision >= 0),
             snapshot_digest_hex TEXT NOT NULL CHECK (length(snapshot_digest_hex) = 64),
             updated_at          INTEGER NOT NULL
+        );
+
+        -- 8. Provider replay attachments of completed exchanges (RFC-0001 §4.4 Slot 1).
+        --    `entry_id` is the assistant message, `payload_ref` a blob in the session scope.
+        CREATE TABLE IF NOT EXISTS replay_attachments (
+            seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      INTEGER NOT NULL,
+            branch_id       INTEGER NOT NULL,
+            entry_id        INTEGER NOT NULL CHECK (entry_id >= 1),
+            payload_ref     TEXT NOT NULL,
+            attachment_json TEXT NOT NULL,
+            created_at      INTEGER NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_replay_attachments_session_branch
+            ON replay_attachments (session_id, branch_id, seq);
+
+        -- 9. Counters of the whole database, for IDs that belong to no session.
+        CREATE TABLE IF NOT EXISTS store_counters (
+            name            TEXT PRIMARY KEY,
+            next_value      INTEGER NOT NULL CHECK (next_value >= 1)
         );
 
         COMMIT;",
@@ -282,11 +309,13 @@ fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, SdkE
 
 /// Apply idempotent `ALTER TABLE` schema migrations for pre-existing SQLite databases.
 fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
-    let session_cols = table_columns(conn, "sessions")?;
-    let receipt_cols = table_columns(conn, "injection_receipts")?;
-
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(sqlite_err)?;
     let res = (|| -> Result<(), SdkError> {
+        // Read under the write lock: another process can migrate the same database.
+        let session_cols = table_columns(conn, "sessions")?;
+        let receipt_cols = table_columns(conn, "injection_receipts")?;
+        let blob_scope_cols = table_columns(conn, "blob_scopes")?;
+        let outbox_cols = table_columns(conn, "retention_outbox")?;
         let session_migrations: &[(&str, &str)] = &[
             (
                 "move_tx_id",
@@ -307,6 +336,18 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
             (
                 "next_trajectory_seq",
                 "ALTER TABLE sessions ADD COLUMN next_trajectory_seq INTEGER NOT NULL DEFAULT 1 CHECK (next_trajectory_seq >= 1);",
+            ),
+            (
+                "next_turn_id",
+                "ALTER TABLE sessions ADD COLUMN next_turn_id INTEGER NOT NULL DEFAULT 1 CHECK (next_turn_id >= 1);",
+            ),
+            (
+                "next_effect_id",
+                "ALTER TABLE sessions ADD COLUMN next_effect_id INTEGER NOT NULL DEFAULT 1 CHECK (next_effect_id >= 1);",
+            ),
+            (
+                "next_logical_call_id",
+                "ALTER TABLE sessions ADD COLUMN next_logical_call_id INTEGER NOT NULL DEFAULT 1 CHECK (next_logical_call_id >= 1);",
             ),
             (
                 "continuation_json",
@@ -338,6 +379,31 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
             )
             .map_err(sqlite_err)?;
         }
+
+        // 0 means that the age of the blob in this scope is not known.
+        if !blob_scope_cols.contains("stored_at") {
+            conn.execute_batch(
+                "ALTER TABLE blob_scopes ADD COLUMN stored_at INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(sqlite_err)?;
+        }
+
+        if !outbox_cols.contains("scope_json") {
+            conn.execute_batch("ALTER TABLE retention_outbox ADD COLUMN scope_json TEXT;")
+                .map_err(sqlite_err)?;
+        }
+        // Records of older versions belong to the scope that their session still has. An older
+        // version can write more of them later, so this runs at every start.
+        conn.execute(
+            "UPDATE retention_outbox
+             SET scope_json = (
+                 SELECT json_extract(header_json, '$.context_scope') FROM sessions
+                 WHERE sessions.session_id = retention_outbox.session_id
+             )
+             WHERE scope_json IS NULL",
+            [],
+        )
+        .map_err(sqlite_err)?;
 
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_injection_receipts_provider_effect
@@ -474,18 +540,17 @@ pub(crate) fn validate_delivery_transition(
 ) -> Result<(), SdkError> {
     let legal = matches!(
         (from, to),
-        (
-            DeliveryState::Frozen,
-            DeliveryState::Submitted | DeliveryState::NotDelivered
-        ) | (
-            DeliveryState::Submitted,
-            DeliveryState::Acknowledged
-                | DeliveryState::NotDelivered
-                | DeliveryState::DeliveryUnknown
-        ) | (
-            DeliveryState::Acknowledged,
-            DeliveryState::CanonicallyAdopted
-        )
+        (DeliveryState::Frozen, DeliveryState::Submitted)
+            | (
+                DeliveryState::Submitted,
+                DeliveryState::Acknowledged
+                    | DeliveryState::NotDelivered
+                    | DeliveryState::DeliveryUnknown
+            )
+            | (
+                DeliveryState::Acknowledged,
+                DeliveryState::CanonicallyAdopted
+            )
     );
     if !legal {
         return Err(SdkError::Contract(ContractError::InvalidDeliveryState(

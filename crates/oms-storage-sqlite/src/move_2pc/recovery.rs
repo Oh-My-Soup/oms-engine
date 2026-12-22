@@ -200,6 +200,7 @@ mod tests {
     use crate::{
         move_2pc::bundle::{SessionMoveBundle, SnapshotVersion},
         schema::blob_ref_for_digest,
+        store::SessionIdCounters,
     };
 
     const TX_ID: MoveTxId = MoveTxId::new(1);
@@ -230,9 +231,9 @@ mod tests {
     }
 
     impl OldMove {
-        /// A move that a build with version 1 digests prepared on the source and registered as
+        /// A move that a build with `version` digests prepared on the source and registered as
         /// `Pending`. The session has one receipt that is bound to [`EFFECT`].
-        fn prepared_on_source() -> Self {
+        fn prepared_on_source(version: SnapshotVersion) -> Self {
             let branch_id = BranchId::new(1);
             let epoch = LeaseEpoch::new(1);
             let context_scope = ExecutionContextScope::Session {
@@ -288,16 +289,19 @@ mod tests {
 
             let mut prepared =
                 prepare_source_move_out(&source, TX_ID, SESSION, SOURCE_NODE, DEST_NODE).unwrap();
-            for record in &mut prepared.bundle.injection_receipts {
-                record.provider_effect_id = None;
+            if version == SnapshotVersion::V1 {
+                for record in &mut prepared.bundle.injection_receipts {
+                    record.provider_effect_id = None;
+                }
             }
-            let v1_digest = prepared.bundle.compute_digest(SnapshotVersion::V1).unwrap();
-            let v1_hex = hex::encode(v1_digest.as_bytes());
-            prepared.bundle.snapshot_digest_bytes = *v1_digest.as_bytes();
-            prepared.bundle.snapshot_digest_hex.clone_from(&v1_hex);
-            prepared.snapshot_digest_bytes = *v1_digest.as_bytes();
-            prepared.snapshot_digest_hex.clone_from(&v1_hex);
-            overwrite_recorded_digest(&source, &v1_hex);
+            prepared.bundle.id_counters = None;
+            let old_digest = prepared.bundle.compute_digest(version).unwrap();
+            let old_hex = hex::encode(old_digest.as_bytes());
+            prepared.bundle.snapshot_digest_bytes = *old_digest.as_bytes();
+            prepared.bundle.snapshot_digest_hex.clone_from(&old_hex);
+            prepared.snapshot_digest_bytes = *old_digest.as_bytes();
+            prepared.snapshot_digest_hex.clone_from(&old_hex);
+            overwrite_recorded_digest(&source, &old_hex);
 
             let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
             coordinator.register_pending_move(&prepared).unwrap();
@@ -312,6 +316,7 @@ mod tests {
         /// Stage the rows on the destination as the older build did.
         fn stage_on_dest(&self) {
             let mut bundle = self.bundle.clone();
+            bundle.id_counters = Some(SessionIdCounters::default());
             let digest = bundle.compute_canonical_digest().unwrap();
             bundle.snapshot_digest_bytes = *digest.as_bytes();
             bundle.snapshot_digest_hex = hex::encode(digest.as_bytes());
@@ -322,7 +327,13 @@ mod tests {
 
     #[test]
     fn move_prepared_by_older_build_fails_closed_and_can_be_aborted() {
-        let old = OldMove::prepared_on_source();
+        for version in SnapshotVersion::OUTDATED {
+            check_outdated_move_is_refused_and_aborted(version);
+        }
+    }
+
+    fn check_outdated_move_is_refused_and_aborted(version: SnapshotVersion) {
+        let old = OldMove::prepared_on_source(version);
 
         let error = prepare_source_move_out(&old.source, TX_ID, SESSION, SOURCE_NODE, DEST_NODE)
             .unwrap_err();
@@ -386,7 +397,13 @@ mod tests {
 
     #[test]
     fn commit_decided_by_older_build_rolls_forward() {
-        let old = OldMove::prepared_on_source();
+        for version in SnapshotVersion::OUTDATED {
+            check_outdated_commit_rolls_forward(version);
+        }
+    }
+
+    fn check_outdated_commit_rolls_forward(version: SnapshotVersion) {
+        let old = OldMove::prepared_on_source(version);
         old.stage_on_dest();
         old.coordinator
             .lock_conn()

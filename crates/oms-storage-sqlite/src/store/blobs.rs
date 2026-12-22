@@ -5,7 +5,12 @@ use oms_sdk::SdkError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::SqliteSessionStore;
-use crate::schema::{sqlite_err, verify_digest_and_blob_ref};
+use crate::schema::{now_unix_ms, sqlite_err, u64_to_i64, verify_digest_and_blob_ref};
+
+mod collection;
+
+pub use collection::BlobCollection;
+pub(super) use collection::{referenced_blobs_tx, release_blob_scope_tx};
 
 impl SqliteSessionStore {
     /// Persist a scoped immutable content blob after verifying `SHA-256(bytes) == digest`.
@@ -88,9 +93,16 @@ pub(crate) fn persist_verified_blob_tx(
         }
     }
 
+    // Storing a blob again restarts its grace period, because a new record may be about to refer
+    // to it.
     tx.execute(
-        "INSERT OR IGNORE INTO blob_scopes (blob_ref, session_scope) VALUES (?1, ?2)",
-        params![blob_ref.as_str(), session_scope],
+        "INSERT INTO blob_scopes (blob_ref, session_scope, stored_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (blob_ref, session_scope) DO UPDATE SET stored_at = excluded.stored_at",
+        params![
+            blob_ref.as_str(),
+            session_scope,
+            u64_to_i64(now_unix_ms(), "stored_at")?
+        ],
     )
     .map_err(sqlite_err)?;
 

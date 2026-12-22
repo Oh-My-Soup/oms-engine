@@ -14,7 +14,7 @@ use oms_security_runtime::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::credentials::sanitize_bounded_id;
+use crate::credentials::{bound_secret_entry, sanitize_bounded_id};
 
 /// Secret-safe resolved live model profile discovered from `~/.oms/agent/{config.yml, models.yml}`
 /// or environment fallback (`OPENAI_API_KEY` + `OPENAI_BASE_URL` / `OMS_MODEL`).
@@ -33,6 +33,9 @@ pub struct ResolvedLiveModelProfile {
     pub endpoint_url: String,
     pub compat: ChatCompletionsCompat,
     pub secret_handle: SecretHandleId,
+    /// One-way tag of the API key, which keeps the accounts of one provider apart.
+    #[serde(default)]
+    pub account_tag: String,
 }
 
 impl fmt::Debug for ResolvedLiveModelProfile {
@@ -48,15 +51,20 @@ impl fmt::Debug for ResolvedLiveModelProfile {
             .field("endpoint_url", &self.endpoint_url)
             .field("compat", &self.compat)
             .field("secret_handle", &self.secret_handle)
+            .field("account_tag", &self.account_tag)
             .field("api_key", &"<redacted>")
             .finish()
     }
 }
 
 impl ResolvedLiveModelProfile {
-    /// Derive a bounded [`ProviderAccountAffinity`] scoped to `provider_id`.
+    /// Derive a bounded [`ProviderAccountAffinity`] scoped to `provider_id` and the account of
+    /// its API key.
     pub fn account_affinity(&self) -> Result<ProviderAccountAffinity, OpenAiError> {
-        let sanitized = sanitize_bounded_id(&format!("oms-catalog-{}", self.provider_id));
+        let sanitized = sanitize_bounded_id(&format!(
+            "oms-catalog-{}-{}",
+            self.account_tag, self.provider_id
+        ));
         Ok(ProviderAccountAffinity::new(sanitized)?)
     }
 
@@ -144,6 +152,23 @@ impl fmt::Debug for LoadedLiveModelProfile {
 }
 
 impl LoadedLiveModelProfile {
+    /// Move the profile and its API key to another endpoint URL.
+    ///
+    /// The key is then allowed for that URL only, and stays bound to the same provider and
+    /// account.
+    pub fn retarget_endpoint(&mut self, endpoint_url: &str) -> Result<(), OpenAiError> {
+        let api_key = String::from_utf8(self.protected_secret.literal.clone()).map_err(|_| {
+            OpenAiError::InvalidConfig("brokered API key is not valid UTF-8".to_owned())
+        })?;
+        self.http_broker.register_secret(bound_secret_entry(
+            &self.profile,
+            endpoint_url,
+            api_key,
+        )?)?;
+        endpoint_url.clone_into(&mut self.profile.endpoint_url);
+        Ok(())
+    }
+
     /// Construct a ready-to-stream [`AnyOpenAiProvider`] wired to this bundle's
     /// [`ScopedHttpCredentialBroker`] and [`LiveEpochFence`].
     pub fn build_provider(&self) -> Result<AnyOpenAiProvider, OpenAiError> {

@@ -7,8 +7,8 @@
 //! # Security Invariants (`R19`, `B5`)
 //! - Raw `apiKey` values from `models.yml` or `OPENAI_API_KEY` are registered directly into
 //!   [`oms_security_runtime::ScopedHttpCredentialBroker`] (bound to
-//!   `canonical_origin(endpoint_url)` + endpoint path with
-//!   [`oms_contracts::RedirectPolicy::DenyAll`]) and [`oms_security_runtime::ProtectedSecret`] /
+//!   `canonical_origin(endpoint_url)` + endpoint path, `POST`, the `OpenAI` provider and the
+//!   account, with [`oms_contracts::RedirectPolicy::DenyAll`]) and [`oms_security_runtime::ProtectedSecret`] /
 //!   [`oms_security_runtime::StreamingLiteralRedactor`].
 //! - [`ResolvedLiveModelProfile`] holds **only** an opaque [`oms_contracts::SecretHandleId`]
 //!   (zero raw secret fields) and implements a custom [`std::fmt::Debug`] printing

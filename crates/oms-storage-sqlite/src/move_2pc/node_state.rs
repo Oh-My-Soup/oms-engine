@@ -236,7 +236,7 @@ pub(super) fn inspect_node_session_state(
             move_state,
             MoveState::PreparingMove | MoveState::PreparedInbound
         ) {
-        Some(compute_session_snapshot_from_conn(&conn, session_id, SnapshotVersion::V2)?.1)
+        Some(compute_session_snapshot_from_conn(&conn, session_id, SnapshotVersion::CURRENT)?.1)
     } else {
         None
     };

@@ -10,10 +10,10 @@ use std::{
 };
 
 use oms_contracts::{
-    AuthorizationDomain, BatchId, BranchId, CanonicalMessage, Continuation, EffectId,
-    EffectLifecycleState, EngineEvent, EngineId, ExecutionContextScope, JournalEntry, LeaseEpoch,
-    LogicalCallId, MessageRole, ReplayAttachment, RunId, SessionHeader, SessionId, StorageFence,
-    TurnId,
+    AuthorizationDomain, BatchId, BranchId, CanonicalMessage, CapabilitySpec, Continuation,
+    EffectId, EffectLifecycleState, EngineEvent, EngineId, ExecutionContextScope, JournalEntry,
+    LeaseEpoch, LogicalCallId, MessageRole, ReplayAttachment, RunId, SessionHeader, SessionId,
+    StorageFence, TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator, KernelError,
@@ -32,6 +32,10 @@ use super::{
     approval::ApprovalPolicyConfig,
     builder::{PreToolIoHook, SessionCoordinatorBuilder, SessionCoordinatorConfig},
     contribution_blobs::ContributionBlobLoader,
+    events::ObserverLosses,
+    late_evidence::LateEvidence,
+    request_plan::project_message,
+    retention::RetentionWorker,
 };
 use crate::{
     error::{CrashFaultPoint, RuntimeError},
@@ -44,6 +48,20 @@ use crate::{
 pub struct ActiveRunHandle {
     pub run_id: RunId,
     pub turn_id: TurnId,
+}
+
+/// Whether the user message of the latest run is part of the stored transcript.
+///
+/// A frontend that put a steering note into the message may send the note again only if the message
+/// was not committed (RFC-0001 §3.2 `queue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserMessageState {
+    /// The run ended before the message was stored.
+    NotCommitted,
+    /// The message is in the transcript, also if the run failed later.
+    Committed,
+    /// The storage did not report whether the message was stored.
+    Unknown,
 }
 
 /// Single serialized mutation authority governing one active OMS v2 session.
@@ -63,7 +81,6 @@ pub struct SessionCoordinator {
     pub(super) prompt_budget_bytes: usize,
     pub(super) max_turn_steps: usize,
     pub(super) native_correlation_policy: NativeCorrelationPolicy,
-    pub(super) retrieve_memory_on_resume: bool,
 
     pub(super) store: SqliteSessionStore,
     pub(super) epochs: LiveEpochFence,
@@ -74,6 +91,7 @@ pub struct SessionCoordinator {
     pub(super) contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
     pub(super) planner: PromptPlanner,
     pub(super) provider: Arc<dyn Provider>,
+    pub(super) provider_capabilities: Vec<CapabilitySpec>,
     pub(super) middlewares: Vec<Arc<dyn Middleware>>,
     pub(super) post_approval_middlewares: Vec<Arc<dyn Middleware>>,
     pub(super) observers: Vec<Arc<dyn TrajectoryObserver>>,
@@ -95,9 +113,16 @@ pub struct SessionCoordinator {
     pub(super) active_compacted_transcript: Option<Vec<CanonicalMessage>>,
     pub(super) last_replay: Option<ReplayResult>,
     pub(super) session_start_memory_retrieved: bool,
-    pub(super) resumed_from_storage: bool,
+    /// Whether every run queries the memory, and not only the first one of the session.
+    pub(super) retrieve_memory_every_run: bool,
     pub(super) historical_middleware_injection_ids: BTreeSet<String>,
     pub(super) active_run: Arc<std::sync::Mutex<Option<ActiveRunHandle>>>,
+    pub(super) user_message_state: UserMessageState,
+    /// Set while a provider call has no terminal state or its response is not in the transcript.
+    pub(super) needs_reconciliation: bool,
+    pub(super) observer_losses: std::sync::Mutex<ObserverLosses>,
+    pub(super) retention: RetentionWorker,
+    pub(super) late_evidence: LateEvidence,
 
     pub(super) next_run_id: RunId,
     pub(super) next_turn_id: TurnId,
@@ -222,6 +247,12 @@ impl SessionCoordinator {
         Arc::clone(&self.active_run)
     }
 
+    /// Whether the user message of the latest [`Self::run_turn`] was committed. It is reset when a
+    /// run starts.
+    pub fn last_user_message_state(&self) -> UserMessageState {
+        self.user_message_state
+    }
+
     pub fn last_replay(&self) -> Option<&ReplayResult> {
         self.last_replay.as_ref()
     }
@@ -260,20 +291,59 @@ impl SessionCoordinator {
             next_attempt_id: self.next_attempt_id.as_u64(),
             next_batch_id: self.next_batch_id.as_u64(),
             next_trajectory_seq: self.next_trajectory_event_id.load(Ordering::Acquire).max(1),
+            next_turn_id: self.next_turn_id.as_u64(),
+            next_effect_id: self.next_effect_id.as_u64(),
+            next_logical_call_id: self.logical_call_id_alloc.peek_next().as_u64(),
         }
+    }
+
+    /// Fail with [`RuntimeError::CrashInjected`] if a test asked for a crash at `point`.
+    pub(super) fn crash_at(&self, point: CrashFaultPoint) -> Result<(), RuntimeError> {
+        if self.crash_hook == Some(point) {
+            return Err(RuntimeError::CrashInjected(point));
+        }
+        Ok(())
     }
 
     pub(super) async fn commit_grouped_exchange_atomic_async(
         &self,
         commit: GroupedExchangeCommit,
     ) -> Result<u64, RuntimeError> {
+        let adopts_exchange = commit
+            .canonical_messages
+            .iter()
+            .any(|message| message.role == MessageRole::Assistant);
+        if adopts_exchange {
+            self.crash_at(CrashFaultPoint::BeforeExchangeCommit)?;
+        }
         let store = self.store.clone();
         let res = tokio::task::spawn_blocking(move || store.commit_grouped_exchange_atomic(commit))
             .await
             .map_err(|error| {
                 RuntimeError::Internal(format!("storage grouped commit task failed: {error}"))
             })?;
-        res.map_err(RuntimeError::from)
+        let new_rev = res.map_err(RuntimeError::from)?;
+        if adopts_exchange {
+            self.crash_at(CrashFaultPoint::AfterExchangeCommit)?;
+        }
+        Ok(new_rev)
+    }
+
+    /// The attachments whose payload is stored in this session. The others are replayed only while
+    /// this process lives, for example because the provider keeps payloads in memory.
+    pub(super) fn storable_replay_attachments(
+        &self,
+        attachments: &[ReplayAttachment],
+    ) -> Vec<ReplayAttachment> {
+        attachments
+            .iter()
+            .filter(|attachment| {
+                self.store
+                    .has_replay_payload(self.session_id, &attachment.payload_ref)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect()
     }
 
     pub(super) async fn persist_id_counters_best_effort(&self) {
@@ -312,17 +382,7 @@ impl SessionCoordinator {
             .active_compacted_transcript
             .as_deref()
             .unwrap_or(&self.transcript);
-        base.iter()
-            .map(|msg| {
-                if msg.role == MessageRole::Assistant && !msg.injection_receipts.is_empty() {
-                    let mut projected = msg.clone();
-                    projected.injection_receipts.clear();
-                    projected
-                } else {
-                    msg.clone()
-                }
-            })
-            .collect()
+        base.iter().map(project_message).collect()
     }
 
     pub(super) fn storage_fence(&self) -> StorageFence {

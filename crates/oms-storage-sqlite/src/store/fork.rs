@@ -12,8 +12,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    SqliteSessionStore, blobs::verify_blob_persisted_tx,
+    SqliteSessionStore,
+    blobs::verify_blob_persisted_tx,
+    compaction_epoch::copy_latest_compaction_epoch_tx,
     receipts::insert_injection_receipt_for_effect_tx,
+    replay_attachments::{
+        has_session_blob, insert_replay_attachment_tx, load_replay_attachment_rows_conn,
+    },
 };
 use crate::{
     schema::{
@@ -39,7 +44,8 @@ impl SqliteSessionStore {
     /// Copies canonical messages from `(parent_session_id, from_branch_id)` in order into
     /// `(new_session_id, BranchId::initial())`, authorizes all referenced scoped blobs for the
     /// child session, and copies `CanonicallyAdopted` injection receipts with fresh child-scoped
-    /// `injection_id`s so `H10` PK collisions are impossible.
+    /// `injection_id`s so `H10` PK collisions are impossible. Replay attachments of the branch are
+    /// copied with their payloads.
     pub fn fork_session(
         &self,
         parent_session_id: SessionId,
@@ -370,6 +376,31 @@ impl SqliteSessionStore {
                 )?;
             }
         }
+
+        // 7. Copy the replay attachments. The child keeps the entry IDs that they cover.
+        for mut stored in load_replay_attachment_rows_conn(&tx, parent_sid_i64)? {
+            let payload_ref = &stored.attachment.payload_ref;
+            if stored.branch_id != from_branch_id
+                || !has_session_blob(&tx, &parent_sess_scope, payload_ref)?
+            {
+                continue;
+            }
+            authorize_blob_for_child_tx(
+                &tx,
+                payload_ref.as_str(),
+                &parent_sess_scope,
+                &parent_ctx_scope,
+                &child_sess_scope,
+            )?;
+            stored.branch_id = child_branch;
+            insert_replay_attachment_tx(&tx, new_session_id, &stored)?;
+        }
+
+        copy_latest_compaction_epoch_tx(
+            &tx,
+            (parent_session_id, from_branch_id),
+            (new_session_id, child_branch),
+        )?;
 
         tx.commit().map_err(sqlite_err)?;
         Ok(child_header)

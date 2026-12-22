@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::{
     AdminResult,
     json_output::print_json,
-    session_commands::{process_engine_id, require_session_id},
+    session_commands::{allocate_engine_id, require_session_id},
 };
 
 /// Databases that take part in a session move.
@@ -36,7 +36,8 @@ pub struct MoveRequest<'a> {
     pub tx_id: Option<u64>,
     pub source_node_id: u64,
     pub dest_node_id: u64,
-    /// Engine that gets the lease on the destination. Defaults to this process.
+    /// Engine that gets the lease on the destination. Defaults to a new engine ID of that
+    /// database.
     pub new_writer_id: Option<u64>,
     /// Start of the error message when no transaction ID can be reserved.
     pub reserve_error: &'a str,
@@ -47,7 +48,8 @@ pub struct MoveRequest<'a> {
 pub struct RecoverMoveRequest<'a> {
     pub databases: MoveDatabasePaths<'a>,
     pub tx_id: u64,
-    /// Engine that gets the lease back on the source after an abort. Defaults to this process.
+    /// Engine that gets the lease back on the source after an abort. Defaults to a new engine ID
+    /// of that database.
     pub fallback_writer_id: Option<u64>,
 }
 
@@ -115,13 +117,12 @@ struct SessionRecoverMoveOutput {
     dest_move_state: Option<String>,
 }
 
-/// Use the writer ID that the command line option `flag` gives, or this process.
-fn writer_or_process(flag: &str, explicit: Option<u64>) -> AdminResult<EngineId> {
-    match explicit {
-        Some(0) => Err(format!("{flag} must be >= 1")),
-        Some(writer_id) => Ok(EngineId::new(writer_id)),
-        None => Ok(process_engine_id()),
+/// Check the writer ID that the command line option `flag` gives.
+fn parse_writer_id(flag: &str, explicit: Option<u64>) -> AdminResult<Option<EngineId>> {
+    if explicit == Some(0) {
+        return Err(format!("{flag} must be >= 1"));
     }
+    Ok(explicit.map(EngineId::new))
 }
 
 /// Use the explicit `--tx-id`, or reserve the next free one in the coordinator database, so that
@@ -157,9 +158,13 @@ pub fn move_session(request: &MoveRequest<'_>, json_output: bool) -> AdminResult
     if request.source_node_id == request.dest_node_id {
         return Err("--source-node-id and --dest-node-id must be distinct".to_owned());
     }
-    let new_writer_id = writer_or_process("--new-writer-id", request.new_writer_id)?;
+    let explicit_writer_id = parse_writer_id("--new-writer-id", request.new_writer_id)?;
 
     let databases = MoveDatabases::open(&request.databases)?;
+    let new_writer_id = match explicit_writer_id {
+        Some(writer_id) => writer_id,
+        None => allocate_engine_id(&databases.dest)?,
+    };
     let source_node_id = NodeId::new(request.source_node_id);
     let dest_node_id = NodeId::new(request.dest_node_id);
     let tx_id = select_move_tx_id(
@@ -224,9 +229,13 @@ pub fn recover_move(request: &RecoverMoveRequest<'_>, json_output: bool) -> Admi
     if request.tx_id == 0 {
         return Err("--tx-id must be >= 1".to_owned());
     }
-    let fallback_writer_id = writer_or_process("--fallback-writer-id", request.fallback_writer_id)?;
+    let explicit_writer_id = parse_writer_id("--fallback-writer-id", request.fallback_writer_id)?;
 
     let databases = MoveDatabases::open(&request.databases)?;
+    let fallback_writer_id = match explicit_writer_id {
+        Some(writer_id) => writer_id,
+        None => allocate_engine_id(&databases.source)?,
+    };
     let outcome = recover_two_phase_session_move(
         &databases.coordinator,
         &databases.source,

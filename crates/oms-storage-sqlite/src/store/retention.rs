@@ -1,14 +1,27 @@
 //! The retention outbox.
 
-use oms_contracts::{BlobRef, IdempotencyKey, RetentionRecord, RetentionStatus, SessionId};
+use oms_contracts::{
+    BlobRef, ExecutionContextScope, IdempotencyKey, RetentionRecord, RetentionStatus, SessionId,
+    StorageFence,
+};
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{SqliteSessionStore, blobs::verify_blob_persisted_tx};
-use crate::schema::{
-    MoveState, UNSCOPED_BLOB_SCOPE, now_unix_ms, retention_status_to_db, sha256_hex_from_blob_ref,
-    sqlite_err, u64_to_i64,
+use super::{
+    SqliteSessionStore, blobs::verify_blob_persisted_tx, lease::validate_fence_readonly_tx,
 };
+use crate::schema::{
+    MoveState, UNSCOPED_BLOB_SCOPE, i64_to_u64, now_unix_ms, retention_status_to_db,
+    sha256_hex_from_blob_ref, sqlite_err, u64_to_i64,
+};
+
+/// A retention record and the scope that its exchange belongs to: the one that the session had
+/// when the exchange was committed. The session can have another scope by now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedRetentionRecord {
+    pub record: RetentionRecord,
+    pub scope: ExecutionContextScope,
+}
 
 impl SqliteSessionStore {
     /// Load all unacknowledged (`Requested`) retention outbox records for `session_id`.
@@ -16,27 +29,44 @@ impl SqliteSessionStore {
         &self,
         session_id: SessionId,
     ) -> Result<Vec<RetentionRecord>, SdkError> {
+        let pending = self.load_pending_retention_with_scopes(session_id)?;
+        Ok(pending.into_iter().map(|scoped| scoped.record).collect())
+    }
+
+    /// Variant of [`Self::load_pending_retention`] that also returns the scope of each record.
+    pub fn load_pending_retention_with_scopes(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<ScopedRetentionRecord>, SdkError> {
         let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let conn = self.lock_conn()?;
 
         let mut stmt = conn
             .prepare(
-                "SELECT record_json FROM retention_outbox
-                 WHERE session_id = ?1 AND status = 'Requested'
-                 ORDER BY created_at ASC, idempotency_key ASC",
+                "SELECT outbox.record_json,
+                        COALESCE(outbox.scope_json, json_extract(sessions.header_json, '$.context_scope'))
+                 FROM retention_outbox outbox
+                 JOIN sessions ON sessions.session_id = outbox.session_id
+                 WHERE outbox.session_id = ?1 AND outbox.status = 'Requested'
+                 ORDER BY outbox.created_at ASC, outbox.idempotency_key ASC",
             )
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![session_id_i64], |row| row.get::<_, String>(0))
+            .query_map(params![session_id_i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(sqlite_err)?;
 
         let mut out = Vec::new();
         for row in rows {
-            let json = row.map_err(sqlite_err)?;
-            let record: RetentionRecord = serde_json::from_str(&json)
-                .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?;
-            out.push(record);
+            let (record_json, scope_json) = row.map_err(sqlite_err)?;
+            out.push(ScopedRetentionRecord {
+                record: serde_json::from_str(&record_json)
+                    .map_err(|error| SdkError::Internal(format!("corrupt record_json: {error}")))?,
+                scope: serde_json::from_str(&scope_json)
+                    .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?,
+            });
         }
         Ok(out)
     }
@@ -75,8 +105,16 @@ impl SqliteSessionStore {
     ///
     /// Returns `Ok(true)` if transitioned now, `Ok(false)` if already `Acknowledged`,
     /// and [`SdkError::NotFound`] if the key does not exist.
-    pub fn ack_retention(&self, idempotency_key: &IdempotencyKey) -> Result<bool, SdkError> {
-        self.ack_retention_at(idempotency_key, now_unix_ms())
+    ///
+    /// The caller must hold the lease in `fence`. `fence.expected_rev` is not compared, and the
+    /// revision does not advance: deliveries run beside the turns of the session, and the status
+    /// of the record itself is what the update depends on.
+    pub fn ack_retention(
+        &self,
+        fence: &StorageFence,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<bool, SdkError> {
+        self.ack_retention_at(fence, idempotency_key, now_unix_ms())
     }
 
     /// Deterministic-timestamp variant of [`Self::ack_retention`].
@@ -86,6 +124,7 @@ impl SqliteSessionStore {
     /// (e.g. `PreparingMove`, `MovedOut`, `Frozen`, `PreparedInbound`, `AbortedInbound`).
     pub fn ack_retention_at(
         &self,
+        fence: &StorageFence,
         idempotency_key: &IdempotencyKey,
         acked_at_unix_ms: u64,
     ) -> Result<bool, SdkError> {
@@ -110,11 +149,18 @@ impl SqliteSessionStore {
             ))
         })?;
 
-        let move_state_str: String = tx
+        if session_id_i64 != u64_to_i64(fence.session_id.as_u64(), "session_id")? {
+            return Err(SdkError::InvalidArgument(format!(
+                "retention record `{idempotency_key}` does not belong to session {}",
+                fence.session_id
+            )));
+        }
+
+        let (move_state_str, revision_i64): (String, i64) = tx
             .query_row(
-                "SELECT move_state FROM sessions WHERE session_id = ?1",
+                "SELECT move_state, revision FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |columns| columns.get(0),
+                |columns| Ok((columns.get(0)?, columns.get(1)?)),
             )
             .optional()
             .map_err(sqlite_err)?
@@ -130,6 +176,13 @@ impl SqliteSessionStore {
                 move_state.as_str()
             )));
         }
+        validate_fence_readonly_tx(
+            &tx,
+            &StorageFence {
+                expected_rev: i64_to_u64(revision_i64, "revision")?,
+                ..fence.clone()
+            },
+        )?;
 
         if status == "Acknowledged" {
             tx.commit().map_err(sqlite_err)?;
@@ -211,6 +264,7 @@ pub(super) fn verify_retention_blob_authorized_tx(
     Ok(())
 }
 
+/// Insert a new record in the scope that its session has now.
 pub(super) fn insert_retention_record_tx(
     tx: &Transaction<'_>,
     record: &RetentionRecord,
@@ -227,8 +281,9 @@ pub(super) fn insert_retention_record_tx(
     })?;
     tx.execute(
         "INSERT OR IGNORE INTO retention_outbox
-            (idempotency_key, session_id, branch_id, module_id, record_json, status, created_at, acked_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (idempotency_key, session_id, branch_id, module_id, record_json, status, created_at, acked_at, scope_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+             (SELECT json_extract(header_json, '$.context_scope') FROM sessions WHERE session_id = ?2))",
         params![
             record.idempotency_key.as_str(),
             rec_session_i64,

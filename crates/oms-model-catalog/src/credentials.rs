@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use oms_contracts::SecretHandleId;
-use oms_provider_openai::{ChatCompletionsCompat, OpenAiApiKind, OpenAiError};
+use oms_contracts::{CredentialScope, SecretHandleId};
+use oms_provider_openai::{ChatCompletionsCompat, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID};
 use oms_security_runtime::{
     BrokerSecretEntry, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, MIN_REDACTED_KEY_BYTES,
-    ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin,
+    ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor, account_tag,
+    canonical_origin,
 };
 use serde_json::Value;
 use url::Url;
@@ -85,19 +86,6 @@ pub(crate) fn register_brokered_profile(
         ));
     }
 
-    let parsed_url = Url::parse(&meta.endpoint_url).map_err(|error| {
-        OpenAiError::InvalidConfig(format!(
-            "invalid resolved endpoint URL `{}`: {error}",
-            meta.endpoint_url
-        ))
-    })?;
-    let origin = canonical_origin(&parsed_url)?;
-    let allowed_paths = if parsed_url.path().starts_with('/') && !parsed_url.path().is_empty() {
-        vec![parsed_url.path().to_owned()]
-    } else {
-        Vec::new()
-    };
-
     let handle_name = sanitize_bounded_id(&format!("oms-catalog-{}-api-key", meta.provider_id));
     let secret_handle = SecretHandleId::new(handle_name)?;
 
@@ -117,15 +105,6 @@ pub(crate) fn register_brokered_profile(
             OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {error}"))
         })?;
 
-    let fence = epochs.unwrap_or_default();
-    let broker = ScopedHttpCredentialBroker::new(fence.clone())?.with_redactor(redactor.clone());
-    broker.register_secret(BrokerSecretEntry::new(
-        secret_handle.clone(),
-        api_key,
-        vec![origin],
-        allowed_paths,
-    )?)?;
-
     let profile = ResolvedLiveModelProfile {
         provider_id: meta.provider_id,
         model_id: meta.model_id,
@@ -137,7 +116,16 @@ pub(crate) fn register_brokered_profile(
         endpoint_url: meta.endpoint_url,
         compat: meta.compat,
         secret_handle,
+        account_tag: account_tag(&api_key),
     };
+
+    let fence = epochs.unwrap_or_default();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone())?.with_redactor(redactor.clone());
+    broker.register_secret(bound_secret_entry(
+        &profile,
+        &profile.endpoint_url,
+        api_key,
+    )?)?;
 
     Ok(LoadedLiveModelProfile {
         profile,
@@ -146,6 +134,33 @@ pub(crate) fn register_brokered_profile(
         protected_secret,
         epochs: fence,
     })
+}
+
+/// Entry that allows `api_key` only for `POST` requests of the `OpenAI` provider to
+/// `endpoint_url`, for the account of `profile`.
+pub(crate) fn bound_secret_entry(
+    profile: &ResolvedLiveModelProfile,
+    endpoint_url: &str,
+    api_key: String,
+) -> Result<BrokerSecretEntry, OpenAiError> {
+    let parsed_url = Url::parse(endpoint_url).map_err(|error| {
+        OpenAiError::InvalidConfig(format!(
+            "invalid resolved endpoint URL `{endpoint_url}`: {error}"
+        ))
+    })?;
+    let origin = canonical_origin(&parsed_url)?;
+    let entry = BrokerSecretEntry::new(
+        profile.secret_handle.clone(),
+        api_key,
+        vec![origin],
+        vec![parsed_url.path().to_owned()],
+    )?;
+    Ok(entry
+        .with_allowed_methods(["POST"])
+        .with_credential_scope(CredentialScope {
+            provider_instance: PROVIDER_MODULE_ID.to_owned(),
+            account: profile.account_affinity()?,
+        }))
 }
 
 pub(crate) fn sanitize_bounded_id(raw: &str) -> String {

@@ -6,7 +6,7 @@ use std::{
 };
 
 use oms_sdk::SdkError;
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 /// Held while [`prepare_private_sqlite_file`] has a database file open. Closing any descriptor of a
 /// file drops all POSIX locks that the process holds on it, including those of a SQLite connection
@@ -89,6 +89,7 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
     conn.execute_batch(
         "PRAGMA synchronous = FULL;
          PRAGMA foreign_keys = ON;
+         PRAGMA secure_delete = ON;
          PRAGMA busy_timeout = 5000;
 
          BEGIN IMMEDIATE;
@@ -122,7 +123,9 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
              module_id         TEXT NOT NULL,
              payload_ref       TEXT NOT NULL,
              record_json       TEXT NOT NULL,
-             retained_at       INTEGER NOT NULL
+             retained_at       INTEGER NOT NULL,
+             scope_key         TEXT,
+             payload           BLOB
          );
 
          CREATE TABLE IF NOT EXISTS deleted_scopes (
@@ -131,9 +134,65 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
              deleted_at  INTEGER NOT NULL
          );
 
+         -- Unlike `deleted_scopes`, a row stays when the scope gets new content. It keeps
+         -- exchanges from before the deletion out, which can still be on their way.
+         CREATE TABLE IF NOT EXISTS scope_erasures (
+             scope_key   TEXT PRIMARY KEY,
+             erased_at   INTEGER NOT NULL
+         );
+
          COMMIT;",
     )
     .map_err(sqlite_err)?;
+    add_retained_content_columns(conn)
+}
+
+/// Older builds recorded only which exchanges they were given, without scope and content.
+fn add_retained_content_columns(conn: &Connection) -> Result<(), SdkError> {
+    let tx =
+        Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sqlite_err)?;
+    let columns: Vec<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(retained_exchanges)")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<_, _>>().map_err(sqlite_err)?
+    };
+    for (column, ddl) in [
+        (
+            "scope_key",
+            "ALTER TABLE retained_exchanges ADD COLUMN scope_key TEXT",
+        ),
+        (
+            "payload",
+            "ALTER TABLE retained_exchanges ADD COLUMN payload BLOB",
+        ),
+    ] {
+        if !columns.iter().any(|existing| existing == column) {
+            tx.execute(ddl, []).map_err(sqlite_err)?;
+        }
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_retained_exchanges_scope
+             ON retained_exchanges (scope_key, retained_at)",
+        [],
+    )
+    .map_err(sqlite_err)?;
+    tx.commit().map_err(sqlite_err)
+}
+
+/// Write the whole WAL back and empty it, so that deleted content is not left in it.
+pub(super) fn truncate_wal(conn: &Connection) -> Result<(), SdkError> {
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+        .map_err(sqlite_err)?;
+    if busy != 0 {
+        return Err(SdkError::Internal(
+            "the memory was deleted, but another process is reading the database, so old bytes can remain in its write-ahead log; delete the scope again".to_owned(),
+        ));
+    }
     Ok(())
 }
 

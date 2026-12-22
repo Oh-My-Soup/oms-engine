@@ -1,13 +1,14 @@
 //! Compaction of the active transcript (`/compact`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oms_compaction_kernel::{
     ShakeSpanItem, ShakeStage, find_valid_middle_cut, fits_hysteresis_budget,
     select_minimal_shake_stage, stage_cost, validate_span_items,
 };
 use oms_contracts::{
-    BranchId, CanonicalMessage, ContentBlock, EffectLifecycleState, MessageRole, ToolOutcome,
+    BranchId, CanonicalMessage, ContentBlock, ContentDigest, EffectLifecycleState, EngineEvent,
+    JournalEntry, MessageRole, ProjectionConstraints, ProviderRequestPlan, SpanRange, ToolOutcome,
     TurnId,
 };
 use oms_kernel::{
@@ -18,10 +19,19 @@ use oms_memory_local::PromptPlanner;
 use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::{Value, json};
 
-use super::session::{SessionCoordinator, now_unix_ms};
+use super::{
+    events::publish_event,
+    session::{SessionCoordinator, now_unix_ms},
+};
 use crate::{
     error::RuntimeError,
     kernel_bridge::{digest256_from_bytes, to_kernel_branch_id},
+};
+
+mod epoch;
+
+use epoch::{
+    EPOCH_ENTRY_ID_FIELD, EPOCH_KIND, PROJECTION_FIELD, describe_projection, rebuild_projection,
 };
 
 /// Verified compaction summary returned by [`SessionCoordinator::compact_session`] (`H27`).
@@ -40,10 +50,14 @@ impl SessionCoordinator {
     /// projection using `oms-compaction-kernel` (80% hysteresis + minimal 4-stage selection +
     /// exchange-atomic cuts) and `oms-kernel::plan_compaction` (`H27`).
     ///
-    /// Verifies `5 * after_tokens <= 4 * context_limit_tokens`, persists an atomic compaction
-    /// marker journal entry with continuation invalidation (`continuation_json = NULL`), and
-    /// activates the compacted overlay for subsequent provider turns while leaving the append-only
-    /// canonical transcript intact.
+    /// The provider constrains the projection first: `protected_spans` stay as they are,
+    /// `atomic_exchange_groups` are never split, and a message outside of
+    /// `permitted_rewrite_regions` is kept word for word or dropped as a whole.
+    ///
+    /// Verifies `5 * after_tokens <= 4 * context_limit_tokens`, and commits the epoch atomically:
+    /// an entry in the append-only canonical transcript, the projection in the journal, and the
+    /// continuation invalidation (`continuation_json = NULL`). The projection is used for the
+    /// following provider turns, also after a resume.
     pub async fn compact_session(
         &mut self,
         context_limit_tokens: u64,
@@ -73,10 +87,23 @@ impl SessionCoordinator {
             });
         }
 
-        // 1. Identify atomic `ToolCall <-> ToolResult` exchange groups and protected tail.
-        let group_ids = assign_atomic_exchange_groups(&source_messages);
-        let protected_flags =
+        // 1. Identify atomic `ToolCall <-> ToolResult` exchange groups, the protected tail and what
+        //    the provider asks to keep.
+        let constraints_plan = self.compaction_constraints_plan(source_messages);
+        let constraints = self
+            .provider
+            .projection_constraints(&constraints_plan)
+            .await?;
+        let source_messages = constraints_plan.messages;
+        let group_ids = exchange_group_ids(&source_messages, &constraints);
+        let mut protected_flags =
             compute_protected_flags(&source_messages, &group_ids, context_limit_tokens);
+        protect_provider_spans(
+            &source_messages,
+            &group_ids,
+            &constraints.protected_spans,
+            &mut protected_flags,
+        );
 
         // 2. Build progressive stage-1/2/3 candidate projections & verified `ShakeSpanItem`s.
         let mut stage1_messages = Vec::with_capacity(messages_before);
@@ -90,24 +117,25 @@ impl SessionCoordinator {
             .enumerate()
         {
             let base_tokens = estimate_message_tokens(msg);
+            let verbatim = protected || !may_rewrite(msg, &constraints);
 
-            let s1_msg = if protected {
+            let s1_msg = if verbatim {
                 msg.clone()
             } else {
                 compact_stage1_prune_tool_outputs(msg)
             };
-            let s1_tokens = if protected {
+            let s1_tokens = if verbatim {
                 base_tokens
             } else {
                 estimate_message_tokens(&s1_msg).min(base_tokens)
             };
 
-            let s2_msg = if protected {
+            let s2_msg = if verbatim {
                 msg.clone()
             } else {
                 compact_stage2_fold_reasoning(&s1_msg)
             };
-            let s2_tokens = if protected {
+            let s2_tokens = if verbatim {
                 base_tokens
             } else {
                 estimate_message_tokens(&s2_msg).min(s1_tokens)
@@ -225,18 +253,42 @@ impl SessionCoordinator {
         let persisted_cont = self.store.load_continuation(self.session_id)?;
         let continuation_invalidated = self.continuation.is_some() || persisted_cont.is_some();
 
-        // 4. Persist atomic compaction marker journal entry & invalidate persisted continuation!
+        // 4. Persist the epoch atomically & invalidate the persisted continuation!
         let marker_turn_id = source_messages
             .last()
             .map_or(self.next_turn_id, |msg| msg.turn_id);
+        let source_span = (
+            source_messages.first().map(|msg| msg.entry_id),
+            source_messages.last().map(|msg| msg.entry_id),
+        );
+        let epoch_entry_id = self.allocate_entry_id()?;
+        let epoch_message = CanonicalMessage {
+            entry_id: epoch_entry_id,
+            parent_entry_id: self.last_entry_id,
+            turn_id: marker_turn_id,
+            role: MessageRole::Developer,
+            content: vec![ContentBlock::Text {
+                text: format!(
+                    "[compaction epoch] entries {}..={} of revision {source_rev} compacted at stage {}, {messages_after} of {messages_before} messages kept",
+                    source_span.0.unwrap_or_default(),
+                    source_span.1.unwrap_or_default(),
+                    applied_stage.rank(),
+                ),
+            }],
+            created_at_unix_ms: now_unix_ms(),
+            injection_receipts: Vec::new(),
+        };
         let compaction_journal = self.make_journal_entry(
             marker_turn_id,
             None,
             None,
             EffectLifecycleState::Recorded,
             json!({
-                "kind": "compaction_epoch",
+                "kind": EPOCH_KIND,
                 "source_revision": source_rev,
+                "source_span": { "start_entry": source_span.0, "end_entry": source_span.1 },
+                (EPOCH_ENTRY_ID_FIELD): epoch_entry_id,
+                (PROJECTION_FIELD): describe_projection(&compacted_messages, &self.transcript),
                 "context_limit_tokens": context_limit_tokens,
                 "before_tokens": before_tokens,
                 "after_tokens": after_tokens,
@@ -250,14 +302,17 @@ impl SessionCoordinator {
         let commit = GroupedExchangeCommit {
             fence: self.storage_fence(),
             terminal_journal_entries: vec![compaction_journal],
-            canonical_messages: Vec::new(),
+            canonical_messages: vec![epoch_message.clone()],
             adopted_injection_ids: Vec::new(),
             retention_records: Vec::new(),
             continuation_update: Some(None),
             id_counters: Some(self.current_id_counters()),
+            replay_attachments: Vec::new(),
         };
         let new_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
         self.observed_rev = new_rev;
+        self.last_entry_id = Some(epoch_entry_id);
+        self.transcript.push(epoch_message);
         self.continuation = None;
         self.active_compacted_transcript = Some(compacted_messages);
 
@@ -276,6 +331,143 @@ impl SessionCoordinator {
             stage_applied: applied_stage.rank(),
             continuation_invalidated,
         })
+    }
+
+    /// Use the projection of the latest compaction epoch again after a resume. `journal` is the
+    /// journal as it was stored, and the transcript must already have every recovered message.
+    pub(super) fn restore_compaction_epoch(&mut self, journal: &[JournalEntry]) {
+        let latest = journal
+            .iter()
+            .filter(|entry| {
+                entry.branch_id == self.branch_id
+                    && entry.payload_json.get("kind").and_then(Value::as_str) == Some(EPOCH_KIND)
+                    // Older builds did not store the projection.
+                    && entry.payload_json.get(PROJECTION_FIELD).is_some()
+            })
+            .max_by_key(|entry| entry.journal_seq);
+        let Some(entry) = latest else {
+            return;
+        };
+        match rebuild_projection(&entry.payload_json, &self.transcript) {
+            Some(projection) => self.active_compacted_transcript = Some(projection),
+            None => publish_event(
+                &self.event_tx,
+                EngineEvent::Warning {
+                    code: "COMPACTION_EPOCH_UNREADABLE".to_owned(),
+                    message: "the last compaction of this session does not fit its transcript, so the full history is used".to_owned(),
+                },
+            ),
+        }
+    }
+
+    /// Request that is only used to ask the provider for its constraints. It is never sent, so it
+    /// takes no IDs.
+    fn compaction_constraints_plan(&self, messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+        ProviderRequestPlan {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+            run_id: self.next_run_id,
+            turn_id: self.next_turn_id,
+            attempt_id: self.next_attempt_id,
+            model: self.model.clone(),
+            messages,
+            tools: self.tools.descriptors(),
+            rendered_contributions: Vec::new(),
+            replay_attachments: self.replay_attachments.clone(),
+            continuation: None,
+            projection_constraints: None,
+            cache_routing_key: None,
+            prefix_fingerprint: None,
+            authorization_domain: self.authorization_domain.clone(),
+            plan_digest: ContentDigest::sha256_of(b"pending"),
+        }
+    }
+}
+
+fn contains_entry(spans: &[SpanRange], entry_id: u64) -> bool {
+    spans
+        .iter()
+        .any(|span| (span.start_entry..=span.end_entry).contains(&entry_id))
+}
+
+/// Whether the provider lets a compaction change the content of `msg`. A provider that names
+/// neither protected spans nor rewrite regions has no rule about it.
+fn may_rewrite(msg: &CanonicalMessage, constraints: &ProjectionConstraints) -> bool {
+    (constraints.protected_spans.is_empty() && constraints.permitted_rewrite_regions.is_empty())
+        || contains_entry(&constraints.permitted_rewrite_regions, msg.entry_id)
+}
+
+/// Number the groups of messages that must stay together: each tool call with its results, and the
+/// groups that the provider names. A group covers everything between its first and its last
+/// message, and groups that overlap are one. `0` is a message on its own.
+fn exchange_group_ids(
+    messages: &[CanonicalMessage],
+    constraints: &ProjectionConstraints,
+) -> Vec<u64> {
+    let mut own_spans: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+    for (index, group) in assign_atomic_exchange_groups(messages)
+        .into_iter()
+        .enumerate()
+    {
+        if group != 0 {
+            own_spans.entry(group).or_insert((index, index)).1 = index;
+        }
+    }
+    let mut spans: Vec<(usize, usize)> = own_spans.into_values().collect();
+
+    let index_by_entry: HashMap<u64, usize> = messages
+        .iter()
+        .enumerate()
+        .map(|(index, msg)| (msg.entry_id, index))
+        .collect();
+    for group in &constraints.atomic_exchange_groups {
+        let members: BTreeSet<usize> = group
+            .iter()
+            .filter_map(|entry_id| index_by_entry.get(entry_id).copied())
+            .collect();
+        if let (Some(&first), Some(&last)) = (members.first(), members.last()) {
+            spans.push((first, last));
+        }
+    }
+    spans.sort_unstable();
+
+    let mut group_ids = vec![0u64; messages.len()];
+    let mut group_id = 0u64;
+    let mut covered_to: Option<usize> = None;
+    for (first, last) in spans {
+        if covered_to.is_none_or(|end| first > end) {
+            group_id = group_id.saturating_add(1);
+        }
+        covered_to = covered_to.max(Some(last));
+        for slot in group_ids
+            .iter_mut()
+            .take(last.saturating_add(1))
+            .skip(first)
+        {
+            *slot = group_id;
+        }
+    }
+    group_ids
+}
+
+/// Protect the messages in `spans`, and the whole exchange of each of them.
+fn protect_provider_spans(
+    messages: &[CanonicalMessage],
+    group_ids: &[u64],
+    spans: &[SpanRange],
+    protected: &mut [bool],
+) {
+    for (msg, flag) in messages.iter().zip(protected.iter_mut()) {
+        *flag |= contains_entry(spans, msg.entry_id);
+    }
+    let protected_groups: BTreeSet<u64> = group_ids
+        .iter()
+        .zip(protected.iter())
+        .filter(|(group_id, flag)| **group_id != 0 && **flag)
+        .map(|(group_id, _)| *group_id)
+        .collect();
+    for (group_id, flag) in group_ids.iter().zip(protected.iter_mut()) {
+        *flag |= protected_groups.contains(group_id);
     }
 }
 

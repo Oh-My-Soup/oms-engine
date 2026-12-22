@@ -25,8 +25,11 @@ use std::{
     time::Duration,
 };
 
-use oms_contracts::StoreTrustRootId;
-use oms_store::{TufRepositoryPublisher, TufSigningKey};
+use oms_contracts::{
+    ArtifactDigest, ExecutionContextScope, ModuleId, ModuleIdentity, ModuleTransport, PublisherId,
+    StoreTrustRootId,
+};
+use oms_store::{HostGrantStore, TufRepositoryPublisher, TufSigningKey, current_target_triple};
 use serde_json::{Value, json};
 
 const API_KEY: &str = "sk-live-split-secret-0123456789";
@@ -177,6 +180,33 @@ fn run_turn(deltas: &[Value], json_output: bool) -> Output {
     assert_success(&output);
     server.join().unwrap();
     output
+}
+
+/// Without a catalog, the key comes from the environment and is bound to `--endpoint`.
+#[test]
+fn run_uses_an_explicit_endpoint() {
+    let dir = TempDir::new();
+    let home = dir.path("home");
+    let workspace = home.join("project");
+    fs::create_dir_all(&workspace).unwrap();
+    let (base_url, server) =
+        serve_one_completion(&[json!({ "role": "assistant", "content": "done" })]);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_oms"))
+        .env("HOME", &home)
+        .env("OPENAI_API_KEY", API_KEY)
+        .args(["run", "--json", "--prompt", "hello", "--model", "mock"])
+        .args(["--api", "chat-completions", "--endpoint", &base_url])
+        .arg("--workspace")
+        .arg(&workspace)
+        .arg("--data-dir")
+        .arg(dir.path("data"))
+        .output()
+        .expect("run oms");
+    assert_success(&output);
+    server.join().unwrap();
+    let summary: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["final_text"], "done");
 }
 
 #[test]
@@ -372,6 +402,52 @@ fn publish_dev_refuses_a_store_with_only_one_index_file() {
     assert_success(&published);
     let summary: Value = serde_json::from_slice(&published.stdout).unwrap();
     assert_eq!(summary["total_targets_in_index"], 2);
+}
+
+/// `oms-next` recorded a grant before the programs shared a grant store. `oms` finds and revokes it.
+#[test]
+fn store_revoke_ends_a_grant_of_the_other_program() {
+    let dir = TempDir::new();
+    let data_home = dir.path(".local/share");
+    let old_grants = HostGrantStore::open(data_home.join("oms-next/grants.sqlite")).unwrap();
+    let identity = ModuleIdentity {
+        store_trust_root_id: StoreTrustRootId::new("test-store").unwrap(),
+        publisher_id: PublisherId::new("oms-dev").unwrap(),
+        module_id: ModuleId::new("oms/tool").unwrap(),
+        version: "0.1.0".parse().unwrap(),
+        target_triple: current_target_triple(),
+        transport: ModuleTransport::NativeRpcStdio,
+        artifact_digest: ArtifactDigest::sha256_of(b"tool"),
+    };
+    old_grants
+        .grant(
+            &identity,
+            &ExecutionContextScope::UserGlobal,
+            Vec::new(),
+            old_grants.current_policy_epoch().unwrap(),
+            None,
+        )
+        .unwrap();
+
+    let revoke = || {
+        Command::new(env!("CARGO_BIN_EXE_oms"))
+            .env("HOME", &dir.0)
+            .env_remove("XDG_DATA_HOME")
+            .args(["--json", "store", "revoke", "--module", "oms/tool"])
+            .args(["--context", "user", "--data-dir"])
+            .arg(data_home.join("oms-v2"))
+            .output()
+            .expect("run oms")
+    };
+    let first = revoke();
+    assert_success(&first);
+    let summary: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(summary["revoked_grants"].as_array().unwrap().len(), 1);
+    assert!(data_home.join("oms/grants.sqlite").exists());
+
+    let second = revoke();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("no active grant"));
 }
 
 fn publish_tuf(dir: &TempDir, module_id: &str, key_in: Option<&Path>) -> Output {

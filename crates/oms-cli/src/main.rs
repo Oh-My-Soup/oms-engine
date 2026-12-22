@@ -5,9 +5,9 @@
 //! - `#![forbid(unsafe_code)]`
 //! - Phase 1 store policy (`R20`): remote mutable stores (`http://`, `https://`, remote git)
 //!   fail closed via `StoreConfig::from_source` + `StoreManager::install_from_store_config`.
-//! - Context-bound local Host Grant Store (`R21`, `B5`): grants are stored in
-//!   `<data-dir>/grants.sqlite` strictly outside project repositories and never transfer
-//!   across contexts.
+//! - Context-bound local Host Grant Store (`R21`, `B5`): grants are stored strictly outside
+//!   project repositories and never transfer across contexts. The default data directory shares
+//!   `~/.local/share/oms/grants.sqlite` with `oms-next`. Any other one has its own `grants.sqlite`.
 //! - Confined native module execution (`R18`, `R22`): loaded modules run under fail-closed
 //!   Linux Landlock + seccomp-BPF confinement mediated exclusively through `ConfinedFsCapBroker`.
 //! - Credential isolation (`R19`, `B5`): provider API keys live solely inside
@@ -21,8 +21,10 @@
     reason = "command line output"
 )]
 
+mod interrupt;
 mod openai_provider;
 mod redaction;
+mod retention_flush;
 mod run;
 mod tui;
 
@@ -32,7 +34,7 @@ use clap::{Args, Parser, Subcommand};
 use oms_admin::{
     build_commands::{self, BuildProfileRequest},
     daemon_commands,
-    grant_commands::{self, GrantRequest},
+    grant_commands::{self, GrantRequest, RevokeRequest},
     marketplace_commands::{self, ImportMarketplaceRequest},
     oci_commands::{self, InstallOciRequest},
     profile_commands,
@@ -102,6 +104,8 @@ enum StoreCommands {
     PublishTuf(PublishTufArgs),
     /// Authenticate a store target and record an explicit context-bound capability grant locally.
     Grant(GrantArgs),
+    /// Revoke every grant of a module in one context. A running session refuses its next call to the module.
+    Revoke(RevokeArgs),
     /// Verify, extract, confined-handshake, and install a module from a configured local store.
     Install(InstallArgs),
     /// Verify, extract, confined-handshake, and install a module from an HTTP(S) or offline TUF remote repository.
@@ -243,6 +247,19 @@ struct GrantArgs {
     /// Optional explicit semantic version to grant (defaults to highest version for host target).
     #[arg(long)]
     version: Option<String>,
+    /// Execution context scope (`user` or `project:/abs/or/rel/path`).
+    #[arg(long)]
+    context: String,
+}
+
+#[derive(Debug, Args)]
+struct RevokeArgs {
+    /// Local OMS host data directory (must be outside project repositories).
+    #[arg(long)]
+    data_dir: PathBuf,
+    /// Module ID to revoke (e.g. `oms/tool-files`).
+    #[arg(long)]
+    module: String,
     /// Execution context scope (`user` or `project:/abs/or/rel/path`).
     #[arg(long)]
     context: String,
@@ -722,6 +739,14 @@ async fn dispatch_store(command: &StoreCommands, json_output: bool) -> CliResult
                 context: &args.context,
             };
             grant_commands::grant(&request, json_output).await
+        }
+        StoreCommands::Revoke(args) => {
+            let request = RevokeRequest {
+                data_dir: &args.data_dir,
+                module_id: &args.module,
+                context: &args.context,
+            };
+            grant_commands::revoke(&request, json_output)
         }
         StoreCommands::Install(args) => {
             let request = InstallRequest {

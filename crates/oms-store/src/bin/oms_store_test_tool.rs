@@ -8,14 +8,39 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, ConnectionEpoch, ContractSlot, MountMode, SchedulingClass, SpeculationClass,
-    ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
+    ApprovalSeverity, CapabilitySpec, ConnectionEpoch, ContractSlot, MountMode, ResourceHandleId,
+    SchedulingClass, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
 };
 use oms_sdk::{RpcToolServer, SdkError, Tool, ToolExecutionContext, default_handshake_info};
 use oms_wire::WireLimits;
 use serde_json::json;
 
-struct StoreEchoTool;
+struct StoreEchoTool {
+    required_capabilities: Vec<CapabilitySpec>,
+}
+
+/// Whether the entrypoint has this name. A module cannot read files during the install check, so
+/// the name selects the behavior.
+fn is_named(name: &str) -> bool {
+    std::env::args()
+        .next()
+        .is_some_and(|path| path.ends_with(name))
+}
+
+/// Capabilities that the tool claims to need.
+fn claimed_capabilities() -> Vec<CapabilitySpec> {
+    if !is_named("greedy-tool") {
+        return Vec::new();
+    }
+    ResourceHandleId::new("workspace-root")
+        .map(|root_handle| CapabilitySpec::FsWrite {
+            root_handle,
+            subpath: None,
+            max_write_bytes: None,
+        })
+        .into_iter()
+        .collect()
+}
 
 #[async_trait]
 impl Tool for StoreEchoTool {
@@ -36,7 +61,7 @@ impl Tool for StoreEchoTool {
             approval_severity: ApprovalSeverity::Low,
             speculation_class: SpeculationClass::Pure,
             mount_mode: MountMode::TopLevel,
-            required_capabilities: Vec::new(),
+            required_capabilities: self.required_capabilities.clone(),
         }
     }
 
@@ -56,6 +81,15 @@ impl Tool for StoreEchoTool {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    if is_named("chatty-tool") {
+        // Far more than a pipe holds.
+        eprintln!("{}", "log line\n".repeat(64 * 1024));
+    }
+    if is_named("failing-tool") {
+        eprintln!("\x1b[31mcannot start: no license\x1b[0m");
+        std::process::exit(1);
+    }
+
     let limits = WireLimits::default();
     let handshake = default_handshake_info(
         "oms-store-test-tool",
@@ -66,7 +100,9 @@ async fn main() {
     );
 
     let server = RpcToolServer::new(handshake)
-        .with_tool(Arc::new(StoreEchoTool))
+        .with_tool(Arc::new(StoreEchoTool {
+            required_capabilities: claimed_capabilities(),
+        }))
         .with_limits(limits);
 
     if let Err(err) = server.serve_stdio(ConnectionEpoch::initial()).await {

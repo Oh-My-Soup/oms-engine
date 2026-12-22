@@ -133,6 +133,8 @@ impl SessionCoordinator {
                 }
                 ContentBlock::Reasoning { text, signature } => {
                     let safe = redactor.redact_bytes(text.as_bytes());
+                    // A signature covers the original text only.
+                    let signature = signature.filter(|_| safe == text.as_bytes());
                     ContentBlock::Reasoning {
                         text: String::from_utf8_lossy(&safe).into_owned(),
                         signature,

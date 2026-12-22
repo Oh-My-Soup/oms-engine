@@ -17,8 +17,9 @@ use super::{
     kernel_view::{build_pending_p1_machine, ensure_machine_inv},
     node_state::{NodeRole, load_node_move_meta_conn, upsert_node_move_meta_tx},
     snapshot::{
-        compute_session_snapshot_from_conn, export_session_move_bundle_conn, purge_session_rows_tx,
-        stage_execution_journal_tx, stage_injection_receipts_tx, stage_retention_outbox_tx,
+        compute_session_snapshot_from_conn, export_session_move_bundle_conn,
+        has_outdated_snapshot_digest, purge_session_rows_tx, stage_execution_journal_tx,
+        stage_injection_receipts_tx, stage_replay_state_tx, stage_retention_outbox_tx,
         stage_transcript_arena_tx,
     },
 };
@@ -178,7 +179,7 @@ pub fn prepare_source_move_out(
             pre_prepare_epoch,
         )?;
         if bundle.snapshot_digest() != meta.snapshot_digest {
-            if bundle.compute_digest(SnapshotVersion::V1)? == meta.snapshot_digest {
+            if bundle.has_outdated_digest(&meta.snapshot_digest)? {
                 return Err(SessionMoveError::OutdatedSnapshot(session_id));
             }
             return Err(SessionMoveError::DigestMismatch {
@@ -439,13 +440,11 @@ pub fn prepare_dest_move_in(
 
                 // Recompute both currently staged SQLite digest AND incoming retry bundle digest!
                 let (staged_rev, staged_digest) =
-                    compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V2)?;
-                if staged_digest != meta.snapshot_digest {
-                    let (_, v1_digest) =
-                        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V1)?;
-                    if v1_digest == meta.snapshot_digest {
-                        return Err(SessionMoveError::OutdatedSnapshot(session_id));
-                    }
+                    compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::CURRENT)?;
+                if staged_digest != meta.snapshot_digest
+                    && has_outdated_snapshot_digest(&tx, session_id, &meta.snapshot_digest)?
+                {
+                    return Err(SessionMoveError::OutdatedSnapshot(session_id));
                 }
                 if expected_digest != meta.snapshot_digest {
                     return Err(SessionMoveError::DigestMismatch {
@@ -625,19 +624,30 @@ pub fn prepare_dest_move_in(
     stage_transcript_arena_tx(&tx, session_id, &bundle.transcript_arena)?;
     stage_execution_journal_tx(&tx, session_id, &bundle.execution_journal)?;
     stage_injection_receipts_tx(&tx, session_id, &bundle.injection_receipts)?;
-    stage_retention_outbox_tx(&tx, session_id, &bundle.retention_outbox)?;
+    stage_retention_outbox_tx(
+        &tx,
+        session_id,
+        &bundle.retention_outbox,
+        &bundle.retention_scopes,
+    )?;
+    stage_replay_state_tx(
+        &tx,
+        session_id,
+        &bundle.replay_attachments,
+        bundle.id_counters,
+    )?;
 
     // 3. Recompute `(staged_rev, staged_digest)` directly from the staged SQLite rows on `dest`
     //    and drive `Move2pcMachine::prepare_dest`! Any 1-byte mismatch aborts & rolls back `tx`!
     let (staged_rev, staged_digest) =
-        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::V2)?;
+        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::CURRENT)?;
     let dest_epoch = machine
         .prepare_dest(SessionRev::new(staged_rev), staged_digest)
         .map_err(|error| match error {
             MoveKernelError::DigestMismatch
                 if bundle
-                    .compute_digest(SnapshotVersion::V1)
-                    .is_ok_and(|v1_digest| v1_digest == expected_digest) =>
+                    .has_outdated_digest(&expected_digest)
+                    .unwrap_or(false) =>
             {
                 SessionMoveError::OutdatedSnapshot(session_id)
             }

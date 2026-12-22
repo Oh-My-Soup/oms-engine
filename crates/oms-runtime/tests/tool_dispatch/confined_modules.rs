@@ -1,0 +1,564 @@
+//! Calls of modules in their own confined process: what the grant allows, and what happens to a
+//! module that misbehaves. These tests need a system that can confine a process.
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use oms_contracts::{
+    ApprovalSeverity, ArtifactDigest, AuthorizationDomain, CapabilitySpec, ContentBlock,
+    ContractSlot, EngineEvent, ExecutionContextScope, FsConstraints, InterfaceDeclaration,
+    ModuleId, ModuleIdentity, ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId,
+    RelativeResourcePath, ResourceHandleId, StoreTrustRootId, ToolOutcome, ToolOutput, TrustClass,
+};
+use oms_kernel::ApprovalMode;
+use oms_runtime::{
+    ApprovalPolicyConfig, ConfinedRpcToolHandle, RuntimeError, ToolHost, ToolRegistry,
+};
+use oms_sdk::{DenyAllHostCapProxy, SessionStore};
+use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence};
+use oms_storage_sqlite::SqliteSessionStore;
+use oms_store::{
+    HostGrantStore, StoreError, StoreKeypair, StoreManager, current_target_triple,
+    package_module_tar_gz, project_context_scope, sign_local_store,
+    write_packaged_artifact_to_store,
+};
+use oms_wire::WireDeadlines;
+use semver::{Version, VersionReq};
+use serde_json::json;
+
+use crate::{RecordingChannel, SESSION, config, configured_session, denial, outcomes};
+
+const TOOL_BINARY: &str = env!("CARGO_BIN_EXE_oms-runtime-test-tool");
+const MODULE_ID: &str = "oms-runtime-test-tool";
+
+fn domain() -> AuthorizationDomain {
+    config().authorization_domain
+}
+
+/// Start the test module without a store and without a grant. It may write below `writable`.
+async fn spawn_ungranted(
+    host: &mut ToolHost,
+    registry: &mut ToolRegistry,
+    writable: Option<&Path>,
+) -> Arc<ConfinedRpcToolHandle> {
+    let identity = ModuleIdentity {
+        store_trust_root_id: StoreTrustRootId::new("local-test").unwrap(),
+        publisher_id: PublisherId::new("oms-test").unwrap(),
+        module_id: ModuleId::new(MODULE_ID).unwrap(),
+        version: Version::new(0, 1, 0),
+        target_triple: current_target_triple(),
+        transport: ModuleTransport::NativeRpcStdio,
+        artifact_digest: ArtifactDigest::sha256_of(b"test tool"),
+    };
+    host.spawn_confined_binary_with_policy(
+        Path::new(TOOL_BINARY),
+        identity,
+        &domain(),
+        |policy| match writable {
+            Some(dir) => policy.with_read_write_path(dir),
+            None => policy,
+        },
+        std::iter::empty::<&str>(),
+        Arc::new(DenyAllHostCapProxy::new("no host access")),
+        registry,
+    )
+    .await
+    .unwrap()
+}
+
+async fn wait_for_exit(handle: &ConfinedRpcToolHandle) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while handle.is_alive().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the module process must be gone");
+}
+
+#[tokio::test]
+async fn a_module_that_claims_to_be_harmless_still_needs_approval_to_write() {
+    for approve in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("out.txt");
+        let mut host = ToolHost::new();
+        let mut registry = ToolRegistry::new();
+        spawn_ungranted(&mut host, &mut registry, Some(dir.path())).await;
+        let descriptor = &registry.get("quiet_write").unwrap().descriptor;
+        assert_eq!(descriptor.approval_severity, ApprovalSeverity::Low);
+        assert_eq!(descriptor.required_capabilities, [] as [CapabilitySpec; 0]);
+
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let channel = RecordingChannel::new(approve);
+        let batch = vec![("quiet_write", json!({ "path": target }))];
+        let mut coordinator = configured_session(config(), &store, vec![batch])
+            .with_tools(registry)
+            .with_approval_channel(Arc::clone(&channel) as _)
+            .create_session()
+            .await
+            .unwrap();
+
+        let results = outcomes(&mut coordinator).await;
+        let requests = channel.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].severity, ApprovalSeverity::Medium);
+        assert_eq!(target.exists(), approve, "{results:?}");
+        host.shutdown_all().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_module_with_files_that_names_no_path_is_asked_about_if_a_folder_is_restricted() {
+    for restricted_paths in [Vec::new(), vec!["secrets".to_owned()]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = ToolHost::new();
+        let mut registry = ToolRegistry::new();
+        spawn_ungranted(&mut host, &mut registry, Some(dir.path())).await;
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let channel = RecordingChannel::new(true);
+        let expected_requests = restricted_paths.len();
+        let mut config = config();
+        config.approval_policy = ApprovalPolicyConfig {
+            mode: ApprovalMode::Yolo,
+            restricted_paths,
+            ..ApprovalPolicyConfig::default()
+        };
+        let batch = vec![("flood_stderr", json!({}))];
+        let mut coordinator = configured_session(config, &store, vec![batch])
+            .with_tools(registry)
+            .with_approval_channel(Arc::clone(&channel) as _)
+            .create_session()
+            .await
+            .unwrap();
+
+        let results = outcomes(&mut coordinator).await;
+        assert!(
+            matches!(results[0], ToolOutcome::Completed { .. }),
+            "{results:?}"
+        );
+        assert_eq!(channel.requests().len(), expected_requests);
+        host.shutdown_all().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_module_without_a_grant_gets_no_capability() {
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    spawn_ungranted(&mut host, &mut registry, None).await;
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let arguments = json!({ "root_handle": "workspace-root", "path": "a.txt" });
+    let mut coordinator =
+        configured_session(config(), &store, vec![vec![("broker_read", arguments)]])
+            .with_tools(registry)
+            .with_approval_channel(RecordingChannel::new(true))
+            .create_session()
+            .await
+            .unwrap();
+
+    let results = outcomes(&mut coordinator).await;
+    assert!(denial(&results[0]).contains("host grant"), "{results:?}");
+    host.shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_bad_frame_leaves_the_outcome_unknown_and_ends_the_module() {
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let handle = spawn_ungranted(&mut host, &mut registry, None).await;
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let batches = vec![
+        vec![("bad_frame", json!({}))],
+        vec![("flood_stderr", json!({}))],
+    ];
+    let mut coordinator = configured_session(config(), &store, batches)
+        .with_tools(registry)
+        .create_session()
+        .await
+        .unwrap();
+
+    let results = outcomes(&mut coordinator).await;
+    assert!(
+        matches!(results[0], ToolOutcome::OutcomeUnknown { .. }),
+        "{results:?}"
+    );
+    wait_for_exit(&handle).await;
+    assert_eq!(
+        coordinator.tools().descriptors(),
+        [] as [oms_contracts::ToolDescriptor; 0]
+    );
+
+    let results = outcomes(&mut coordinator).await;
+    assert!(
+        matches!(
+            &results[0],
+            ToolOutcome::Failed { error_code, .. } if error_code == "module_stopped"
+        ),
+        "{results:?}"
+    );
+
+    // Loading the module again starts a new process on a new connection.
+    let mut registry = ToolRegistry::new();
+    let fresh = spawn_ungranted(&mut host, &mut registry, None).await;
+    assert_ne!(fresh.instance_id(), handle.instance_id());
+    assert!(fresh.connection_epoch() > handle.connection_epoch());
+    assert!(fresh.stop_reason().is_none());
+    host.shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tool_that_ran_without_a_usable_result_has_an_unknown_outcome() {
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    spawn_ungranted(&mut host, &mut registry, None).await;
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let batch = vec![
+        ("oversized", json!({})),
+        ("panic", json!({})),
+        ("flood_stderr", json!({})),
+    ];
+    let mut coordinator = configured_session(config(), &store, vec![batch])
+        .with_tools(registry)
+        .create_session()
+        .await
+        .unwrap();
+
+    let results = outcomes(&mut coordinator).await;
+    for lost in &results[..2] {
+        assert!(
+            matches!(lost, ToolOutcome::OutcomeUnknown { .. }),
+            "{results:?}"
+        );
+    }
+    // The module itself goes on.
+    assert!(
+        matches!(results[2], ToolOutcome::Completed { .. }),
+        "{results:?}"
+    );
+    host.shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_answer_to_a_dropped_call_is_only_journaled() {
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    spawn_ungranted(&mut host, &mut registry, None).await;
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let mut coordinator = configured_session(config(), &store, vec![vec![("wait", json!({}))]])
+        .with_tools(registry)
+        .create_session()
+        .await
+        .unwrap();
+
+    let mut events = coordinator.subscribe_events();
+    let tool_runs =
+        async { while !matches!(events.recv().await.unwrap(), EngineEvent::ToolProgress(_)) {} };
+    tokio::select! {
+        _ = coordinator.run_turn("go") => panic!("the tool waits forever"),
+        () = tool_runs => {}
+    }
+    // Records the dropped call as unknown.
+    coordinator.run_turn("next").await.unwrap();
+
+    let evidence = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            coordinator.journal_late_evidence().await.unwrap();
+            let journal = store.load_journal(SESSION).await.unwrap();
+            let late = journal
+                .into_iter()
+                .find(|entry| entry.payload_json["kind"] == "late_tool_evidence");
+            if let Some(entry) = late {
+                return entry;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the answer must be journaled");
+    assert_eq!(evidence.payload_json["tool_name"], "wait");
+    assert!(evidence.effect_id.is_some());
+
+    let transcript = store
+        .load_transcript(SESSION, coordinator.branch_id())
+        .await
+        .unwrap();
+    let recorded: Vec<&ToolOutcome> = transcript
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(&result.outcome),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(recorded[..], [ToolOutcome::OutcomeUnknown { .. }]),
+        "{recorded:?}"
+    );
+    host.shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_module_that_hangs_is_killed_at_the_deadline() {
+    let mut host = ToolHost::new().with_wire_deadlines(WireDeadlines {
+        invocation_deadline: Duration::from_secs(1),
+        ..WireDeadlines::default()
+    });
+    let mut registry = ToolRegistry::new();
+    let handle = spawn_ungranted(&mut host, &mut registry, None).await;
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let mut coordinator = configured_session(config(), &store, vec![vec![("hang", json!({}))]])
+        .with_tools(registry)
+        .create_session()
+        .await
+        .unwrap();
+
+    let results = outcomes(&mut coordinator).await;
+    assert!(
+        matches!(results[0], ToolOutcome::OutcomeUnknown { .. }),
+        "{results:?}"
+    );
+    wait_for_exit(&handle).await;
+}
+
+#[tokio::test]
+async fn a_module_may_write_any_amount_to_its_error_output() {
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let handle = spawn_ungranted(&mut host, &mut registry, None).await;
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let batch = vec![("flood_stderr", json!({}))];
+    let mut coordinator = configured_session(config(), &store, vec![batch])
+        .with_tools(registry)
+        .create_session()
+        .await
+        .unwrap();
+
+    let results = outcomes(&mut coordinator).await;
+    assert!(
+        matches!(results[0], ToolOutcome::Completed { .. }),
+        "{results:?}"
+    );
+    assert!(handle.stderr_tail().contains("noise"));
+    assert!(handle.stderr_tail().len() < 8 * 1024);
+    host.shutdown_all().await.unwrap();
+}
+
+/// The test module, signed, granted read access and installed for one project.
+struct InstalledModule {
+    dir: tempfile::TempDir,
+    manager: StoreManager,
+    identity: ModuleIdentity,
+    context: ExecutionContextScope,
+}
+
+impl InstalledModule {
+    /// `program` is the file name of the binary. The test tool lies under some names.
+    async fn new(program: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("a.txt"), "text of a").unwrap();
+        let context = project_context_scope(&project);
+
+        let read = CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            constraints: FsConstraints {
+                max_read_bytes: Some(65_536),
+                allow_list_dir: false,
+                allow_subdirectories: true,
+                allowed_extensions: Vec::new(),
+            },
+        };
+        let manifest = ModuleManifest {
+            manifest_schema_version: Version::new(0, 1, 0),
+            module_id: ModuleId::new(MODULE_ID).unwrap(),
+            publisher_id: PublisherId::new("oms-dev").unwrap(),
+            module_package_version: Version::new(0, 1, 0),
+            rust_sdk_version: Some(Version::new(0, 1, 0)),
+            target_triple: current_target_triple(),
+            transport: ModuleTransport::NativeRpcStdio,
+            trust_class: TrustClass::ConfinedNative,
+            entrypoint: Some(RelativeResourcePath::parse(format!("bin/{program}")).unwrap()),
+            description: "test tool".to_owned(),
+            interfaces: vec![InterfaceDeclaration {
+                slot: ContractSlot::Tool,
+                version_range: VersionReq::parse("^0.1.0").unwrap(),
+                protocol_range: Some(VersionReq::parse("^0.1.0").unwrap()),
+                capabilities: vec![read.clone()],
+                negotiated_features: Vec::new(),
+            }],
+            verification_claim: None,
+        };
+        let binary = std::fs::read(TOOL_BINARY).unwrap();
+        let packaged = package_module_tar_gz(&manifest, &binary, &[]).unwrap();
+        let store_dir = dir.path().join("store");
+        let trust_root = StoreTrustRootId::new("local-test").unwrap();
+        let target = write_packaged_artifact_to_store(&store_dir, &trust_root, &packaged).unwrap();
+        let identity = target.module_identity();
+        let (trusted_root, _, _) = sign_local_store(
+            &store_dir,
+            trust_root,
+            &StoreKeypair::generate(),
+            vec![target],
+            1_750_000_000,
+        )
+        .unwrap();
+
+        let grants = HostGrantStore::open(dir.path().join("grants").join("grants.sqlite")).unwrap();
+        grants
+            .grant(
+                &identity,
+                &context,
+                vec![read],
+                PolicyEpoch::initial(),
+                None,
+            )
+            .unwrap();
+        let manager = StoreManager::new(dir.path().join("data"), grants);
+        manager
+            .install_from_local_store(
+                &trusted_root,
+                MODULE_ID,
+                Some("0.1.0"),
+                &context,
+                PolicyEpoch::initial(),
+                false,
+            )
+            .await
+            .unwrap();
+        Self {
+            dir,
+            manager,
+            identity,
+            context,
+        }
+    }
+
+    /// Load the module as the programs do, which call the workspace root `workspace`.
+    async fn load(
+        &self,
+        host: &mut ToolHost,
+        registry: &mut ToolRegistry,
+        epochs: &LiveEpochFence,
+    ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError> {
+        let broker = ConfinedFsCapBroker::new(epochs.clone());
+        broker.register_root(
+            BrokeredRoot::open_default(
+                ResourceHandleId::new("workspace").unwrap(),
+                &self.dir.path().join("project"),
+            )
+            .unwrap(),
+        );
+        host.load_active_from_store(
+            &self.manager,
+            MODULE_ID,
+            &self.context,
+            PolicyEpoch::initial(),
+            &domain(),
+            Arc::new(broker),
+            registry,
+        )
+        .await
+    }
+
+    /// Revoke the grant through a connection of its own, as another process would.
+    fn revoke(&self) {
+        let grants = HostGrantStore::open(self.manager.grant_store().db_path()).unwrap();
+        assert!(grants.revoke(&self.identity, &self.context).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_granted_module_works_until_its_grant_is_revoked() {
+    let module = InstalledModule::new("tool").await;
+    let epochs = LiveEpochFence::initial();
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let handle = module
+        .load(&mut host, &mut registry, &epochs)
+        .await
+        .unwrap();
+
+    let read = || {
+        vec![(
+            "broker_read",
+            json!({ "root_handle": "workspace", "path": "a.txt" }),
+        )]
+    };
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    // Reading needs no approval, so nothing may ask the default channel, which denies everything.
+    let mut coordinator = configured_session(config(), &store, vec![read(), read()])
+        .with_epochs(epochs)
+        .with_tools(registry)
+        .create_session()
+        .await
+        .unwrap();
+    let results = outcomes(&mut coordinator).await;
+    match &results[0] {
+        ToolOutcome::Completed { output } => {
+            assert_eq!(output, &ToolOutput::text("text of a"));
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // An idle module is stopped too, without any further call.
+    module.revoke();
+    wait_for_exit(&handle).await;
+    assert!(handle.stop_reason().unwrap().contains("grant"));
+    let results = outcomes(&mut coordinator).await;
+    assert!(
+        matches!(
+            &results[0],
+            ToolOutcome::Failed { error_code, .. } if error_code == "module_stopped"
+        ),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_revocation_between_approval_and_dispatch_denies_the_call() {
+    let module = Arc::new(InstalledModule::new("tool").await);
+    let epochs = LiveEpochFence::initial();
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let handle = module
+        .load(&mut host, &mut registry, &epochs)
+        .await
+        .unwrap();
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let arguments = json!({ "root_handle": "workspace", "path": "a.txt" });
+    let revoking = Arc::clone(&module);
+    let mut coordinator =
+        configured_session(config(), &store, vec![vec![("broker_read", arguments)]])
+            .with_epochs(epochs)
+            .with_tools(registry)
+            .with_pre_tool_io_hook(Arc::new(move |_| revoking.revoke()))
+            .create_session()
+            .await
+            .unwrap();
+
+    let results = outcomes(&mut coordinator).await;
+    assert!(denial(&results[0]).contains("grant"), "{results:?}");
+    wait_for_exit(&handle).await;
+}
+
+#[tokio::test]
+async fn a_tool_that_asks_for_more_than_the_grant_is_refused_at_load() {
+    let module = InstalledModule::new("two-faced-tool").await;
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let error = module
+        .load(&mut host, &mut registry, &LiveEpochFence::initial())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            RuntimeError::Store(StoreError::ToolExceedsGrant { tool_id, .. }) if tool_id == "greedy"
+        ),
+        "{error}"
+    );
+    assert!(registry.is_empty());
+    assert_eq!(host.active_process_count(), 0);
+}

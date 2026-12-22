@@ -31,8 +31,8 @@ use oms_platform_fs_safe::ConfinedRoot;
 use oms_store::{
     CandidateOrigin, ConfiguredStore, HostGrantStore, MultiStoreResolver, ProjectShadowingConfig,
     ScopeDecision, ScopeDenyReason, StoreError, StoreKernelError, StoreKeypair, StoreManager,
-    StoreTier, TufBootstrapRoot, TufRemoteStoreConfig, TufRepositoryPublisher, TufSigningKey,
-    TufStateStore, UserScopeConfig, current_target_triple, package_module_tar_gz,
+    StoreTier, TufBootstrapRoot, TufRemoteClient, TufRemoteStoreConfig, TufRepositoryPublisher,
+    TufSigningKey, TufStateStore, UserScopeConfig, current_target_triple, package_module_tar_gz,
     project_context_scope, sign_local_store, store_cap_flags_from_specs,
     write_packaged_artifact_to_store,
 };
@@ -1484,4 +1484,137 @@ async fn test_multi_store_project_shadowing_blocks_privileged_fallback_on_disabl
 
     official_server.shutdown().await;
     soup_server.shutdown().await;
+}
+
+// ============================================================================
+// Test 7: Expired older roots, metadata recorded on sync, and a clock that was set back
+// ============================================================================
+
+#[tokio::test]
+async fn expired_older_roots_do_not_block_a_repository_with_a_valid_root() {
+    let env = TufTestEnv::new();
+    let trust_root_id = StoreTrustRootId::new("expired-roots").unwrap();
+    let publisher = TufRepositoryPublisher::new(&env.repo_dir, trust_root_id.clone()).unwrap();
+    let key = TufSigningKey::generate(1);
+    publisher
+        .publish_initial_root(1, key_map(&[&key]), &[&key], BASE_TIME + 100)
+        .unwrap();
+    publisher
+        .publish_metadata(1, 1, 1, Vec::new(), &[&key], BASE_TIME + 9000)
+        .unwrap();
+
+    let first_root = env.repo_dir.join("1.root.json");
+    let bootstrap = TufBootstrapRoot::from_trusted_path(trust_root_id.clone(), &first_root)
+        .expect("the expiry of the first root is not checked");
+    let server = LoopbackTufHttpServer::start(env.repo_dir.clone()).await;
+    let config = TufRemoteStoreConfig::new(trust_root_id, &server.base_url, bootstrap).unwrap();
+    let known = TufRemoteClient::new(config.clone(), env.tuf_state.clone()).unwrap();
+    known
+        .sync_verified_targets_at(BASE_TIME + 50)
+        .await
+        .unwrap();
+
+    // Without a newer root, the expired one still blocks the repository.
+    let blocked = known
+        .sync_verified_targets_at(BASE_TIME + 300)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            blocked,
+            StoreError::StoreKernel(StoreKernelError::RootExpired)
+        ),
+        "{blocked:?}"
+    );
+
+    // The second root expired too. The third one is valid.
+    for (version, expires_at) in [(2, BASE_TIME + 200), (3, BASE_TIME + 8000)] {
+        publisher
+            .publish_rotated_root(version, 1, key_map(&[&key]), &[&key], expires_at)
+            .unwrap();
+    }
+    let new_state = TufStateStore::open(env.data_root.join("tuf_new.sqlite")).unwrap();
+    let new_client = TufRemoteClient::new(config, new_state).unwrap();
+    for client in [&known, &new_client] {
+        let catalog = client
+            .sync_verified_targets_at(BASE_TIME + 300)
+            .await
+            .unwrap();
+        assert_eq!(catalog.current_root.signed.version, 3);
+        let expired = client
+            .sync_verified_targets_at(BASE_TIME + 8000)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                expired,
+                StoreError::StoreKernel(StoreKernelError::RootExpired)
+            ),
+            "{expired:?}"
+        );
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_sync_records_versions_and_the_time() {
+    let env = TufTestEnv::new();
+    let trust_root_id = StoreTrustRootId::new("recorded-sync").unwrap();
+    let publisher = TufRepositoryPublisher::new(&env.repo_dir, trust_root_id.clone()).unwrap();
+    let key = TufSigningKey::generate(1);
+    let root = publisher
+        .publish_initial_root(1, key_map(&[&key]), &[&key], BASE_TIME + 9000)
+        .unwrap();
+    let bootstrap =
+        TufBootstrapRoot::from_signed_root(trust_root_id.clone(), root, BASE_TIME).unwrap();
+    let server = LoopbackTufHttpServer::start(env.repo_dir.clone()).await;
+    let config =
+        TufRemoteStoreConfig::new(trust_root_id.clone(), &server.base_url, bootstrap).unwrap();
+    let publish = |version: u64, expires_at: u64| {
+        publisher
+            .publish_metadata(version, version, version, Vec::new(), &[&key], expires_at)
+            .unwrap();
+    };
+    // Every sync uses a state store that was opened again, like a new process.
+    let sync = |now: u64| {
+        let state = TufStateStore::open(&env.tuf_db_path).unwrap();
+        let client = TufRemoteClient::new(config.clone(), state).unwrap();
+        async move { client.sync_verified_targets_at(now).await }
+    };
+
+    publish(2, BASE_TIME + 1000);
+    sync(BASE_TIME + 200).await.unwrap();
+    let state = env.tuf_state.load_state(&trust_root_id).unwrap().unwrap();
+    assert_eq!(state.high_water_timestamp, 2);
+    assert_eq!(state.high_water_snapshot, 2);
+    assert_eq!(state.high_water_targets, 2);
+    assert_eq!(state.trusted_time_unix_secs, BASE_TIME + 200);
+
+    publish(1, BASE_TIME + 1000);
+    let rollback = sync(BASE_TIME + 210).await.unwrap_err();
+    assert!(
+        matches!(
+            rollback,
+            StoreError::StoreKernel(StoreKernelError::TimestampRollback)
+        ),
+        "{rollback:?}"
+    );
+
+    // The clock was set back to a time at which this metadata was still valid.
+    publish(3, BASE_TIME + 150);
+    let expired = sync(BASE_TIME + 120).await.unwrap_err();
+    assert!(
+        matches!(
+            expired,
+            StoreError::StoreKernel(StoreKernelError::MetadataExpired)
+        ),
+        "{expired:?}"
+    );
+
+    // A small correction of the clock does not block fresh metadata.
+    publish(4, BASE_TIME + 1000);
+    sync(BASE_TIME + 190).await.unwrap();
+    let state = env.tuf_state.load_state(&trust_root_id).unwrap().unwrap();
+    assert_eq!(state.trusted_time_unix_secs, BASE_TIME + 200);
+    server.shutdown().await;
 }

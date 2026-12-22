@@ -670,8 +670,17 @@ async fn atomic_exchange_retention_outbox_idempotency_and_receipt_adoption() {
     assert_eq!(pending_ret.len(), 1);
     assert_eq!(pending_ret[0].idempotency_key, key1);
 
-    assert!(store.ack_retention_at(&key1, 1_700_000_002_000).unwrap());
-    assert!(!store.ack_retention_at(&key1, 1_700_000_009_000).unwrap()); // idempotent no-op!
+    assert!(
+        store
+            .ack_retention_at(&fence(rev), &key1, 1_700_000_002_000)
+            .unwrap()
+    );
+    // Idempotent no-op!
+    assert!(
+        !store
+            .ack_retention_at(&fence(rev), &key1, 1_700_000_009_000)
+            .unwrap()
+    );
     assert_eq!(
         store.load_pending_retention(sid).unwrap(),
         [] as [RetentionRecord; 0]
@@ -940,7 +949,7 @@ async fn injection_receipt_delivery_invariants_and_erasure() {
 
     // Erasure physically purges blob and revokes content loading!
     store
-        .erase_receipt_content("r-not-delivered")
+        .erase_receipt_content(&fence(rev), "r-not-delivered")
         .expect("erase receipt content");
     assert!(matches!(
         store.load_receipt_content("r-not-delivered", sid),
@@ -1321,6 +1330,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
             retention_records: vec![dangling_ret],
             continuation_update: None,
             id_counters: None,
+            replay_attachments: vec![],
         })
         .expect_err("dangling retention payload_ref must fail closed");
     assert!(matches!(err_dangling, SdkError::NotFound(_)));
@@ -1347,6 +1357,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
             retention_records: vec![],
             continuation_update: None,
             id_counters: None,
+            replay_attachments: vec![],
         })
         .expect_err("missing adopted_injection_id must fail closed");
     assert!(matches!(err_missing_inj, SdkError::NotFound(_)));
@@ -1362,6 +1373,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
         previous_response_id: Some("resp-10".to_owned()),
         acknowledged_input: vec![1, 2],
         projection_digest: ContentDigest::sha256_of(b"proj-1"),
+        delivered_injection_ids: None,
         expires_at_unix_ms: Some(1_700_000_060_000),
     };
     let adopt_journal = JournalEntry {
@@ -1393,7 +1405,11 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
                 next_attempt_id: 3,
                 next_batch_id: 2,
                 next_trajectory_seq: 5,
+                next_turn_id: 4,
+                next_effect_id: 30,
+                next_logical_call_id: 6,
             }),
+            replay_attachments: vec![],
         })
         .expect("grouped atomic exchange commit succeeds");
     assert_eq!(new_rev, rev + 1);
@@ -1453,6 +1469,9 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
             next_attempt_id: 3,
             next_batch_id: 2,
             next_trajectory_seq: 5,
+            next_turn_id: 4,
+            next_effect_id: 30,
+            next_logical_call_id: 6,
         }
     );
 
@@ -1466,6 +1485,7 @@ async fn c1_c2_h12_h13_grouped_exchange_commit_targeted_adoption_blobs_and_provi
             retention_records: vec![],
             continuation_update: Some(None),
             id_counters: None,
+            replay_attachments: vec![],
         })
         .expect("clear continuation");
     assert_eq!(cleared_rev, new_rev + 1);
@@ -1573,6 +1593,9 @@ async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
                 next_attempt_id: 6,
                 next_batch_id: 3,
                 next_trajectory_seq: 10,
+                next_turn_id: 2,
+                next_effect_id: 2,
+                next_logical_call_id: 1,
             }
         );
 
@@ -1594,6 +1617,9 @@ async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
                     next_attempt_id: 20,
                     next_batch_id: 30,
                     next_trajectory_seq: 40,
+                    next_turn_id: 50,
+                    next_effect_id: 60,
+                    next_logical_call_id: 70,
                 },
             )
             .expect("advance counters");
@@ -1608,6 +1634,9 @@ async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
                     next_attempt_id: 25,
                     next_batch_id: 5,
                     next_trajectory_seq: 1,
+                    next_turn_id: 51,
+                    next_effect_id: 2,
+                    next_logical_call_id: 1,
                 },
             )
             .expect("monotonic non-decreasing advance");
@@ -1629,6 +1658,7 @@ async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
                     next_attempt_id: 99,
                     next_batch_id: 99,
                     next_trajectory_seq: 99,
+                    ..SessionIdCounters::default()
                 }
             ),
             Err(SdkError::StaleEpoch(_))
@@ -1644,6 +1674,9 @@ async fn h9_durable_session_id_counters_monotonic_and_legacy_migration() {
             next_attempt_id: 25,
             next_batch_id: 30,
             next_trajectory_seq: 40,
+            next_turn_id: 51,
+            next_effect_id: 60,
+            next_logical_call_id: 70,
         }
     );
 }
@@ -1780,7 +1813,7 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
         .unwrap();
 
     // Also add an unrelated message on branch 2 of parent.
-    let _rev = store
+    let rev = store
         .commit_exchange_atomic(
             &fence(bid2, rev),
             sample_message(1, None, "Other branch message", vec![]),
@@ -1864,7 +1897,9 @@ async fn h22_fork_session_inherits_transcript_scoped_blobs_and_child_scoped_rece
     );
 
     // Erasing parent's receipt does NOT affect child's independent receipt blob!
-    store.erase_receipt_content("inj-parent-adopted").unwrap();
+    store
+        .erase_receipt_content(&fence(bid1, rev), "inj-parent-adopted")
+        .unwrap();
     assert!(matches!(
         store.load_receipt_content("inj-parent-adopted", parent_sid),
         Err(SdkError::NotFound(_))

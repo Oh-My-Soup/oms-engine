@@ -14,6 +14,9 @@ use crate::error::StoreError;
 /// Schema version of `store-index.json`.
 pub const STORE_INDEX_SCHEMA_VERSION: u32 = 1;
 
+/// Target triple of a WebAssembly component that runs on every host.
+pub(crate) const PORTABLE_COMPONENT_TRIPLE: &str = "wasm32-wasip2";
+
 /// Canonical store index filename inside a local signed store root.
 pub const STORE_INDEX_FILENAME: &str = "store-index.json";
 
@@ -53,6 +56,14 @@ impl SignedTargetEntry {
         }
     }
 
+    /// Whether this target runs on `host`: it was built for it, or it is a portable WebAssembly
+    /// component.
+    pub(crate) fn runs_on(&self, host: &TargetTriple) -> bool {
+        &self.target_triple == host
+            || (self.transport == ModuleTransport::WasmComponent
+                && self.target_triple.as_str() == PORTABLE_COMPONENT_TRIPLE)
+    }
+
     pub(super) fn sort_key(&self) -> (&str, &semver::Version, &str, &str) {
         (
             self.module_id.as_str(),
@@ -61,6 +72,24 @@ impl SignedTargetEntry {
             self.artifact_digest.as_hex(),
         )
     }
+}
+
+/// Find the target of `module_id` with the highest version that runs on `host`. At the same
+/// version, a target built for the host is preferred over a portable one.
+pub(crate) fn newest_target_for<'a>(
+    targets: &'a [SignedTargetEntry],
+    module_id: &str,
+    version: Option<&semver::Version>,
+    host: &TargetTriple,
+) -> Option<&'a SignedTargetEntry> {
+    targets
+        .iter()
+        .filter(|target| {
+            target.module_id.as_str() == module_id
+                && target.runs_on(host)
+                && version.is_none_or(|wanted| &target.version == wanted)
+        })
+        .max_by_key(|target| (&target.version, &target.target_triple == host))
 }
 
 /// Signed local store index (`store-index.json`) authenticated by detached `store-index.sig`.
@@ -176,6 +205,7 @@ impl StoreIndex {
     }
 
     /// Resolve an exact [`SignedTargetEntry`] matching `(module_id, version, target_triple)`.
+    /// A WebAssembly component may also be published for `wasm32-wasip2`.
     ///
     /// Rejects case-insensitive collisions in the index and refuses ambiguous case-mismatched
     /// lookups. When `version` is `None`, resolves the highest matching semantic version.
@@ -209,20 +239,13 @@ impl StoreIndex {
             }
         }
 
-        let mut matches: Vec<&SignedTargetEntry> = self
-            .targets
-            .iter()
-            .filter(|target| {
-                target.module_id.as_str() == module_id
-                    && &target.target_triple == target_triple
-                    && requested_version
-                        .as_ref()
-                        .is_none_or(|wanted| &target.version == wanted)
-            })
-            .collect();
-
-        matches.sort_by(|left, right| left.version.cmp(&right.version));
-        matches.pop().ok_or_else(|| StoreError::TargetNotFound {
+        newest_target_for(
+            &self.targets,
+            module_id,
+            requested_version.as_ref(),
+            target_triple,
+        )
+        .ok_or_else(|| StoreError::TargetNotFound {
             module_id: module_id.to_owned(),
             version: version.map(ToOwned::to_owned),
             target_triple: target_triple.as_str().to_owned(),

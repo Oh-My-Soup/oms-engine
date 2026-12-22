@@ -938,6 +938,24 @@ fn execute_verified_proof_witnesses_in_runtime() {
     let arena = oms_kernel::proof::session::verified_session_arena_trace().unwrap();
     assert_eq!(arena.len(), 3);
 
+    let plan = oms_kernel::proof::traces::verified_compaction_success_trace().unwrap();
+    assert_eq!(plan.retained_indices, vec![0, 2]);
+
+    let batch = oms_kernel::proof::traces::verified_batch_reverse_order_trace().unwrap();
+    let published: Vec<usize> = batch
+        .published_outcomes()
+        .iter()
+        .map(|outcome| outcome.canonical_index)
+        .collect();
+    assert_eq!(published, vec![0, 1]);
+
     let retry = oms_kernel::proof::retry::verified_retry_controller_trace().unwrap();
     assert_eq!(retry.status(), RetryStatus::Exhausted);
+}
+
+#[test]
+fn ghost_state_is_erased_from_production_builds() {
+    // The ghost list of allocated IDs must leave only the `u64` counter.
+    assert_eq!(size_of::<CheckedIdCounter>(), size_of::<u64>());
+    assert_eq!(size_of::<LogicalCallIdAllocator>(), size_of::<u64>());
 }

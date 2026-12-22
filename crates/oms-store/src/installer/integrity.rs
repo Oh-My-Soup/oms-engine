@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     layout::StoreManager,
+    publication::check_host_versions,
     records::{GenerationReceipt, LockfileAuditEntry, VerifyReport},
 };
 use crate::{error::StoreError, lockfile::ProjectLockfile};
@@ -85,8 +86,13 @@ impl StoreManager {
             });
         }
 
+        // A newer or older OMS than the one that installed the module may support other versions.
+        check_host_versions(&receipt.manifest)?;
+
         let generation_dir = self.generation_dir(&pointer.identity.artifact_digest);
         let verified_file_count = verify_generation_integrity(&generation_dir, &receipt)?;
+
+        self.finish_interrupted_activation(&receipt, context)?;
 
         // Cross-check against context lockfile (if present).
         let lockfile_path = self.lockfile_path_for_context(context);

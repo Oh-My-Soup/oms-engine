@@ -49,9 +49,11 @@ struct SessionImportV4Output {
     schema_version: String,
 }
 
-/// Engine ID of a writer that is this process.
-pub(crate) fn process_engine_id() -> EngineId {
-    EngineId::new(u64::from(std::process::id()).max(1))
+/// New engine ID for a writer to the sessions of `store`.
+pub(crate) fn allocate_engine_id(store: &SqliteSessionStore) -> AdminResult<EngineId> {
+    store
+        .allocate_engine_id()
+        .map_err(|error| format!("failed to allocate an engine ID: {error}"))
 }
 
 pub(crate) fn require_session_id(session_id: u64) -> AdminResult<SessionId> {
@@ -92,7 +94,7 @@ pub fn import_v3(
         .import_jsonl_v3(
             &jsonl_text,
             session_id,
-            process_engine_id(),
+            allocate_engine_id(&store)?,
             LeaseEpoch::initial(),
         )
         .map_err(|error| format!("JSONL v3 import failed: {error}"))?;
@@ -185,7 +187,11 @@ pub fn import_v4(data_dir: &Path, jsonl: &Path, json_output: bool) -> AdminResul
     let store = open_session_store(data_dir)?;
 
     let header = store
-        .import_jsonl_v4(&jsonl_v4, process_engine_id(), LeaseEpoch::initial())
+        .import_jsonl_v4(
+            &jsonl_v4,
+            allocate_engine_id(&store)?,
+            LeaseEpoch::initial(),
+        )
         .map_err(|error| format!("JSONL v4 import failed: {error}"))?;
 
     let out = SessionImportV4Output {

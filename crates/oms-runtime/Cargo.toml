@@ -16,6 +16,7 @@ oms-security-runtime = { path = "../oms-security-runtime" }
 oms-store = { path = "../oms-store" }
 oms-wasm-host = { path = "../oms-wasm-host" }
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+oms-provider-support = { path = "../../../oms-contracts/crates/oms-provider-support" }
 oms-wire = { path = "../../../oms-contracts/crates/oms-wire" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 

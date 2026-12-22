@@ -12,21 +12,23 @@ use oms_contracts::{
     ExecutionContextScope, ModuleId, ModuleIdentity, ModuleTransport, PolicyEpoch, PublisherId,
     StoreTrustRootId, TargetTriple,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
     capability_containment::capability_is_satisfied_by, context_scope::execution_context_key,
+    grant_import::import_grants_once,
 };
 use crate::{
     clock::{now_unix_ms, now_unix_secs},
-    durable_files::ensure_private_dir,
+    data_location::{GRANT_STORE_FILENAME, PROGRAM_DIR_NAMES, SHARED_DIR_NAME, shared_data_home},
     error::StoreError,
+    private_dir::{check_trusted, ensure_trusted_dir},
 };
 
-const META_POLICY_EPOCH_KEY: &str = "current_policy_epoch";
+pub(super) const META_POLICY_EPOCH_KEY: &str = "current_policy_epoch";
 
-const META_CAPABILITY_EPOCH_KEY: &str = "current_capability_epoch";
+pub(super) const META_CAPABILITY_EPOCH_KEY: &str = "current_capability_epoch";
 
 /// Persisted locally-approved grant record stored inside `grants.sqlite`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,9 +114,38 @@ impl std::fmt::Debug for HostGrantStore {
 }
 
 impl HostGrantStore {
+    /// Open the grant store that belongs to the data directory of a program.
+    ///
+    /// The default data directories of `oms` and `oms-next` share
+    /// `$XDG_DATA_HOME/oms/grants.sqlite` (`~/.local/share/oms/grants.sqlite`), so a grant made in
+    /// one program counts in the other. The first use copies the grants from the old file of each
+    /// program. Any other directory has its own `grants.sqlite`.
+    pub fn open_for_data_dir(data_dir: &Path) -> Result<Self, StoreError> {
+        match shared_data_home(data_dir) {
+            Some(data_home) => {
+                ensure_trusted_dir(data_dir)?;
+                Self::open_shared(&data_home)
+            }
+            None => Self::open(data_dir.join(GRANT_STORE_FILENAME)),
+        }
+    }
+
+    /// Open the shared grant store below `data_home` and import the old ones.
+    pub(super) fn open_shared(data_home: &Path) -> Result<Self, StoreError> {
+        let store = Self::open(data_home.join(SHARED_DIR_NAME).join(GRANT_STORE_FILENAME))?;
+        let mut conn = store.lock_conn();
+        for dir_name in PROGRAM_DIR_NAMES {
+            let old_path = data_home.join(dir_name).join(GRANT_STORE_FILENAME);
+            import_grants_once(&mut conn, dir_name, &old_path)?;
+        }
+        drop(conn);
+        Ok(store)
+    }
+
     /// Open or initialize `grants.sqlite` in SQLite WAL mode.
     ///
-    /// Rejects symlinked database files and paths inside `.git` metadata directories.
+    /// Rejects symlinked database files, paths inside `.git` metadata directories, and files and
+    /// directories that belong to another user or that everyone can write.
     pub fn open(db_path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let db_path = db_path.into();
         if db_path.as_os_str().is_empty() {
@@ -140,11 +171,12 @@ impl HostGrantStore {
                     db_path.display()
                 )));
             }
+            check_trusted(&db_path, &meta)?;
         }
 
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
-                ensure_private_dir(parent)?;
+                ensure_trusted_dir(parent)?;
             }
         }
 
@@ -409,6 +441,63 @@ impl HostGrantStore {
         }
         tx.commit()?;
         Ok(changed > 0)
+    }
+
+    /// Revoke every active grant of `module_id` in `context`, for all versions and stores, and
+    /// increment `CapabilityEpoch`. Returns the grants that were revoked.
+    pub fn revoke_module(
+        &self,
+        module_id: &str,
+        context: &ExecutionContextScope,
+    ) -> Result<Vec<HostGrantRecord>, StoreError> {
+        let context_key = execution_context_key(context);
+        let revoked_at = now_unix_secs();
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stmt = tx.prepare(
+            "
+            UPDATE host_grants
+               SET revoked_at = ?1
+             WHERE module_id = ?2
+               AND execution_context_key = ?3
+               AND revoked_at IS NULL
+            RETURNING grant_id,
+                      store_trust_root_id,
+                      publisher_id,
+                      module_id,
+                      version,
+                      target_triple,
+                      transport,
+                      artifact_digest,
+                      execution_context_json,
+                      capability_grants_json,
+                      policy_epoch,
+                      capability_epoch,
+                      approved_at,
+                      expires_at_unix_ms,
+                      revoked_at
+            ",
+        )?;
+        let rows = stmt.query_map(
+            params![u64_to_sql_i64(revoked_at)?, module_id, context_key],
+            decode_grant_row,
+        )?;
+        let mut revoked = Vec::new();
+        for row in rows {
+            revoked.push(row??);
+        }
+        drop(stmt);
+        if !revoked.is_empty() {
+            let current = CapabilityEpoch::new(read_meta_u64(&tx, META_CAPABILITY_EPOCH_KEY)?);
+            write_meta_u64(
+                &tx,
+                META_CAPABILITY_EPOCH_KEY,
+                current.checked_next()?.as_u64(),
+            )?;
+        }
+        tx.commit()?;
+        Ok(revoked)
     }
 
     /// Evaluate whether `identity` is explicitly authorized in `context` at `policy_epoch`
@@ -729,9 +818,9 @@ fn decode_grant_row(
     })())
 }
 
-fn read_meta_u64(conn: &Connection, key: &str) -> Result<u64, StoreError> {
+pub(super) fn read_meta_u64(conn: &Connection, key: &str) -> Result<u64, StoreError> {
     let val: String = conn.query_row(
-        "SELECT value FROM store_meta WHERE key = ?1",
+        "SELECT value FROM main.store_meta WHERE key = ?1",
         params![key],
         |row| row.get(0),
     )?;
@@ -740,9 +829,9 @@ fn read_meta_u64(conn: &Connection, key: &str) -> Result<u64, StoreError> {
     })
 }
 
-fn write_meta_u64(conn: &Connection, key: &str, value: u64) -> Result<(), StoreError> {
+pub(super) fn write_meta_u64(conn: &Connection, key: &str, value: u64) -> Result<(), StoreError> {
     conn.execute(
-        "INSERT OR REPLACE INTO store_meta (key, value) VALUES (?1, ?2)",
+        "INSERT OR REPLACE INTO main.store_meta (key, value) VALUES (?1, ?2)",
         params![key, value.to_string()],
     )?;
     Ok(())

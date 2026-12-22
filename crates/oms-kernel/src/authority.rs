@@ -934,8 +934,9 @@ pub struct InternalEvent {
 
 /// Projected public event exposed to observers/frontends.
 ///
-/// Contains **zero** secret-bearing raw fields by type construction, and exposes `secret_handle`
-/// ONLY if the viewer holds explicit `SecretUse` authority for that exact handle's scope.
+/// Every field is an ID, a digest, a flag or the event kind, so there is no field for raw secret
+/// bytes. That is a property of the type, checked by review. `secret_handle` is exposed ONLY if
+/// the viewer holds explicit `SecretUse` authority for that exact handle's scope.
 #[derive(Debug, Clone, Copy)]
 pub struct PublicEvent {
     pub session_id: SessionId,
@@ -948,11 +949,6 @@ pub struct PublicEvent {
 }
 
 impl PublicEvent {
-    /// Spec invariant: public events structurally contain zero raw secret-bearing fields.
-    pub open spec fn contains_raw_secret_fields(&self) -> bool {
-        false
-    }
-
     /// Spec invariant: any exposed secret handle is strictly authorized by `viewer_caps`.
     pub open spec fn secret_handles_authorized_for(&self, viewer_caps: CapabilitySet) -> bool {
         match self.authorized_secret_handle {
@@ -965,17 +961,53 @@ impl PublicEvent {
     }
 }
 
+/// Spec: a viewer holding `viewer_caps` may see `handle`.
+pub open spec fn secret_handle_visible_spec(handle: SecretHandleId, viewer_caps: CapabilitySet) -> bool {
+    viewer_caps.flags.secret_use
+        && ResourceScope::Single(handle.0).subset_of_spec(viewer_caps.secret_scope)
+}
+
+/// Spec: the exact public event that a viewer holding `viewer_caps` receives.
+pub open spec fn project_public_event_spec(
+    internal: InternalEvent,
+    viewer_caps: CapabilitySet,
+) -> PublicEvent {
+    let authorized_secret_handle = match internal.secret_handle {
+        None => None,
+        Some(handle) => {
+            if secret_handle_visible_spec(handle, viewer_caps) {
+                Some(handle)
+            } else {
+                None
+            }
+        },
+    };
+    PublicEvent {
+        session_id: internal.session_id,
+        turn_id: internal.turn_id,
+        effect_id: internal.effect_id,
+        kind: internal.kind,
+        public_payload_digest: internal.public_payload_digest,
+        secret_redacted: internal.raw_secret_material_present
+            || (internal.secret_handle.is_some() && authorized_secret_handle.is_none()),
+        authorized_secret_handle,
+    }
+}
+
 /// Projects an `InternalEvent` into a `PublicEvent` for a viewer holding `viewer_caps`.
 ///
 /// Guarantees:
-/// 1. Raw secret-bearing fields are absent by construction (`!res.contains_raw_secret_fields()`).
-/// 2. Any unauthorized secret handle is stripped (`res.secret_handles_authorized_for(*viewer_caps)`).
+/// 1. The result is exactly `project_public_event_spec`, so the only traces of secrets in it are
+///    an authorized handle and the `secret_redacted` flag.
+/// 2. Any unauthorized secret handle is stripped (`res.secret_handles_authorized_for(*viewer_caps)`),
+///    and its value does not influence the event
+///    (`proof::authority::lemma_public_event_hides_unauthorized_handle`).
 pub fn project_public_event(
     internal: &InternalEvent,
     viewer_caps: &CapabilitySet,
 ) -> (res: PublicEvent)
     ensures
-        !res.contains_raw_secret_fields(),
+        res == project_public_event_spec(*internal, *viewer_caps),
         res.secret_handles_authorized_for(*viewer_caps),
         res.session_id == internal.session_id,
         res.turn_id == internal.turn_id,
@@ -1008,10 +1040,10 @@ pub fn project_public_event(
 
 /// Projects an `InternalEvent` for an unprivileged public observer (zero capabilities).
 ///
-/// Provably strips ALL secret fields and ALL secret handles unconditionally.
+/// Provably strips ALL secret handles unconditionally.
 pub fn project_unprivileged_public_event(internal: &InternalEvent) -> (res: PublicEvent)
     ensures
-        !res.contains_raw_secret_fields(),
+        res == project_public_event_spec(*internal, CapabilitySet::empty_set_spec()),
         res.authorized_secret_handle.is_none(),
 {
     let empty_caps = CapabilitySet::empty();

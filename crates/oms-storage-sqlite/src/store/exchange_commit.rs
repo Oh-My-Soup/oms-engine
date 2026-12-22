@@ -4,7 +4,8 @@ use std::collections::HashSet;
 
 use oms_contracts::{
     BranchId, CanonicalMessage, ContentDigest, Continuation, ContractError, DeliveryState,
-    JournalEntry, RetentionRecord, RetentionStatus, SessionHeader, SessionId, StorageFence,
+    JournalEntry, MessageRole, ReplayAttachment, RetentionRecord, RetentionStatus, SessionHeader,
+    SessionId, StorageFence,
 };
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -18,6 +19,7 @@ use super::{
     receipts::{
         adopt_acknowledged_receipts_tx, promote_inline_receipt_tx, promote_single_receipt_by_id_tx,
     },
+    replay_attachments::{StoredReplayAttachment, insert_replay_attachment_tx},
     retention::{insert_retention_record_tx, verify_retention_blob_authorized_tx},
 };
 use crate::schema::{
@@ -35,6 +37,9 @@ pub struct GroupedExchangeCommit {
     pub retention_records: Vec<RetentionRecord>,
     pub continuation_update: Option<Option<Continuation>>,
     pub id_counters: Option<SessionIdCounters>,
+    /// Attachments that belong to the assistant message of this commit. Their payloads must
+    /// already be stored in the session scope.
+    pub replay_attachments: Vec<ReplayAttachment>,
 }
 
 impl SqliteSessionStore {
@@ -67,8 +72,8 @@ impl SqliteSessionStore {
     /// Atomically commit a grouped exchange — multiple terminal journal entries, multiple
     /// canonical messages (each serialized once with its scoped content-addressed blob persisted
     /// in the same transaction), targeted adoption of ONLY `adopted_injection_ids`, verified
-    /// retention outbox records, optional continuation update, and monotonic ID counters — inside
-    /// a single `BEGIN IMMEDIATE` transaction (Astra `C1`, `C2`, `H12`, `H13`).
+    /// retention outbox records, optional continuation update, monotonic ID counters, and replay
+    /// attachments — inside a single `BEGIN IMMEDIATE` transaction (Astra `C1`, `C2`, `H12`, `H13`).
     pub fn commit_grouped_exchange_atomic(
         &self,
         mut commit: GroupedExchangeCommit,
@@ -141,6 +146,17 @@ impl SqliteSessionStore {
 
         if let Some(counters) = commit.id_counters {
             validate_id_counters(counters)?;
+        }
+
+        let assistant = commit
+            .canonical_messages
+            .iter()
+            .find(|message| message.role == MessageRole::Assistant)
+            .map(|message| (message.entry_id, message.created_at_unix_ms));
+        if assistant.is_none() && !commit.replay_attachments.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "replay attachments need the assistant message they belong to".to_owned(),
+            ));
         }
 
         let mut conn = self.lock_conn()?;
@@ -237,6 +253,22 @@ impl SqliteSessionStore {
         // 7. Optional monotonic ID counter update.
         if let Some(counters) = commit.id_counters {
             advance_id_counters_tx(&tx, fence.session_id, counters)?;
+        }
+
+        // 8. Replay attachments of the assistant message.
+        if let Some((entry_id, created_at_unix_ms)) = assistant {
+            for attachment in commit.replay_attachments {
+                insert_replay_attachment_tx(
+                    &tx,
+                    fence.session_id,
+                    &StoredReplayAttachment {
+                        branch_id: fence.branch_id,
+                        entry_id,
+                        created_at_unix_ms,
+                        attachment,
+                    },
+                )?;
+            }
         }
 
         tx.commit().map_err(sqlite_err)?;

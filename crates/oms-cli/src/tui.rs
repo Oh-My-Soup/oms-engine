@@ -3,19 +3,20 @@
 use std::{
     collections::BTreeSet,
     fs,
+    future::pending,
     path::{Path, PathBuf},
     pin::pin,
-    process::Stdio,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
+use oms_admin::git_status::detect_git_status;
 use oms_contracts::{
-    AuthorizationDomain, BranchId, EngineEvent, EngineId, ExecutionContextScope, LeaseEpoch,
-    ResourceHandleId, SessionId,
+    AuthorizationDomain, BranchId, EngineEvent, ExecutionContextScope, LeaseEpoch,
+    ResourceHandleId, RunId, SessionId,
 };
 use oms_frontend_tui::{
     ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, OmsTheme, ThinkingEffort,
@@ -27,83 +28,30 @@ use oms_model_catalog::{
     load_live_model_from_agent_dir,
 };
 use oms_runtime::{
-    AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY, SessionCoordinator,
-    SessionCoordinatorConfig, ToolHost, ToolRegistry, readonly_workspace_authority_layers,
+    ActiveRunHandle, AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY, RuntimeError,
+    SessionCoordinator, SessionCoordinatorConfig, ToolHost, ToolRegistry, WasmComponentConfig,
+    readonly_workspace_authority_layers,
 };
 use oms_sdk::{CancelSignal, SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{
     BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs, StreamingLiteralRedactor,
 };
 use oms_storage_sqlite::SqliteSessionStore;
-use oms_store::{HostGrantStore, StoreManager, project_context_scope};
+use oms_store::{HostGrantStore, StoreManager, default_data_dir, project_context_scope};
 
 use crate::{
     CliResult, TuiArgs,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
+        provider_capabilities,
     },
     redaction::scrub_text_with_optional_redactor,
+    retention_flush::{RETENTION_FLUSH_LIMIT, flush_retention},
+    run::is_inside,
 };
 
-fn default_oms_data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("oms-v2");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join(".local")
-                .join("share")
-                .join("oms-v2");
-        }
-    }
-    std::env::temp_dir().join("oms-v2-data")
-}
-
-async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
-    let branch_fut = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-
-    let rev_parse = match tokio::time::timeout(Duration::from_millis(400), branch_fut).await {
-        Ok(Ok(out)) if out.status.success() => out,
-        _ => return (None, false),
-    };
-
-    let branch = String::from_utf8_lossy(&rev_parse.stdout).trim().to_owned();
-    if branch.is_empty() {
-        return (None, false);
-    }
-
-    let status_fut = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(["status", "--porcelain"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-
-    let dirty = match tokio::time::timeout(Duration::from_millis(400), status_fut).await {
-        Ok(Ok(out)) if out.status.success() => {
-            !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-        }
-        _ => false,
-    };
-
-    (Some(branch), dirty)
-}
+/// Directory name of the default data directory of `oms`.
+const DATA_DIR_NAME: &str = "oms-v2";
 
 pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     // 1. Validate visual & API override CLI flags upfront.
@@ -145,7 +93,10 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
     let explicit_data_dir = args.data_dir.is_some();
-    let data_dir = args.data_dir.unwrap_or_else(default_oms_data_dir);
+    let data_dir = match args.data_dir {
+        Some(dir) => dir,
+        None => default_data_dir(DATA_DIR_NAME).map_err(|error| error.to_string())?,
+    };
 
     fs::create_dir_all(&data_dir).map_err(|error| {
         format!(
@@ -161,7 +112,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         LocalMemorySystem::open(data_dir.join("memory.sqlite"))
             .map_err(|error| format!("failed to open memory.sqlite: {error}"))?,
     );
-    let grant_store = HostGrantStore::open(data_dir.join("grants.sqlite"))
+    let grant_store = HostGrantStore::open_for_data_dir(&data_dir)
         .map_err(|error| format!("failed to open grants.sqlite: {error}"))?;
 
     let home_dir_env = std::env::var("HOME").ok();
@@ -170,7 +121,8 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         .as_deref()
         .map(|home| fs::canonicalize(home).unwrap_or_else(|_| PathBuf::from(home)));
     let running_in_home = home_canon.as_ref().is_some_and(|home| home == &ws_canon);
-    let data_dir_inside_workspace = grant_store.assert_outside_project(&workspace).is_err();
+    let data_dir_inside_workspace =
+        is_inside(&data_dir, &workspace) || grant_store.assert_outside_project(&workspace).is_err();
 
     let (context_scope, expose_workspace_root) = resolve_tui_workspace_policy(
         &workspace,
@@ -307,6 +259,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     let (update_tx, update_rx) = tokio::sync::mpsc::channel::<InteractiveRuntimeUpdate>(1024);
     let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel::<String>(32);
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let (turn_cancel_tx, mut turn_cancel_rx) = tokio::sync::watch::channel(None);
 
     // 8. Spawn background durable `SessionCoordinator` worker (or non-blocking offline handler).
     let worker_handle = if let Some(loaded) = loaded_live {
@@ -320,6 +273,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         let store_mgr = StoreManager::new(data_dir.clone(), grant_store);
         let mut tool_host = ToolHost::new();
         let mut tool_registry = ToolRegistry::new();
+        tool_registry.watch_grants(store_mgr.grant_store().clone());
 
         // Collect explicit `--module` requests plus any authorized active modules from `data_dir`.
         let explicit_set: BTreeSet<String> = args.modules.iter().cloned().collect();
@@ -335,13 +289,14 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
 
         for module_id in explicit_set {
             if let Err(err) = tool_host
-                .load_active_from_store(
+                .load_active_from_store_any(
                     &store_mgr,
                     &module_id,
                     &context_scope,
                     policy_epoch,
                     &auth_domain,
                     Arc::clone(&fs_broker),
+                    WasmComponentConfig::default(),
                     &mut tool_registry,
                 )
                 .await
@@ -359,13 +314,14 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
 
         for module_id in auto_modules {
             if let Err(err) = tool_host
-                .load_active_from_store(
+                .load_active_from_store_any(
                     &store_mgr,
                     &module_id,
                     &context_scope,
                     policy_epoch,
                     &auth_domain,
                     Arc::clone(&fs_broker),
+                    WasmComponentConfig::default(),
                     &mut tool_registry,
                 )
                 .await
@@ -404,7 +360,12 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             Some(ws_instructions.clone()),
         )?;
 
-        let engine_id = EngineId::new(u64::from(std::process::id()).max(1));
+        let provider_needs =
+            provider_capabilities(&loaded.profile.endpoint_url, &loaded.profile.secret_handle)?;
+
+        let engine_id = session_store
+            .allocate_engine_id()
+            .map_err(|error| format!("failed to allocate an engine ID: {error}"))?;
         let mut coord_cfg = SessionCoordinatorConfig::new(
             engine_id,
             session_id,
@@ -425,6 +386,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
         };
 
         let builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
+            .with_provider_capabilities(provider_needs)
             .with_epochs(epochs)
             .with_local_memory(memory)
             .with_authority_layers(readonly_workspace_authority_layers(&ws_handle))
@@ -527,6 +489,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                 &mut coordinator,
                 &mut prompt_rx,
                 &mut shutdown_rx,
+                &mut turn_cancel_rx,
                 &update_tx_worker,
                 &streamed_chars,
                 &redactor_for_worker,
@@ -542,6 +505,12 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
                 reason = "best-effort teardown after the TUI has stopped listening"
             )]
             let _ = tool_host.shutdown_all().await;
+            // The terminal UI has ended, so stderr is free.
+            if let Some(warning) =
+                flush_retention(&mut coordinator, Some(&redactor_for_worker)).await
+            {
+                eprintln!("warning: {warning}");
+            }
             drop(coordinator);
             #[expect(
                 clippy::let_underscore_must_use,
@@ -595,7 +564,8 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     };
 
     // 9. Run the 60 FPS interactive `oh-my-soup` graphical terminal session.
-    let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx);
+    let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx)
+        .with_turn_cancel_tx(turn_cancel_tx);
     let run_res = tui_session.run_terminal().await;
 
     // Closing `tui_session` drops `prompt_tx`. `shutdown_tx` then cancels a running turn, which
@@ -608,7 +578,8 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     )]
     let _ = shutdown_tx.send(true);
     let abort_handle = worker_handle.abort_handle();
-    if tokio::time::timeout(Duration::from_secs(3), worker_handle)
+    let worker_limit = Duration::from_secs(3) + RETENTION_FLUSH_LIMIT;
+    if tokio::time::timeout(worker_limit, worker_handle)
         .await
         .is_err()
     {
@@ -623,6 +594,7 @@ async fn run_tui_prompts(
     coordinator: &mut SessionCoordinator,
     prompt_rx: &mut tokio::sync::mpsc::Receiver<String>,
     shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    turn_cancel_rx: &mut tokio::sync::watch::Receiver<Option<RunId>>,
     update_tx: &tokio::sync::mpsc::Sender<InteractiveRuntimeUpdate>,
     streamed_chars: &AtomicU64,
     redactor: &StreamingLiteralRedactor,
@@ -640,10 +612,16 @@ async fn run_tui_prompts(
         // Shutdown cancels the turn instead of dropping it. A dropped turn cannot write its
         // outcome to the journal, and the next resume would treat it as a crash.
         let (cancel_tx, cancel_signal) = CancelSignal::channel();
+        turn_cancel_rx.mark_unchanged();
+        let active_run = coordinator.active_run_tracker();
         let mut turn = pin!(coordinator.run_turn_cancellable(&prompt, cancel_signal));
         let turn_res = tokio::select! {
             biased;
             () = wait_for_shutdown(shutdown_rx) => {
+                cancel_tx.send_replace(true);
+                turn.await
+            }
+            () = wait_for_turn_cancel(turn_cancel_rx, &active_run) => {
                 cancel_tx.send_replace(true);
                 turn.await
             }
@@ -674,6 +652,8 @@ async fn run_tui_prompts(
                     })
                     .await;
             }
+            // The coordinator already reported the end of the turn.
+            Err(RuntimeError::Cancelled) => {}
             Err(err) => {
                 let msg = scrub_text_with_optional_redactor(Some(redactor), &err.to_string());
                 #[expect(
@@ -689,6 +669,26 @@ async fn run_tui_prompts(
             }
         }
     }
+}
+
+/// Wait until the user cancels the run that is active at that time.
+async fn wait_for_turn_cancel(
+    cancel_rx: &mut tokio::sync::watch::Receiver<Option<RunId>>,
+    active_run: &Mutex<Option<ActiveRunHandle>>,
+) {
+    while cancel_rx.changed().await.is_ok() {
+        let requested = *cancel_rx.borrow_and_update();
+        let active = active_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|run| run.run_id);
+        // A request can arrive after its run ended and the next one started.
+        if requested.is_some() && requested == active {
+            return;
+        }
+    }
+    pending::<()>().await;
 }
 
 async fn wait_for_shutdown(shutdown_rx: &mut tokio::sync::watch::Receiver<bool>) {
@@ -735,7 +735,7 @@ fn resolve_tui_workspace_policy(
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use oms_contracts::EffectLifecycleState;
+    use oms_contracts::{EffectLifecycleState, EngineId, TurnId};
 
     use super::*;
 
@@ -793,6 +793,7 @@ mod tests {
 
         let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel(1);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let (_turn_cancel_tx, mut turn_cancel_rx) = tokio::sync::watch::channel(None);
         let (update_tx, _update_rx) = tokio::sync::mpsc::channel(8);
         prompt_tx.send("hello".to_owned()).await.unwrap();
 
@@ -808,13 +809,15 @@ mod tests {
             &mut coordinator,
             &mut prompt_rx,
             &mut shutdown_rx,
+            &mut turn_cancel_rx,
             &update_tx,
             &streamed_chars,
             &loaded.redactor,
         );
-        tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(shut_down_on_request, worker)
-        })
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(async { tokio::join!(shut_down_on_request, worker) }),
+        )
         .await
         .expect("the worker must stop after shutdown");
         drop(coordinator);
@@ -841,6 +844,29 @@ mod tests {
             reason = "best-effort cleanup of the test directory"
         )]
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn only_a_request_for_the_active_run_cancels_it() {
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(None);
+        let active_run = Mutex::new(Some(ActiveRunHandle {
+            run_id: RunId::new(2),
+            turn_id: TurnId::new(5),
+        }));
+        cancel_tx.send(Some(RunId::new(1))).unwrap();
+        let stale = tokio::time::timeout(
+            Duration::from_millis(20),
+            wait_for_turn_cancel(&mut cancel_rx, &active_run),
+        );
+        assert!(stale.await.is_err(), "run 1 has already ended");
+
+        cancel_tx.send(Some(RunId::new(2))).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_turn_cancel(&mut cancel_rx, &active_run),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]

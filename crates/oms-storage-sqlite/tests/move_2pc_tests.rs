@@ -304,7 +304,7 @@ async fn seed_rich_session(
 
     assert!(
         source
-            .ack_retention_at(&retention_acked_key, 1_700_100_001_500)
+            .ack_retention_at(&fence(rev), &retention_acked_key, 1_700_100_001_500)
             .expect("ack retention 1")
     );
 
@@ -1420,13 +1420,28 @@ async fn h15_ack_retention_refused_during_preparing_move_and_moved_out() {
     prepare_dest_move_in(&dest, tx_id, &prep_src.bundle).unwrap();
 
     // During `PreparingMove` on source AND `PreparedInbound` on dest, retention ack fails closed!
+    let source_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_src,
+        expected_rev: 0,
+        expected_lease_epoch: LeaseEpoch::new(1),
+    };
     let err_src_prep = source
-        .ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_000)
+        .ack_retention_at(
+            &source_fence,
+            &seeded.retention_pending_key,
+            1_700_100_009_000,
+        )
         .expect_err("retention ack must fail during PreparingMove");
     assert!(matches!(err_src_prep, SdkError::FenceConflict(_)));
 
     let err_dst_prep = dest
-        .ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_000)
+        .ack_retention_at(
+            &source_fence,
+            &seeded.retention_pending_key,
+            1_700_100_009_000,
+        )
         .expect_err("retention ack must fail during PreparedInbound");
     assert!(matches!(err_dst_prep, SdkError::FenceConflict(_)));
 
@@ -1439,14 +1454,28 @@ async fn h15_ack_retention_refused_during_preparing_move_and_moved_out() {
 
     // On `MovedOut` source, retention ack remains permanently refused!
     let err_src_moved = source
-        .ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_500)
+        .ack_retention_at(
+            &source_fence,
+            &seeded.retention_pending_key,
+            1_700_100_009_500,
+        )
         .expect_err("retention ack must fail on MovedOut source");
     assert!(matches!(err_src_moved, SdkError::FenceConflict(_)));
 
     // On `Active` destination, retention ack succeeds!
+    let dest_header = dest.load_header(sid).await.unwrap().unwrap();
+    let dest_fence = StorageFence {
+        writer_id: dest_header.lease_holder,
+        expected_lease_epoch: dest_header.lease_epoch,
+        ..source_fence
+    };
     assert!(
-        dest.ack_retention_at(&seeded.retention_pending_key, 1_700_100_009_999)
-            .expect("retention ack succeeds on Active dest")
+        dest.ack_retention_at(
+            &dest_fence,
+            &seeded.retention_pending_key,
+            1_700_100_009_999
+        )
+        .expect("retention ack succeeds on Active dest")
     );
 }
 
@@ -1614,6 +1643,7 @@ async fn h13_grouped_retention_blobs_survive_2pc_and_missing_blob_fails_closed()
             retention_records: vec![ret],
             continuation_update: None,
             id_counters: None,
+            replay_attachments: vec![],
         })
         .expect("grouped commit persists retention payload blob automatically");
 

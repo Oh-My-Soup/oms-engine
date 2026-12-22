@@ -2,6 +2,8 @@
 
 use oms_contracts::{CapabilitySpec, RedirectPolicy, RelativeResourcePath};
 
+use super::workspace_handle::is_same_root;
+
 /// Conservative capability containment check (`requested ⊆ granted`, fail-closed).
 pub fn capability_is_satisfied_by(requested: &CapabilitySpec, granted: &[CapabilitySpec]) -> bool {
     granted
@@ -27,7 +29,7 @@ fn single_capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec
                 constraints: r_c,
             },
         ) => {
-            if g_root != r_root {
+            if !is_same_root(g_root, r_root) {
                 return false;
             }
             if !subpath_covers(g_sub.as_ref(), r_sub.as_ref(), g_c.allow_subdirectories) {
@@ -69,7 +71,7 @@ fn single_capability_covers(granted: &CapabilitySpec, requested: &CapabilitySpec
                 max_write_bytes: r_max,
             },
         ) => {
-            if g_root != r_root {
+            if !is_same_root(g_root, r_root) {
                 return false;
             }
             if !subpath_covers(g_sub.as_ref(), r_sub.as_ref(), true) {

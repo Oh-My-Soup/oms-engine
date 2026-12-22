@@ -71,6 +71,17 @@ pub enum StoreError {
     #[error("host grant denied for module '{module_id}': {reason}")]
     GrantDenied { module_id: String, reason: String },
 
+    /// A tool of the module asks for a capability that the local grant, or the signed manifest of
+    /// a module without a grant, does not cover.
+    #[error("tool '{tool_id}' asks for a capability that the module was not granted: {capability}")]
+    ToolExceedsGrant { tool_id: String, capability: String },
+
+    /// No default data directory, because the environment names no home directory.
+    #[error(
+        "no default data directory: set HOME or XDG_DATA_HOME to an absolute path, or choose the data directory explicitly"
+    )]
+    DataHomeUnknown,
+
     /// Host Grant Store database path was rejected because it lies inside a project repository
     /// or uses an unsafe symlink.
     #[error("host grant store must live strictly outside project repositories: {0}")]

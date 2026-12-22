@@ -1192,6 +1192,32 @@ pub open spec fn count_host_responses_prefix(calls: Seq<EffectCall>, prefix_len:
     }
 }
 
+/// Spec: both values describe the same call. State and outcome may differ.
+pub open spec fn same_call_identity_spec(before: EffectCall, after: EffectCall) -> bool {
+    &&& after.logical_call_id == before.logical_call_id
+    &&& after.effect_id == before.effect_id
+    &&& after.execution_owner == before.execution_owner
+    &&& after.requires_response == before.requires_response
+}
+
+/// Spec: the call lists differ at `idx` at most, and the call there keeps its identity.
+pub open spec fn only_call_changed_spec(
+    before: Seq<EffectCall>,
+    after: Seq<EffectCall>,
+    idx: int,
+) -> bool {
+    &&& after.len() == before.len()
+    &&& forall|i: int| 0 <= i < before.len() && i != idx ==> (#[trigger] after[i]) == before[i]
+    &&& (0 <= idx < before.len() ==> same_call_identity_spec(before[idx], after[idx]))
+}
+
+/// Spec: every host-owned call at `first` or later that needs a response has a terminal outcome.
+pub open spec fn host_calls_ended_from_spec(calls: Seq<EffectCall>, first: int) -> bool {
+    forall|i: int|
+        first <= i < calls.len() && (#[trigger] calls[i]).requires_host_response_spec() ==>
+            is_adoptable_state(calls[i].state)
+}
+
 /// Multi-call batch reducer guaranteeing:
 /// - Unique checked non-wrapping `LogicalCallId`s across the batch,
 /// - Ordered canonical terminal publication covering EVERY accepted host-owned call requiring
@@ -1308,6 +1334,14 @@ impl TurnBatch {
             (correlation_policy == NativeCorrelationPolicy::RequireUniqueNonEmpty
                 && !native_correlation_valid_spec(proposals@)) ==>
                 res == Err::<Self, KernelError>(KernelError::MalformedNativeCorrelation),
+            // Valid proposals always succeed while enough IDs are left.
+            ((correlation_policy == NativeCorrelationPolicy::RequireUniqueNonEmpty ==>
+                    native_correlation_valid_spec(proposals@))
+                && old(id_alloc).next_raw() + proposals@.len() <= u64::MAX) ==> res.is_ok(),
+            ((correlation_policy == NativeCorrelationPolicy::RequireUniqueNonEmpty ==>
+                    native_correlation_valid_spec(proposals@))
+                && old(id_alloc).next_raw() + proposals@.len() > u64::MAX) ==>
+                res == Err::<Self, KernelError>(KernelError::IdExhausted),
     {
         if correlation_policy == NativeCorrelationPolicy::RequireUniqueNonEmpty {
             match validate_native_correlation(proposals) {
@@ -1325,6 +1359,7 @@ impl TurnBatch {
                 n == proposals@.len(),
                 calls@.len() == i,
                 id_alloc.well_formed(),
+                id_alloc.next_raw() == old(id_alloc).next_raw() + i,
                 correlation_policy == NativeCorrelationPolicy::RequireUniqueNonEmpty ==>
                     native_correlation_valid_spec(proposals@),
                 forall|a: int| 0 <= a < i ==> (#[trigger] calls@[a]).well_formed(),
@@ -1516,6 +1551,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             idx >= old(self).calls_view().len() ==> (
                 res == Err::<(), KernelError>(KernelError::CallIndexOutOfBounds)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1566,6 +1602,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1609,6 +1646,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1654,6 +1692,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1697,6 +1736,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1738,6 +1778,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1779,6 +1820,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1825,6 +1867,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1835,6 +1878,12 @@ impl TurnBatch {
                 && error.well_formed()) ==> (
                 res.is_ok()
                 && final(self).calls_view()[idx as int].state == EffectState::Denied
+            ),
+            (idx < old(self).calls_view().len()
+                && old(self).calls_view()[idx as int].state == EffectState::DispatchCommitted
+                && evidence == NonExecutionProof::NoNonExecutionProof) ==> (
+                res == Err::<(), KernelError>(KernelError::MissingNonExecutionProof)
+                && final(self).calls_view() == old(self).calls_view()
             ),
     {
         if idx >= self.calls.len() {
@@ -1874,8 +1923,46 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<EffectState, KernelError>(KernelError::AlreadyRecorded)
+                && final(self).calls_view() == old(self).calls_view()
+            ),
+            idx >= old(self).calls_view().len() ==> (
+                res == Err::<EffectState, KernelError>(KernelError::CallIndexOutOfBounds)
+                && final(self).calls_view() == old(self).calls_view()
+            ),
+            (idx < old(self).calls_view().len()
+                && (old(self).calls_view()[idx as int].state == EffectState::DispatchCommitted
+                    || old(self).calls_view()[idx as int].state == EffectState::Dispatched)
+                && evidence == NonExecutionProof::ProvenNotStarted) ==> (
+                res == Ok::<EffectState, KernelError>(EffectState::Cancelled)
+                && final(self).calls_view()[idx as int].state == EffectState::Cancelled
+                && final(self).calls_view()[idx as int].outcome == Some(TerminalOutcome::Cancelled)
+            ),
+            (idx < old(self).calls_view().len()
+                && (old(self).calls_view()[idx as int].state == EffectState::DispatchCommitted
+                    || old(self).calls_view()[idx as int].state == EffectState::Dispatched)
+                && evidence == NonExecutionProof::NoNonExecutionProof
+                && unknown_error.well_formed()) ==> (
+                res == Ok::<EffectState, KernelError>(EffectState::OutcomeUnknown)
+                && final(self).calls_view()[idx as int].state == EffectState::OutcomeUnknown
+                && final(self).calls_view()[idx as int].outcome
+                    == Some(TerminalOutcome::OutcomeUnknown { error: unknown_error })
+            ),
+            (idx < old(self).calls_view().len()
+                && (old(self).calls_view()[idx as int].state == EffectState::DispatchCommitted
+                    || old(self).calls_view()[idx as int].state == EffectState::Dispatched)
+                && evidence == NonExecutionProof::NoNonExecutionProof
+                && !unknown_error.well_formed()) ==> (
+                res == Err::<EffectState, KernelError>(KernelError::EmptyErrorPayload)
+                && final(self).calls_view() == old(self).calls_view()
+            ),
+            (idx < old(self).calls_view().len()
+                && old(self).calls_view()[idx as int].state != EffectState::DispatchCommitted
+                && old(self).calls_view()[idx as int].state != EffectState::Dispatched
+                && old(self).calls_view()[idx as int].state != EffectState::Recorded) ==> (
+                res == Err::<EffectState, KernelError>(KernelError::InvalidStateTransition)
                 && final(self).calls_view() == old(self).calls_view()
             ),
     {
@@ -1915,6 +2002,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -1966,6 +2054,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -2012,6 +2101,7 @@ impl TurnBatch {
             final(self).published_view() == old(self).published_view(),
             final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec(),
             final(self).calls_view().len() == old(self).calls_view().len(),
+            only_call_changed_spec(old(self).calls_view(), final(self).calls_view(), idx as int),
             (idx < old(self).calls_view().len() && old(self).calls_view()[idx as int].state == EffectState::Recorded) ==> (
                 res == Err::<(), KernelError>(KernelError::AlreadyRecorded)
                 && final(self).calls_view() == old(self).calls_view()
@@ -2266,6 +2356,15 @@ impl TurnBatch {
             final(self).calls_view().len() == old(self).calls_view().len(),
             forall|k: int| 0 <= k < old(self).published_view().len() ==>
                 final(self).published_view()[k] == old(self).published_view()[k],
+            forall|i: int| final(self).next_publish_idx_spec() <= i < final(self).calls_view().len() ==>
+                (#[trigger] final(self).calls_view()[i]) == old(self).calls_view()[i],
+            forall|i: int| 0 <= i < final(self).calls_view().len() ==>
+                same_call_identity_spec(old(self).calls_view()[i], #[trigger] final(self).calls_view()[i])
+                && final(self).calls_view()[i].outcome == old(self).calls_view()[i].outcome,
+            res == Some(false) ==>
+                !old(self).calls_view()[old(self).next_publish_idx_spec() as int].requires_host_response_spec(),
+            res == Some(true) ==>
+                is_adoptable_state(old(self).calls_view()[old(self).next_publish_idx_spec() as int].state),
             match res {
                 None => {
                     &&& final(self).next_publish_idx_spec() == old(self).next_publish_idx_spec()
@@ -2354,10 +2453,26 @@ impl TurnBatch {
                 final(self).calls_view()[final(self).next_publish_idx_spec() as int].requires_host_response_spec()
                 && !is_adoptable_state(final(self).calls_view()[final(self).next_publish_idx_spec() as int].state)
             ),
+            // Calls that are held back do not change.
+            forall|i: int| final(self).next_publish_idx_spec() <= i < final(self).calls_view().len() ==>
+                (#[trigger] final(self).calls_view()[i]) == old(self).calls_view()[i],
+            // Adoption changes neither the identity nor the outcome of a call.
+            forall|i: int| 0 <= i < final(self).calls_view().len() ==>
+                same_call_identity_spec(old(self).calls_view()[i], #[trigger] final(self).calls_view()[i])
+                && final(self).calls_view()[i].outcome == old(self).calls_view()[i].outcome,
+            // Flushing never passes a host-owned call that was still in flight.
+            forall|i: int|
+                old(self).next_publish_idx_spec() <= i < final(self).next_publish_idx_spec()
+                    && (#[trigger] old(self).calls_view()[i]).requires_host_response_spec() ==>
+                    is_adoptable_state(old(self).calls_view()[i].state),
+            // Once every host-owned call has ended, in any order, the whole batch is published.
+            host_calls_ended_from_spec(old(self).calls_view(), old(self).next_publish_idx_spec() as int) ==>
+                final(self).next_publish_idx_spec() == final(self).calls_view().len(),
     {
         let mut flushed: usize = 0;
         let ghost orig_pub = self.published@;
         let ghost orig_next = self.next_publish_idx;
+        let ghost orig_calls = self.calls@;
         let _total_calls = self.calls.len();
 
         loop
@@ -2370,6 +2485,16 @@ impl TurnBatch {
                 self.published@.len() == orig_pub.len() + flushed,
                 flushed <= self.next_publish_idx - orig_next,
                 forall|k: int| 0 <= k < orig_pub.len() ==> self.published@[k] == orig_pub[k],
+                orig_calls.len() == _total_calls,
+                forall|i: int| self.next_publish_idx <= i < _total_calls ==>
+                    (#[trigger] self.calls@[i]) == orig_calls[i],
+                forall|i: int| 0 <= i < _total_calls ==>
+                    same_call_identity_spec(orig_calls[i], #[trigger] self.calls@[i])
+                    && self.calls@[i].outcome == orig_calls[i].outcome,
+                forall|i: int|
+                    orig_next <= i < self.next_publish_idx
+                        && (#[trigger] orig_calls[i]).requires_host_response_spec() ==>
+                        is_adoptable_state(orig_calls[i].state),
             ensures
                 self.next_publish_idx < self.calls@.len() ==> (
                     self.calls@[self.next_publish_idx as int].requires_host_response_spec()
@@ -2377,6 +2502,12 @@ impl TurnBatch {
                 ),
             decreases _total_calls - self.next_publish_idx,
         {
+            proof {
+                let next = self.next_publish_idx as int;
+                if next < _total_calls {
+                    assert(self.calls@[next] == orig_calls[next]);
+                }
+            }
             match self.flush_one_canonical_step() {
                 Some(true) => {
                     flushed = flushed + 1;
@@ -2385,6 +2516,12 @@ impl TurnBatch {
                 None => {
                     break;
                 },
+            }
+        }
+        proof {
+            let next = self.next_publish_idx as int;
+            if next < _total_calls {
+                assert(self.calls@[next] == orig_calls[next]);
             }
         }
         flushed

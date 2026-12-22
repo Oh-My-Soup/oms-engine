@@ -1,4 +1,4 @@
-//! `store grant`: records which capabilities a module has in a context.
+//! `store grant` and `store revoke`: record and withdraw the capabilities of a module in a context.
 
 #![expect(clippy::print_stdout, reason = "command line output")]
 
@@ -37,6 +37,15 @@ pub struct GrantRequest<'a> {
     pub context: &'a str,
 }
 
+/// Options of `store revoke`.
+#[derive(Debug)]
+pub struct RevokeRequest<'a> {
+    pub data_dir: &'a Path,
+    pub module_id: &'a str,
+    /// Value of `--context`, for example `user` or `project:/path`.
+    pub context: &'a str,
+}
+
 #[derive(Debug, Serialize)]
 struct GrantOutput<'a> {
     grant_id: &'a str,
@@ -49,6 +58,73 @@ struct GrantOutput<'a> {
     policy_epoch: u64,
     capability_epoch: u64,
     granted_capabilities_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct RevokeOutput<'a> {
+    module_id: &'a str,
+    context_key: String,
+    capability_epoch: u64,
+    revoked_grants: Vec<RevokedGrant>,
+}
+
+#[derive(Debug, Serialize)]
+struct RevokedGrant {
+    grant_id: String,
+    version: String,
+    trust_root_id: String,
+    artifact_digest: String,
+}
+
+/// Withdraw every grant of a module in one context and advance the capability epoch, so that a
+/// running session refuses its next call to the module.
+pub fn revoke(request: &RevokeRequest<'_>, json_output: bool) -> AdminResult<()> {
+    let (context, project_path) = parse_context_scope(request.context)?;
+    let grant_store = open_grant_store(request.data_dir, project_path.as_deref())?;
+    let context_key = execution_context_key(&context);
+    let revoked = grant_store
+        .revoke_module(request.module_id, &context)
+        .map_err(|error| format!("failed to revoke `{}`: {error}", request.module_id))?;
+    if revoked.is_empty() {
+        return Err(format!(
+            "module `{}` has no active grant in context `{context_key}`",
+            request.module_id
+        ));
+    }
+    let capability_epoch = grant_store
+        .current_capability_epoch()
+        .map_err(|error| format!("failed to read current capability_epoch: {error}"))?;
+
+    let out = RevokeOutput {
+        module_id: request.module_id,
+        context_key,
+        capability_epoch: capability_epoch.as_u64(),
+        revoked_grants: revoked
+            .into_iter()
+            .map(|grant| RevokedGrant {
+                grant_id: grant.grant_id,
+                version: grant.identity.version.to_string(),
+                trust_root_id: grant.identity.store_trust_root_id.as_str().to_owned(),
+                artifact_digest: grant.identity.artifact_digest.as_hex().to_owned(),
+            })
+            .collect(),
+    };
+
+    if json_output {
+        print_json(&out)?;
+    } else {
+        println!("Revoked host grants:");
+        println!("  module           : {}", out.module_id);
+        println!("  context_key      : {}", out.context_key);
+        println!("  capability_epoch : {}", out.capability_epoch);
+        for grant in &out.revoked_grants {
+            println!(
+                "  grant_id         : {} ({})",
+                grant.grant_id, grant.version
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Authenticate a store target and grant its requested capabilities in one context.
@@ -164,7 +240,7 @@ async fn resolve_tuf_target(
     project_path: Option<&Path>,
 ) -> AdminResult<SignedTargetEntry> {
     let now = now_unix_secs();
-    let tuf_cfg = tuf_remote_config(trust_root_id, remote, now)?;
+    let tuf_cfg = tuf_remote_config(trust_root_id, remote)?;
     let store_mgr = StoreManager::new(request.data_dir.to_path_buf(), grant_store.clone());
     let tuf_state = open_tuf_state(&store_mgr, project_path)?;
     let client = TufRemoteClient::new(tuf_cfg, tuf_state)

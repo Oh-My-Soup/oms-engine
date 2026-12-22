@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     error::StoreError,
-    trust::{SignedTargetEntry, decode_verifying_key},
+    trust::{SignedTargetEntry, decode_verifying_key, newest_target_for},
 };
 
 /// Schema version of OMS TUF role metadata JSON documents.
@@ -419,7 +419,8 @@ impl TufTargetsRole {
 
     /// Resolve an exact [`SignedTargetEntry`] matching `(module_id, version, target_triple)`,
     /// rejecting case-insensitive collisions. When `version` is `None`, selects the highest
-    /// semantic version for `(module_id, target_triple)`.
+    /// semantic version for `(module_id, target_triple)`. A WebAssembly component may also be
+    /// published for `wasm32-wasip2`.
     pub fn resolve_target(
         &self,
         module_id: &str,
@@ -449,20 +450,13 @@ impl TufTargetsRole {
             }
         }
 
-        let mut matches: Vec<&SignedTargetEntry> = self
-            .targets
-            .iter()
-            .filter(|target| {
-                target.module_id.as_str() == module_id
-                    && &target.target_triple == target_triple
-                    && requested_version
-                        .as_ref()
-                        .is_none_or(|wanted| &target.version == wanted)
-            })
-            .collect();
-
-        matches.sort_by(|left, right| left.version.cmp(&right.version));
-        matches.pop().ok_or_else(|| StoreError::TargetNotFound {
+        newest_target_for(
+            &self.targets,
+            module_id,
+            requested_version.as_ref(),
+            target_triple,
+        )
+        .ok_or_else(|| StoreError::TargetNotFound {
             module_id: module_id.to_owned(),
             version: version.map(ToOwned::to_owned),
             target_triple: target_triple.as_str().to_owned(),

@@ -778,7 +778,7 @@ async fn test_3_jsonl_v4_export_import_lossless_roundtrip_with_frozen_receipts()
     // Acknowledge the first retention record so we verify BOTH Acknowledged and Requested statuses!
     assert!(
         src_store
-            .ack_retention_at(&ret_key_1, 1_766_050_002_500)
+            .ack_retention_at(&fence, &ret_key_1, 1_766_050_002_500)
             .expect("ack retention 1")
     );
 
@@ -1289,7 +1289,7 @@ async fn test_5_v4_rejects_v3_and_tampered_blobs_and_supports_erased_receipts_an
     }
 
     store_a
-        .erase_receipt_content("inj-erased")
+        .erase_receipt_content(&fence, "inj-erased")
         .expect("erase receipt content");
 
     let exported = store_a.export_jsonl_v4(sid).expect("export v4");
