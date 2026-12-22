@@ -8,8 +8,6 @@ use crate::{
     tuf::{TufRemoteStoreConfig, TufStateStore},
 };
 
-pub(super) const AUTO_PRIORITY_SENTINEL: u32 = u32::MAX;
-
 /// Priority tier category of a configured store (`local`, `official`, `soup`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +50,6 @@ pub enum ConfiguredStoreBackend {
 pub struct ConfiguredStore {
     pub alias: String,
     pub tier: StoreTier,
-    pub priority: u32,
     pub backend: ConfiguredStoreBackend,
 }
 
@@ -66,7 +63,6 @@ impl ConfiguredStore {
         Self {
             alias: alias.into(),
             tier: StoreTier::Official,
-            priority: AUTO_PRIORITY_SENTINEL,
             backend: ConfiguredStoreBackend::RemoteTuf {
                 config,
                 state_store,
@@ -83,7 +79,6 @@ impl ConfiguredStore {
         Self {
             alias: alias.into(),
             tier: StoreTier::Soup,
-            priority: AUTO_PRIORITY_SENTINEL,
             backend: ConfiguredStoreBackend::RemoteTuf {
                 config,
                 state_store,
@@ -96,7 +91,6 @@ impl ConfiguredStore {
         Self {
             alias: alias.into(),
             tier: StoreTier::Local,
-            priority: AUTO_PRIORITY_SENTINEL,
             backend: ConfiguredStoreBackend::LocalSigned(root),
         }
     }
@@ -112,18 +106,11 @@ impl ConfiguredStore {
         Self {
             alias: alias.into(),
             tier,
-            priority: AUTO_PRIORITY_SENTINEL,
             backend: ConfiguredStoreBackend::StaticCatalog {
                 trust_root_id,
                 trust_verified,
                 targets,
             },
         }
-    }
-
-    /// Assign an explicit numeric priority (`0` = highest precedence).
-    pub fn with_priority(mut self, priority: u32) -> Self {
-        self.priority = priority;
-        self
     }
 }

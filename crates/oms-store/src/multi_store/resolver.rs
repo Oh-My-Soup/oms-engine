@@ -7,16 +7,13 @@ use oms_store_kernel::{
 };
 
 use super::{
-    configured_store::{
-        AUTO_PRIORITY_SENTINEL, ConfiguredStore, ConfiguredStoreBackend, StoreTier,
-    },
+    configured_store::{ConfiguredStore, ConfiguredStoreBackend, StoreTier},
     kernel_projection::{
         build_kernel_grant_request, context_to_kernel_digest, project_host_grants_for_candidate,
     },
     scope_config::{ProjectShadowingConfig, UserScopeConfig},
 };
 use crate::{
-    clock::now_unix_secs,
     error::StoreError,
     grants::{HostGrantStore, execution_context_key},
     installer::{InstalledModule, StoreManager},
@@ -42,7 +39,6 @@ pub struct MultiStoreResolution {
 pub struct MultiStoreResolver {
     grant_store: HostGrantStore,
     stores: Vec<ConfiguredStore>,
-    next_auto_priority: u32,
 }
 
 impl MultiStoreResolver {
@@ -51,20 +47,14 @@ impl MultiStoreResolver {
         Self {
             grant_store,
             stores: Vec::new(),
-            next_auto_priority: 0,
         }
     }
 
-    /// Register a [`ConfiguredStore`]. Stores without an explicit `.with_priority(...)`
-    /// receive deterministic priority in registration order (`0, 1, 2, ...`).
-    pub fn add_store(&mut self, mut store: ConfiguredStore) -> &mut Self {
-        if store.priority == AUTO_PRIORITY_SENTINEL {
-            store.priority = self.next_auto_priority;
-            self.next_auto_priority = self.next_auto_priority.saturating_add(1);
-        }
+    /// Register a [`ConfiguredStore`]. A store that is registered earlier takes precedence. A
+    /// store with the alias of an existing one replaces it and comes last.
+    pub fn add_store(&mut self, store: ConfiguredStore) -> &mut Self {
         self.stores.retain(|existing| existing.alias != store.alias);
         self.stores.push(store);
-        self.stores.sort_by_key(|entry| entry.priority);
         self
     }
 
@@ -72,36 +62,6 @@ impl MultiStoreResolver {
     pub fn with_store(mut self, store: ConfiguredStore) -> Self {
         self.add_store(store);
         self
-    }
-
-    /// Configured stores ordered from highest priority to lowest priority.
-    pub fn stores(&self) -> &[ConfiguredStore] {
-        &self.stores
-    }
-
-    /// Backing context-bound [`HostGrantStore`].
-    pub fn grant_store(&self) -> &HostGrantStore {
-        &self.grant_store
-    }
-
-    /// Evaluate multi-store lookup and Verus-verified project shadowing at current wall-clock time.
-    pub async fn evaluate_module(
-        &self,
-        module_id: &str,
-        active_context: &ExecutionContextScope,
-        policy_epoch: PolicyEpoch,
-        project_cfg: &ProjectShadowingConfig,
-        user_cfg: &UserScopeConfig,
-    ) -> Result<(ScopeDecision, Option<MultiStoreResolution>), StoreError> {
-        self.evaluate_module_at(
-            module_id,
-            active_context,
-            policy_epoch,
-            project_cfg,
-            user_cfg,
-            now_unix_secs(),
-        )
-        .await
     }
 
     /// Evaluate multi-store lookup and Verus-verified project shadowing at an explicit
@@ -242,27 +202,6 @@ impl MultiStoreResolver {
         };
 
         Ok((decision, resolution))
-    }
-
-    /// Resolve an admitted module candidate across configured stores or fail closed with
-    /// [`StoreError::ShadowingDenied`].
-    pub async fn resolve_module(
-        &self,
-        module_id: &str,
-        active_context: &ExecutionContextScope,
-        policy_epoch: PolicyEpoch,
-        project_cfg: &ProjectShadowingConfig,
-        user_cfg: &UserScopeConfig,
-    ) -> Result<MultiStoreResolution, StoreError> {
-        self.resolve_module_at(
-            module_id,
-            active_context,
-            policy_epoch,
-            project_cfg,
-            user_cfg,
-            now_unix_secs(),
-        )
-        .await
     }
 
     /// Resolve an admitted module candidate across configured stores at `now_unix_secs`

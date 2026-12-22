@@ -53,9 +53,7 @@ pub use marketplace::{
 };
 pub use multi_store::{
     ConfiguredStore, ConfiguredStoreBackend, MultiStoreResolution, MultiStoreResolver,
-    ProjectShadowingConfig, StoreTier, UserScopeConfig, build_kernel_grant_request,
-    context_to_kernel_digest, project_host_grants_for_candidate, store_cap_flags_from_spec,
-    store_cap_flags_from_specs,
+    ProjectShadowingConfig, StoreTier, UserScopeConfig, store_cap_flags_from_specs,
 };
 pub use oci::{
     OCI_IMAGE_MANIFEST_MEDIA_TYPE, OMS_MODULE_CONFIG_MEDIA_TYPE, OMS_MODULE_LAYER_MEDIA_TYPE,
@@ -63,8 +61,8 @@ pub use oci::{
     OciModuleBundle, OciModuleConfig, OciStoreClient, OciTrustRoot, build_oci_module_bundle,
 };
 pub use oms_store_kernel::{
-    ActivatedTarget, ArchiveBudget, CandidateOrigin, Digest256, ProjectModuleState, ScopeDecision,
-    ScopeDenyReason, StoreCapFlags, StoreKernelError, TufVerifierState,
+    CandidateOrigin, ProjectModuleState, ScopeDecision, ScopeDenyReason, StoreCapFlags,
+    StoreKernelError,
 };
 pub use trust::{
     PackagedModuleArtifact, STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION,

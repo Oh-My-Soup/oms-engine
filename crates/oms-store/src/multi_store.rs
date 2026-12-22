@@ -28,9 +28,6 @@ mod resolver;
 mod scope_config;
 
 pub use configured_store::{ConfiguredStore, ConfiguredStoreBackend, StoreTier};
-pub use kernel_projection::{
-    build_kernel_grant_request, context_to_kernel_digest, project_host_grants_for_candidate,
-    store_cap_flags_from_spec, store_cap_flags_from_specs,
-};
+pub use kernel_projection::store_cap_flags_from_specs;
 pub use resolver::{MultiStoreResolution, MultiStoreResolver};
 pub use scope_config::{ProjectShadowingConfig, UserScopeConfig};

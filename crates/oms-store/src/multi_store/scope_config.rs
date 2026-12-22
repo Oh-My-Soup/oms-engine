@@ -14,18 +14,6 @@ pub struct ProjectShadowingConfig {
 }
 
 impl ProjectShadowingConfig {
-    /// Project does not configure or override this module (`NotConfigured`).
-    pub fn not_configured(project_allowed_policy: StoreCapFlags) -> Self {
-        Self {
-            state: ProjectModuleState::NotConfigured,
-            pinned_store_alias: None,
-            pinned_version: None,
-            project_allowed_policy,
-            candidate_policy_caps: project_allowed_policy,
-            allow_attenuated_fallback_on_disable: false,
-        }
-    }
-
     /// Project declares an active module candidate (`Enabled`) that shadows user scope
     /// ONLY if it passes cryptographic trust + exact-context host grant + policy ceiling checks.
     pub fn enabled(project_allowed_policy: StoreCapFlags) -> Self {
@@ -55,18 +43,6 @@ impl ProjectShadowingConfig {
     /// Pin project candidate lookup to a specific configured store alias.
     pub fn with_pinned_store(mut self, alias: impl Into<String>) -> Self {
         self.pinned_store_alias = Some(alias.into());
-        self
-    }
-
-    /// Pin project candidate lookup to a specific semantic version string.
-    pub fn with_pinned_version(mut self, version: impl Into<String>) -> Self {
-        self.pinned_version = Some(version.into());
-        self
-    }
-
-    /// Set the candidate-specific capability ceiling (`ModuleCandidate::allowed_policy_caps`).
-    pub fn with_candidate_policy_caps(mut self, caps: StoreCapFlags) -> Self {
-        self.candidate_policy_caps = caps;
         self
     }
 
@@ -101,21 +77,8 @@ impl Default for UserScopeConfig {
 }
 
 impl UserScopeConfig {
-    pub fn new(allowed_policy_caps: StoreCapFlags) -> Self {
-        Self {
-            pinned_store_alias: None,
-            pinned_version: None,
-            allowed_policy_caps,
-        }
-    }
-
     pub fn with_pinned_store(mut self, alias: impl Into<String>) -> Self {
         self.pinned_store_alias = Some(alias.into());
-        self
-    }
-
-    pub fn with_pinned_version(mut self, version: impl Into<String>) -> Self {
-        self.pinned_version = Some(version.into());
         self
     }
 }
