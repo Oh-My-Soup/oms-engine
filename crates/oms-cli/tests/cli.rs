@@ -617,6 +617,21 @@ fn a_failed_publish_tuf_keeps_the_key() {
     let refused = oms(&dir.0, args);
     assert!(!refused.status.success());
     assert_eq!(fs::read(dir.path("tuf.key")).unwrap(), key);
+
+    // This module cannot be packed, because two of its files would have one name.
+    let args = publish_tuf_args(&dir, "oms/second", None);
+    let manifest_path = dir.path("oms-second.toml");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(
+        &manifest_path,
+        manifest.replace("bin/tool", "oms-module.toml"),
+    )
+    .unwrap();
+    let refused = oms(&dir.0, args);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("failed to package"), "{stderr}");
+    assert_eq!(fs::read(dir.path("tuf.key")).unwrap(), key);
+
     assert_success(&publish_tuf(&dir, "oms/second", Some(&dir.path("tuf.key"))));
 }
 

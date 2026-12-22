@@ -289,6 +289,8 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
         return Err("--metadata-version must be >= 1".to_owned());
     }
     let kept_root = existing_root(request, &signer, &trust_root_id, now)?;
+    let packaged = package_module_tar_gz(&manifest, &binary_bytes, &[])
+        .map_err(|error| format!("failed to package module archive: {error}"))?;
 
     // The new key replaces the file at `--key-out`, which can hold the only key of the repository.
     // So it is written after all checks, and before the root that names it.
@@ -299,8 +301,6 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
     };
     write_public_file(request.bootstrap_out, &bootstrap_bytes)?;
 
-    let packaged = package_module_tar_gz(&manifest, &binary_bytes, &[])
-        .map_err(|error| format!("failed to package module archive: {error}"))?;
     let target = publisher
         .add_packaged_artifact(&packaged)
         .map_err(|error| format!("failed to write packaged artifact to TUF repo: {error}"))?;
