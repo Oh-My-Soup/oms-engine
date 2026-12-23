@@ -544,24 +544,72 @@ fn stored_credential_debug_redacts_all_secret_fields() {
     assert!(!debug.contains("SECRET"), "{debug}");
 }
 
+/// The credential `cred-1` with the access token `real-token`.
+fn real_credential() -> StoredCredentialInput {
+    StoredCredentialInput {
+        credential_id: "cred-1".to_owned(),
+        provider: "openai".to_owned(),
+        account_label: None,
+        access_token: Some("real-token".to_owned()),
+        expires_at_unix_ms: None,
+        refresh_token: Some("refresh".to_owned()),
+        client_secret: None,
+        dpop_private_key: None,
+        metadata: json!({}),
+    }
+}
+
+#[tokio::test]
+async fn a_clock_that_is_set_back_does_not_extend_a_cooldown() {
+    const LENGTH_MS: u64 = 24 * 60 * 60 * 1000;
+    const FAST_CLOCK_MS: u64 = 100 * LENGTH_MS;
+    const RIGHT_CLOCK_MS: u64 = LENGTH_MS;
+
+    let broker = DaemonServices::for_user().auth_broker;
+    broker.upsert_credential(real_credential()).await.unwrap();
+    let etag = broker
+        .block_account("cred-1", LENGTH_MS, "rate limit", FAST_CLOCK_MS)
+        .await
+        .unwrap();
+    let later = FAST_CLOCK_MS + LENGTH_MS / 2;
+    assert_eq!(
+        broker.snapshot(Some(etag), later).await,
+        AuthSnapshotResponse::NotModified { etag }
+    );
+
+    let AuthSnapshotResponse::Snapshot(snapshot) =
+        broker.snapshot(Some(etag), RIGHT_CLOCK_MS).await
+    else {
+        panic!("clients have to learn the new end of the cooldown");
+    };
+    assert!(snapshot.etag > etag);
+    let credential = &snapshot.credentials[0];
+    assert!(credential.is_blocked);
+    assert!(
+        credential
+            .blocked_until_unix_ms
+            .is_some_and(|until| until <= RIGHT_CLOCK_MS + LENGTH_MS),
+        "{credential:?}"
+    );
+
+    // This cooldown is over before anybody asks with the right time.
+    broker
+        .block_account("cred-1", 1, "rate limit", FAST_CLOCK_MS)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let AuthSnapshotResponse::Snapshot(snapshot) = broker.snapshot(None, RIGHT_CLOCK_MS).await
+    else {
+        panic!("a snapshot without an ETag is complete");
+    };
+    assert!(!snapshot.credentials[0].is_blocked);
+}
+
 /// A made-up token would replace the real one, and no provider accepts it.
 #[tokio::test]
 async fn a_user_daemon_does_not_invent_access_tokens() {
     let broker = DaemonServices::for_user().auth_broker;
-    broker
-        .upsert_credential(StoredCredentialInput {
-            credential_id: "cred-1".to_owned(),
-            provider: "openai".to_owned(),
-            account_label: None,
-            access_token: Some("real-token".to_owned()),
-            expires_at_unix_ms: None,
-            refresh_token: Some("refresh".to_owned()),
-            client_secret: None,
-            dpop_private_key: None,
-            metadata: json!({}),
-        })
-        .await
-        .unwrap();
+    broker.upsert_credential(real_credential()).await.unwrap();
     let refused = broker.request_refresh("cred-1", 1).await;
     assert!(
         matches!(refused, Err(DaemonError::RefreshFailed(_))),
