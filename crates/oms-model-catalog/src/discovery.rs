@@ -495,3 +495,33 @@ where
         epochs,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_catalog_answers_from_the_files_that_it_has_read() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ModelCatalog::read(dir.path()).unwrap().is_none());
+
+        let models = "providers:\n  own:\n    baseUrl: https://own.example/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: mine\n      - id: other\n";
+        fs::write(dir.path().join("models.yml"), models).unwrap();
+        fs::write(
+            dir.path().join("config.yml"),
+            "modelRoles:\n  small: own/other\n",
+        )
+        .unwrap();
+        let catalog = ModelCatalog::read(dir.path()).unwrap().unwrap();
+        fs::remove_file(dir.path().join("models.yml")).unwrap();
+
+        assert!(catalog.has_provider("own") && !catalog.has_provider("openai"));
+        assert!(catalog.has_role("small") && !catalog.has_role("mine"));
+        let found = catalog.find(Some("small")).unwrap();
+        assert_eq!(found, ("own".to_owned(), "other".to_owned()));
+        assert!(catalog.find(Some("typo")).is_err());
+        let loaded = catalog.load(Some("own/mine"), None).unwrap();
+        assert_eq!(loaded.protected_secret.literal, b"sk-own-0123456789");
+        assert!(!format!("{catalog:?}").contains("sk-own"));
+    }
+}
