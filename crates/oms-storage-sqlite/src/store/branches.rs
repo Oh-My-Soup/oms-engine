@@ -6,7 +6,7 @@ use rusqlite::{Transaction, TransactionBehavior, params};
 
 use super::{
     SqliteSessionStore, branch_copy::copy_branch_tx, fork::has_branch_rows,
-    lease::check_and_bump_fence_tx,
+    lease::check_and_bump_fence_tx, pending_work::ensure_no_open_work,
 };
 use crate::schema::{i64_to_u64, sqlite_err, u64_to_i64};
 
@@ -17,6 +17,10 @@ impl SqliteSessionStore {
     /// The new branch goes on where the old one is now, and both change on their own from then on.
     /// Its receipts get IDs of their own, like those of [`Self::fork_session`]. The active branch
     /// of the session stays the same.
+    ///
+    /// Fails with [`SdkError::InvalidArgument`] if the branch has open work: a dispatch without a
+    /// final result, or a provider or tool outcome that was not adopted. Recovery of the session
+    /// ends that work.
     pub fn create_branch(&self, fence: &StorageFence) -> Result<(BranchId, u64), SdkError> {
         let session_id_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
         let mut conn = self.lock_conn()?;
@@ -43,6 +47,7 @@ impl SqliteSessionStore {
                 fence.session_id.as_u64()
             )));
         }
+        ensure_no_open_work(&tx, fence.session_id, fence.branch_id)?;
 
         let header = load_header_tx(&tx, session_id_i64)?;
         let branch_id = next_branch_id_tx(&tx, session_id_i64, header.active_branch_id)?;

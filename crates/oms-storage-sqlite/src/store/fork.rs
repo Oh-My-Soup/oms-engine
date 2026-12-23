@@ -7,7 +7,7 @@ use oms_sdk::SdkError;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use super::{SqliteSessionStore, branch_copy::copy_branch_tx};
+use super::{SqliteSessionStore, branch_copy::copy_branch_tx, pending_work::ensure_no_open_work};
 use crate::schema::{i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64};
 
 /// Parent fork lineage metadata recorded on a session created via
@@ -28,12 +28,53 @@ impl SqliteSessionStore {
     /// child session, and copies `CanonicallyAdopted` injection receipts with fresh child-scoped
     /// `injection_id`s so primary key collisions are impossible. Replay attachments of the branch
     /// are copied with their payloads.
+    ///
+    /// Fails with [`SdkError::InvalidArgument`] if the branch has open work, like
+    /// [`Self::create_branch`]. See [`Self::fork_session_during_turn`] for a turn that runs.
     pub fn fork_session(
         &self,
         parent_session_id: SessionId,
         from_branch_id: BranchId,
         new_session_id: SessionId,
         label: Option<&str>,
+    ) -> Result<SessionHeader, SdkError> {
+        self.fork_branch(
+            parent_session_id,
+            from_branch_id,
+            new_session_id,
+            label,
+            false,
+        )
+    }
+
+    /// [`Self::fork_session`] for a caller that owns the turn that runs on the branch now.
+    ///
+    /// The child gets what the turn has adopted so far, and its open work stays with the parent,
+    /// where the caller ends it. Without such a turn the open work comes from a crash, and the
+    /// child would hide it.
+    pub fn fork_session_during_turn(
+        &self,
+        parent_session_id: SessionId,
+        from_branch_id: BranchId,
+        new_session_id: SessionId,
+        label: Option<&str>,
+    ) -> Result<SessionHeader, SdkError> {
+        self.fork_branch(
+            parent_session_id,
+            from_branch_id,
+            new_session_id,
+            label,
+            true,
+        )
+    }
+
+    fn fork_branch(
+        &self,
+        parent_session_id: SessionId,
+        from_branch_id: BranchId,
+        new_session_id: SessionId,
+        label: Option<&str>,
+        owns_running_turn: bool,
     ) -> Result<SessionHeader, SdkError> {
         if parent_session_id.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
@@ -83,6 +124,9 @@ impl SqliteSessionStore {
             return Err(SdkError::NotFound(format!(
                 "branch {from_branch_id} not found in parent session {parent_session_id}"
             )));
+        }
+        if !owns_running_turn {
+            ensure_no_open_work(&tx, parent_session_id, from_branch_id)?;
         }
 
         // 3. Ensure new_session_id does not already exist.

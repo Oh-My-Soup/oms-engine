@@ -1,13 +1,14 @@
 //! Titles and branches: changes of the stored session between the runs of a coordinator.
 
-use oms_contracts::BranchId;
+use oms_contracts::{BranchId, MessageRole, SessionId, StorageFence};
 use oms_runtime::{CrashFaultPoint, RuntimeError};
-use oms_sdk::SessionStore;
+use oms_sdk::{SdkError, SessionStore};
 use oms_security_runtime::{ProtectedSecret, StreamingLiteralRedactor};
 
 use super::{
-    Arc, BRANCH, EngineId, Provider, Reply, SESSION, SessionCoordinator, SessionCoordinatorBuilder,
-    SessionCoordinatorConfig, SqliteSessionStore, TestProvider, engine, text_turn,
+    Arc, AtomicUsize, BRANCH, EngineId, Provider, Reply, SESSION, SessionCoordinator,
+    SessionCoordinatorBuilder, SessionCoordinatorConfig, SqliteSessionStore, TestProvider, engine,
+    text_turn, tool_outcomes, touch_tools, touch_turn,
 };
 
 fn answers(texts: &[&str]) -> Arc<TestProvider> {
@@ -147,6 +148,129 @@ async fn a_branch_has_the_answer_of_an_interrupted_run() {
         copied.last().unwrap().content,
         text_turn("the answer").assistant_content
     );
+}
+
+/// Points at which a crash leaves a tool call without a result in the transcript, and the outcome
+/// that recovery gives it.
+const OPEN_TOOL_CALLS: [(CrashFaultPoint, &str); 3] = [
+    (
+        CrashFaultPoint::AfterProviderResponseBeforeAdoption,
+        "never ran",
+    ),
+    (CrashFaultPoint::AfterDispatchCommitBeforeIo, "unknown"),
+    // The tool finished, so no dispatch is open, only the exchange is missing.
+    (CrashFaultPoint::BeforeExchangeCommit, "completed"),
+];
+
+/// A stored session whose process died at `point` of a turn that calls a tool.
+async fn crashed_at(point: CrashFaultPoint) -> SqliteSessionStore {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = TestProvider::new(vec![Reply::Turn(touch_turn(&["call_a"]))]);
+    let mut session = engine(&store, &provider)
+        .with_tools(touch_tools(&Arc::new(AtomicUsize::new(0))))
+        .with_crash_hook(point)
+        .create_session()
+        .await
+        .unwrap();
+    session.run_turn("touch").await.unwrap_err();
+    store
+}
+
+/// Open the session with a model once, which ends the work that the crash left open.
+async fn recover(store: &SqliteSessionStore) {
+    let (recovered, _) = engine(store, &answers(&[]))
+        .with_tools(touch_tools(&Arc::new(AtomicUsize::new(0))))
+        .recover_session(true)
+        .await
+        .unwrap();
+    drop(recovered);
+}
+
+/// Take the lease of the session like a program that runs no engine.
+async fn take_lease(store: &SqliteSessionStore) -> StorageFence {
+    let header = store.load_header(SESSION).await.unwrap().unwrap();
+    let writer_id = store.allocate_engine_id().unwrap();
+    let epoch = header.lease_epoch.checked_next().unwrap();
+    let header = store.replace_lease(SESSION, writer_id, epoch).unwrap();
+    StorageFence {
+        session_id: SESSION,
+        branch_id: BRANCH,
+        writer_id,
+        expected_rev: header.revision,
+        expected_lease_epoch: header.lease_epoch,
+    }
+}
+
+fn assert_open_work(refused: &SdkError, point: CrashFaultPoint) {
+    assert!(
+        matches!(refused, SdkError::InvalidArgument(_)),
+        "{point:?}: {refused}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("open the session with a model first"),
+        "{point:?}: {refused}"
+    );
+}
+
+/// The copy would show an unanswered request, and recovery would never warn about its call.
+#[tokio::test]
+async fn a_branch_with_open_work_is_copied_only_after_recovery() {
+    for (point, outcome) in OPEN_TOOL_CALLS {
+        let store = crashed_at(point).await;
+        let current = take_lease(&store).await;
+
+        let refused = store.create_branch(&current).unwrap_err();
+
+        assert_open_work(&refused, point);
+        assert_eq!(store.list_branches(SESSION).unwrap().len(), 1);
+        let header = store.load_header(SESSION).await.unwrap().unwrap();
+        assert_eq!(header.revision, current.expected_rev, "{point:?}");
+
+        recover(&store).await;
+        let current = take_lease(&store).await;
+        let (new_branch, _) = store.create_branch(&current).unwrap();
+        let copied = store.load_transcript(SESSION, new_branch).await.unwrap();
+        assert_eq!(tool_outcomes(&copied), [outcome], "{point:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_with_open_work_is_forked_only_by_the_owner_of_its_turn() {
+    let refused_fork = SessionId::new(2);
+    let fork_during_turn = SessionId::new(3);
+    let fork_after_recovery = SessionId::new(4);
+    for (point, outcome) in OPEN_TOOL_CALLS {
+        let store = crashed_at(point).await;
+
+        let refused = store
+            .fork_session(SESSION, BRANCH, refused_fork, None)
+            .unwrap_err();
+
+        assert_open_work(&refused, point);
+        assert_eq!(store.load_header(refused_fork).await.unwrap(), None);
+
+        store
+            .fork_session_during_turn(SESSION, BRANCH, fork_during_turn, None)
+            .unwrap();
+        let copied = store
+            .load_transcript(fork_during_turn, BRANCH)
+            .await
+            .unwrap();
+        assert_eq!(copied.len(), 1, "{point:?}");
+        assert_eq!(copied[0].role, MessageRole::User);
+
+        recover(&store).await;
+        store
+            .fork_session(SESSION, BRANCH, fork_after_recovery, None)
+            .unwrap();
+        let copied = store
+            .load_transcript(fork_after_recovery, BRANCH)
+            .await
+            .unwrap();
+        assert_eq!(tool_outcomes(&copied), [outcome], "{point:?}");
+    }
 }
 
 #[tokio::test]
