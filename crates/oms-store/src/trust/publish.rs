@@ -20,6 +20,43 @@ use crate::{
     error::StoreError,
 };
 
+impl PackagedModuleArtifact {
+    /// Describe this artifact as a target of the store `trust_root_id`, without writing anything.
+    ///
+    /// Fails if the module ID, the version or the target triple cannot be part of a path.
+    pub fn signed_target(
+        &self,
+        trust_root_id: &StoreTrustRootId,
+    ) -> Result<SignedTargetEntry, StoreError> {
+        let rel_str = format!(
+            "artifacts/{}/{}/{}/{}-{}-{}.tar.gz",
+            self.manifest.module_id.as_str(),
+            self.manifest.module_package_version,
+            self.manifest.target_triple.as_str(),
+            self.manifest.module_id.as_str(),
+            self.manifest.module_package_version,
+            self.manifest.target_triple.as_str(),
+        );
+        let archive_rel_path = RelativeResourcePath::parse(&rel_str)?;
+        let _ = validate_relative_path(archive_rel_path.as_str())?;
+
+        Ok(SignedTargetEntry {
+            store_trust_root_id: trust_root_id.clone(),
+            publisher_id: self.manifest.publisher_id.clone(),
+            module_id: self.manifest.module_id.clone(),
+            version: self.manifest.module_package_version.clone(),
+            target_triple: self.manifest.target_triple.clone(),
+            transport: self.manifest.transport,
+            trust_class: self.manifest.trust_class,
+            artifact_digest: self.artifact_digest.clone(),
+            archive_rel_path,
+            entrypoint_rel_path: self.entrypoint_rel_path.clone(),
+            manifest_sha256: self.manifest_sha256.clone(),
+            requested_capabilities: self.requested_capabilities.clone(),
+        })
+    }
+}
+
 /// Write a [`PackagedModuleArtifact`] under `store_root_dir/artifacts/...` and construct
 /// the corresponding [`SignedTargetEntry`] ready for [`sign_local_store`].
 pub fn write_packaged_artifact_to_store(
@@ -27,38 +64,13 @@ pub fn write_packaged_artifact_to_store(
     trust_root_id: &StoreTrustRootId,
     packaged: &PackagedModuleArtifact,
 ) -> Result<SignedTargetEntry, StoreError> {
-    let rel_str = format!(
-        "artifacts/{}/{}/{}/{}-{}-{}.tar.gz",
-        packaged.manifest.module_id.as_str(),
-        packaged.manifest.module_package_version,
-        packaged.manifest.target_triple.as_str(),
-        packaged.manifest.module_id.as_str(),
-        packaged.manifest.module_package_version,
-        packaged.manifest.target_triple.as_str(),
-    );
-    let archive_rel_path = RelativeResourcePath::parse(&rel_str)?;
-    let _ = validate_relative_path(archive_rel_path.as_str())?;
-
-    let dest = store_root_dir.join(archive_rel_path.as_str());
+    let target = packaged.signed_target(trust_root_id)?;
+    let dest = store_root_dir.join(target.archive_rel_path.as_str());
     if let Some(parent) = dest.parent() {
         ensure_private_dir(parent)?;
     }
     atomic_write_file(&dest, &packaged.archive_bytes)?;
-
-    Ok(SignedTargetEntry {
-        store_trust_root_id: trust_root_id.clone(),
-        publisher_id: packaged.manifest.publisher_id.clone(),
-        module_id: packaged.manifest.module_id.clone(),
-        version: packaged.manifest.module_package_version.clone(),
-        target_triple: packaged.manifest.target_triple.clone(),
-        transport: packaged.manifest.transport,
-        trust_class: packaged.manifest.trust_class,
-        artifact_digest: packaged.artifact_digest.clone(),
-        archive_rel_path,
-        entrypoint_rel_path: packaged.entrypoint_rel_path.clone(),
-        manifest_sha256: packaged.manifest_sha256.clone(),
-        requested_capabilities: packaged.requested_capabilities.clone(),
-    })
+    Ok(target)
 }
 
 /// Validate all target artifacts inside `store_root_dir`, write canonical `store-index.json`

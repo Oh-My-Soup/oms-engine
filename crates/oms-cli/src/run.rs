@@ -33,7 +33,7 @@ use crate::{
     CliResult,
     cli_args::RunArgs,
     env_key_provider::{RunProvider, build_env_key_provider},
-    event_printer::{print_events, show},
+    event_printer::{Printed, print_events, show, show_answer},
     interrupt::wait_for_interrupt,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
@@ -352,7 +352,10 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let retention_warning = flush_retention(&coordinator, output_redactor.as_ref()).await;
     drop(coordinator);
     // A panic of the printer has already printed its message.
-    let printed_everything = event_task.await.unwrap_or(false);
+    let mut printed = event_task.await.unwrap_or(Printed {
+        is_complete: false,
+        answer: Ok(()),
+    });
     if stream_human_stdout {
         for warning in evidence_warning.iter().chain(&retention_warning) {
             show(&mut stderr(), &format_args!("warning: {warning}\n"));
@@ -404,12 +407,13 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     if json_output {
         print_json(&out)?;
     } else {
-        if !printed_everything {
+        if !printed.is_complete && printed.answer.is_ok() {
             show(
                 &mut stderr(),
                 &"[warning:stream_reconciled] the answer above has gaps; complete answer:\n",
             );
-            show(
+            show_answer(
+                &mut printed.answer,
                 &mut stdout(),
                 &format_args!("{}\n", clean_terminal_text(&out.final_text)),
             );
@@ -426,6 +430,9 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
             &mut stderr(),
             &format_args!("{}\n", escape_json_controls(&summary_json)),
         );
+        printed
+            .answer
+            .map_err(|error| format!("failed to write to stdout: {error}"))?;
     }
 
     Ok(())
