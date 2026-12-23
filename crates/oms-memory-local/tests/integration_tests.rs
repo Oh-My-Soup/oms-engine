@@ -1419,6 +1419,45 @@ async fn deleting_a_project_scope_leaves_no_retained_bytes() {
     assert!(memory.is_retained(&new_record.idempotency_key).unwrap());
 }
 
+/// A message can still be on its way when its session is deleted. It is refused, but a message of
+/// another branch and a later one of a session with the same ID are stored.
+#[tokio::test]
+async fn a_late_exchange_of_a_deleted_session_is_refused() {
+    let memory = LocalMemorySystem::open_in_memory().unwrap();
+    let scope = project_scope("repo");
+    let record = retention_record(&memory, "ret:5:1:1:local", b"content");
+    memory
+        .retain_exchange(record.clone(), b"content", &scope)
+        .await
+        .unwrap();
+    memory
+        .delete_scope(&ExecutionContextScope::Session {
+            session_id: record.session_id,
+            branch_id: record.branch_id,
+        })
+        .await
+        .unwrap();
+
+    let late = memory
+        .retain_exchange(record.clone(), b"content", &scope)
+        .await
+        .expect_err("the exchange is older than the deletion of its session");
+    assert!(matches!(late, SdkError::MemoryDeleted(_)), "{late}");
+    assert!(!memory.is_retained(&record.idempotency_key).unwrap());
+
+    let mut other_branch = retention_record(&memory, "ret:5:2:1:local", b"content");
+    other_branch.branch_id = BranchId::new(2);
+    let mut later = record;
+    later.created_at_unix_ms = 9_000_000_000_000;
+    for record in [other_branch, later] {
+        memory
+            .retain_exchange(record.clone(), b"content", &scope)
+            .await
+            .unwrap();
+        assert!(memory.is_retained(&record.idempotency_key).unwrap());
+    }
+}
+
 /// A database of an older build has no columns for the scope and the content.
 #[tokio::test]
 async fn an_older_database_gets_the_retained_content_columns() {

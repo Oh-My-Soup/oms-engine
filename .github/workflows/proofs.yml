@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -51,7 +51,7 @@ jobs:
         if: steps.verus.outputs.cache-hit != 'true'
         working-directory: ${{ runner.temp }}
         run: |
-          curl --fail --location --silent --show-error --output verus.zip \
+          curl --fail --location --silent --show-error --retry 5 --retry-all-errors --output verus.zip \
             "https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-x86-linux.zip"
           echo "$VERUS_SHA256  verus.zip" | sha256sum --check
           unzip -q verus.zip -d ~

@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use oms_contracts::{ModuleManifest, StoreTrustRootId, TargetTriple};
+use oms_platform_user::private::create_dir_all;
 use oms_store::{
     STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME, SignedTargetEntry, StoreConfig, StoreKeypair,
     StoreManager, TrustedStoreRoot, VerifyReport, execution_context_key, manifest_for_publishing,
@@ -97,6 +98,20 @@ pub fn init_dev(request: &InitDevRequest<'_>, json_output: bool) -> AdminResult<
         return Err("internal error: generated Ed25519 public key was not 32 bytes".to_owned());
     }
 
+    // The new key can replace the only copy of an older one, so refuse a directory that cannot
+    // hold the store before that.
+    TrustedStoreRoot::new(
+        trust_root_id.clone(),
+        pubkey_hex.as_str(),
+        request.store_dir,
+    )
+    .map_err(|error| format!("invalid --store-dir: {error}"))?;
+    create_dir_all(request.store_dir).map_err(|error| {
+        format!(
+            "failed to create --store-dir `{}`: {error}",
+            request.store_dir.display()
+        )
+    })?;
     write_store_keypair(&keypair, request.key_out, request.pubkey_out)?;
 
     let (trusted_root, _index, sig_hex) = sign_local_store(

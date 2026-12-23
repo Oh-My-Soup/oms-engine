@@ -289,11 +289,31 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
         return Err("--metadata-version must be >= 1".to_owned());
     }
     let kept_root = existing_root(request, &signer, &trust_root_id, now)?;
+    // The bootstrap file is replaced last, so find out now if that is impossible.
+    if fs::symlink_metadata(request.bootstrap_out).is_ok_and(|meta| !meta.is_file()) {
+        return Err(format!(
+            "--bootstrap-out `{}` is not a regular file",
+            request.bootstrap_out.display()
+        ));
+    }
     let packaged = package_module_tar_gz(&manifest, &binary_bytes, &[])
         .map_err(|error| format!("failed to package module archive: {error}"))?;
+    let refuse_target = |error| format!("cannot publish `{}`: {error}", manifest.module_id);
+    let target = packaged
+        .signed_target(&trust_root_id)
+        .map_err(refuse_target)?;
+    replace_target(&mut targets, &target);
+    let targets_role =
+        TufTargetsRole::new(trust_root_id.clone(), meta_version, expires_at, targets);
+    targets_role
+        .validate(&trust_root_id)
+        .map_err(refuse_target)?;
 
     // The new key replaces the file at `--key-out`, which can hold the only key of the repository.
-    // So it is written after all checks, and before the root that names it.
+    // So it is written after all checks and after the artifact, and before the root that names it.
+    publisher
+        .add_packaged_artifact(&packaged)
+        .map_err(|error| format!("failed to write packaged artifact to TUF repo: {error}"))?;
     write_store_keypair(&signer.keypair, request.key_out, request.pubkey_out)?;
     let (root_version, bootstrap_bytes) = match kept_root {
         Some(root) => root,
@@ -301,17 +321,12 @@ pub fn publish_tuf(request: &PublishTufRequest<'_>, json_output: bool) -> AdminR
     };
     write_public_file(request.bootstrap_out, &bootstrap_bytes)?;
 
-    let target = publisher
-        .add_packaged_artifact(&packaged)
-        .map_err(|error| format!("failed to write packaged artifact to TUF repo: {error}"))?;
-    replace_target(&mut targets, &target);
-
     let release = publisher
         .publish_metadata(
             meta_version,
             meta_version,
             meta_version,
-            targets,
+            targets_role.targets,
             &[&signer],
             expires_at,
         )

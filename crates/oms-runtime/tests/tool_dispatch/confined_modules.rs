@@ -11,7 +11,7 @@ use oms_contracts::{
     ModuleManifest, ModuleTransport, PolicyEpoch, PublisherId, RelativeResourcePath,
     ResourceHandleId, StoreTrustRootId, ToolOutcome, ToolOutput, TrustClass,
 };
-use oms_runtime::{ConfinedRpcToolHandle, RuntimeError, ToolHost, ToolRegistry};
+use oms_runtime::{ConfinedRpcToolHandle, RuntimeError, ToolBackend, ToolHost, ToolRegistry};
 use oms_sdk::{DenyAllHostCapProxy, SessionStore};
 use oms_security_runtime::{BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence};
 use oms_storage_sqlite::SqliteSessionStore;
@@ -42,11 +42,15 @@ async fn spawn_ungranted(
     registry: &mut ToolRegistry,
     writable: Option<&Path>,
 ) -> Arc<ConfinedRpcToolHandle> {
-    try_spawn_ungranted(host, registry, writable).await.unwrap()
+    try_spawn_ungranted(MODULE_ID, host, registry, writable)
+        .await
+        .unwrap()
 }
 
-/// Start the test module without a store and without a grant. It may write below `writable`.
+/// Start the test module as `module_id`, without a store and without a grant. It may write below
+/// `writable`.
 async fn try_spawn_ungranted(
+    module_id: &str,
     host: &mut ToolHost,
     registry: &mut ToolRegistry,
     writable: Option<&Path>,
@@ -54,7 +58,7 @@ async fn try_spawn_ungranted(
     let identity = ModuleIdentity {
         store_trust_root_id: StoreTrustRootId::new("local-test").unwrap(),
         publisher_id: PublisherId::new("oms-test").unwrap(),
-        module_id: ModuleId::new(MODULE_ID).unwrap(),
+        module_id: ModuleId::new(module_id).unwrap(),
         version: Version::new(0, 1, 0),
         target_triple: current_target_triple(),
         transport: ModuleTransport::NativeRpcStdio,
@@ -68,7 +72,7 @@ async fn try_spawn_ungranted(
             Some(dir) => policy.with_read_write_path(dir),
             None => policy,
         },
-        std::iter::empty::<&str>(),
+        ["--module-id", module_id],
         Arc::new(DenyAllHostCapProxy::new("no host access")),
         registry,
     )
@@ -183,7 +187,8 @@ mod with_a_folder {
 async fn a_module_that_needs_a_folder_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut registry = ToolRegistry::new();
-    let refused = try_spawn_ungranted(&mut ToolHost::new(), &mut registry, Some(dir.path())).await;
+    let mut host = ToolHost::new();
+    let refused = try_spawn_ungranted(MODULE_ID, &mut host, &mut registry, Some(dir.path())).await;
     assert!(
         matches!(
             refused,
@@ -671,7 +676,13 @@ async fn a_module_with_the_name_of_a_built_in_tool_is_refused_as_a_whole() {
         .await
         .unwrap_err()
         .to_string();
-    for part in ["`broker_read`", MODULE_ID, "remove the module", "build"] {
+    for part in [
+        "`broker_read`",
+        MODULE_ID,
+        "revoke the grant",
+        "`--module`",
+        "`--tools none`",
+    ] {
         assert!(error.contains(part), "{error}");
     }
     assert_eq!(registry.len(), 1);
@@ -686,6 +697,40 @@ async fn a_module_with_the_name_of_a_built_in_tool_is_refused_as_a_whole() {
         .await
         .unwrap();
     assert!(registry.len() > 1);
+    host.shutdown_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_module_cannot_replace_the_tools_of_another_module() {
+    let other = "oms-runtime-other-tool";
+    let mut host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let first = spawn_ungranted(&mut host, &mut registry, None).await;
+    let error = try_spawn_ungranted(other, &mut host, &mut registry, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    for part in [MODULE_ID, other, "revoke the grant", "`--module`"] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert_eq!(host.active_process_count(), 1);
+    let kept = registry.get("broker_read").unwrap();
+    assert!(
+        matches!(&kept.backend, ToolBackend::ConfinedRpc(handle) if Arc::ptr_eq(handle, &first)),
+        "{kept:?}"
+    );
+
+    // The same module may load again, also in a new process.
+    let same = spawn_ungranted(&mut host, &mut registry, None).await;
+    assert_eq!(same.instance_id(), first.instance_id());
+    first.shutdown().await.unwrap();
+    let fresh = spawn_ungranted(&mut host, &mut registry, None).await;
+    assert_ne!(fresh.instance_id(), first.instance_id());
+
+    // On its own, the other module loads.
+    try_spawn_ungranted(other, &mut host, &mut ToolRegistry::new(), None)
+        .await
+        .unwrap();
     host.shutdown_all().await.unwrap();
 }
 

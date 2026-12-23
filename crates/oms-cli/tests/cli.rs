@@ -141,10 +141,12 @@ fn serve_one_completion(deltas: &[Value]) -> (String, JoinHandle<()>) {
 
 /// Run one turn in which the model sends `deltas`.
 fn run_turn(deltas: &[Value], json_output: bool) -> Output {
-    run_turn_with_stderr(deltas, json_output, Stdio::piped())
+    let output = run_turn_into(deltas, json_output, Stdio::piped(), Stdio::piped());
+    assert_success(&output);
+    output
 }
 
-fn run_turn_with_stderr(deltas: &[Value], json_output: bool, stderr: Stdio) -> Output {
+fn run_turn_into(deltas: &[Value], json_output: bool, stdout: Stdio, stderr: Stdio) -> Output {
     let dir = TempDir::new();
     let home = dir.path("home");
     let workspace = home.join("project");
@@ -194,12 +196,22 @@ fn run_turn_with_stderr(deltas: &[Value], json_output: bool, stderr: Stdio) -> O
     }
     let output = oms_command(&home)
         .args(args)
+        .stdout(stdout)
         .stderr(stderr)
         .output()
         .expect("run oms");
-    assert_success(&output);
     server.join().unwrap();
     output
+}
+
+/// A file on a disk without free space.
+#[cfg(target_os = "linux")]
+fn full_disk() -> Stdio {
+    fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap()
+        .into()
 }
 
 /// Let every user of the computer write to `dir` and to what is created in it later, as folders in
@@ -314,16 +326,25 @@ fn run_prints_the_text_of_a_control_sequence_that_never_ends() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_finished_turn_is_a_success_if_its_summary_cannot_be_written() {
-    let full = fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
     let deltas = [
         json!({ "role": "assistant", "reasoning_content": "thought" }),
         json!({ "content": "done" }),
     ];
-    let output = run_turn_with_stderr(&deltas, false, full.into());
+    let output = run_turn_into(&deltas, false, Stdio::piped(), full_disk());
+    assert_success(&output);
     assert_eq!(output.stdout, b"done\n");
+}
+
+/// As with `oms run ... > answer.txt` on a full disk. The turn still ends normally.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answer_that_cannot_be_written_is_an_error() {
+    let deltas = [json!({ "role": "assistant", "content": "done" })];
+    let output = run_turn_into(&deltas, false, full_disk(), Stdio::piped());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(r#""final_text":"done""#), "{stderr}");
+    assert!(stderr.contains("failed to write to stdout"), "{stderr}");
 }
 
 #[test]
@@ -431,12 +452,8 @@ fn text_of_an_audited_crate_does_not_control_the_terminal() {
 fn output_that_cannot_be_written_is_an_error_and_not_a_panic() {
     let dir = TempDir::new();
     write_hostile_crate(&dir.0, "");
-    let full = fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .unwrap();
     let output = compute_tcb_digest(&dir, true)
-        .stdout(full)
+        .stdout(full_disk())
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -509,10 +526,8 @@ fn publish_dev(dir: &TempDir, module_id: &str) -> Output {
     )
 }
 
-#[test]
-fn publish_dev_refuses_a_store_with_only_one_index_file() {
-    let dir = TempDir::new();
-    let init = oms(
+fn init_dev(dir: &TempDir, store_dir: &Path, pubkey_out: &Path) -> Output {
+    oms(
         &dir.0,
         [
             OsStr::new("store"),
@@ -520,14 +535,39 @@ fn publish_dev_refuses_a_store_with_only_one_index_file() {
             OsStr::new("--trust-root"),
             OsStr::new("test-store"),
             OsStr::new("--store-dir"),
-            dir.path("store").as_os_str(),
+            store_dir.as_os_str(),
             OsStr::new("--key-out"),
             dir.path("store.key").as_os_str(),
             OsStr::new("--pubkey-out"),
-            dir.path("store.pub").as_os_str(),
+            pubkey_out.as_os_str(),
         ],
-    );
-    assert_success(&init);
+    )
+}
+
+#[test]
+fn a_failed_init_dev_keeps_the_key() {
+    let dir = TempDir::new();
+    let store_dir = dir.path("store");
+    let pubkey_path = dir.path("store.pub");
+    assert_success(&init_dev(&dir, &store_dir, &pubkey_path));
+    let key = fs::read(dir.path("store.key")).unwrap();
+
+    for (bad_store_dir, bad_pubkey_out) in [
+        (Path::new("https://example.com/store"), &pubkey_path),
+        // A file cannot be the store, and a directory cannot be replaced by the public key.
+        (pubkey_path.as_path(), &pubkey_path),
+        (store_dir.as_path(), &store_dir),
+    ] {
+        let refused = init_dev(&dir, bad_store_dir, bad_pubkey_out);
+        assert!(!refused.status.success(), "{refused:?}");
+        assert_eq!(fs::read(dir.path("store.key")).unwrap(), key);
+    }
+}
+
+#[test]
+fn publish_dev_refuses_a_store_with_only_one_index_file() {
+    let dir = TempDir::new();
+    assert_success(&init_dev(&dir, &dir.path("store"), &dir.path("store.pub")));
     assert_success(&publish_dev(&dir, "oms/first"));
 
     let index_path = dir.path("store/store-index.json");
@@ -656,7 +696,53 @@ fn a_failed_publish_tuf_keeps_the_key() {
     assert!(stderr.contains("failed to package"), "{stderr}");
     assert_eq!(fs::read(dir.path("tuf.key")).unwrap(), key);
 
+    // A file is where the directory of the artifact has to be.
+    let blocked = dir.path("repo/artifacts/oms/second");
+    fs::write(&blocked, "").unwrap();
+    assert!(!publish_tuf(&dir, "oms/second", None).status.success());
+    assert_eq!(fs::read(dir.path("tuf.key")).unwrap(), key);
+    fs::remove_file(&blocked).unwrap();
+
+    // The copy of the root cannot replace a directory.
+    let bootstrap_path = dir.path("root.json");
+    fs::remove_file(&bootstrap_path).unwrap();
+    fs::create_dir(&bootstrap_path).unwrap();
+    assert!(!publish_tuf(&dir, "oms/second", None).status.success());
+    assert_eq!(fs::read(dir.path("tuf.key")).unwrap(), key);
+    fs::remove_dir(&bootstrap_path).unwrap();
+
     assert_success(&publish_tuf(&dir, "oms/second", Some(&dir.path("tuf.key"))));
+}
+
+/// The module ID is a part of the path of the artifact, which `targets.json` contains.
+#[test]
+fn publish_tuf_refuses_a_module_id_that_is_no_path_before_it_writes() {
+    let dir = TempDir::new();
+    assert_success(&publish_tuf(&dir, "oms/first", None));
+    let read_all = || {
+        [
+            "tuf.key",
+            "tuf.pub",
+            "root.json",
+            "repo/1.root.json",
+            "repo/targets.json",
+            "repo/snapshot.json",
+            "repo/timestamp.json",
+        ]
+        .map(|name| fs::read(dir.path(name)).unwrap())
+    };
+    let before = read_all();
+
+    for module_id in ["../tool", ".oms-x"] {
+        let refused = publish_tuf(&dir, module_id, None);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains(&format!("cannot publish `{module_id}`")),
+            "{stderr}"
+        );
+        assert!(read_all() == before, "`{module_id}` changed a file");
+    }
+    assert!(!dir.path("repo/artifacts/.oms-x").exists());
 }
 
 #[test]

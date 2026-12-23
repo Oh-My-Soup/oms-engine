@@ -292,11 +292,19 @@ fn is_loaded_as(program: &str) -> bool {
     args.next().is_some_and(|name| name.ends_with(program)) && args.next().is_some()
 }
 
+/// The module that this program says it is. A test can name another one with `--module-id`.
+fn module_id() -> String {
+    std::env::args()
+        .skip_while(|arg| arg != "--module-id")
+        .nth(1)
+        .unwrap_or_else(|| "oms-runtime-test-tool".to_owned())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let limits = WireLimits::default();
     let handshake = default_handshake_info(
-        "oms-runtime-test-tool",
+        module_id(),
         "0.1.0",
         TrustClass::ConfinedNative,
         &[ContractSlot::Tool],

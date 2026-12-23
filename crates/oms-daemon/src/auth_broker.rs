@@ -7,14 +7,18 @@
 //!   secret-free [`RedactedCredentialEntry`] DTO so zero secret refresh bytes can ever
 //!   appear in serialized wire payloads.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
-use crate::error::DaemonError;
+use crate::{error::DaemonError, server::whole_millis};
+
+/// How far the system clock and the uptime can drift apart before the end of a cooldown is
+/// corrected. Without this, small differences would make a new version on every read.
+const CLOCK_TOLERANCE_MS: u64 = 1_000;
 
 /// Canonical sensitive field names strictly stripped by [`redact_for_wire`].
 const FORBIDDEN_WIRE_KEYS: &[&str] = &[
@@ -335,6 +339,43 @@ impl CredentialRefresher for UnavailableRefresher {
 struct BrokerInner {
     etag: u64,
     credentials: BTreeMap<String, StoredCredential>,
+    /// The latest cooldown of each credential. It counts only while the credential is blocked.
+    cooldowns: BTreeMap<String, Cooldown>,
+}
+
+struct Cooldown {
+    started: Instant,
+    length_ms: u64,
+}
+
+impl BrokerInner {
+    /// Correct the end of each cooldown that a system clock which was set back would extend, and
+    /// raise `etag` if there is one.
+    ///
+    /// The uptime of the daemon tells how much of a cooldown can be left. It can stand still while
+    /// the computer sleeps, so the system clock can still end a cooldown earlier.
+    fn limit_cooldowns(&mut self, now_unix_ms: u64) {
+        let Ok(raised_etag) = next_etag(self.etag) else {
+            return;
+        };
+        for (credential_id, cooldown) in &self.cooldowns {
+            let Some(blocked_until) = self
+                .credentials
+                .get_mut(credential_id)
+                .and_then(|credential| credential.blocked_until_unix_ms.as_mut())
+            else {
+                continue;
+            };
+            let left_ms = cooldown
+                .length_ms
+                .saturating_sub(whole_millis(cooldown.started.elapsed()));
+            let latest_end = now_unix_ms.saturating_add(left_ms);
+            if blocked_until.saturating_sub(latest_end) > CLOCK_TOLERANCE_MS {
+                *blocked_until = latest_end;
+                self.etag = raised_etag;
+            }
+        }
+    }
 }
 
 /// The `ETag` after `etag`. Two versions must never share one, or a client keeps the old snapshot.
@@ -361,6 +402,7 @@ impl AuthBrokerService {
             inner: Mutex::new(BrokerInner {
                 etag: 1,
                 credentials: BTreeMap::new(),
+                cooldowns: BTreeMap::new(),
             }),
             refresher,
         }
@@ -414,7 +456,8 @@ impl AuthBrokerService {
         if_none_match_etag: Option<u64>,
         now_unix_ms: u64,
     ) -> AuthSnapshotResponse {
-        let guard = self.inner.lock().await;
+        let mut guard = self.inner.lock().await;
+        guard.limit_cooldowns(now_unix_ms);
         if if_none_match_etag == Some(guard.etag) {
             return AuthSnapshotResponse::NotModified { etag: guard.etag };
         }
@@ -449,6 +492,13 @@ impl AuthBrokerService {
             .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
         cred.blocked_until_unix_ms = Some(blocked_until);
         cred.block_reason = Some(reason.into());
+        guard.cooldowns.insert(
+            credential_id.to_owned(),
+            Cooldown {
+                started: Instant::now(),
+                length_ms: cooldown_ms,
+            },
+        );
         guard.etag = etag;
         Ok(etag)
     }

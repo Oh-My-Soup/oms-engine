@@ -23,18 +23,21 @@ pub(crate) fn load_store_keypair(flag: &str, path: &Path) -> AdminResult<StoreKe
 }
 
 /// Write the secret key for this user alone and the public key for everyone, both as hex.
+///
+/// The secret key comes last. It can replace the only copy of an older one, which has to stay if
+/// the public key cannot be written.
 pub(crate) fn write_store_keypair(
     keypair: &StoreKeypair,
     key_out: &Path,
     pubkey_out: &Path,
 ) -> AdminResult<()> {
-    write_private_file(
-        key_out,
-        format!("{}\n", keypair.secret_key_hex()).as_bytes(),
-    )?;
     write_public_file(
         pubkey_out,
         format!("{}\n", keypair.public_key_hex()).as_bytes(),
+    )?;
+    write_private_file(
+        key_out,
+        format!("{}\n", keypair.secret_key_hex()).as_bytes(),
     )
 }
 
