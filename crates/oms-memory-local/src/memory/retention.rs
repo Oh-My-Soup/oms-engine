@@ -95,6 +95,10 @@ impl LocalMemorySystem {
             )));
         }
         let skey = scope_key(scope);
+        let session_key = scope_key(&ExecutionContextScope::Session {
+            session_id: record.session_id,
+            branch_id: record.branch_id,
+        });
         let sid_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
         let bid_i64 = u64_to_i64(record.branch_id.as_u64(), "branch_id")?;
         let entry_i64 = u64_to_i64(record.exchange_entry_id, "exchange_entry_id")?;
@@ -111,15 +115,15 @@ impl LocalMemorySystem {
 
         let erased_later: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM scope_erasures WHERE scope_key = ?1 AND erased_at > ?2",
-                params![skey, created_at_i64],
+                "SELECT 1 FROM scope_erasures WHERE scope_key IN (?1, ?2) AND erased_at > ?3",
+                params![skey, session_key, created_at_i64],
                 |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
         if erased_later.is_some() {
             return Err(SdkError::MemoryDeleted(format!(
-                "retention record `{}` is older than the deletion of its memory scope",
+                "retention record `{}` is older than the deletion of its memory scope or session",
                 record.idempotency_key
             )));
         }
