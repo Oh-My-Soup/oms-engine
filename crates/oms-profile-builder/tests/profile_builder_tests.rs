@@ -1582,6 +1582,19 @@ fn test_11_unresolved_directive_targets_are_refused() {
     assert!(audit.has_unsafe_token);
 }
 
+/// On Windows `data.txt:hidden` is a data stream of `data.txt`, which no directory listing shows.
+#[test]
+fn test_11_directives_cannot_name_a_data_stream() {
+    for lib_rs in [
+        "#[path = \"data.txt:hidden\"] mod hidden;",
+        "#[path = \"data.txt::$DATA\"] mod hidden;",
+        "include!(\"data.txt\\x3ahidden\");",
+    ] {
+        let reason = refusal("", lib_rs, &[("src/data.txt", SAFE_FN)]);
+        assert!(reason.contains("a colon"), "{reason}");
+    }
+}
+
 #[test]
 fn test_11_paths_in_inline_modules_resolve_to_every_possible_file() {
     // rustc opens `src/inner/code.txt` here, not the harmless `src/code.txt`.

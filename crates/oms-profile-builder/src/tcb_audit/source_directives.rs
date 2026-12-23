@@ -192,9 +192,12 @@ pub(super) fn resolve_and_validate_directive_target(
     {
         return Err(refuse("escapes crate directory"));
     }
-    // On Unix a backslash is part of a file name, on Windows it separates directories.
-    if target_raw.contains(|ch: char| ch == '\\' || ch.is_control()) {
-        return Err(refuse("contains a backslash or a control character"));
+    // On Unix a backslash and a colon are part of a file name. On Windows a backslash separates
+    // directories, and a colon starts the name of a data stream, which the audit does not see.
+    if target_raw.contains(|ch: char| matches!(ch, '\\' | ':') || ch.is_control()) {
+        return Err(refuse(
+            "contains a backslash, a colon or a control character",
+        ));
     }
 
     let mut clean_segments: Vec<&str> = Vec::new();
