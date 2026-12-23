@@ -61,6 +61,8 @@ pub struct RegisteredTool {
     /// host itself declared: a built-in tool, or a component that the host loaded without a store.
     pub grant: Option<Arc<ModuleGrant>>,
     pub backend: ToolBackend,
+    /// The module that the tool belongs to, as errors name it. `None` for a built-in tool.
+    module: Option<String>,
 }
 
 impl RegisteredTool {
@@ -162,41 +164,50 @@ impl ToolRegistry {
                 authorization_domain: None,
                 grant: None,
                 backend: ToolBackend::TrustedStatic(tool),
+                module: None,
             },
         );
         Ok(())
     }
 
-    /// A module must not take over the name of a built-in tool, because the user could no longer
-    /// tell which code runs.
-    fn ensure_no_builtin_collision<'a>(
+    /// A module must not take over the name of a built-in tool or of a tool of another module,
+    /// because the user could no longer tell which code runs. It may replace its own tools.
+    fn ensure_names_are_free<'a>(
         &self,
         module: &str,
         tool_ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), RuntimeError> {
         for tool_id in tool_ids {
-            if self
-                .tools
-                .get(tool_id)
-                .is_some_and(|existing| existing.trust_class == TrustClass::TrustedStatic)
-            {
-                return Err(RuntimeError::InvalidArgument(format!(
-                    "module `{module}` has a tool `{tool_id}`, and a module cannot replace a built-in tool; remove the module or revoke its grant, or use a build without the built-in tool"
-                )));
+            let Some(existing) = self.tools.get(tool_id) else {
+                continue;
+            };
+            match existing.module.as_deref() {
+                None => {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "module `{module}` has a tool `{tool_id}`, and a module cannot replace a built-in tool; revoke the grant of the module or do not pass it with `--module`, or turn the built-in tool off (`--tools none` or a list without it)"
+                    )));
+                }
+                Some(holder) if holder != module => {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "module `{module}` has a tool `{tool_id}`, and module `{holder}` already has a tool with this name; revoke the grant of one of the two modules or do not pass it with `--module`"
+                    )));
+                }
+                Some(_) => {}
             }
         }
         Ok(())
     }
 
     /// Register all tools of a running module. Their names were checked when it was started, and
-    /// none may replace a built-in (`TrustedStatic`) tool.
+    /// none may replace a built-in tool or a tool of another module.
     pub(super) fn register_confined(
         &mut self,
         handle: &Arc<ConfinedRpcToolHandle>,
     ) -> Result<(), RuntimeError> {
         let descriptors = handle.discovered_tools();
-        self.ensure_no_builtin_collision(
-            handle.module_identity().module_id.as_str(),
+        let module = handle.module_identity().module_id.as_str();
+        self.ensure_names_are_free(
+            module,
             descriptors
                 .iter()
                 .map(|descriptor| descriptor.tool_id.as_str()),
@@ -211,6 +222,7 @@ impl ToolRegistry {
                     authorization_domain: Some(handle.authorization_domain().clone()),
                     grant: Some(Arc::clone(handle.grant())),
                     backend: ToolBackend::ConfinedRpc(Arc::clone(handle)),
+                    module: Some(module.to_owned()),
                 },
             );
         }
@@ -218,8 +230,8 @@ impl ToolRegistry {
     }
 
     /// Register all tools of a WebAssembly component with the digest `module_digest`. Their names
-    /// were checked when the component was loaded, and none may replace a built-in
-    /// (`TrustedStatic`) tool. `module` names the component in errors. `grant` is the verified
+    /// were checked when the component was loaded, and none may replace a built-in tool or a tool
+    /// of another module. `module` names the component, also in errors. `grant` is the verified
     /// grant of a component from a store.
     pub(super) fn register_wasm_batch(
         &mut self,
@@ -229,7 +241,7 @@ impl ToolRegistry {
         grant: Option<&Arc<ModuleGrant>>,
     ) -> Result<(), RuntimeError> {
         let descriptors: Vec<ToolDescriptor> = tools.iter().map(|tool| tool.descriptor()).collect();
-        self.ensure_no_builtin_collision(
+        self.ensure_names_are_free(
             module,
             descriptors
                 .iter()
@@ -245,6 +257,7 @@ impl ToolRegistry {
                     authorization_domain: None,
                     grant: grant.map(Arc::clone),
                     backend: ToolBackend::ConfinedWasm(Arc::clone(tool)),
+                    module: Some(module.to_owned()),
                 },
             );
         }
@@ -343,12 +356,40 @@ mod tests {
             .register_static(Arc::new(DummyBuiltinTool("read_file")))
             .unwrap();
         let err = registry
-            .ensure_no_builtin_collision("test/module", ["custom_tool", "read_file"])
+            .ensure_names_are_free("test/module", ["custom_tool", "read_file"])
             .unwrap_err()
             .to_string();
         assert!(err.contains("cannot replace a built-in tool"), "{err}");
         registry
-            .ensure_no_builtin_collision("test/module", ["custom_tool", "other_tool"])
+            .ensure_names_are_free("test/module", ["custom_tool", "other_tool"])
+            .unwrap();
+    }
+
+    #[test]
+    fn module_tool_cannot_shadow_a_tool_of_another_module() {
+        let mut registry = ToolRegistry::new();
+        let tool = Arc::new(DummyBuiltinTool("search"));
+        registry.tools.insert(
+            "search".to_owned(),
+            RegisteredTool {
+                descriptor: tool.descriptor(),
+                module_digest: ArtifactDigest::sha256_of(b"first"),
+                trust_class: TrustClass::ConfinedComponent,
+                authorization_domain: None,
+                grant: None,
+                backend: ToolBackend::TrustedStatic(tool),
+                module: Some("test/first".to_owned()),
+            },
+        );
+        let err = registry
+            .ensure_names_are_free("test/second", ["custom_tool", "search"])
+            .unwrap_err()
+            .to_string();
+        for part in ["`search`", "`test/first`", "`test/second`"] {
+            assert!(err.contains(part), "{err}");
+        }
+        registry
+            .ensure_names_are_free("test/first", ["custom_tool", "search"])
             .unwrap();
     }
 }
