@@ -10,7 +10,7 @@ use super::{
     coordinator::TwoPhaseMoveCoordinator,
     error::SessionMoveError,
     node_state::inspect_node_session_state,
-    prepare::{prepare_dest_move_in, prepare_source_move_out},
+    prepare::{freeze_source, prepare_dest_move_in},
 };
 use crate::{schema::MoveState, store::SqliteSessionStore};
 
@@ -54,7 +54,8 @@ pub enum MoveRecoveryOutcome {
 /// `commit_dest` -> `finalize_source_moved_out`).
 ///
 /// `tx_id` must be new, reserved for exactly this move, or the one of an unfinished attempt at it.
-/// Otherwise the call fails before it freezes the source.
+/// Otherwise the call fails before it freezes the source. It also does if another process moves the
+/// session at the same time.
 #[expect(
     clippy::too_many_arguments,
     reason = "public API; the three stores and the move identities are independent inputs"
@@ -82,8 +83,16 @@ pub fn execute_two_phase_session_move(
         dest_node_id,
         source_is_frozen,
     )?;
-    let prepared_src =
-        prepare_source_move_out(source, tx_id, session_id, source_node_id, dest_node_id)?;
+    // The claim relied on the state above. If another process finished this move since, a freeze
+    // under its ID could never be undone.
+    let prepared_src = freeze_source(
+        source,
+        tx_id,
+        session_id,
+        source_node_id,
+        dest_node_id,
+        Some(observed.lease_epoch),
+    )?;
     coordinator.register_pending_move(&prepared_src)?;
     let prepared_dst = prepare_dest_move_in(dest, tx_id, &prepared_src.bundle)?;
     let coord_rec =
@@ -214,7 +223,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        move_2pc::bundle::{SessionMoveBundle, SnapshotVersion},
+        move_2pc::{
+            bundle::{SessionMoveBundle, SnapshotVersion},
+            prepare::prepare_source_move_out,
+        },
         schema::blob_ref_for_digest,
         store::SessionIdCounters,
     };
@@ -234,6 +246,28 @@ mod tests {
         bundle: SessionMoveBundle,
     }
 
+    fn create_session(store: &SqliteSessionStore) -> SessionHeader {
+        let branch_id = BranchId::new(1);
+        let header = SessionHeader {
+            session_id: SESSION,
+            active_branch_id: branch_id,
+            revision: 0,
+            lease_holder: SOURCE_WRITER,
+            lease_epoch: LeaseEpoch::new(1),
+            context_scope: ExecutionContextScope::Session {
+                session_id: SESSION,
+                branch_id,
+            },
+            schema_version: Version::new(0, 1, 0),
+            created_at_unix_ms: 1_700_100_000_000,
+            updated_at_unix_ms: 1_700_100_000_000,
+        };
+        store
+            .create_session(header.clone(), SOURCE_WRITER, header.lease_epoch)
+            .unwrap();
+        header
+    }
+
     fn overwrite_recorded_digest(store: &SqliteSessionStore, digest_hex: &str) {
         let changed = store
             .lock_conn()
@@ -250,40 +284,18 @@ mod tests {
         /// A move that a build with `version` digests prepared on the source and registered as
         /// `Pending`. The session has one receipt that is bound to [`EFFECT`].
         fn prepared_on_source(version: SnapshotVersion) -> Self {
-            let branch_id = BranchId::new(1);
-            let epoch = LeaseEpoch::new(1);
-            let context_scope = ExecutionContextScope::Session {
-                session_id: SESSION,
-                branch_id,
-            };
             let source = SqliteSessionStore::open_in_memory().unwrap();
-            source
-                .create_session(
-                    SessionHeader {
-                        session_id: SESSION,
-                        active_branch_id: branch_id,
-                        revision: 0,
-                        lease_holder: SOURCE_WRITER,
-                        lease_epoch: epoch,
-                        context_scope: context_scope.clone(),
-                        schema_version: Version::new(0, 1, 0),
-                        created_at_unix_ms: 1_700_100_000_000,
-                        updated_at_unix_ms: 1_700_100_000_000,
-                    },
-                    SOURCE_WRITER,
-                    epoch,
-                )
-                .unwrap();
+            let header = create_session(&source);
             let content = b"remembered";
             let digest = ContentDigest::sha256_of(content);
             source
                 .store_frozen_receipt_for_effect(
                     &StorageFence {
                         session_id: SESSION,
-                        branch_id,
+                        branch_id: header.active_branch_id,
                         writer_id: SOURCE_WRITER,
                         expected_rev: 0,
-                        expected_lease_epoch: epoch,
+                        expected_lease_epoch: header.lease_epoch,
                     },
                     &InjectionReceipt {
                         injection_id: "inj-old".to_owned(),
@@ -294,7 +306,7 @@ mod tests {
                         ordering_key: "02:0:oms-memory-local:inj-old".to_owned(),
                         rendered_content_ref: blob_ref_for_digest(&digest).unwrap(),
                         rendered_content_digest: digest,
-                        visibility_scope: context_scope,
+                        visibility_scope: header.context_scope,
                         delivery_state: DeliveryState::Frozen,
                         delivered_at_unix_ms: None,
                     },
@@ -339,6 +351,59 @@ mod tests {
             prepare_dest_move_in(&self.dest, TX_ID, &bundle).unwrap();
             overwrite_recorded_digest(&self.dest, &self.bundle.snapshot_digest_hex);
         }
+    }
+
+    /// Another process can finish the same move, and move the session back, after this one read
+    /// the session. A trigger on the claim of the ID changes the session at that moment.
+    #[test]
+    fn a_session_that_moved_since_it_was_read_is_not_frozen() {
+        let dir = std::env::temp_dir().join(format!("oms-move-epoch-{}", std::process::id()));
+        let source_path = dir.join("source.sqlite");
+        let source = SqliteSessionStore::open(&source_path).unwrap();
+        create_session(&source);
+        let dest = SqliteSessionStore::open_in_memory().unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        {
+            let conn = coordinator.lock_conn().unwrap();
+            conn.execute(
+                "ATTACH DATABASE ?1 AS source_node",
+                params![source_path.to_str().unwrap()],
+            )
+            .unwrap();
+            // Only a temporary trigger can change another database.
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER moved_meanwhile AFTER INSERT ON move_2pc_transactions
+                 BEGIN
+                     UPDATE sessions SET lease_epoch = lease_epoch + 3;
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let refused = execute_two_phase_session_move(
+            &coordinator,
+            &source,
+            &dest,
+            TX_ID,
+            SESSION,
+            SOURCE_NODE,
+            DEST_NODE,
+            DEST_WRITER,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(SessionMoveError::StaleLeaseFence {
+                    session_id: SESSION,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(source.move_state(SESSION).unwrap(), MoveState::Active);
+
+        drop((coordinator, source));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

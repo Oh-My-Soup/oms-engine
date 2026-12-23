@@ -78,6 +78,28 @@ pub fn prepare_source_move_out(
     source_node_id: NodeId,
     dest_node_id: NodeId,
 ) -> Result<PreparedSourceMove, SessionMoveError> {
+    freeze_source(
+        source,
+        tx_id,
+        session_id,
+        source_node_id,
+        dest_node_id,
+        None,
+    )
+}
+
+/// Do the work of [`prepare_source_move_out`].
+///
+/// With `expected_epoch`, the source must still have this lease epoch. Every move raises it, so
+/// the caller can rely on what it read together with the epoch.
+pub(super) fn freeze_source(
+    source: &SqliteSessionStore,
+    tx_id: MoveTxId,
+    session_id: SessionId,
+    source_node_id: NodeId,
+    dest_node_id: NodeId,
+    expected_epoch: Option<u64>,
+) -> Result<PreparedSourceMove, SessionMoveError> {
     if source_node_id.as_u64() == 0 || dest_node_id.as_u64() == 0 {
         return Err(SessionMoveError::InvalidBundle(
             "source_node_id and dest_node_id must be >= 1".to_owned(),
@@ -128,6 +150,14 @@ pub fn prepare_source_move_out(
     let observed_rev = i64_to_u64(rev_i64, "revision")?;
     let observed_holder = i64_to_u64(holder_i64, "lease_holder")?;
     let observed_epoch = i64_to_u64(epoch_i64, "lease_epoch")?;
+    if let Some(expected) = expected_epoch.filter(|&expected| expected != observed_epoch) {
+        return Err(SessionMoveError::StaleLeaseFence {
+            session_id,
+            reason: format!(
+                "the session changed while the move started (lease epoch {expected}, now {observed_epoch})"
+            ),
+        });
+    }
     let move_state = MoveState::from_db_str(&move_state_str)?;
     let obs_move_tx_id = match move_tx_id_opt {
         Some(stored_tx_id) => Some(i64_to_u64(stored_tx_id, "move_tx_id")?),
