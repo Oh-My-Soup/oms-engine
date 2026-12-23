@@ -14,17 +14,6 @@ use url::Url;
 
 use crate::profile::{LoadedLiveModelProfile, ResolvedLiveModelProfile};
 
-fn is_official_openai_endpoint(endpoint_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(endpoint_url) else {
-        return false;
-    };
-    parsed.scheme() == "https"
-        && parsed
-            .host_str()
-            .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
-        && parsed.port().is_none_or(|port| port == 443)
-}
-
 pub(crate) fn resolve_provider_api_key<F>(
     provider_id: &str,
     provider_val: &Value,
@@ -71,7 +60,20 @@ where
         }
     }
 
-    if is_official_openai_endpoint(endpoint_url) {
+    let openai_url = Url::parse(endpoint_url).ok().filter(|url| {
+        url.host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+    });
+    // Advice to set the key here would send it over the network in clear text.
+    if openai_url
+        .as_ref()
+        .is_some_and(|url| url.scheme() != "https")
+    {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "provider `{provider_id}` in models.yml has no non-empty `apiKey`, and its `baseUrl` leads to api.openai.com without encryption; change `baseUrl` to start with `https://`"
+        )));
+    }
+    if openai_url.is_some_and(|url| url.port().is_none_or(|port| port == 443)) {
         if let Some(fallback_env) = env_lookup("OPENAI_API_KEY")
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())

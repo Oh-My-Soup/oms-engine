@@ -26,7 +26,7 @@ mod yaml;
 
 pub use discovery::{
     DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS, DEFAULT_CATALOG_MAX_OUTPUT_TOKENS,
-    DEFAULT_ENV_MODEL_SPEC, DEFAULT_ENV_OPENAI_BASE_URL, default_oms_agent_dir,
+    DEFAULT_ENV_MODEL_SPEC, DEFAULT_ENV_OPENAI_BASE_URL, ModelCatalog, default_oms_agent_dir,
     load_default_oms_live_model, load_live_model_from_agent_dir,
     load_live_model_from_agent_dir_with_env, load_live_model_from_files,
     load_live_model_from_yaml_strs,

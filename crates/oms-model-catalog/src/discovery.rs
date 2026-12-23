@@ -1,7 +1,7 @@
 //! Discovery of the live model from the `~/.oms/agent` files or the process environment.
 
 use std::{
-    fs,
+    fmt, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -12,7 +12,7 @@ use oms_provider_openai::{
     resolve_responses_endpoint,
 };
 use oms_security_runtime::LiveEpochFence;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{
     credentials::{ResolvedProfileMetadata, register_brokered_profile, resolve_provider_api_key},
@@ -193,51 +193,161 @@ fn load_live_model_from_yaml_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let config_doc = match config_yaml {
-        Some(raw) if !raw.trim().is_empty() => Some(parse_yaml_to_json(raw)?),
-        _ => None,
-    };
-    let models_doc = parse_yaml_to_json(models_yaml)?;
+    ModelCatalog::parse(config_yaml, models_yaml)?.load_with_env(
+        role_or_spec_override,
+        epochs,
+        env_lookup,
+    )
+}
 
-    let providers_obj = models_doc
-        .get("providers")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            OpenAiError::InvalidConfig(
-                "models.yml must contain a top-level `providers` mapping".to_owned(),
-            )
-        })?;
-    if providers_obj.is_empty() {
-        return Err(OpenAiError::InvalidConfig(
-            "models.yml `providers` mapping must not be empty".to_owned(),
-        ));
+/// The provider and the model that a selector leads to, and the effort in the selector.
+type Selected<'a> = (&'a str, &'a Value, &'a Value, Option<String>);
+
+/// The catalog of an agent directory, read once.
+///
+/// Every answer is about the files as they were then. Unlike [`load_live_model_from_agent_dir`], it
+/// never makes up a model from the environment, so the key of `OpenAI` cannot take the place of the
+/// key of a provider whose file has just vanished.
+pub struct ModelCatalog {
+    config: Option<Value>,
+    providers: Map<String, Value>,
+}
+
+impl fmt::Debug for ModelCatalog {
+    /// The providers hold API keys, so only their names are shown.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelCatalog")
+            .field("providers", &self.providers.keys().collect::<Vec<_>>())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ModelCatalog {
+    /// Read `models.yml` and `config.yml` in `agent_dir`. Returns `None` only if there is no
+    /// `models.yml`.
+    pub fn read(agent_dir: &Path) -> Result<Option<Self>, OpenAiError> {
+        let Some(models_yaml) = read_optional_regular_file(&agent_dir.join("models.yml"))? else {
+            return Ok(None);
+        };
+        let config_yaml = read_optional_regular_file(&agent_dir.join("config.yml"))?;
+        Self::parse(config_yaml.as_deref(), &models_yaml).map(Some)
     }
 
-    // Determine target role selector:
-    // 1. Explicit `role_or_spec_override` (either role name like `"default"` or `"provider/model:effort"`)
-    // 2. `config.yml` `modelRoles.default`
-    // 3. `OMS_MODEL` environment variable
-    // 4. First provider / first model in `models.yml`.
-    let raw_selector =
-        resolve_target_selector(config_doc.as_ref(), role_or_spec_override, env_lookup);
+    fn parse(config_yaml: Option<&str>, models_yaml: &str) -> Result<Self, OpenAiError> {
+        let config = match config_yaml {
+            Some(raw) if !raw.trim().is_empty() => Some(parse_yaml_to_json(raw)?),
+            _ => None,
+        };
+        let mut models_doc = parse_yaml_to_json(models_yaml)?;
+        let Some(Value::Object(providers)) = models_doc.get_mut("providers").map(Value::take)
+        else {
+            return Err(OpenAiError::InvalidConfig(
+                "models.yml must contain a top-level `providers` mapping".to_owned(),
+            ));
+        };
+        if providers.is_empty() {
+            return Err(OpenAiError::InvalidConfig(
+                "models.yml `providers` mapping must not be empty".to_owned(),
+            ));
+        }
+        Ok(Self { config, providers })
+    }
 
-    let (provider_id, provider_val, model_val, explicit_effort) = match raw_selector {
-        Some(ref spec) => select_provider_and_model(providers_obj, spec)?,
-        None => select_first_provider_and_model(providers_obj)?,
-    };
+    /// Whether `models.yml` has a provider with this ID.
+    pub fn has_provider(&self, provider_id: &str) -> bool {
+        self.providers.contains_key(provider_id.trim())
+    }
 
-    let model_id = model_val
+    /// Whether `modelRoles` in `config.yml` has this role.
+    pub fn has_role(&self, name: &str) -> bool {
+        self.config
+            .as_ref()
+            .and_then(|config| config.get("modelRoles")?.get(name.trim())?.as_str())
+            .is_some_and(|model| !model.trim().is_empty())
+    }
+
+    /// The IDs of the provider and the model that `selector` leads to: a role, `model[:effort]` or
+    /// `provider/model[:effort]`. Without one, those of the default model. Needs no API key.
+    pub fn find(&self, selector: Option<&str>) -> Result<(String, String), OpenAiError> {
+        let (provider_id, _, model, _) =
+            self.select(selector, &|name: &str| std::env::var(name).ok())?;
+        Ok((provider_id.to_owned(), model_id(provider_id, model)?))
+    }
+
+    /// Load the model that `selector` leads to, as in [`Self::find`], with the key of its provider.
+    pub fn load(
+        &self,
+        selector: Option<&str>,
+        epochs: Option<LiveEpochFence>,
+    ) -> Result<LoadedLiveModelProfile, OpenAiError> {
+        self.load_with_env(selector, epochs, &|name: &str| std::env::var(name).ok())
+    }
+
+    /// The selector is, in this order:
+    /// 1. `selector`, a role name like `"default"` or `"provider/model:effort"`
+    /// 2. `config.yml` `modelRoles.default`
+    /// 3. The `OMS_MODEL` environment variable
+    /// 4. The first model of the first provider in `models.yml`
+    fn select<F>(&self, selector: Option<&str>, env_lookup: &F) -> Result<Selected<'_>, OpenAiError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        match resolve_target_selector(self.config.as_ref(), selector, env_lookup) {
+            Some(spec) => select_provider_and_model(&self.providers, &spec),
+            None => select_first_provider_and_model(&self.providers),
+        }
+    }
+
+    fn load_with_env<F>(
+        &self,
+        selector: Option<&str>,
+        epochs: Option<LiveEpochFence>,
+        env_lookup: &F,
+    ) -> Result<LoadedLiveModelProfile, OpenAiError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let (provider_id, provider_val, model_val, explicit_effort) =
+            self.select(selector, env_lookup)?;
+        let model_id = model_id(provider_id, model_val)?;
+        load_selected_model(
+            provider_id,
+            provider_val,
+            model_id,
+            model_val,
+            explicit_effort,
+            epochs,
+            env_lookup,
+        )
+    }
+}
+
+fn model_id(provider_id: &str, model_val: &Value) -> Result<String, OpenAiError> {
+    model_val
         .get("id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| {
             OpenAiError::InvalidConfig(format!(
                 "provider `{provider_id}` contains a model entry missing a non-empty `id`"
             ))
-        })?
-        .to_owned();
+        })
+}
 
+fn load_selected_model<F>(
+    provider_id: &str,
+    provider_val: &Value,
+    model_id: String,
+    model_val: &Value,
+    explicit_effort: Option<String>,
+    epochs: Option<LiveEpochFence>,
+    env_lookup: &F,
+) -> Result<LoadedLiveModelProfile, OpenAiError>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let display_name = model_val
         .get("name")
         .and_then(Value::as_str)

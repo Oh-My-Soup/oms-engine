@@ -347,9 +347,16 @@ fn missing_api_key_in_catalog_only_falls_back_for_official_openai_endpoint() {
     let err_http = load_with_url("http://api.openai.com/v1")
         .unwrap_err()
         .to_string();
+    assert!(err_http.contains("start with `https://`"), "{err_http}");
+    assert!(!err_http.contains("OPENAI_API_KEY"), "{err_http}");
+    assert!(!err_http.contains("sk-of-openai-0123456789"), "{err_http}");
+
+    let err_port = load_with_url("https://api.openai.com:8443/v1")
+        .unwrap_err()
+        .to_string();
     assert!(
-        err_http.contains("restricted to https://api.openai.com"),
-        "{err_http}"
+        err_port.contains("restricted to https://api.openai.com"),
+        "{err_port}"
     );
 
     let loaded = load_with_url("https://api.openai.com/v1").unwrap();
