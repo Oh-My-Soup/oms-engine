@@ -35,7 +35,7 @@ The rules that decide what is allowed live in eight small kernel crates that are
 | `oms-mnemopi-kernel` | Which stored beliefs are active, feedback scores and recall ranking |
 | `oms-compaction-kernel` | Context compaction stages and cut points, screen coordinate mapping |
 
-The proofs cover the kernel code only. [TCB.md](TCB.md) lists what each kernel proves, the proof counts, and what is assumed about everything outside them. [docs/RFC-0001.md](docs/RFC-0001.md) is the original architecture design, which source comments cite by section and requirement ID.
+The proofs cover the kernel code only. [TCB.md](TCB.md) lists what each kernel proves, the proof counts, and what is assumed about everything outside them. [docs/RFC-0001.md](docs/RFC-0001.md) is the original architecture design, which source comments cite by section and requirement ID. Coding standards, lints, formatting and verification rules live in [RFC-0002](https://github.com/Oh-My-Soup/oms-next/blob/main/docs/RFC-0002.md).
 
 ## Run the proofs
 
