@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     schema::{UNSCOPED_BLOB_SCOPE, context_blob_scope, session_blob_scope, sqlite_err, u64_to_i64},
-    transcript_arena::collect_message_blob_refs,
+    transcript_arena::collect_blocks_blob_refs,
 };
 
 /// Copy the `parent` branch into the `child` branch, which has no rows yet.
@@ -186,12 +186,14 @@ impl BranchCopy {
             let mut msg: CanonicalMessage = serde_json::from_str(&msg_json)
                 .map_err(|error| SdkError::Internal(format!("corrupt message_json: {error}")))?;
 
-            collect_message_blob_refs(&msg, &mut referenced_blobs);
+            collect_blocks_blob_refs(&msg.content, &mut referenced_blobs);
 
             for receipt in &mut msg.injection_receipts {
                 if let Some(mapped) = receipt_id_remap.get(&receipt.injection_id) {
+                    // The child has the blob already, or must not get it because it was erased.
                     receipt.injection_id = mapped.clone();
                 } else {
+                    referenced_blobs.insert(receipt.rendered_content_ref.as_str().to_owned());
                     receipt.injection_id = self.child_injection_id(&receipt.injection_id, receipt);
                 }
                 self.rescope(&mut receipt.visibility_scope);

@@ -11,12 +11,14 @@ use std::{path::PathBuf, process};
 
 use oms_contracts::{
     ArtifactDigest, BranchId, CanonicalMessage, ContentBlock, ContentDigest, DeliveryState,
-    EffectLifecycleState, EngineId, ExecutionContextScope, InjectionReceipt, JournalEntry,
-    LeaseEpoch, MessageRole, PromptRegion, SessionHeader, SessionId, StorageFence, TurnId,
+    EffectId, EffectLifecycleState, EngineId, ExecutionContextScope, InjectionReceipt,
+    JournalEntry, LeaseEpoch, MessageRole, PromptRegion, SessionHeader, SessionId, StorageFence,
+    TurnId,
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
     MoveState, SessionForkLineage, SessionSummary, SqliteSessionStore, blob_ref_for_digest,
+    session_blob_scope,
 };
 use rusqlite::Connection;
 use semver::Version;
@@ -309,10 +311,15 @@ async fn a_family_has_all_ancestors_and_their_forks() {
 }
 
 /// Store a receipt that only this session may see, and adopt it with a message.
-async fn append_with_receipt(store: &SqliteSessionStore, session_id: SessionId, content: &[u8]) {
+async fn append_with_receipt(
+    store: &SqliteSessionStore,
+    session_id: SessionId,
+    injection_id: &str,
+    content: &[u8],
+) {
     let digest = ContentDigest::sha256_of(content);
     let mut receipt = InjectionReceipt {
-        injection_id: "note".to_owned(),
+        injection_id: injection_id.to_owned(),
         module_digest: ArtifactDigest::sha256_of(b"module"),
         config_digest: ContentDigest::sha256_of(b"config"),
         renderer_version: Version::new(0, 2, 0),
@@ -337,7 +344,7 @@ async fn append_with_receipt(store: &SqliteSessionStore, session_id: SessionId, 
     ] {
         let current = fence(store, session_id, BRANCH).await;
         receipt = store
-            .transition_injection_receipt(&current, "note", state, delivered_at)
+            .transition_injection_receipt(&current, injection_id, state, delivered_at)
             .unwrap()
             .1;
     }
@@ -351,7 +358,7 @@ async fn a_new_branch_is_an_independent_copy() {
     let store = SqliteSessionStore::open_in_memory().unwrap();
     let session_id = create_session(&store, 1);
     talk(&store, session_id, BRANCH, "hello").await;
-    append_with_receipt(&store, session_id, b"a memory").await;
+    append_with_receipt(&store, session_id, "note", b"a memory").await;
     let original = store.load_transcript(session_id, BRANCH).await.unwrap();
 
     let before = fence(&store, session_id, BRANCH).await;
@@ -404,6 +411,87 @@ async fn a_new_branch_is_an_independent_copy() {
 
     let again = fence(&store, session_id, new_branch).await;
     assert_eq!(store.create_branch(&again).unwrap().0, BranchId::new(3));
+}
+
+/// Another session stores the erased text again, so its blob exists, but not for this session.
+#[tokio::test]
+async fn an_erased_receipt_does_not_stop_a_copy_when_another_session_has_its_blob() {
+    const CONTENT: &[u8] = b"a memory";
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let forgetful = create_session(&store, 1);
+    talk(&store, forgetful, BRANCH, "hello").await;
+    append_with_receipt(&store, forgetful, "note", CONTENT).await;
+    let current = fence(&store, forgetful, BRANCH).await;
+    store.erase_receipt_content(&current, "note").unwrap();
+    let other = create_session(&store, 2);
+    talk(&store, other, BRANCH, "hello").await;
+    append_with_receipt(&store, other, "other note", CONTENT).await;
+
+    let current = fence(&store, forgetful, BRANCH).await;
+    let (new_branch, _) = store.create_branch(&current).unwrap();
+    let fork = store
+        .fork_session(forgetful, BRANCH, SessionId::new(3), None)
+        .unwrap();
+
+    let blob_ref = blob_ref_for_digest(&ContentDigest::sha256_of(CONTENT)).unwrap();
+    for (session_id, branch_id) in [
+        (forgetful, new_branch),
+        (fork.session_id, fork.active_branch_id),
+    ] {
+        let copied = store.load_transcript(session_id, branch_id).await.unwrap();
+        assert_eq!(copied.len(), 3);
+        let receipts = store
+            .load_adopted_receipt_records(session_id, branch_id)
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert!(receipts[0].erased);
+        let refused = store
+            .load_blob_scoped(&blob_ref, &session_blob_scope(session_id))
+            .unwrap_err();
+        assert!(
+            matches!(refused, SdkError::CapabilityDenied(_)),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        store.load_receipt_content("other note", other).unwrap(),
+        CONTENT
+    );
+}
+
+#[tokio::test]
+async fn open_work_only_stops_the_copy_of_its_own_branch() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let session_id = create_session(&store, 1);
+    talk(&store, session_id, BRANCH, "hello").await;
+    let current = fence(&store, session_id, BRANCH).await;
+    let (busy, _) = store.create_branch(&current).unwrap();
+    let payload_json = json!({ "kind": "provider_turn" });
+    let dispatch = JournalEntry {
+        journal_seq: 0,
+        session_id,
+        branch_id: busy,
+        turn_id: TurnId::new(2),
+        effect_id: Some(EffectId::new(1)),
+        logical_call_id: None,
+        state: EffectLifecycleState::DispatchCommitted,
+        payload_digest: ContentDigest::sha256_of(payload_json.to_string().as_bytes()),
+        payload_json,
+        recorded_at_unix_ms: 3_000,
+    };
+    let current = fence(&store, session_id, busy).await;
+    store
+        .append_journal_entry(&current, dispatch)
+        .await
+        .unwrap();
+
+    let current = fence(&store, session_id, busy).await;
+    let refused = store.create_branch(&current).unwrap_err();
+    assert!(matches!(refused, SdkError::InvalidArgument(_)), "{refused}");
+    assert_eq!(fence(&store, session_id, busy).await, current);
+
+    let current = fence(&store, session_id, BRANCH).await;
+    assert_eq!(store.create_branch(&current).unwrap().0, BranchId::new(3));
 }
 
 #[tokio::test]
