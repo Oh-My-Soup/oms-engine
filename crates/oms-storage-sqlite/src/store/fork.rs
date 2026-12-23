@@ -173,15 +173,25 @@ impl SqliteSessionStore {
         let (parent_opt, branch_opt, label) =
             row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
 
-        match (parent_opt, branch_opt) {
-            (Some(parent), Some(branch)) => Ok(Some(SessionForkLineage {
-                parent_session_id: SessionId::new(i64_to_u64(parent, "parent_session_id")?),
-                from_branch_id: BranchId::new(i64_to_u64(branch, "fork_from_branch_id")?),
-                label,
-            })),
-            _ => Ok(None),
-        }
+        fork_lineage_from_row(parent_opt, branch_opt, label)
     }
+}
+
+/// Build the lineage from the columns `parent_session_id`, `fork_from_branch_id` and `fork_label`.
+/// `None` if the session was not forked.
+pub(super) fn fork_lineage_from_row(
+    parent_session_id: Option<i64>,
+    from_branch_id: Option<i64>,
+    label: Option<String>,
+) -> Result<Option<SessionForkLineage>, SdkError> {
+    let (Some(parent), Some(branch)) = (parent_session_id, from_branch_id) else {
+        return Ok(None);
+    };
+    Ok(Some(SessionForkLineage {
+        parent_session_id: SessionId::new(i64_to_u64(parent, "parent_session_id")?),
+        from_branch_id: BranchId::new(i64_to_u64(branch, "fork_from_branch_id")?),
+        label,
+    }))
 }
 
 /// Whether anything is stored on a branch. The active branch of a session also exists without rows.

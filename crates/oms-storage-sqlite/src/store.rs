@@ -21,6 +21,7 @@ use crate::schema::{
 
 mod blobs;
 mod branch_copy;
+mod branches;
 mod compaction_epoch;
 mod database_file;
 mod effect_step;
@@ -34,6 +35,7 @@ mod pending_work;
 mod receipts;
 mod replay_attachments;
 mod retention;
+mod session_summaries;
 mod store_counters;
 
 pub use blobs::BlobCollection;
@@ -55,6 +57,7 @@ pub(crate) use replay_attachments::{
     insert_replay_attachment_tx, load_replay_attachment_rows_conn,
 };
 pub use retention::ScopedRetentionRecord;
+pub use session_summaries::{BranchSummary, SessionSummary};
 
 /// Paginated session summary returned by [`SqliteSessionStore::list_sessions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
