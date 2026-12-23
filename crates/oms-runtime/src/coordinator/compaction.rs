@@ -153,6 +153,17 @@ impl SessionCoordinator {
         .await
     }
 
+    /// Estimated size of the history that the next request sends, as compaction measures it. The
+    /// system instructions and the tool descriptions are not part of it.
+    pub fn estimated_history_tokens(&self) -> u64 {
+        self.active_compacted_transcript
+            .as_deref()
+            .unwrap_or(&self.transcript)
+            .iter()
+            .map(estimate_message_tokens)
+            .fold(0, u64::saturating_add)
+    }
+
     /// Persist the epoch, invalidate the persisted continuation, and use the projection from now
     /// on.
     async fn commit_compaction_epoch(
