@@ -20,6 +20,7 @@ use crate::schema::{
 };
 
 mod blobs;
+mod branch_copy;
 mod compaction_epoch;
 mod database_file;
 mod effect_step;
