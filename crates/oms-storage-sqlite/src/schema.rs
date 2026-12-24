@@ -1,15 +1,24 @@
 //! SQLite WAL schema initialization, pragmas, state conversions, and scope key helpers.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    thread,
+    time::{Duration, Instant},
+};
 
 use oms_contracts::{
     BlobRef, ContentDigest, ContractError, DeliveryState, EffectLifecycleState,
     ExecutionContextScope, RetentionStatus, SessionId,
 };
 use oms_sdk::SdkError;
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// How long to wait for a database that another connection has locked.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause between two attempts to switch a locked database to WAL mode.
+const BUSY_PAUSE: Duration = Duration::from_millis(5);
 
 /// Scope identifier used by unscoped `SessionStore::store_blob` / `load_blob`.
 ///
@@ -76,12 +85,33 @@ impl MoveState {
     }
 }
 
+/// Switch the database to WAL mode and return the mode that it has now.
+///
+/// SQLite does not use its busy timeout for this switch. It fails at once while another connection
+/// does the same or closes, so wait here.
+fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
+    let start = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
+            Err(error) if is_locked(&error) && start.elapsed() < BUSY_TIMEOUT => {
+                thread::sleep(BUSY_PAUSE);
+            }
+            switched => return switched,
+        }
+    }
+}
+
+fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
 /// Apply mandatory SQLite durability & referential integrity pragmas. On macOS a normal `fsync`
 /// leaves data in the cache of the drive, so `fullfsync` is needed there. Other systems ignore it.
 pub(crate) fn configure_pragmas(conn: &Connection, expect_wal: bool) -> Result<(), SdkError> {
-    let journal_mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
-        .map_err(sqlite_err)?;
+    let journal_mode = enable_wal(conn).map_err(sqlite_err)?;
 
     if expect_wal && !journal_mode.eq_ignore_ascii_case("wal") {
         return Err(SdkError::Internal(format!(

@@ -22,6 +22,7 @@ mod request_plan;
 mod retention;
 mod run_contributions;
 mod session;
+mod session_changes;
 mod side_question;
 mod tool_batch;
 mod turn;

@@ -119,7 +119,7 @@ pub(crate) fn collect_message_blob_refs(msg: &CanonicalMessage, out: &mut BTreeS
     collect_blocks_blob_refs(&msg.content, out);
 }
 
-fn collect_blocks_blob_refs(blocks: &[ContentBlock], out: &mut BTreeSet<String>) {
+pub(crate) fn collect_blocks_blob_refs(blocks: &[ContentBlock], out: &mut BTreeSet<String>) {
     for block in blocks {
         match block {
             ContentBlock::ImageRef { blob_ref, .. }

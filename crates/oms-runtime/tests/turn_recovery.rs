@@ -10,6 +10,8 @@
     reason = "test code"
 )]
 
+#[path = "turn_recovery/branches.rs"]
+mod branches;
 #[path = "turn_recovery/crashes.rs"]
 mod crashes;
 #[path = "turn_recovery/forgotten_memory.rs"]

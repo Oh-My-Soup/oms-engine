@@ -1,32 +1,14 @@
 //! Forks of a session branch into a new session.
 
-use std::collections::{BTreeSet, HashMap};
-
 use oms_contracts::{
-    BranchId, CanonicalMessage, ContractError, ExecutionContextScope, InjectionReceipt, LeaseEpoch,
-    SessionHeader, SessionId,
+    BranchId, ContractError, ExecutionContextScope, LeaseEpoch, SessionHeader, SessionId,
 };
 use oms_sdk::SdkError;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use super::{
-    SqliteSessionStore,
-    blobs::verify_blob_persisted_tx,
-    compaction_epoch::copy_latest_compaction_epoch_tx,
-    receipts::insert_injection_receipt_for_effect_tx,
-    replay_attachments::{
-        has_session_blob, insert_replay_attachment_tx, load_replay_attachment_rows_conn,
-    },
-};
-use crate::{
-    schema::{
-        UNSCOPED_BLOB_SCOPE, context_blob_scope, i64_to_u64, now_unix_ms, session_blob_scope,
-        sqlite_err, u64_to_i64,
-    },
-    transcript_arena::collect_message_blob_refs,
-};
+use super::{SqliteSessionStore, branch_copy::copy_branch_tx, pending_work::ensure_no_open_work};
+use crate::schema::{i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64};
 
 /// Parent fork lineage metadata recorded on a session created via
 /// [`SqliteSessionStore::fork_session`].
@@ -46,12 +28,53 @@ impl SqliteSessionStore {
     /// child session, and copies `CanonicallyAdopted` injection receipts with fresh child-scoped
     /// `injection_id`s so primary key collisions are impossible. Replay attachments of the branch
     /// are copied with their payloads.
+    ///
+    /// Fails with [`SdkError::InvalidArgument`] if the branch has open work, like
+    /// [`Self::create_branch`]. See [`Self::fork_session_during_turn`] for a turn that runs.
     pub fn fork_session(
         &self,
         parent_session_id: SessionId,
         from_branch_id: BranchId,
         new_session_id: SessionId,
         label: Option<&str>,
+    ) -> Result<SessionHeader, SdkError> {
+        self.fork_branch(
+            parent_session_id,
+            from_branch_id,
+            new_session_id,
+            label,
+            false,
+        )
+    }
+
+    /// [`Self::fork_session`] for a caller that owns the turn that runs on the branch now.
+    ///
+    /// The child gets what the turn has adopted so far, and its open work stays with the parent,
+    /// where the caller ends it. Without such a turn the open work comes from a crash, and the
+    /// child would hide it.
+    pub fn fork_session_during_turn(
+        &self,
+        parent_session_id: SessionId,
+        from_branch_id: BranchId,
+        new_session_id: SessionId,
+        label: Option<&str>,
+    ) -> Result<SessionHeader, SdkError> {
+        self.fork_branch(
+            parent_session_id,
+            from_branch_id,
+            new_session_id,
+            label,
+            true,
+        )
+    }
+
+    fn fork_branch(
+        &self,
+        parent_session_id: SessionId,
+        from_branch_id: BranchId,
+        new_session_id: SessionId,
+        label: Option<&str>,
+        owns_running_turn: bool,
     ) -> Result<SessionHeader, SdkError> {
         if parent_session_id.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
@@ -73,7 +96,6 @@ impl SqliteSessionStore {
         let from_bid_i64 = u64_to_i64(from_branch_id.as_u64(), "from_branch_id")?;
         let new_sid_i64 = u64_to_i64(new_session_id.as_u64(), "new_session_id")?;
         let child_branch = BranchId::initial();
-        let child_bid_i64 = u64_to_i64(child_branch.as_u64(), "branch_id")?;
 
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -96,36 +118,15 @@ impl SqliteSessionStore {
             .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
 
         // 2. Verify from_branch_id exists on parent_session_id.
-        let branch_exists = if parent_header.active_branch_id == from_branch_id {
-            true
-        } else {
-            let ct_count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM canonical_transcript WHERE session_id = ?1 AND branch_id = ?2",
-                    params![parent_sid_i64, from_bid_i64],
-                    |row| row.get(0),
-                )
-                .map_err(sqlite_err)?;
-            let ej_count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM execution_journal WHERE session_id = ?1 AND branch_id = ?2",
-                    params![parent_sid_i64, from_bid_i64],
-                    |row| row.get(0),
-                )
-                .map_err(sqlite_err)?;
-            let ir_count: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM injection_receipts WHERE session_id = ?1 AND branch_id = ?2",
-                    params![parent_sid_i64, from_bid_i64],
-                    |row| row.get(0),
-                )
-                .map_err(sqlite_err)?;
-            ct_count > 0 || ej_count > 0 || ir_count > 0
-        };
+        let branch_exists = parent_header.active_branch_id == from_branch_id
+            || has_branch_rows(&tx, parent_session_id, from_branch_id)?;
         if !branch_exists {
             return Err(SdkError::NotFound(format!(
                 "branch {from_branch_id} not found in parent session {parent_session_id}"
             )));
+        }
+        if !owns_running_turn {
+            ensure_no_open_work(&tx, parent_session_id, from_branch_id)?;
         }
 
         // 3. Ensure new_session_id does not already exist.
@@ -185,220 +186,10 @@ impl SqliteSessionStore {
         )
         .map_err(sqlite_err)?;
 
-        let parent_sess_scope = session_blob_scope(parent_session_id);
-        let parent_ctx_scope = context_blob_scope(&parent_header.context_scope);
-        let child_sess_scope = session_blob_scope(new_session_id);
-
-        // 5. Copy adopted contribution receipts with fresh child-scoped `injection_id`s & scoped blobs.
-        let mut parent_receipts: Vec<(String, i64, Option<i64>)> = Vec::new();
-        {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT receipt_json, erased, erased_at
-                     FROM injection_receipts
-                     WHERE session_id = ?1
-                       AND branch_id = ?2
-                       AND delivery_state = 'CanonicallyAdopted'
-                     ORDER BY ordering_key ASC, injection_id ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![parent_sid_i64, from_bid_i64], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                    ))
-                })
-                .map_err(sqlite_err)?;
-            for row in rows {
-                parent_receipts.push(row.map_err(sqlite_err)?);
-            }
-        }
-
-        let mut receipt_id_remap: HashMap<String, String> =
-            HashMap::with_capacity(parent_receipts.len());
-
-        for (json, erased_int, erased_at_opt) in parent_receipts {
-            let mut receipt: InjectionReceipt = serde_json::from_str(&json)
-                .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
-            let old_id = receipt.injection_id.clone();
-            let child_id =
-                compute_forked_injection_id(new_session_id, child_branch, &old_id, &receipt);
-            receipt_id_remap.insert(old_id, child_id.clone());
-
-            receipt.injection_id = child_id;
-            if matches!(
-                &receipt.visibility_scope,
-                ExecutionContextScope::Session { session_id, .. } if *session_id == parent_session_id
-            ) {
-                receipt.visibility_scope = ExecutionContextScope::Session {
-                    session_id: new_session_id,
-                    branch_id: child_branch,
-                };
-            }
-
-            if erased_int == 0 {
-                verify_blob_persisted_tx(
-                    &tx,
-                    &receipt.rendered_content_ref,
-                    receipt.rendered_content_digest.as_hex(),
-                )?;
-                authorize_blob_for_child_tx(
-                    &tx,
-                    receipt.rendered_content_ref.as_str(),
-                    &parent_sess_scope,
-                    &parent_ctx_scope,
-                    &child_sess_scope,
-                )?;
-            }
-
-            let child_receipt_json = serde_json::to_string(&receipt).map_err(|error| {
-                SdkError::Internal(format!("failed to serialize InjectionReceipt: {error}"))
-            })?;
-            insert_injection_receipt_for_effect_tx(
-                &tx,
-                new_session_id,
-                child_branch,
-                &receipt,
-                &child_receipt_json,
-                None,
-            )?;
-            if erased_int != 0 {
-                tx.execute(
-                    "UPDATE injection_receipts SET erased = 1, erased_at = ?1 WHERE injection_id = ?2",
-                    params![erased_at_opt, receipt.injection_id],
-                )
-                .map_err(sqlite_err)?;
-            }
-        }
-
-        // 6. Copy canonical messages in order and authorize their referenced scoped blobs for child.
-        let mut parent_messages: Vec<(i64, Option<i64>, String, i64)> = Vec::new();
-        {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT entry_id, parent_entry_id, message_json, created_at
-                     FROM canonical_transcript
-                     WHERE session_id = ?1 AND branch_id = ?2
-                     ORDER BY entry_id ASC, seq ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![parent_sid_i64, from_bid_i64], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })
-                .map_err(sqlite_err)?;
-            for row in rows {
-                parent_messages.push(row.map_err(sqlite_err)?);
-            }
-        }
-
-        let mut referenced_blobs: BTreeSet<String> = BTreeSet::new();
-        let mut entry_id_to_child_seq: HashMap<u64, i64> =
-            HashMap::with_capacity(parent_messages.len());
-
-        for (entry_id_i64, parent_entry_opt, msg_json, created_i64) in parent_messages {
-            let mut msg: CanonicalMessage = serde_json::from_str(&msg_json)
-                .map_err(|error| SdkError::Internal(format!("corrupt message_json: {error}")))?;
-
-            collect_message_blob_refs(&msg, &mut referenced_blobs);
-
-            for receipt in &mut msg.injection_receipts {
-                if let Some(mapped) = receipt_id_remap.get(&receipt.injection_id) {
-                    receipt.injection_id = mapped.clone();
-                } else {
-                    receipt.injection_id = compute_forked_injection_id(
-                        new_session_id,
-                        child_branch,
-                        &receipt.injection_id,
-                        receipt,
-                    );
-                }
-                if matches!(
-                    &receipt.visibility_scope,
-                    ExecutionContextScope::Session { session_id, .. } if *session_id == parent_session_id
-                ) {
-                    receipt.visibility_scope = ExecutionContextScope::Session {
-                        session_id: new_session_id,
-                        branch_id: child_branch,
-                    };
-                }
-            }
-
-            let child_parent_seq = match msg.parent_entry_id {
-                Some(pe) => entry_id_to_child_seq.get(&pe).copied(),
-                None => None,
-            };
-            let child_msg_json = serde_json::to_string(&msg).map_err(|error| {
-                SdkError::Internal(format!("failed to serialize CanonicalMessage: {error}"))
-            })?;
-
-            tx.execute(
-                "INSERT INTO canonical_transcript
-                    (session_id, branch_id, entry_id, parent_seq, parent_entry_id, message_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    new_sid_i64,
-                    child_bid_i64,
-                    entry_id_i64,
-                    child_parent_seq,
-                    parent_entry_opt,
-                    child_msg_json,
-                    created_i64
-                ],
-            )
-            .map_err(sqlite_err)?;
-            entry_id_to_child_seq.insert(msg.entry_id, tx.last_insert_rowid());
-        }
-
-        for blob_ref_str in referenced_blobs {
-            let exists: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM blobs WHERE blob_ref = ?1",
-                    params![blob_ref_str],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            if exists.is_some() {
-                authorize_blob_for_child_tx(
-                    &tx,
-                    &blob_ref_str,
-                    &parent_sess_scope,
-                    &parent_ctx_scope,
-                    &child_sess_scope,
-                )?;
-            }
-        }
-
-        // 7. Copy the replay attachments. The child keeps the entry IDs that they cover.
-        for mut stored in load_replay_attachment_rows_conn(&tx, parent_sid_i64)? {
-            let payload_ref = &stored.attachment.payload_ref;
-            if stored.branch_id != from_branch_id
-                || !has_session_blob(&tx, &parent_sess_scope, payload_ref)?
-            {
-                continue;
-            }
-            authorize_blob_for_child_tx(
-                &tx,
-                payload_ref.as_str(),
-                &parent_sess_scope,
-                &parent_ctx_scope,
-                &child_sess_scope,
-            )?;
-            stored.branch_id = child_branch;
-            insert_replay_attachment_tx(&tx, new_session_id, &stored)?;
-        }
-
-        copy_latest_compaction_epoch_tx(
+        copy_branch_tx(
             &tx,
             (parent_session_id, from_branch_id),
+            &parent_header.context_scope,
             (new_session_id, child_branch),
         )?;
 
@@ -426,71 +217,44 @@ impl SqliteSessionStore {
         let (parent_opt, branch_opt, label) =
             row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
 
-        match (parent_opt, branch_opt) {
-            (Some(parent), Some(branch)) => Ok(Some(SessionForkLineage {
-                parent_session_id: SessionId::new(i64_to_u64(parent, "parent_session_id")?),
-                from_branch_id: BranchId::new(i64_to_u64(branch, "fork_from_branch_id")?),
-                label,
-            })),
-            _ => Ok(None),
-        }
+        fork_lineage_from_row(parent_opt, branch_opt, label)
     }
 }
 
-fn authorize_blob_for_child_tx(
-    tx: &Transaction<'_>,
-    blob_ref_str: &str,
-    parent_sess_scope: &str,
-    parent_ctx_scope: &str,
-    child_sess_scope: &str,
-) -> Result<(), SdkError> {
-    let parent_authorized: Option<i64> = tx
-        .query_row(
-            "SELECT 1 FROM blob_scopes
-             WHERE blob_ref = ?1 AND session_scope IN (?2, ?3, ?4)
-             LIMIT 1",
-            params![
-                blob_ref_str,
-                parent_sess_scope,
-                parent_ctx_scope,
-                UNSCOPED_BLOB_SCOPE
-            ],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sqlite_err)?;
-    if parent_authorized.is_none() {
-        return Err(SdkError::CapabilityDenied(format!(
-            "parent session scope `{parent_sess_scope}` is not authorized to fork blob `{blob_ref_str}`"
-        )));
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO blob_scopes (blob_ref, session_scope) VALUES (?1, ?2)",
-        params![blob_ref_str, child_sess_scope],
-    )
-    .map_err(sqlite_err)?;
-    Ok(())
+/// Build the lineage from the columns `parent_session_id`, `fork_from_branch_id` and `fork_label`.
+/// `None` if the session was not forked.
+pub(super) fn fork_lineage_from_row(
+    parent_session_id: Option<i64>,
+    from_branch_id: Option<i64>,
+    label: Option<String>,
+) -> Result<Option<SessionForkLineage>, SdkError> {
+    let (Some(parent), Some(branch)) = (parent_session_id, from_branch_id) else {
+        return Ok(None);
+    };
+    Ok(Some(SessionForkLineage {
+        parent_session_id: SessionId::new(i64_to_u64(parent, "parent_session_id")?),
+        from_branch_id: BranchId::new(i64_to_u64(branch, "fork_from_branch_id")?),
+        label,
+    }))
 }
 
-fn compute_forked_injection_id(
-    child_session_id: SessionId,
-    child_branch_id: BranchId,
-    parent_injection_id: &str,
-    receipt: &InjectionReceipt,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"oms-fork-injection-receipt:v1\n");
-    hasher.update(child_session_id.as_u64().to_be_bytes());
-    hasher.update(child_branch_id.as_u64().to_be_bytes());
-    hasher.update((parent_injection_id.len() as u64).to_be_bytes());
-    hasher.update(parent_injection_id.as_bytes());
-    hasher.update(receipt.ordering_key.as_bytes());
-    hasher.update(b"\n");
-    hasher.update(receipt.rendered_content_digest.as_hex().as_bytes());
-    let hex_str = hex::encode(hasher.finalize());
-    format!(
-        "inj:s{}:b{}:{hex_str:.32}",
-        child_session_id.as_u64(),
-        child_branch_id.as_u64()
+/// Whether anything is stored on a branch. The active branch of a session also exists without rows.
+pub(super) fn has_branch_rows(
+    conn: &Connection,
+    session_id: SessionId,
+    branch_id: BranchId,
+) -> Result<bool, SdkError> {
+    conn.query_row(
+        "SELECT EXISTS (
+                    SELECT 1 FROM canonical_transcript WHERE session_id = ?1 AND branch_id = ?2
+                )
+             OR EXISTS (SELECT 1 FROM execution_journal WHERE session_id = ?1 AND branch_id = ?2)
+             OR EXISTS (SELECT 1 FROM injection_receipts WHERE session_id = ?1 AND branch_id = ?2)",
+        params![
+            u64_to_i64(session_id.as_u64(), "session_id")?,
+            u64_to_i64(branch_id.as_u64(), "branch_id")?
+        ],
+        |row| row.get(0),
     )
+    .map_err(sqlite_err)
 }

@@ -8,7 +8,11 @@
 
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Barrier,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
 };
 
 use oms_contracts::{
@@ -2034,4 +2038,22 @@ async fn list_sessions_paginated_sparse_ids_and_accurate_message_counts() {
         store.list_sessions(0, 0).unwrap(),
         [] as [oms_storage_sqlite::SessionListItem; 0]
     );
+}
+
+/// SQLite does not wait for other connections when it switches a new database to WAL mode.
+#[test]
+fn a_new_database_can_be_opened_many_times_at_once() {
+    let tmp = TempDbPath::new("open_at_once");
+    let start = Barrier::new(8);
+    for round in 0..50 {
+        let path = tmp.dir.join(format!("{round}.sqlite"));
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    SqliteSessionStore::open(&path).unwrap();
+                });
+            }
+        });
+    }
 }
