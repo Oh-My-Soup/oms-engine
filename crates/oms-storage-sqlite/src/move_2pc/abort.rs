@@ -16,8 +16,8 @@ use super::{
     error::SessionMoveError,
     kernel_view::{build_committed_machine_view, build_pending_p1_machine, ensure_machine_inv},
     node_state::{
-        NodeRole, find_node_meta_by_active_tx, inspect_node_session_state,
-        load_node_move_meta_conn, upsert_node_move_meta_tx,
+        NodeRole, RecordedTxOutcome, find_node_meta_by_active_tx, inspect_node_session_state,
+        load_node_move_meta_conn, record_node_tx_outcome_tx, upsert_node_move_meta_tx,
     },
     snapshot::purge_session_child_rows_and_blobs_tx,
 };
@@ -450,6 +450,7 @@ fn clean_and_mark_dest_aborted_inbound(
             if changed != 1 {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
             }
+            record_node_tx_outcome_tx(&tx, session_id_i64, tx_id, RecordedTxOutcome::Aborted)?;
         }
     }
 
@@ -570,6 +571,7 @@ fn restore_source_after_abort(
                     &meta.snapshot_digest_hex,
                 )?;
             }
+            record_node_tx_outcome_tx(&tx, session_id_i64, tx_id, RecordedTxOutcome::Aborted)?;
 
             tx.commit().map_err(sqlite_err)?;
             Ok(header)
@@ -659,6 +661,7 @@ fn restore_source_after_abort(
                     &meta.snapshot_digest_hex,
                 )?;
             }
+            record_node_tx_outcome_tx(&tx, session_id_i64, tx_id, RecordedTxOutcome::Aborted)?;
 
             tx.commit().map_err(sqlite_err)?;
             Ok(header)

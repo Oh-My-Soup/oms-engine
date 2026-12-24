@@ -319,6 +319,16 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             next_value      INTEGER NOT NULL CHECK (next_value >= 1)
         );
 
+        -- 10. Monotonic per-session completed 2PC transaction history so delayed/replayed
+        --     moves can never overwrite a subsequent MovedOut or AbortedInbound tombstone.
+        CREATE TABLE IF NOT EXISTS session_move_tx_history (
+            session_id      INTEGER NOT NULL CHECK (session_id >= 1),
+            tx_id           INTEGER NOT NULL CHECK (tx_id >= 1),
+            outcome         TEXT NOT NULL CHECK (outcome IN ('Committed', 'Aborted', 'MovedOut')),
+            recorded_at     INTEGER NOT NULL,
+            PRIMARY KEY (session_id, tx_id)
+        );
+
         COMMIT;",
     )
     .map_err(sqlite_err)?;

@@ -245,6 +245,68 @@ impl TwoPhaseMoveCoordinator {
         )
     }
 
+    /// Reject preparing `dest` for `tx_id` if the coordinator already recorded a terminal
+    /// decision (`Commit` or `Abort`) for `tx_id` or a committed transaction with `tx >= tx_id`
+    /// for `session_id`.
+    pub(super) fn validate_tx_for_dest_prepare(
+        &self,
+        tx_id: MoveTxId,
+        session_id: SessionId,
+    ) -> Result<(), SessionMoveError> {
+        if tx_id.as_u64() == 0 {
+            return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+        }
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let conn = self.lock_conn()?;
+        if let Some(existing) = load_coordinator_tx_conn(&conn, tx_id.as_u64())? {
+            if existing.session_id != session_id {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
+            match existing.decision {
+                CoordinatorDecision::Commit => {
+                    return Err(SessionMoveError::CommitAlreadyDecided {
+                        tx_id: tx_id.as_u64(),
+                    });
+                }
+                CoordinatorDecision::Abort => {
+                    return Err(SessionMoveError::AbortAlreadyDecided {
+                        tx_id: tx_id.as_u64(),
+                    });
+                }
+                CoordinatorDecision::Pending => {}
+            }
+        }
+        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&conn, session_id_i64)?
+        {
+            if tx_id.as_u64() <= max_committed {
+                return Err(SessionMoveError::CommitAlreadyDecided {
+                    tx_id: tx_id.as_u64(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject committing or finalizing `tx_id` if a strictly newer transaction has already
+    /// committed for `session_id`.
+    pub(super) fn ensure_not_superseded_by_newer_commit(
+        &self,
+        tx_id: MoveTxId,
+        session_id: SessionId,
+    ) -> Result<(), SessionMoveError> {
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let conn = self.lock_conn()?;
+        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&conn, session_id_i64)?
+        {
+            if max_committed > tx_id.as_u64() {
+                return Err(SessionMoveError::CommitAlreadyDecided {
+                    tx_id: tx_id.as_u64(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Load the durable coordinator transaction record for `tx_id`, if registered.
     pub fn load_transaction(
         &self,
@@ -391,10 +453,19 @@ impl TwoPhaseMoveCoordinator {
         let src_obs = inspect_node_session_state(source, session_id, true)?;
         let dst_obs = inspect_node_session_state(dest, session_id, true)?;
 
+        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+
+        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&tx, session_id_i64)? {
+            if max_committed > tx_id.as_u64() {
+                return Err(SessionMoveError::CommitAlreadyDecided {
+                    tx_id: tx_id.as_u64(),
+                });
+            }
+        }
 
         let registered_nodes =
             if let Some(existing) = load_coordinator_tx_conn(&tx, tx_id.as_u64())? {
@@ -410,6 +481,14 @@ impl TwoPhaseMoveCoordinator {
                     CoordinatorDecision::Commit => {
                         if existing.new_dest_writer != Some(new_dest_writer) {
                             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+                        }
+                        if dst_obs
+                            .as_ref()
+                            .is_some_and(|observed| observed.move_state == MoveState::MovedOut)
+                        {
+                            return Err(SessionMoveError::CommitAlreadyDecided {
+                                tx_id: tx_id.as_u64(),
+                            });
                         }
                         let mut machine = build_committed_machine_view(
                             &existing,
@@ -755,6 +834,24 @@ fn initialize_coordinator_schema(conn: &Connection) -> Result<(), SdkError> {
     }
 
     Ok(())
+}
+
+fn load_max_committed_tx_for_session_conn(
+    conn: &Connection,
+    session_id_i64: i64,
+) -> Result<Option<u64>, SessionMoveError> {
+    let max_opt: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(tx_id) FROM move_2pc_transactions
+             WHERE session_id = ?1 AND decision = 'Commit'",
+            params![session_id_i64],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_err)?;
+    match max_opt {
+        Some(max_i64) => Ok(Some(i64_to_u64(max_i64, "tx_id")?)),
+        None => Ok(None),
+    }
 }
 
 fn load_coordinator_tx_conn(

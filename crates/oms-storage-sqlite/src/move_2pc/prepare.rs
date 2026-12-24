@@ -13,9 +13,13 @@ use super::{
         PreparedDestMove, PreparedSourceMove, SessionMoveBundle, SnapshotVersion,
         parse_and_verify_declared_bundle_digest, verify_bundle_blob_integrity,
     },
+    coordinator::TwoPhaseMoveCoordinator,
     error::SessionMoveError,
     kernel_view::{build_pending_p1_machine, ensure_lease_epoch, ensure_machine_inv},
-    node_state::{NodeRole, load_node_move_meta_conn, upsert_node_move_meta_tx},
+    node_state::{
+        NodeRole, check_tx_not_completed_or_superseded_conn, load_node_move_meta_conn,
+        upsert_node_move_meta_tx,
+    },
     snapshot::{
         compute_session_snapshot_from_conn, export_session_move_bundle_conn,
         has_outdated_snapshot_digest, purge_session_rows_tx, stage_execution_journal_tx,
@@ -388,6 +392,18 @@ pub(super) fn freeze_source(
     })
 }
 
+/// Same as [`prepare_dest_move_in`], after first verifying against `coordinator` that `tx_id`
+/// has not already been decided (`Commit` or `Abort`) or superseded by a newer committed move.
+pub(super) fn prepare_dest_move_in_checked(
+    coordinator: &TwoPhaseMoveCoordinator,
+    dest: &SqliteSessionStore,
+    tx_id: MoveTxId,
+    bundle: &SessionMoveBundle,
+) -> Result<PreparedDestMove, SessionMoveError> {
+    coordinator.validate_tx_for_dest_prepare(tx_id, bundle.header.session_id)?;
+    prepare_dest_move_in(dest, tx_id, bundle)
+}
+
 /// Phase 1b (`Prepare Destination`): inside `BEGIN IMMEDIATE` on `dest`, verify & persist every
 /// referenced blob's SHA-256 first (RFC-0001 §4.4 Slot 4), stage all session tables under
 /// `sessions.move_state = 'PreparedInbound'` and `lease_valid = 0` (mutations strictly blocked),
@@ -437,6 +453,8 @@ pub fn prepare_dest_move_in(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
+
+    check_tx_not_completed_or_superseded_conn(&tx, session_id_i64, tx_id.as_u64())?;
 
     let existing_session: Option<(i64, i64, i64, String)> = tx
         .query_row(
@@ -577,7 +595,10 @@ pub fn prepare_dest_move_in(
             }
             MoveState::MovedOut => {
                 if let Some(meta) = &existing_meta {
-                    if meta.active_tx_id == Some(tx_id.as_u64()) {
+                    if meta
+                        .active_tx_id
+                        .is_some_and(|moved_tx| tx_id.as_u64() <= moved_tx)
+                    {
                         return Err(SessionMoveError::CommitAlreadyDecided {
                             tx_id: tx_id.as_u64(),
                         });

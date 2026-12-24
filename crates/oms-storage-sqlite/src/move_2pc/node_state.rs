@@ -194,6 +194,92 @@ pub(super) fn upsert_node_move_meta_tx(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordedTxOutcome {
+    Committed,
+    Aborted,
+    MovedOut,
+}
+
+impl RecordedTxOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Committed => "Committed",
+            Self::Aborted => "Aborted",
+            Self::MovedOut => "MovedOut",
+        }
+    }
+}
+
+/// Record a terminal 2PC transaction outcome for `(session_id, tx_id)` on this participant node.
+pub(super) fn record_node_tx_outcome_tx(
+    tx: &Transaction<'_>,
+    session_id_i64: i64,
+    tx_id: u64,
+    outcome: RecordedTxOutcome,
+) -> Result<(), SdkError> {
+    tx.execute(
+        "INSERT INTO session_move_tx_history (session_id, tx_id, outcome, recorded_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(session_id, tx_id) DO UPDATE SET
+            outcome = excluded.outcome,
+            recorded_at = excluded.recorded_at",
+        params![
+            session_id_i64,
+            u64_to_i64(tx_id, "tx_id")?,
+            outcome.as_str(),
+            u64_to_i64(now_unix_ms(), "recorded_at")?,
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+/// Reject `tx_id` on this participant node if it already reached a terminal outcome or was
+/// superseded by a committed/moved-out transaction with `max_tx_id >= tx_id`.
+pub(super) fn check_tx_not_completed_or_superseded_conn(
+    conn: &Connection,
+    session_id_i64: i64,
+    tx_id: u64,
+) -> Result<(), SessionMoveError> {
+    let tx_id_i64 = u64_to_i64(tx_id, "tx_id")?;
+    let existing_outcome: Option<String> = conn
+        .query_row(
+            "SELECT outcome FROM session_move_tx_history
+             WHERE session_id = ?1 AND tx_id = ?2",
+            params![session_id_i64, tx_id_i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    if let Some(outcome) = existing_outcome {
+        return match outcome.as_str() {
+            "Aborted" => Err(SessionMoveError::AbortAlreadyDecided { tx_id }),
+            "Committed" | "MovedOut" => Err(SessionMoveError::CommitAlreadyDecided { tx_id }),
+            other => Err(SessionMoveError::Storage(SdkError::Internal(format!(
+                "corrupt outcome in session_move_tx_history: `{other}`"
+            )))),
+        };
+    }
+
+    let max_committed_opt: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(tx_id) FROM session_move_tx_history
+             WHERE session_id = ?1 AND outcome IN ('Committed', 'MovedOut')",
+            params![session_id_i64],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_err)?;
+    if let Some(max_committed_i64) = max_committed_opt {
+        let max_committed = i64_to_u64(max_committed_i64, "tx_id")?;
+        if tx_id <= max_committed {
+            return Err(SessionMoveError::CommitAlreadyDecided { tx_id });
+        }
+    }
+
+    Ok(())
+}
+
 pub(super) fn inspect_node_session_state(
     store: &SqliteSessionStore,
     session_id: SessionId,

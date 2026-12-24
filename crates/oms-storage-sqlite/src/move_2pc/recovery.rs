@@ -10,7 +10,7 @@ use super::{
     coordinator::TwoPhaseMoveCoordinator,
     error::SessionMoveError,
     node_state::inspect_node_session_state,
-    prepare::{freeze_source, prepare_dest_move_in},
+    prepare::{freeze_source, prepare_dest_move_in_checked},
 };
 use crate::{schema::MoveState, store::SqliteSessionStore};
 
@@ -94,7 +94,8 @@ pub fn execute_two_phase_session_move(
         Some(observed.lease_epoch),
     )?;
     coordinator.register_pending_move(&prepared_src)?;
-    let prepared_dst = prepare_dest_move_in(dest, tx_id, &prepared_src.bundle)?;
+    let prepared_dst =
+        prepare_dest_move_in_checked(coordinator, dest, tx_id, &prepared_src.bundle)?;
     let coord_rec =
         coordinator.record_commit_decision(source, dest, tx_id, session_id, new_dest_writer)?;
     let dest_header = commit_dest_move_in(coordinator, dest, tx_id, session_id, new_dest_writer)?;
@@ -225,7 +226,7 @@ mod tests {
     use crate::{
         move_2pc::{
             bundle::{SessionMoveBundle, SnapshotVersion},
-            prepare::prepare_source_move_out,
+            prepare::{prepare_dest_move_in, prepare_source_move_out},
         },
         schema::blob_ref_for_digest,
         store::SessionIdCounters,

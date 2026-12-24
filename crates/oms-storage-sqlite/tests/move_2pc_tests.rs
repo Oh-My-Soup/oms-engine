@@ -2018,3 +2018,126 @@ async fn cross_session_blob_scope_writes_do_not_brick_committed_move_and_ctx_sco
     assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
     assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
 }
+
+#[tokio::test]
+async fn delayed_replayed_prepare_dest_cannot_resurrect_dual_active_split_brain() {
+    let node1 = SqliteSessionStore::open_in_memory().unwrap();
+    let node2 = SqliteSessionStore::open_in_memory().unwrap();
+    let node3 = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(930);
+    let bid = BranchId::new(1);
+    let writer_1 = EngineId::new(11);
+    let writer_2 = EngineId::new(22);
+    let writer_3 = EngineId::new(33);
+
+    seed_rich_session(&node1, sid, bid, writer_1, LeaseEpoch::new(1)).await;
+
+    // 1. Process A starts Move 1 (node1 -> node2, tx_1) and pauses right before prepare_dest_move_in.
+    let tx_1 = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    let stale_prep =
+        prepare_source_move_out(&node1, tx_1, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&stale_prep).unwrap();
+
+    // 2. Process B retries tx_1 and finishes Move 1 (node1=MovedOut, node2=Active).
+    let hop1 = execute_two_phase_session_move(
+        &coordinator,
+        &node1,
+        &node2,
+        tx_1,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_2,
+    )
+    .unwrap();
+    assert_eq!(node1.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node2.move_state(sid).unwrap(), MoveState::Active);
+
+    // 3. Advance session on node2, then complete Move 2 (node2 -> node3, tx_2).
+    let node2_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_2,
+        expected_rev: hop1.committed_revision,
+        expected_lease_epoch: hop1.dest_active_epoch,
+    };
+    node2
+        .update_title(&node2_fence, "advanced on node2")
+        .unwrap();
+
+    let tx_2 = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(3))
+        .unwrap();
+    let hop2 = execute_two_phase_session_move(
+        &coordinator,
+        &node2,
+        &node3,
+        tx_2,
+        sid,
+        NodeId::new(2),
+        NodeId::new(3),
+        writer_3,
+    )
+    .unwrap();
+    assert_eq!(node2.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node3.move_state(sid).unwrap(), MoveState::Active);
+
+    // 4. Process A resumes with stale_prep (tx_1): every step MUST fail closed, never
+    //    resurrecting node2 as Active alongside node3!
+    let prep_err = prepare_dest_move_in(&node2, tx_1, &stale_prep.bundle)
+        .expect_err("delayed prepare_dest_move_in for superseded tx_1 must fail closed");
+    assert!(
+        matches!(
+            prep_err,
+            SessionMoveError::CommitAlreadyDecided { .. }
+                | SessionMoveError::Kernel(MoveKernelError::TxMismatch)
+        ),
+        "expected CommitAlreadyDecided or TxMismatch, got {prep_err:?}"
+    );
+    assert_eq!(
+        node2.move_state(sid).unwrap(),
+        MoveState::MovedOut,
+        "node2 MovedOut tombstone must not be overwritten by stale tx_1"
+    );
+
+    let coord_err = coordinator
+        .record_commit_decision(&node1, &node2, tx_1, sid, writer_2)
+        .expect_err("record_commit_decision for superseded tx_1 must fail closed");
+    assert!(
+        matches!(
+            coord_err,
+            SessionMoveError::CommitAlreadyDecided { .. }
+                | SessionMoveError::Kernel(MoveKernelError::TxMismatch)
+        ),
+        "expected CommitAlreadyDecided or TxMismatch, got {coord_err:?}"
+    );
+
+    let commit_err = commit_dest_move_in(&coordinator, &node2, tx_1, sid, writer_2)
+        .expect_err("commit_dest_move_in for superseded tx_1 must fail closed");
+    assert!(
+        matches!(
+            commit_err,
+            SessionMoveError::CommitAlreadyDecided { .. }
+                | SessionMoveError::Kernel(MoveKernelError::TxMismatch)
+        ),
+        "expected CommitAlreadyDecided or TxMismatch, got {commit_err:?}"
+    );
+
+    // Sole active owner remains node3 at the advanced revision.
+    assert_eq!(node1.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node2.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node3.move_state(sid).unwrap(), MoveState::Active);
+    let node3_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_3,
+        expected_rev: hop2.committed_revision,
+        expected_lease_epoch: hop2.dest_active_epoch,
+    };
+    node3
+        .update_title(&node3_fence, "sole active owner")
+        .unwrap();
+}
