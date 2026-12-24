@@ -361,10 +361,20 @@ fn stage_messages(
             if protected || !may_rewrite(msg, constraints) {
                 (msg.clone(), base_tokens, msg.clone(), base_tokens)
             } else {
-                let stage1 = compact_stage1_prune_tool_outputs(msg);
-                let stage1_tokens = estimate_message_tokens(&stage1).min(base_tokens);
-                let stage2 = compact_stage2_fold_reasoning(&stage1);
-                let stage2_tokens = estimate_message_tokens(&stage2).min(stage1_tokens);
+                let candidate_stage1 = compact_stage1_prune_tool_outputs(msg);
+                let candidate_stage1_tokens = estimate_message_tokens(&candidate_stage1);
+                let (stage1, stage1_tokens) = if candidate_stage1_tokens < base_tokens {
+                    (candidate_stage1, candidate_stage1_tokens)
+                } else {
+                    (msg.clone(), base_tokens)
+                };
+                let candidate_stage2 = compact_stage2_fold_reasoning(&stage1);
+                let candidate_stage2_tokens = estimate_message_tokens(&candidate_stage2);
+                let (stage2, stage2_tokens) = if candidate_stage2_tokens < stage1_tokens {
+                    (candidate_stage2, candidate_stage2_tokens)
+                } else {
+                    (stage1.clone(), stage1_tokens)
+                };
                 (stage1, stage1_tokens, stage2, stage2_tokens)
             };
         result.stage1.push(stage1);
@@ -437,9 +447,9 @@ fn compact_to_budget(
             });
         }
         stage = match stage {
-            ShakeStage::Stage0None
-            | ShakeStage::Stage1PruneOldToolOutputs
-            | ShakeStage::Stage2FoldThinkingTraces => ShakeStage::Stage3SummarizeMiddleSpan,
+            ShakeStage::Stage0None => ShakeStage::Stage1PruneOldToolOutputs,
+            ShakeStage::Stage1PruneOldToolOutputs => ShakeStage::Stage2FoldThinkingTraces,
+            ShakeStage::Stage2FoldThinkingTraces => ShakeStage::Stage3SummarizeMiddleSpan,
             ShakeStage::Stage3SummarizeMiddleSpan => ShakeStage::Stage4AggressiveTailOnly,
             ShakeStage::Stage4AggressiveTailOnly => {
                 return Err(RuntimeError::Kernel(
@@ -836,4 +846,205 @@ fn build_stage4_tail_only_projection(
     }
 
     retained
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{LogicalCallId, ToolOutput, ToolResultBlock};
+
+    use super::*;
+
+    fn text_msg(entry_id: u64, role: MessageRole, text: &str) -> CanonicalMessage {
+        CanonicalMessage {
+            entry_id,
+            parent_entry_id: entry_id.checked_sub(1).filter(|&parent| parent > 0),
+            turn_id: TurnId::new(entry_id),
+            role,
+            content: vec![ContentBlock::Text {
+                text: text.to_owned(),
+            }],
+            created_at_unix_ms: 1_750_000_000_000 + entry_id,
+            injection_receipts: Vec::new(),
+        }
+    }
+
+    fn short_tool_result_with_long_name(entry_id: u64) -> CanonicalMessage {
+        CanonicalMessage {
+            entry_id,
+            parent_entry_id: entry_id.checked_sub(1).filter(|&parent| parent > 0),
+            turn_id: TurnId::new(entry_id),
+            role: MessageRole::Tool,
+            content: vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(entry_id),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name:
+                    "org_namespace_subsystem_extremely_verbose_tool_identifier_that_bloats_pruned_placeholder"
+                        .to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput {
+                        content_blocks: vec![ContentBlock::Text {
+                            text: "ok".to_owned(),
+                        }],
+                        artifacts: Vec::new(),
+                        details_json: json!(true),
+                        is_error: false,
+                    },
+                },
+            })],
+            created_at_unix_ms: 1_750_000_000_000 + entry_id,
+            injection_receipts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stage_messages_preserves_exact_token_correspondence_and_skips_bloated_rewrites() {
+        let tiny_reasoning = CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(2),
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::Reasoning {
+                text: String::new(),
+                signature: None,
+            }],
+            created_at_unix_ms: 1_750_000_000_002,
+            injection_receipts: Vec::new(),
+        };
+        let messages = vec![
+            short_tool_result_with_long_name(1),
+            tiny_reasoning,
+            text_msg(3, MessageRole::User, "protected tail"),
+        ];
+        let groups = vec![0, 0, 0];
+        let protected = vec![false, false, true];
+        let staged = stage_messages(
+            &messages,
+            &groups,
+            &protected,
+            &ProjectionConstraints::default(),
+        )
+        .unwrap();
+
+        for (idx, item) in staged.items.iter().enumerate() {
+            assert_eq!(
+                item.stage1_tokens,
+                estimate_message_tokens(&staged.stage1[idx]),
+                "stage1_tokens must match actual staged.stage1[{idx}] tokens"
+            );
+            assert_eq!(
+                item.stage2_tokens,
+                estimate_message_tokens(&staged.stage2[idx]),
+                "stage2_tokens must match actual staged.stage2[{idx}] tokens"
+            );
+            assert!(item.stage1_tokens <= item.base_tokens);
+            assert!(item.stage2_tokens <= item.stage1_tokens);
+        }
+    }
+
+    #[test]
+    fn bloated_stage1_tool_output_does_not_skip_stage2_or_force_stage4_history_loss() {
+        let reasoning_turn = CanonicalMessage {
+            entry_id: 1,
+            parent_entry_id: None,
+            turn_id: TurnId::new(1),
+            role: MessageRole::Assistant,
+            content: vec![
+                ContentBlock::Reasoning {
+                    text: "r".repeat(600),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "answer".to_owned(),
+                },
+            ],
+            created_at_unix_ms: 1_750_000_000_001,
+            injection_receipts: Vec::new(),
+        };
+        let prunable_large_tool = CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(2),
+            role: MessageRole::Tool,
+            content: vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(2),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "read".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput {
+                        content_blocks: vec![ContentBlock::Text {
+                            text: "x".repeat(200),
+                        }],
+                        artifacts: Vec::new(),
+                        details_json: Value::Null,
+                        is_error: false,
+                    },
+                },
+            })],
+            created_at_unix_ms: 1_750_000_000_002,
+            injection_receipts: Vec::new(),
+        };
+        let bloated_tool_1 = short_tool_result_with_long_name(3);
+        let bloated_tool_2 = short_tool_result_with_long_name(4);
+        let tail = text_msg(5, MessageRole::User, "latest turn");
+        let messages = vec![
+            reasoning_turn,
+            prunable_large_tool,
+            bloated_tool_1,
+            bloated_tool_2,
+            tail,
+        ];
+        let groups = vec![0; messages.len()];
+        let protected = vec![false, false, false, false, true];
+
+        let staged = stage_messages(
+            &messages,
+            &groups,
+            &protected,
+            &ProjectionConstraints::default(),
+        )
+        .unwrap();
+
+        // Case 1: Pick a budget whose 80% ceiling fits `sum(item.stage1_tokens)` (which equals
+        // real Stage 1 once bloated rewrites are avoided, and fooled the clamped kernel into
+        // picking Stage 1 while real bloated Stage 1 overflowed and jumped straight to Stage 3).
+        let planned_stage1: u64 = staged.items.iter().map(|item| item.stage1_tokens).sum();
+        let stage1_limit = (planned_stage1.saturating_mul(100) / 80).saturating_add(2);
+        let compacted_s1 = compact_to_budget(&messages, &staged, BranchId::new(1), stage1_limit)
+            .expect("stage 1/2 compaction must succeed without dropping turns");
+        assert!(
+            matches!(
+                compacted_s1.stage,
+                ShakeStage::Stage1PruneOldToolOutputs | ShakeStage::Stage2FoldThinkingTraces
+            ),
+            "must stay in Stage 1 or Stage 2 instead of skipping to Stage 3/4, got {:?}",
+            compacted_s1.stage
+        );
+        assert_eq!(compacted_s1.messages.len(), messages.len());
+
+        // Case 2: Pick a tighter budget where Stage 3's kernel-planned suffix (entries 3, 4, 5 +
+        // summary) fits based on `item.stage2_tokens`, proving Stage 3 does not spuriously
+        // escalate to Stage 4 due to clamped bloated messages.
+        let planned_suffix: u64 = staged.items[2..]
+            .iter()
+            .map(|item| item.stage2_tokens)
+            .sum();
+        let stub = build_compaction_summary_message(&[&messages[0]], 1, TurnId::new(1));
+        let needed = planned_suffix
+            .saturating_add(estimate_message_tokens(&stub))
+            .saturating_add(8);
+        let stage3_limit = (needed.saturating_mul(100) / 80).saturating_add(2);
+        let compacted_s3 = compact_to_budget(&messages, &staged, BranchId::new(1), stage3_limit)
+            .expect("stage 3 compaction must succeed");
+        assert_eq!(
+            compacted_s3.stage,
+            ShakeStage::Stage3SummarizeMiddleSpan,
+            "Stage 3 must keep valid unprotected suffix instead of escalating to Stage 4"
+        );
+        assert!(
+            compacted_s3.messages.iter().any(|msg| msg.entry_id == 3),
+            "unprotected suffix entry 3 must be retained in Stage 3"
+        );
+    }
 }
