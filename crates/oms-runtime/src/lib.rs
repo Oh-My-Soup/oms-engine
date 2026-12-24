@@ -32,11 +32,17 @@ mod replay_payloads;
 pub mod tool_host;
 
 pub use coordinator::{
-    ActiveRunHandle, ApprovalPolicyConfig, AutoApproveTrustedChannel, CompactionResult,
-    ContributionBlobLoader, DEFAULT_EVENT_CHANNEL_CAPACITY, DenyAllApprovalChannel,
-    InMemoryBlobLoader, ObserverLosses, PreToolIoHook, RecoveredEffect, RecoveryReport,
-    SessionCoordinator, SessionCoordinatorBuilder, SessionCoordinatorConfig, TurnSummary,
-    UserMessageState, erase_memory_scope,
+    ActiveRunHandle, ApprovalPolicyConfig, AutoApproveTrustedChannel, CheckpointRecord,
+    CompactionPolicyConfig, CompactionRequest, CompactionResult, CompactionSummarizer,
+    CompactionSummaryOutput, CompactionSummaryRequest, ContributionBlobLoader,
+    DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO, DEFAULT_COMPACTION_RESERVE_TOKENS,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, DenyAllApprovalChannel, FallbackTarget,
+    HandoffCompactionContext, HandoffCompactionDecision, HandoffCompactionHook, InMemoryBlobLoader,
+    LocalHandoffSummarizer, MAX_FALLBACK_TARGETS, ObserverLosses, PreToolIoHook,
+    ProviderCompactionSummarizer, RecoveredEffect, RecoveryReport, RetryDelayMode,
+    RetryFallbackChain, RewindResult, SessionCoordinator, SessionCoordinatorBuilder,
+    SessionCoordinatorConfig, TurnSummary, UserMessageState, erase_memory_scope,
+    is_context_overflow_error, is_retryable_provider_error,
 };
 pub use error::{CrashFaultPoint, RuntimeError};
 pub use kernel_bridge::{

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use oms_contracts::CanonicalMessage;
 use serde_json::{Value, json};
 
-use super::{compact_stage1_prune_tool_outputs, compact_stage2_fold_reasoning};
+use super::staging::{compact_stage1_prune_tool_outputs, compact_stage2_fold_reasoning};
 
 pub(super) const EPOCH_KIND: &str = "compaction_epoch";
 pub(super) const PROJECTION_FIELD: &str = "projection";

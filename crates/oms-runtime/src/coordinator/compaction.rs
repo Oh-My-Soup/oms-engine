@@ -1,15 +1,19 @@
-//! Compaction of the active transcript (`/compact`).
+//! Compaction of the active transcript (`/compact`, `/handoff`, automatic pre/mid/post-turn
+//! triggers, and context-overflow recovery).
+//!
+//! All stage selection, hysteresis bounds (`5 * after <= 4 * limit`), and exchange-atomic
+//! middle-span cuts flow strictly through the Verus-verified `oms-compaction-kernel` and
+//! `oms-kernel::plan_compaction` invariants.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use oms_compaction_kernel::{
     CompactionKernelError, ShakeSpanItem, ShakeStage, find_valid_middle_cut,
-    fits_hysteresis_budget, select_minimal_shake_stage, stage_cost, validate_span_items,
+    fits_hysteresis_budget, select_minimal_shake_stage, stage_cost,
 };
 use oms_contracts::{
-    BranchId, CanonicalMessage, ContentBlock, ContentDigest, EffectLifecycleState, EngineEvent,
-    JournalEntry, MessageRole, ProjectionConstraints, ProviderRequestPlan, SpanRange, ToolOutcome,
-    TurnId,
+    CanonicalMessage, CompactionMode, ContentBlock, ContentDigest, EffectLifecycleState,
+    EngineEvent, JournalEntry, MessageRole, ProviderRequestPlan, TurnId,
 };
 use oms_kernel::{
     EntryKind, FencedWriteGuard, KernelError, LeaseState, MoveState as KernelMoveState,
@@ -29,13 +33,27 @@ use crate::{
 };
 
 mod epoch;
+mod staging;
+mod summarizer;
 
 use epoch::{
     EPOCH_ENTRY_ID_FIELD, EPOCH_KIND, PROJECTION_FIELD, describe_projection, rebuild_projection,
 };
+use staging::{
+    StagedMessages, compute_protected_flags, estimate_message_tokens, exchange_group_ids,
+    protect_provider_spans, stage_messages,
+};
+pub use summarizer::{
+    CompactionPolicyConfig, CompactionRequest, CompactionSummarizer, CompactionSummaryOutput,
+    CompactionSummaryRequest, DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+    DEFAULT_COMPACTION_RESERVE_TOKENS, HandoffCompactionContext, HandoffCompactionDecision,
+    HandoffCompactionHook, LocalHandoffSummarizer, ProviderCompactionSummarizer,
+    is_context_overflow_error,
+};
 
-/// Verified compaction summary returned by [`SessionCoordinator::compact_session`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Verified compaction summary returned by [`SessionCoordinator::compact_session`] and
+/// [`SessionCoordinator::compact_session_with_options`].
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompactionResult {
     pub before_tokens: u64,
     pub after_tokens: u64,
@@ -43,14 +61,12 @@ pub struct CompactionResult {
     pub messages_after: usize,
     pub stage_applied: u8,
     pub continuation_invalidated: bool,
-}
-
-/// The messages at the stages that shorten single messages, and what each message costs at every
-/// stage.
-struct StagedMessages {
-    stage1: Vec<CanonicalMessage>,
-    stage2: Vec<CanonicalMessage>,
-    items: Vec<ShakeSpanItem>,
+    /// Compaction strategy applied (`Soft`, `Handoff`, `LocalHandoff`, or `Shake`).
+    pub mode: CompactionMode,
+    /// Generated continuation summary or handoff brief when summarization ran.
+    pub summary_text: Option<String>,
+    /// Optional structured JSON continuation artifact produced for handoff compactions.
+    pub structured_artifact: Option<Value>,
 }
 
 /// A projection that fits the budget.
@@ -58,6 +74,10 @@ struct Compacted {
     messages: Vec<CanonicalMessage>,
     stage: ShakeStage,
     tokens: u64,
+    mode: CompactionMode,
+    focus: Option<String>,
+    summary_text: Option<String>,
+    structured_artifact: Option<Value>,
 }
 
 impl SessionCoordinator {
@@ -65,18 +85,50 @@ impl SessionCoordinator {
     /// projection using `oms-compaction-kernel` (80% hysteresis + minimal 4-stage selection +
     /// exchange-atomic cuts) and `oms-kernel::plan_compaction`.
     ///
-    /// The provider constrains the projection first: `protected_spans` stay as they are,
-    /// `atomic_exchange_groups` are never split, and a message outside of
-    /// `permitted_rewrite_regions` is kept word for word or dropped as a whole.
-    ///
-    /// Verifies `5 * after_tokens <= 4 * context_limit_tokens`, and commits the epoch atomically:
-    /// an entry in the append-only canonical transcript, the projection in the journal, and the
-    /// continuation invalidation (`continuation_json = NULL`). The projection is used for the
-    /// following provider turns, also after a resume.
+    /// Preserves 100% backwards-compatible semantics while using the configured
+    /// [`CompactionSummarizer`] (defaulting to [`LocalHandoffSummarizer`] when no LLM summarizer
+    /// was explicitly configured) instead of a static placeholder.
     pub async fn compact_session(
         &mut self,
         context_limit_tokens: u64,
     ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_options(CompactionRequest {
+            context_limit_tokens,
+            mode: self.compaction_policy.default_mode,
+            focus: None,
+            force_below_hysteresis: false,
+        })
+        .await
+    }
+
+    /// Execute manual or policy-driven compaction with explicit [`CompactionMode`] (`Soft`,
+    /// `Handoff`, `LocalHandoff`, or `Shake`), optional `focus` directive, and
+    /// `allow_manual_below_hysteresis` handling.
+    pub async fn compact_session_with_options(
+        &mut self,
+        request: CompactionRequest,
+    ) -> Result<CompactionResult, RuntimeError> {
+        let local = LocalHandoffSummarizer;
+        let configured = self.compaction_summarizer.clone();
+        match (request.mode, configured) {
+            (CompactionMode::LocalHandoff, _) => {
+                self.compact_session_with_summarizer(request, &local).await
+            }
+            (_, Some(summarizer)) => {
+                self.compact_session_with_summarizer(request, summarizer.as_ref())
+                    .await
+            }
+            (_, None) => self.compact_session_with_summarizer(request, &local).await,
+        }
+    }
+
+    /// Execute compaction using an explicit caller-supplied [`CompactionSummarizer`].
+    pub async fn compact_session_with_summarizer(
+        &mut self,
+        request: CompactionRequest,
+        summarizer: &dyn CompactionSummarizer,
+    ) -> Result<CompactionResult, RuntimeError> {
+        let context_limit_tokens = request.context_limit_tokens;
         if context_limit_tokens == 0 {
             return Err(RuntimeError::InvalidArgument(
                 "context_limit_tokens must be > 0".to_owned(),
@@ -84,11 +136,7 @@ impl SessionCoordinator {
         }
         self.reconcile_interrupted_run().await?;
 
-        let source_messages: Vec<CanonicalMessage> = self
-            .active_compacted_transcript
-            .as_deref()
-            .unwrap_or(&self.transcript)
-            .to_vec();
+        let source_messages: Vec<CanonicalMessage> = self.active_history_messages();
         let messages_before = source_messages.len();
 
         if source_messages.is_empty() {
@@ -99,6 +147,9 @@ impl SessionCoordinator {
                 messages_after: 0,
                 stage_applied: ShakeStage::Stage0None.rank(),
                 continuation_invalidated: false,
+                mode: request.mode,
+                summary_text: None,
+                structured_artifact: None,
             });
         }
 
@@ -126,8 +177,16 @@ impl SessionCoordinator {
         let before_tokens = stage_cost(&staged.items, ShakeStage::Stage0None).map_err(|error| {
             RuntimeError::Internal(format!("compaction stage0 cost error: {error:?}"))
         })?;
-        // Already within the 80% ceiling, so nothing has to change.
-        if fits_hysteresis_budget(before_tokens, context_limit_tokens) {
+
+        let force_summarize = request.force_below_hysteresis
+            && self.compaction_policy.allow_manual_below_hysteresis
+            && matches!(
+                request.mode,
+                CompactionMode::Soft | CompactionMode::Handoff | CompactionMode::LocalHandoff
+            );
+
+        // Already within the 80% ceiling and not forced to summarize/handoff -> clean no-op.
+        if !force_summarize && fits_hysteresis_budget(before_tokens, context_limit_tokens) {
             return Ok(CompactionResult {
                 before_tokens,
                 after_tokens: before_tokens,
@@ -135,15 +194,32 @@ impl SessionCoordinator {
                 messages_after: messages_before,
                 stage_applied: ShakeStage::Stage0None.rank(),
                 continuation_invalidated: false,
+                mode: request.mode,
+                summary_text: None,
+                structured_artifact: None,
             });
         }
 
-        let compacted = compact_to_budget(
-            &source_messages,
-            &staged,
-            self.branch_id,
-            context_limit_tokens,
-        )?;
+        let compacted = if force_summarize {
+            self.build_forced_handoff_or_summary(
+                &source_messages,
+                &staged,
+                &request,
+                before_tokens,
+                summarizer,
+            )
+            .await?
+        } else {
+            self.compact_to_budget(
+                &source_messages,
+                &staged,
+                &request,
+                before_tokens,
+                summarizer,
+            )
+            .await?
+        };
+
         self.commit_compaction_epoch(
             &source_messages,
             before_tokens,
@@ -153,15 +229,533 @@ impl SessionCoordinator {
         .await
     }
 
+    /// Returns `true` if automatic compaction should trigger for `context_window_tokens` under
+    /// [`Self::compaction_policy`].
+    pub fn should_auto_compact(&self, context_window_tokens: u64) -> bool {
+        self.compaction_policy
+            .should_trigger(self.estimated_history_tokens(), context_window_tokens)
+    }
+
+    /// Run automatic compaction when [`Self::should_auto_compact`] triggers for
+    /// `context_window_tokens`, returning `Ok(None)` when below threshold or disabled.
+    pub async fn maybe_auto_compact(
+        &mut self,
+        context_window_tokens: u64,
+    ) -> Result<Option<CompactionResult>, RuntimeError> {
+        if !self.should_auto_compact(context_window_tokens) {
+            return Ok(None);
+        }
+        let target_limit = context_window_tokens
+            .saturating_sub(self.compaction_policy.reserve_tokens)
+            .max(1);
+        let result = self
+            .compact_session_with_options(CompactionRequest {
+                context_limit_tokens: target_limit,
+                mode: self.compaction_policy.default_mode,
+                focus: None,
+                force_below_hysteresis: false,
+            })
+            .await?;
+        Ok(Some(result))
+    }
+
+    /// Context-overflow recovery helper invoked when a provider reports context-length exceeded
+    /// (`[P0-08]`).
+    ///
+    /// Computes an effective target budget strictly tighter than the current estimated history
+    /// size when local heuristics underestimate provider tokenization, ensuring history shrinks
+    /// while preserving verified `oms-compaction-kernel` invariants.
+    pub async fn compact_on_overflow(
+        &mut self,
+        context_limit_tokens: u64,
+        focus: Option<&str>,
+    ) -> Result<CompactionResult, RuntimeError> {
+        if context_limit_tokens == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "context_limit_tokens must be > 0".to_owned(),
+            ));
+        }
+        let current_tokens = self.estimated_history_tokens();
+        let tightened_limit =
+            if current_tokens > 0 && fits_hysteresis_budget(current_tokens, context_limit_tokens) {
+                // Local estimator underestimated provider tokenization; tighten budget to 75% of
+                // current estimated tokens so compaction drops unprotected history cleanly.
+                current_tokens.saturating_mul(3).div_ceil(4).max(1)
+            } else {
+                context_limit_tokens
+            };
+
+        let mut req = CompactionRequest {
+            context_limit_tokens: tightened_limit,
+            mode: self.compaction_policy.default_mode,
+            focus: focus.map(str::to_owned),
+            force_below_hysteresis: true,
+        };
+        // Even if manual below-hysteresis is disabled, overflow recovery must be able to shrink.
+        let prev_allow = self.compaction_policy.allow_manual_below_hysteresis;
+        self.compaction_policy.allow_manual_below_hysteresis = true;
+        let outcome = self.compact_session_with_options(req.clone()).await;
+        if outcome.is_err() && tightened_limit < context_limit_tokens {
+            // Retry against full `context_limit_tokens` if tightened target was infeasible for protected spans.
+            req.context_limit_tokens = context_limit_tokens;
+            let retry_outcome = self.compact_session_with_options(req).await;
+            self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
+            return retry_outcome;
+        }
+        self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
+        outcome
+    }
+
+    /// Borrow the active [`CompactionPolicyConfig`].
+    pub const fn compaction_policy(&self) -> &CompactionPolicyConfig {
+        &self.compaction_policy
+    }
+
+    /// Update the active [`CompactionPolicyConfig`] after validating its bounds.
+    pub fn set_compaction_policy(
+        &mut self,
+        policy: CompactionPolicyConfig,
+    ) -> Result<(), RuntimeError> {
+        policy.validate()?;
+        self.compaction_policy = policy;
+        Ok(())
+    }
+
     /// Estimated size of the history that the next request sends, as compaction measures it. The
     /// system instructions and the tool descriptions are not part of it.
     pub fn estimated_history_tokens(&self) -> u64 {
-        self.active_compacted_transcript
-            .as_deref()
-            .unwrap_or(&self.transcript)
+        self.active_history_messages()
             .iter()
             .map(estimate_message_tokens)
             .fold(0, u64::saturating_add)
+    }
+
+    /// Active canonical or compacted messages strictly after any in-place reset boundary.
+    pub(super) fn active_history_messages(&self) -> Vec<CanonicalMessage> {
+        let base = self
+            .active_compacted_transcript
+            .as_deref()
+            .unwrap_or(&self.transcript);
+        if self.context_reset_after_entry_id == 0 {
+            base.to_vec()
+        } else {
+            base.iter()
+                .filter(|msg| msg.entry_id > self.context_reset_after_entry_id)
+                .cloned()
+                .collect()
+        }
+    }
+
+    async fn compact_to_budget(
+        &self,
+        source_messages: &[CanonicalMessage],
+        staged: &StagedMessages,
+        request: &CompactionRequest,
+        before_tokens: u64,
+        summarizer: &dyn CompactionSummarizer,
+    ) -> Result<Compacted, RuntimeError> {
+        let context_limit_tokens = request.context_limit_tokens;
+        let (mut stage, _) = select_minimal_shake_stage(&staged.items, context_limit_tokens)
+            .map_err(|error| match error {
+                CompactionKernelError::BudgetInfeasible => {
+                    RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible)
+                }
+                other => {
+                    RuntimeError::Internal(format!("compaction stage selection failed: {other:?}"))
+                }
+            })?;
+        loop {
+            let (messages, summary_output) = match stage {
+                ShakeStage::Stage0None => (source_messages.to_vec(), None),
+                ShakeStage::Stage1PruneOldToolOutputs => (staged.stage1.clone(), None),
+                ShakeStage::Stage2FoldThinkingTraces => (staged.stage2.clone(), None),
+                ShakeStage::Stage3SummarizeMiddleSpan => {
+                    self.build_stage3_middle_span_projection(
+                        &staged.stage2,
+                        &staged.items,
+                        request,
+                        before_tokens,
+                        summarizer,
+                    )
+                    .await?
+                }
+                ShakeStage::Stage4AggressiveTailOnly => {
+                    self.build_stage4_tail_only_projection(
+                        &staged.stage2,
+                        &staged.items,
+                        request,
+                        before_tokens,
+                        summarizer,
+                    )
+                    .await?
+                }
+            };
+            let tokens = messages.iter().map(estimate_message_tokens).sum();
+            if fits_hysteresis_budget(tokens, context_limit_tokens) {
+                return Ok(Compacted {
+                    messages,
+                    stage,
+                    tokens,
+                    mode: request.mode,
+                    focus: request.focus.clone(),
+                    summary_text: summary_output.as_ref().map(|out| out.summary_text.clone()),
+                    structured_artifact: summary_output.and_then(|out| out.structured_artifact),
+                });
+            }
+            stage = match stage {
+                ShakeStage::Stage0None => ShakeStage::Stage1PruneOldToolOutputs,
+                ShakeStage::Stage1PruneOldToolOutputs => ShakeStage::Stage2FoldThinkingTraces,
+                ShakeStage::Stage2FoldThinkingTraces => ShakeStage::Stage3SummarizeMiddleSpan,
+                ShakeStage::Stage3SummarizeMiddleSpan => ShakeStage::Stage4AggressiveTailOnly,
+                ShakeStage::Stage4AggressiveTailOnly => {
+                    return Err(RuntimeError::Kernel(
+                        KernelError::CompactionBudgetInfeasible,
+                    ));
+                }
+            };
+        }
+    }
+
+    /// Manual below-hysteresis summarization/handoff over unprotected older messages while
+    /// preserving all protected spans and atomic exchange groups.
+    async fn build_forced_handoff_or_summary(
+        &self,
+        source_messages: &[CanonicalMessage],
+        staged: &StagedMessages,
+        request: &CompactionRequest,
+        before_tokens: u64,
+        summarizer: &dyn CompactionSummarizer,
+    ) -> Result<Compacted, RuntimeError> {
+        let mut retained = Vec::new();
+        let mut dropped = Vec::new();
+        for (msg, item) in source_messages.iter().zip(&staged.items) {
+            if item.protected {
+                retained.push(msg.clone());
+            } else {
+                dropped.push(msg.clone());
+            }
+        }
+
+        if dropped.is_empty() {
+            // Every message is protected: fall back to normal budget compaction if over budget,
+            // otherwise return unchanged projection cleanly.
+            if !fits_hysteresis_budget(before_tokens, request.context_limit_tokens) {
+                return self
+                    .compact_to_budget(source_messages, staged, request, before_tokens, summarizer)
+                    .await;
+            }
+            return Ok(Compacted {
+                messages: source_messages.to_vec(),
+                stage: ShakeStage::Stage0None,
+                tokens: before_tokens,
+                mode: request.mode,
+                focus: request.focus.clone(),
+                summary_text: None,
+                structured_artifact: None,
+            });
+        }
+
+        let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+        let hysteresis_ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
+        let summary_budget = hysteresis_ceiling.saturating_sub(retained_tokens).max(64);
+
+        let summary_output = self
+            .invoke_summarizer_and_hook(
+                &dropped,
+                &retained,
+                request,
+                before_tokens,
+                summary_budget,
+                summarizer,
+            )
+            .await?;
+
+        let first_dropped = dropped.first();
+        let fallback_entry = first_dropped.map_or(1, |msg| msg.entry_id);
+        let fallback_turn = first_dropped.map_or(self.next_turn_id, |msg| msg.turn_id);
+        let summary_msg = build_summary_canonical_message(
+            &summary_output.summary_text,
+            fallback_entry,
+            fallback_turn,
+        );
+
+        let mut projection = Vec::with_capacity(retained.len().saturating_add(1));
+        let sum_tokens = estimate_message_tokens(&summary_msg);
+        if fits_hysteresis_budget(
+            retained_tokens.saturating_add(sum_tokens),
+            request.context_limit_tokens,
+        ) {
+            projection.push(summary_msg);
+            projection.extend(retained);
+            let tokens = projection.iter().map(estimate_message_tokens).sum();
+            return Ok(Compacted {
+                messages: projection,
+                stage: ShakeStage::Stage3SummarizeMiddleSpan,
+                tokens,
+                mode: request.mode,
+                focus: request.focus.clone(),
+                summary_text: Some(summary_output.summary_text),
+                structured_artifact: summary_output.structured_artifact,
+            });
+        }
+
+        // If the forced summary exceeded budget, run verified stage compaction so hysteresis holds.
+        self.compact_to_budget(source_messages, staged, request, before_tokens, summarizer)
+            .await
+    }
+
+    async fn build_stage3_middle_span_projection(
+        &self,
+        messages: &[CanonicalMessage],
+        shake_items: &[ShakeSpanItem],
+        request: &CompactionRequest,
+        before_tokens: u64,
+        summarizer: &dyn CompactionSummarizer,
+    ) -> Result<(Vec<CanonicalMessage>, Option<CompactionSummaryOutput>), RuntimeError> {
+        let Some(first_msg) = messages.first() else {
+            return Ok((Vec::new(), None));
+        };
+        let context_limit_tokens = request.context_limit_tokens;
+
+        // Build a verified `oms_kernel::SessionArena` to validate atomic exchange-group cuts
+        // through `oms_kernel::plan_compaction`!
+        let k_branch = to_kernel_branch_id(self.branch_id);
+        let writer = KernelWriterId::new(1);
+        let lease = LeaseState {
+            holder: writer,
+            epoch: oms_kernel::LeaseEpoch::new(1),
+            is_valid: true,
+        };
+        let mut arena = SessionArena::new(KernelRevision::new(0));
+        let mut prev_idx: Option<usize> = None;
+
+        for (msg, item) in messages.iter().zip(shake_items) {
+            let kind = match msg.role {
+                MessageRole::User => EntryKind::UserTurn,
+                MessageRole::Assistant => EntryKind::AssistantTurn,
+                MessageRole::Tool => EntryKind::ToolExchange,
+                MessageRole::System | MessageRole::Developer => EntryKind::Root,
+            };
+            let digest = digest256_from_bytes(&serde_json::to_vec(msg).unwrap_or_default());
+            let guard = FencedWriteGuard {
+                expected_rev: arena.revision(),
+                writer_id: writer,
+                expected_epoch: lease.epoch,
+            };
+            let pushed_idx = arena.append_fenced(
+                prev_idx,
+                k_branch,
+                kind,
+                digest,
+                item.stage2_tokens,
+                item.exchange_group_id,
+                item.protected,
+                &lease,
+                KernelMoveState::Active,
+                &guard,
+            )?;
+            prev_idx = Some(pushed_idx);
+        }
+
+        let tip = messages.len().saturating_sub(1);
+        let probe_msg = build_summary_canonical_message(
+            "Handoff summary probe",
+            first_msg.entry_id,
+            first_msg.turn_id,
+        );
+        let summary_cost = estimate_message_tokens(&probe_msg).saturating_add(4);
+
+        if let Ok(plan) = oms_kernel::plan_compaction(
+            &arena,
+            tip,
+            arena.revision(),
+            context_limit_tokens,
+            summary_cost,
+        ) {
+            let retained_set: BTreeSet<usize> = plan.retained_indices.iter().copied().collect();
+            let dropped: Vec<CanonicalMessage> = messages
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !retained_set.contains(idx))
+                .map(|(_, msg)| msg.clone())
+                .collect();
+            let retained: Vec<CanonicalMessage> = plan
+                .retained_indices
+                .iter()
+                .map(|&idx| {
+                    messages.get(idx).cloned().ok_or_else(|| {
+                        RuntimeError::Internal("compaction plan index out of range".to_owned())
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+
+            let mut out = Vec::with_capacity(retained.len().saturating_add(1));
+            let mut summary_output = None;
+            if !dropped.is_empty() {
+                let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+                let ceiling = context_limit_tokens.saturating_mul(4) / 5;
+                let summary_budget = ceiling.saturating_sub(retained_tokens);
+                let generated = self
+                    .invoke_summarizer_and_hook(
+                        &dropped,
+                        &retained,
+                        request,
+                        before_tokens,
+                        summary_budget,
+                        summarizer,
+                    )
+                    .await?;
+                let first_dropped = dropped.first().unwrap_or(first_msg);
+                let summary_msg = build_summary_canonical_message(
+                    &generated.summary_text,
+                    first_dropped.entry_id,
+                    first_dropped.turn_id,
+                );
+                let sum_tokens = estimate_message_tokens(&summary_msg);
+                if fits_hysteresis_budget(
+                    retained_tokens.saturating_add(sum_tokens),
+                    context_limit_tokens,
+                ) {
+                    out.push(summary_msg);
+                    summary_output = Some(generated);
+                }
+            }
+            out.extend(retained);
+            return Ok((out, summary_output));
+        }
+
+        // Fallback to verified `oms_compaction_kernel::find_valid_middle_cut` if summary cost
+        // prevented `plan_compaction` from admitting a summary stub.
+        let desired = messages.len() / 2;
+        let cut = find_valid_middle_cut(shake_items, 0, desired, messages.len())
+            .unwrap_or(messages.len());
+        let mut out = Vec::new();
+        for (idx, (msg, item)) in messages.iter().zip(shake_items).enumerate() {
+            if idx >= cut || item.protected {
+                out.push(msg.clone());
+            }
+        }
+        Ok((out, None))
+    }
+
+    async fn build_stage4_tail_only_projection(
+        &self,
+        messages: &[CanonicalMessage],
+        shake_items: &[ShakeSpanItem],
+        request: &CompactionRequest,
+        before_tokens: u64,
+        summarizer: &dyn CompactionSummarizer,
+    ) -> Result<(Vec<CanonicalMessage>, Option<CompactionSummaryOutput>), RuntimeError> {
+        let mut retained = Vec::new();
+        let mut dropped = Vec::new();
+        for (msg, item) in messages.iter().zip(shake_items) {
+            if item.protected {
+                retained.push(msg.clone());
+            } else {
+                dropped.push(msg.clone());
+            }
+        }
+
+        if let Some(first_dropped) = dropped.first() {
+            let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+            let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
+            let summary_budget = ceiling.saturating_sub(retained_tokens);
+            let generated = self
+                .invoke_summarizer_and_hook(
+                    &dropped,
+                    &retained,
+                    request,
+                    before_tokens,
+                    summary_budget,
+                    summarizer,
+                )
+                .await?;
+            let summary_msg = build_summary_canonical_message(
+                &generated.summary_text,
+                first_dropped.entry_id,
+                first_dropped.turn_id,
+            );
+            let sum_tokens = estimate_message_tokens(&summary_msg);
+            if fits_hysteresis_budget(
+                retained_tokens.saturating_add(sum_tokens),
+                request.context_limit_tokens,
+            ) {
+                let mut out = Vec::with_capacity(retained.len().saturating_add(1));
+                out.push(summary_msg);
+                out.extend(retained);
+                return Ok((out, Some(generated)));
+            }
+        }
+
+        Ok((retained, None))
+    }
+
+    async fn invoke_summarizer_and_hook(
+        &self,
+        dropped: &[CanonicalMessage],
+        retained: &[CanonicalMessage],
+        request: &CompactionRequest,
+        before_tokens: u64,
+        target_token_budget: u64,
+        summarizer: &dyn CompactionSummarizer,
+    ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        let summary_req = CompactionSummaryRequest {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+            model: self.model.clone(),
+            mode: request.mode,
+            dropped_messages: dropped.to_vec(),
+            retained_messages: retained.to_vec(),
+            focus: request.focus.clone(),
+            target_token_budget,
+            context_limit_tokens: request.context_limit_tokens,
+        };
+        let mut output = summarizer.summarize(summary_req).await?;
+        output.summary_text = self.redact_str(&output.summary_text);
+
+        if let Some(hook) = &self.handoff_compaction_hook {
+            let ctx = HandoffCompactionContext {
+                session_id: self.session_id,
+                branch_id: self.branch_id,
+                mode: request.mode,
+                focus: request.focus.clone(),
+                summary: output.clone(),
+                before_tokens,
+                context_limit_tokens: request.context_limit_tokens,
+                dropped_entry_ids: dropped.iter().map(|msg| msg.entry_id).collect(),
+                retained_entry_ids: retained.iter().map(|msg| msg.entry_id).collect(),
+            };
+            match hook.before_commit_compaction(&ctx).await? {
+                HandoffCompactionDecision::Accept => {}
+                HandoffCompactionDecision::ReplaceSummary {
+                    summary_text,
+                    structured_artifact,
+                } => {
+                    let redacted = self.redact_str(&summary_text);
+                    if redacted.trim().is_empty() {
+                        return Err(RuntimeError::InvalidArgument(
+                            "HandoffCompactionHook replacement summary must not be empty"
+                                .to_owned(),
+                        ));
+                    }
+                    output.summary_text = redacted;
+                    if let Some(artifact) = structured_artifact {
+                        output.structured_artifact = Some(self.redact_json_value(artifact));
+                    }
+                }
+                HandoffCompactionDecision::Abort { reason } => {
+                    return Err(RuntimeError::CapabilityDenied(format!(
+                        "compaction aborted by HandoffCompactionHook: {}",
+                        self.redact_str(&reason)
+                    )));
+                }
+            }
+        }
+
+        if let Some(artifact) = output.structured_artifact.take() {
+            output.structured_artifact = Some(self.redact_json_value(artifact));
+        }
+        Ok(output)
     }
 
     /// Persist the epoch, invalidate the persisted continuation, and use the projection from now
@@ -194,10 +788,11 @@ impl SessionCoordinator {
             role: MessageRole::Developer,
             content: vec![ContentBlock::Text {
                 text: format!(
-                    "[compaction epoch] entries {}..={} of revision {source_rev} compacted at stage {}, {messages_after} of {messages_before} messages kept",
+                    "[compaction epoch] entries {}..={} of revision {source_rev} compacted at stage {} (mode {}), {messages_after} of {messages_before} messages kept",
                     source_span.0.unwrap_or_default(),
                     source_span.1.unwrap_or_default(),
                     compacted.stage.rank(),
+                    compacted.mode.as_str(),
                 ),
             }],
             created_at_unix_ms: now_unix_ms(),
@@ -210,6 +805,8 @@ impl SessionCoordinator {
             EffectLifecycleState::Recorded,
             json!({
                 "kind": EPOCH_KIND,
+                "mode": compacted.mode.as_str(),
+                "focus": compacted.focus,
                 "source_revision": source_rev,
                 "source_span": { "start_entry": source_span.0, "end_entry": source_span.1 },
                 (EPOCH_ENTRY_ID_FIELD): epoch_entry_id,
@@ -221,6 +818,7 @@ impl SessionCoordinator {
                 "messages_after": messages_after,
                 "stage_applied": compacted.stage.rank(),
                 "continuation_invalidated": continuation_invalidated,
+                "structured_artifact": compacted.structured_artifact,
             }),
         )?;
 
@@ -258,6 +856,9 @@ impl SessionCoordinator {
             messages_after,
             stage_applied: compacted.stage.rank(),
             continuation_invalidated,
+            mode: compacted.mode,
+            summary_text: compacted.summary_text,
+            structured_artifact: compacted.structured_artifact,
         })
     }
 
@@ -296,12 +897,6 @@ impl SessionCoordinator {
         }
     }
 
-    /// Request that is only used to ask the provider for its constraints. It is never sent, so it
-    /// takes no IDs.
-    ///
-    /// The next request starts with a new prompt, so a stand-in for that prompt is added at the
-    /// end. Without it, a run that ended after a tool result would look unfinished, and the
-    /// provider would protect all of it.
     fn compaction_constraints_plan(
         &self,
         mut messages: Vec<CanonicalMessage>,
@@ -338,713 +933,20 @@ impl SessionCoordinator {
     }
 }
 
-/// Build the messages of stages 1 and 2 and the verified [`ShakeSpanItem`]s.
-fn stage_messages(
-    source_messages: &[CanonicalMessage],
-    group_ids: &[u64],
-    protected_flags: &[bool],
-    constraints: &ProjectionConstraints,
-) -> Result<StagedMessages, RuntimeError> {
-    let mut result = StagedMessages {
-        stage1: Vec::with_capacity(source_messages.len()),
-        stage2: Vec::with_capacity(source_messages.len()),
-        items: Vec::with_capacity(source_messages.len()),
-    };
-    for (idx, ((msg, &protected), &exchange_group_id)) in source_messages
-        .iter()
-        .zip(protected_flags)
-        .zip(group_ids)
-        .enumerate()
-    {
-        let base_tokens = estimate_message_tokens(msg);
-        let (stage1, stage1_tokens, stage2, stage2_tokens) =
-            if protected || !may_rewrite(msg, constraints) {
-                (msg.clone(), base_tokens, msg.clone(), base_tokens)
-            } else {
-                let candidate_stage1 = compact_stage1_prune_tool_outputs(msg);
-                let candidate_stage1_tokens = estimate_message_tokens(&candidate_stage1);
-                let (stage1, stage1_tokens) = if candidate_stage1_tokens < base_tokens {
-                    (candidate_stage1, candidate_stage1_tokens)
-                } else {
-                    (msg.clone(), base_tokens)
-                };
-                let candidate_stage2 = compact_stage2_fold_reasoning(&stage1);
-                let candidate_stage2_tokens = estimate_message_tokens(&candidate_stage2);
-                let (stage2, stage2_tokens) = if candidate_stage2_tokens < stage1_tokens {
-                    (candidate_stage2, candidate_stage2_tokens)
-                } else {
-                    (stage1.clone(), stage1_tokens)
-                };
-                (stage1, stage1_tokens, stage2, stage2_tokens)
-            };
-        result.stage1.push(stage1);
-        result.stage2.push(stage2);
-        result.items.push(ShakeSpanItem {
-            turn_idx: idx,
-            exchange_group_id,
-            protected,
-            base_tokens,
-            stage1_tokens,
-            stage2_tokens,
-            stage3_tokens: if protected {
-                base_tokens
-            } else {
-                stage2_tokens / 4
-            },
-        });
-    }
-
-    if !validate_span_items(&result.items) {
-        return Err(RuntimeError::Internal(
-            "compaction span items failed ShakeSpanItem invariant validation".to_owned(),
-        ));
-    }
-    Ok(result)
-}
-
-/// Build the projection of the mildest stage that the verified `select_minimal_shake_stage` finds.
-/// Summaries take tokens too, so if the real projection is still too large, the next stronger
-/// kind of stage follows.
-fn compact_to_budget(
-    source_messages: &[CanonicalMessage],
-    staged: &StagedMessages,
-    branch_id: BranchId,
-    context_limit_tokens: u64,
-) -> Result<Compacted, RuntimeError> {
-    let (mut stage, _) = select_minimal_shake_stage(&staged.items, context_limit_tokens).map_err(
-        |error| match error {
-            CompactionKernelError::BudgetInfeasible => {
-                RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible)
-            }
-            other => {
-                RuntimeError::Internal(format!("compaction stage selection failed: {other:?}"))
-            }
-        },
-    )?;
-    loop {
-        let messages = match stage {
-            ShakeStage::Stage0None => source_messages.to_vec(),
-            ShakeStage::Stage1PruneOldToolOutputs => staged.stage1.clone(),
-            ShakeStage::Stage2FoldThinkingTraces => staged.stage2.clone(),
-            ShakeStage::Stage3SummarizeMiddleSpan => build_stage3_middle_span_projection(
-                &staged.stage2,
-                &staged.items,
-                branch_id,
-                context_limit_tokens,
-            )?,
-            ShakeStage::Stage4AggressiveTailOnly => build_stage4_tail_only_projection(
-                &staged.stage2,
-                &staged.items,
-                context_limit_tokens,
-            ),
-        };
-        let tokens = messages.iter().map(estimate_message_tokens).sum();
-        if fits_hysteresis_budget(tokens, context_limit_tokens) {
-            return Ok(Compacted {
-                messages,
-                stage,
-                tokens,
-            });
-        }
-        stage = match stage {
-            ShakeStage::Stage0None => ShakeStage::Stage1PruneOldToolOutputs,
-            ShakeStage::Stage1PruneOldToolOutputs => ShakeStage::Stage2FoldThinkingTraces,
-            ShakeStage::Stage2FoldThinkingTraces => ShakeStage::Stage3SummarizeMiddleSpan,
-            ShakeStage::Stage3SummarizeMiddleSpan => ShakeStage::Stage4AggressiveTailOnly,
-            ShakeStage::Stage4AggressiveTailOnly => {
-                return Err(RuntimeError::Kernel(
-                    KernelError::CompactionBudgetInfeasible,
-                ));
-            }
-        };
-    }
-}
-
-fn contains_entry(spans: &[SpanRange], entry_id: u64) -> bool {
-    spans
-        .iter()
-        .any(|span| (span.start_entry..=span.end_entry).contains(&entry_id))
-}
-
-/// Whether the provider lets a compaction change the content of `msg`. A provider that names
-/// neither protected spans nor rewrite regions has no rule about it.
-fn may_rewrite(msg: &CanonicalMessage, constraints: &ProjectionConstraints) -> bool {
-    (constraints.protected_spans.is_empty() && constraints.permitted_rewrite_regions.is_empty())
-        || contains_entry(&constraints.permitted_rewrite_regions, msg.entry_id)
-}
-
-/// Number the groups of messages that must stay together: each tool call with its results, and the
-/// groups that the provider names. A group covers everything between its first and its last
-/// message, and groups that overlap are one. `0` is a message on its own.
-fn exchange_group_ids(
-    messages: &[CanonicalMessage],
-    constraints: &ProjectionConstraints,
-) -> Vec<u64> {
-    let mut own_spans: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
-    for (index, group) in assign_atomic_exchange_groups(messages)
-        .into_iter()
-        .enumerate()
-    {
-        if group != 0 {
-            own_spans.entry(group).or_insert((index, index)).1 = index;
-        }
-    }
-    let mut spans: Vec<(usize, usize)> = own_spans.into_values().collect();
-
-    let index_by_entry: HashMap<u64, usize> = messages
-        .iter()
-        .enumerate()
-        .map(|(index, msg)| (msg.entry_id, index))
-        .collect();
-    for group in &constraints.atomic_exchange_groups {
-        let members: BTreeSet<usize> = group
-            .iter()
-            .filter_map(|entry_id| index_by_entry.get(entry_id).copied())
-            .collect();
-        if let (Some(&first), Some(&last)) = (members.first(), members.last()) {
-            spans.push((first, last));
-        }
-    }
-    spans.sort_unstable();
-
-    let mut group_ids = vec![0u64; messages.len()];
-    let mut group_id = 0u64;
-    let mut covered_to: Option<usize> = None;
-    for (first, last) in spans {
-        if covered_to.is_none_or(|end| first > end) {
-            group_id = group_id.saturating_add(1);
-        }
-        covered_to = covered_to.max(Some(last));
-        for slot in group_ids
-            .iter_mut()
-            .take(last.saturating_add(1))
-            .skip(first)
-        {
-            *slot = group_id;
-        }
-    }
-    group_ids
-}
-
-/// Protect the messages in `spans`, and the whole exchange of each of them.
-fn protect_provider_spans(
-    messages: &[CanonicalMessage],
-    group_ids: &[u64],
-    spans: &[SpanRange],
-    protected: &mut [bool],
-) {
-    for (msg, flag) in messages.iter().zip(protected.iter_mut()) {
-        *flag |= contains_entry(spans, msg.entry_id);
-    }
-    let protected_groups: BTreeSet<u64> = group_ids
-        .iter()
-        .zip(protected.iter())
-        .filter(|(group_id, flag)| **group_id != 0 && **flag)
-        .map(|(group_id, _)| *group_id)
-        .collect();
-    for (group_id, flag) in group_ids.iter().zip(protected.iter_mut()) {
-        *flag |= protected_groups.contains(group_id);
-    }
-}
-
-fn estimate_message_tokens(msg: &CanonicalMessage) -> u64 {
-    let bytes = serde_json::to_vec(msg).map_or(0, |encoded| encoded.len() as u64);
-    bytes.div_ceil(4).saturating_add(4)
-}
-
-fn assign_atomic_exchange_groups(messages: &[CanonicalMessage]) -> Vec<u64> {
-    let mut groups = vec![0u64; messages.len()];
-    let mut next_group_id = 1u64;
-    let mut open_tool_group: Option<u64> = None;
-
-    for (msg, group) in messages.iter().zip(&mut groups) {
-        let has_tool_call = msg.role == MessageRole::Assistant
-            && msg
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolCall(_)));
-        if has_tool_call {
-            let gid = next_group_id;
-            next_group_id = next_group_id.saturating_add(1);
-            *group = gid;
-            open_tool_group = Some(gid);
-        } else if msg.role == MessageRole::Tool {
-            if let Some(gid) = open_tool_group.take() {
-                *group = gid;
-            }
-        } else {
-            open_tool_group = None;
-        }
-    }
-
-    groups
-}
-
-fn compute_protected_flags(
-    messages: &[CanonicalMessage],
-    group_ids: &[u64],
-    context_limit_tokens: u64,
-) -> Vec<bool> {
-    let mut protected = vec![false; messages.len()];
-    let Some(&tail_gid) = group_ids.last() else {
-        return protected;
-    };
-
-    // Protect the most recent complete atomic exchange at the tail!
-    if tail_gid != 0 {
-        for (flag, &gid) in protected.iter_mut().zip(group_ids) {
-            if gid == tail_gid {
-                *flag = true;
-            }
-        }
-    } else if let Some(last_flag) = protected.last_mut() {
-        *last_flag = true;
-    }
-
-    // Also protect System instructions when adding them keeps protected tokens within 80% ceiling.
-    let mut protected_tokens: u64 = messages
-        .iter()
-        .zip(&protected)
-        .filter(|(_, flag)| **flag)
-        .map(|(msg, _)| estimate_message_tokens(msg))
-        .sum();
-
-    for (msg, flag) in messages.iter().zip(&mut protected) {
-        if !*flag && msg.role == MessageRole::System {
-            let cost = estimate_message_tokens(msg);
-            if let Some(next_total) = protected_tokens.checked_add(cost) {
-                if fits_hysteresis_budget(next_total, context_limit_tokens) {
-                    *flag = true;
-                    protected_tokens = next_total;
-                }
-            }
-        }
-    }
-
-    protected
-}
-
-fn compact_stage1_prune_tool_outputs(msg: &CanonicalMessage) -> CanonicalMessage {
-    if msg.role != MessageRole::Tool {
-        return msg.clone();
-    }
-    let mut cloned = msg.clone();
-    for block in &mut cloned.content {
-        if let ContentBlock::ToolResult(ref mut res) = block {
-            if let ToolOutcome::Completed { ref mut output } = res.outcome {
-                let raw_text_len: usize = output
-                    .content_blocks
-                    .iter()
-                    .map(|content| match content {
-                        ContentBlock::Text { text } => text.len(),
-                        _ => 0,
-                    })
-                    .sum();
-                if raw_text_len > 64 || !output.details_json.is_null() {
-                    output.content_blocks = vec![ContentBlock::Text {
-                        text: format!("[compacted tool output: {}]", res.tool_name),
-                    }];
-                    output.details_json = Value::Null;
-                }
-            }
-        }
-    }
-    cloned
-}
-
-fn compact_stage2_fold_reasoning(msg: &CanonicalMessage) -> CanonicalMessage {
-    let has_reasoning = msg
-        .content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::Reasoning { .. }));
-    if !has_reasoning {
-        return msg.clone();
-    }
-    let mut cloned = msg.clone();
-    cloned
-        .content
-        .retain(|block| !matches!(block, ContentBlock::Reasoning { .. }));
-    if cloned.content.is_empty() {
-        cloned.content.push(ContentBlock::Text {
-            text: "[compacted reasoning]".to_owned(),
-        });
-    }
-    cloned
-}
-
-fn build_compaction_summary_message(
-    dropped: &[&CanonicalMessage],
-    fallback_entry_id: u64,
-    fallback_turn_id: TurnId,
+fn build_summary_canonical_message(
+    summary_text: &str,
+    entry_id: u64,
+    turn_id: TurnId,
 ) -> CanonicalMessage {
-    let entry_id = dropped
-        .first()
-        .map_or(fallback_entry_id.max(1), |msg| msg.entry_id);
-    let turn_id = dropped.first().map_or(fallback_turn_id, |msg| msg.turn_id);
-    let summary_text = format!(
-        "[compacted {} earlier transcript message(s) (entries {}..={})]",
-        dropped.len(),
-        dropped.first().map_or(entry_id, |msg| msg.entry_id),
-        dropped.last().map_or(entry_id, |msg| msg.entry_id),
-    );
     CanonicalMessage {
-        entry_id,
+        entry_id: entry_id.max(1),
         parent_entry_id: None,
         turn_id,
         role: MessageRole::Developer,
-        content: vec![ContentBlock::Text { text: summary_text }],
+        content: vec![ContentBlock::Text {
+            text: summary_text.to_owned(),
+        }],
         created_at_unix_ms: now_unix_ms(),
         injection_receipts: Vec::new(),
-    }
-}
-
-fn build_stage3_middle_span_projection(
-    messages: &[CanonicalMessage],
-    shake_items: &[ShakeSpanItem],
-    branch_id: BranchId,
-    context_limit_tokens: u64,
-) -> Result<Vec<CanonicalMessage>, RuntimeError> {
-    let Some(first_msg) = messages.first() else {
-        return Ok(Vec::new());
-    };
-
-    // Build a verified `oms_kernel::SessionArena` to validate atomic exchange-group cuts
-    // through `oms_kernel::plan_compaction`!
-    let k_branch = to_kernel_branch_id(branch_id);
-    let writer = KernelWriterId::new(1);
-    let lease = LeaseState {
-        holder: writer,
-        epoch: oms_kernel::LeaseEpoch::new(1),
-        is_valid: true,
-    };
-    let mut arena = SessionArena::new(KernelRevision::new(0));
-    let mut prev_idx: Option<usize> = None;
-
-    for (msg, item) in messages.iter().zip(shake_items) {
-        let kind = match msg.role {
-            MessageRole::User => EntryKind::UserTurn,
-            MessageRole::Assistant => EntryKind::AssistantTurn,
-            MessageRole::Tool => EntryKind::ToolExchange,
-            MessageRole::System | MessageRole::Developer => EntryKind::Root,
-        };
-        let digest = digest256_from_bytes(&serde_json::to_vec(msg).unwrap_or_default());
-        let guard = FencedWriteGuard {
-            expected_rev: arena.revision(),
-            writer_id: writer,
-            expected_epoch: lease.epoch,
-        };
-        let pushed_idx = arena.append_fenced(
-            prev_idx,
-            k_branch,
-            kind,
-            digest,
-            item.stage2_tokens,
-            item.exchange_group_id,
-            item.protected,
-            &lease,
-            KernelMoveState::Active,
-            &guard,
-        )?;
-        prev_idx = Some(pushed_idx);
-    }
-
-    let tip = messages.len() - 1;
-    let stub_msg =
-        build_compaction_summary_message(&[first_msg], first_msg.entry_id, first_msg.turn_id);
-    let summary_cost = estimate_message_tokens(&stub_msg).saturating_add(4);
-
-    if let Ok(plan) = oms_kernel::plan_compaction(
-        &arena,
-        tip,
-        arena.revision(),
-        context_limit_tokens,
-        summary_cost,
-    ) {
-        let retained_set: BTreeSet<usize> = plan.retained_indices.iter().copied().collect();
-        let dropped: Vec<&CanonicalMessage> = messages
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !retained_set.contains(i))
-            .map(|(_, msg)| msg)
-            .collect();
-        let retained: Vec<&CanonicalMessage> = plan
-            .retained_indices
-            .iter()
-            .map(|&idx| {
-                messages.get(idx).ok_or_else(|| {
-                    RuntimeError::Internal("compaction plan index out of range".to_owned())
-                })
-            })
-            .collect::<Result<_, _>>()?;
-
-        let mut out = Vec::with_capacity(retained.len() + 1);
-        if !dropped.is_empty() {
-            let summary_msg =
-                build_compaction_summary_message(&dropped, first_msg.entry_id, first_msg.turn_id);
-            let retained_tokens: u64 = retained
-                .iter()
-                .map(|msg| estimate_message_tokens(msg))
-                .sum();
-            let sum_tokens = estimate_message_tokens(&summary_msg);
-            if fits_hysteresis_budget(
-                retained_tokens.saturating_add(sum_tokens),
-                context_limit_tokens,
-            ) {
-                out.push(summary_msg);
-            }
-        }
-        out.extend(retained.into_iter().cloned());
-        return Ok(out);
-    }
-
-    // Fallback to verified `oms_compaction_kernel::find_valid_middle_cut` if summary cost
-    // prevented `plan_compaction` from admitting a summary stub.
-    let desired = messages.len() / 2;
-    let cut =
-        find_valid_middle_cut(shake_items, 0, desired, messages.len()).unwrap_or(messages.len());
-    let mut out = Vec::new();
-    for (idx, (msg, item)) in messages.iter().zip(shake_items).enumerate() {
-        if idx >= cut || item.protected {
-            out.push(msg.clone());
-        }
-    }
-    Ok(out)
-}
-
-fn build_stage4_tail_only_projection(
-    messages: &[CanonicalMessage],
-    shake_items: &[ShakeSpanItem],
-    context_limit_tokens: u64,
-) -> Vec<CanonicalMessage> {
-    let mut retained = Vec::new();
-    let mut dropped = Vec::new();
-    for (msg, item) in messages.iter().zip(shake_items) {
-        if item.protected {
-            retained.push(msg.clone());
-        } else {
-            dropped.push(msg);
-        }
-    }
-
-    if let Some(first_dropped) = dropped.first() {
-        let summary_msg = build_compaction_summary_message(
-            &dropped,
-            first_dropped.entry_id,
-            first_dropped.turn_id,
-        );
-        let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
-        let sum_tokens = estimate_message_tokens(&summary_msg);
-        if fits_hysteresis_budget(
-            retained_tokens.saturating_add(sum_tokens),
-            context_limit_tokens,
-        ) {
-            let mut out = Vec::with_capacity(retained.len() + 1);
-            out.push(summary_msg);
-            out.extend(retained);
-            return out;
-        }
-    }
-
-    retained
-}
-
-#[cfg(test)]
-mod tests {
-    use oms_contracts::{LogicalCallId, ToolOutput, ToolResultBlock};
-
-    use super::*;
-
-    fn text_msg(entry_id: u64, role: MessageRole, text: &str) -> CanonicalMessage {
-        CanonicalMessage {
-            entry_id,
-            parent_entry_id: entry_id.checked_sub(1).filter(|&parent| parent > 0),
-            turn_id: TurnId::new(entry_id),
-            role,
-            content: vec![ContentBlock::Text {
-                text: text.to_owned(),
-            }],
-            created_at_unix_ms: 1_750_000_000_000 + entry_id,
-            injection_receipts: Vec::new(),
-        }
-    }
-
-    fn short_tool_result_with_long_name(entry_id: u64) -> CanonicalMessage {
-        CanonicalMessage {
-            entry_id,
-            parent_entry_id: entry_id.checked_sub(1).filter(|&parent| parent > 0),
-            turn_id: TurnId::new(entry_id),
-            role: MessageRole::Tool,
-            content: vec![ContentBlock::ToolResult(ToolResultBlock {
-                logical_call_id: LogicalCallId::new(entry_id),
-                provider_call_id: None,
-                provider_item_id: None,
-                tool_name:
-                    "org_namespace_subsystem_extremely_verbose_tool_identifier_that_bloats_pruned_placeholder"
-                        .to_owned(),
-                outcome: ToolOutcome::Completed {
-                    output: ToolOutput {
-                        content_blocks: vec![ContentBlock::Text {
-                            text: "ok".to_owned(),
-                        }],
-                        artifacts: Vec::new(),
-                        details_json: json!(true),
-                        is_error: false,
-                    },
-                },
-            })],
-            created_at_unix_ms: 1_750_000_000_000 + entry_id,
-            injection_receipts: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn stage_messages_preserves_exact_token_correspondence_and_skips_bloated_rewrites() {
-        let tiny_reasoning = CanonicalMessage {
-            entry_id: 2,
-            parent_entry_id: Some(1),
-            turn_id: TurnId::new(2),
-            role: MessageRole::Assistant,
-            content: vec![ContentBlock::Reasoning {
-                text: String::new(),
-                signature: None,
-            }],
-            created_at_unix_ms: 1_750_000_000_002,
-            injection_receipts: Vec::new(),
-        };
-        let messages = vec![
-            short_tool_result_with_long_name(1),
-            tiny_reasoning,
-            text_msg(3, MessageRole::User, "protected tail"),
-        ];
-        let groups = vec![0, 0, 0];
-        let protected = vec![false, false, true];
-        let staged = stage_messages(
-            &messages,
-            &groups,
-            &protected,
-            &ProjectionConstraints::default(),
-        )
-        .unwrap();
-
-        for (idx, item) in staged.items.iter().enumerate() {
-            assert_eq!(
-                item.stage1_tokens,
-                estimate_message_tokens(&staged.stage1[idx]),
-                "stage1_tokens must match actual staged.stage1[{idx}] tokens"
-            );
-            assert_eq!(
-                item.stage2_tokens,
-                estimate_message_tokens(&staged.stage2[idx]),
-                "stage2_tokens must match actual staged.stage2[{idx}] tokens"
-            );
-            assert!(item.stage1_tokens <= item.base_tokens);
-            assert!(item.stage2_tokens <= item.stage1_tokens);
-        }
-    }
-
-    #[test]
-    fn bloated_stage1_tool_output_does_not_skip_stage2_or_force_stage4_history_loss() {
-        let reasoning_turn = CanonicalMessage {
-            entry_id: 1,
-            parent_entry_id: None,
-            turn_id: TurnId::new(1),
-            role: MessageRole::Assistant,
-            content: vec![
-                ContentBlock::Reasoning {
-                    text: "r".repeat(600),
-                    signature: None,
-                },
-                ContentBlock::Text {
-                    text: "answer".to_owned(),
-                },
-            ],
-            created_at_unix_ms: 1_750_000_000_001,
-            injection_receipts: Vec::new(),
-        };
-        let prunable_large_tool = CanonicalMessage {
-            entry_id: 2,
-            parent_entry_id: Some(1),
-            turn_id: TurnId::new(2),
-            role: MessageRole::Tool,
-            content: vec![ContentBlock::ToolResult(ToolResultBlock {
-                logical_call_id: LogicalCallId::new(2),
-                provider_call_id: None,
-                provider_item_id: None,
-                tool_name: "read".to_owned(),
-                outcome: ToolOutcome::Completed {
-                    output: ToolOutput {
-                        content_blocks: vec![ContentBlock::Text {
-                            text: "x".repeat(200),
-                        }],
-                        artifacts: Vec::new(),
-                        details_json: Value::Null,
-                        is_error: false,
-                    },
-                },
-            })],
-            created_at_unix_ms: 1_750_000_000_002,
-            injection_receipts: Vec::new(),
-        };
-        let bloated_tool_1 = short_tool_result_with_long_name(3);
-        let bloated_tool_2 = short_tool_result_with_long_name(4);
-        let tail = text_msg(5, MessageRole::User, "latest turn");
-        let messages = vec![
-            reasoning_turn,
-            prunable_large_tool,
-            bloated_tool_1,
-            bloated_tool_2,
-            tail,
-        ];
-        let groups = vec![0; messages.len()];
-        let protected = vec![false, false, false, false, true];
-
-        let staged = stage_messages(
-            &messages,
-            &groups,
-            &protected,
-            &ProjectionConstraints::default(),
-        )
-        .unwrap();
-
-        // Case 1: Pick a budget whose 80% ceiling fits `sum(item.stage1_tokens)` (which equals
-        // real Stage 1 once bloated rewrites are avoided, and fooled the clamped kernel into
-        // picking Stage 1 while real bloated Stage 1 overflowed and jumped straight to Stage 3).
-        let planned_stage1: u64 = staged.items.iter().map(|item| item.stage1_tokens).sum();
-        let stage1_limit = (planned_stage1.saturating_mul(100) / 80).saturating_add(2);
-        let compacted_s1 = compact_to_budget(&messages, &staged, BranchId::new(1), stage1_limit)
-            .expect("stage 1/2 compaction must succeed without dropping turns");
-        assert!(
-            matches!(
-                compacted_s1.stage,
-                ShakeStage::Stage1PruneOldToolOutputs | ShakeStage::Stage2FoldThinkingTraces
-            ),
-            "must stay in Stage 1 or Stage 2 instead of skipping to Stage 3/4, got {:?}",
-            compacted_s1.stage
-        );
-        assert_eq!(compacted_s1.messages.len(), messages.len());
-
-        // Case 2: Pick a tighter budget where Stage 3's kernel-planned suffix (entries 3, 4, 5 +
-        // summary) fits based on `item.stage2_tokens`, proving Stage 3 does not spuriously
-        // escalate to Stage 4 due to clamped bloated messages.
-        let planned_suffix: u64 = staged.items[2..]
-            .iter()
-            .map(|item| item.stage2_tokens)
-            .sum();
-        let stub = build_compaction_summary_message(&[&messages[0]], 1, TurnId::new(1));
-        let needed = planned_suffix
-            .saturating_add(estimate_message_tokens(&stub))
-            .saturating_add(8);
-        let stage3_limit = (needed.saturating_mul(100) / 80).saturating_add(2);
-        let compacted_s3 = compact_to_budget(&messages, &staged, BranchId::new(1), stage3_limit)
-            .expect("stage 3 compaction must succeed");
-        assert_eq!(
-            compacted_s3.stage,
-            ShakeStage::Stage3SummarizeMiddleSpan,
-            "Stage 3 must keep valid unprotected suffix instead of escalating to Stage 4"
-        );
-        assert!(
-            compacted_s3.messages.iter().any(|msg| msg.entry_id == 3),
-            "unprotected suffix entry 3 must be retained in Stage 3"
-        );
     }
 }

@@ -31,18 +31,34 @@ const PROVIDER_MODULE_FLAGS: CapFlags = CapFlags {
 #[derive(Debug)]
 pub(super) struct ProviderApproval {
     effect_id: EffectId,
+    provider_id: String,
+    resource_id: ResourceId,
     plan_digest: ContentDigest,
     granted_at: LiveEpochs,
     binding: ApprovalBinding,
 }
 
 impl SessionCoordinator {
-    /// Evaluate what the provider needs through the kernel and bind the approval to the plan.
-    ///
-    /// The user approves a provider by configuring it, so the session layer that limits tools does
-    /// not apply and no prompt is shown. The admin layer does apply.
+    /// Evaluate what the primary provider needs through the kernel and bind the approval to the plan.
     pub(super) fn authorize_provider_request(
         &self,
+        effect_id: EffectId,
+        plan_digest: &ContentDigest,
+    ) -> Result<ProviderApproval, RuntimeError> {
+        self.authorize_provider_request_for(
+            self.provider.provider_id(),
+            &self.provider_capabilities,
+            effect_id,
+            plan_digest,
+        )
+    }
+
+    /// Evaluate what `provider_id` + `capabilities` need through the kernel and bind the approval
+    /// to the plan (used for both primary and fallback provider targets).
+    pub(super) fn authorize_provider_request_for(
+        &self,
+        provider_id: &str,
+        capabilities: &[CapabilitySpec],
         effect_id: EffectId,
         plan_digest: &ContentDigest,
     ) -> Result<ProviderApproval, RuntimeError> {
@@ -55,7 +71,7 @@ impl SessionCoordinator {
             },
             ..unbounded_authority_layers()
         };
-        for spec in &self.provider_capabilities {
+        for spec in capabilities {
             let requested = capability_set_from_spec(spec);
             let decision = evaluate_policy(&PolicyEvalInput {
                 layers,
@@ -70,8 +86,7 @@ impl SessionCoordinator {
                 || admit_capability(&layers, &requested).is_err()
             {
                 return Err(RuntimeError::CapabilityDenied(format!(
-                    "provider `{}` may not use {}",
-                    self.provider.provider_id(),
+                    "provider `{provider_id}` may not use {}",
                     describe(spec)
                 )));
             }
@@ -80,12 +95,21 @@ impl SessionCoordinator {
         self.tools.refresh_epochs(&self.epochs)?;
         let mut granted_at = self.epochs.current();
         granted_at.lease_epoch = self.writer_lease_epoch;
+        let resource_id = provider_resource_id_for(capabilities);
         let binding = ApprovalBinding::mint(
             ApprovalChannel::TrustedApprovalUi,
-            self.provider_approval_context(effect_id, plan_digest, granted_at),
+            self.provider_approval_context(
+                provider_id,
+                resource_id,
+                effect_id,
+                plan_digest,
+                granted_at,
+            ),
         )?;
         Ok(ProviderApproval {
             effect_id,
+            provider_id: provider_id.to_owned(),
+            resource_id,
             plan_digest: plan_digest.clone(),
             granted_at,
             binding,
@@ -106,6 +130,8 @@ impl SessionCoordinator {
         self.epochs
             .validate(lease_epoch, policy_epoch, capability_epoch)?;
         let live = self.provider_approval_context(
+            &approval.provider_id,
+            approval.resource_id,
             approval.effect_id,
             &approval.plan_digest,
             self.epochs.current(),
@@ -116,16 +142,17 @@ impl SessionCoordinator {
 
     fn provider_approval_context(
         &self,
+        provider_id: &str,
+        resolved_resource_id: ResourceId,
         effect_id: EffectId,
         plan_digest: &ContentDigest,
         epochs: LiveEpochs,
     ) -> ApprovalContext {
-        let provider_id = self.provider.provider_id();
         ApprovalContext {
             module_digest_id: digest256_from_bytes(provider_id.as_bytes()),
             tool_id: canonical_tool_id(provider_id),
             finalized_op_digest: digest256_from_content_digest(plan_digest),
-            resolved_resource_id: self.provider_resource_id(),
+            resolved_resource_id,
             invocation_id: InvocationId::new(effect_id.as_u64()),
             session_id: to_kernel_session_id(self.session_id),
             branch_id: to_kernel_branch_id(self.branch_id),
@@ -134,25 +161,22 @@ impl SessionCoordinator {
             capability_epoch: to_kernel_capability_epoch(epochs.capability_epoch),
         }
     }
+}
 
-    /// The origin that the provider connects to, or 0 if the program did not declare one.
-    fn provider_resource_id(&self) -> ResourceId {
-        let origin = self
-            .provider_capabilities
-            .iter()
-            .find_map(|spec| match spec {
-                CapabilitySpec::NetworkConnect { origin, .. } => Some(origin),
-                CapabilitySpec::FsRead { .. }
-                | CapabilitySpec::FsWrite { .. }
-                | CapabilitySpec::ProcessSpawn { .. }
-                | CapabilitySpec::SecretUse { .. }
-                | CapabilitySpec::SessionRead { .. }
-                | CapabilitySpec::SessionAppend { .. }
-                | CapabilitySpec::ArtifactRead { .. }
-                | CapabilitySpec::Delegate { .. } => None,
-            });
-        ResourceId::new(origin.map_or(0, |name| canonical_resource_id("origin", name)))
-    }
+/// The origin that the provider connects to, or 0 if the program did not declare one.
+fn provider_resource_id_for(capabilities: &[CapabilitySpec]) -> ResourceId {
+    let origin = capabilities.iter().find_map(|spec| match spec {
+        CapabilitySpec::NetworkConnect { origin, .. } => Some(origin),
+        CapabilitySpec::FsRead { .. }
+        | CapabilitySpec::FsWrite { .. }
+        | CapabilitySpec::ProcessSpawn { .. }
+        | CapabilitySpec::SecretUse { .. }
+        | CapabilitySpec::SessionRead { .. }
+        | CapabilitySpec::SessionAppend { .. }
+        | CapabilitySpec::ArtifactRead { .. }
+        | CapabilitySpec::Delegate { .. } => None,
+    });
+    ResourceId::new(origin.map_or(0, |name| canonical_resource_id("origin", name)))
 }
 
 fn describe(spec: &CapabilitySpec) -> String {

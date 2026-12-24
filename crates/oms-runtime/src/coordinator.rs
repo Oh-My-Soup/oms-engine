@@ -6,6 +6,7 @@
 mod approval;
 mod approval_prompt;
 mod builder;
+mod checkpoints;
 mod compaction;
 mod contribution_blobs;
 mod contributions;
@@ -20,6 +21,7 @@ mod recovery;
 mod redaction;
 mod request_plan;
 mod retention;
+mod retry_fallback;
 mod run_contributions;
 mod session;
 mod session_changes;
@@ -32,10 +34,21 @@ pub use builder::{
     DEFAULT_EVENT_CHANNEL_CAPACITY, PreToolIoHook, SessionCoordinatorBuilder,
     SessionCoordinatorConfig,
 };
-pub use compaction::CompactionResult;
+pub use checkpoints::{CheckpointRecord, RewindResult};
+pub use compaction::{
+    CompactionPolicyConfig, CompactionRequest, CompactionResult, CompactionSummarizer,
+    CompactionSummaryOutput, CompactionSummaryRequest, DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+    DEFAULT_COMPACTION_RESERVE_TOKENS, HandoffCompactionContext, HandoffCompactionDecision,
+    HandoffCompactionHook, LocalHandoffSummarizer, ProviderCompactionSummarizer,
+    is_context_overflow_error,
+};
 pub use contribution_blobs::{ContributionBlobLoader, InMemoryBlobLoader};
 pub use events::ObserverLosses;
 pub use memory_erasure::erase_memory_scope;
 pub use recovery::{RecoveredEffect, RecoveryReport};
+pub use retry_fallback::{
+    FallbackTarget, MAX_FALLBACK_TARGETS, RetryDelayMode, RetryFallbackChain,
+    is_retryable_provider_error,
+};
 pub use session::{ActiveRunHandle, SessionCoordinator, UserMessageState};
 pub use turn::TurnSummary;

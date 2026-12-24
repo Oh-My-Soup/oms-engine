@@ -133,6 +133,51 @@ impl SessionCoordinator {
         Ok(())
     }
 
+    /// Re-stage undelivered contributions after a pre-delta provider retry/fallback failure under
+    /// fresh `Frozen` attempt-scoped receipts bound to `next_effect_id` while preserving the prior
+    /// attempt's `DeliveryUnknown` audit rows intact.
+    pub(super) fn restage_undelivered_for_retry(
+        &mut self,
+        run: &mut RunContributions,
+        next_effect_id: EffectId,
+    ) -> Result<(), RuntimeError> {
+        let previous = std::mem::take(&mut run.undelivered);
+        for (mut receipt, _old_record) in previous {
+            let was_middleware = self.is_middleware_receipt(&receipt);
+            let bytes = self
+                .store
+                .load_receipt_content(&receipt.injection_id, self.session_id)?;
+            receipt.delivery_state = DeliveryState::Frozen;
+            receipt.delivered_at_unix_ms = None;
+            let staged_id = if was_middleware {
+                let id = self.stage_frozen_receipt(
+                    receipt,
+                    &bytes,
+                    Some(next_effect_id),
+                    &mut run.undelivered,
+                    &mut run.middleware,
+                )?;
+                self.historical_middleware_injection_ids.insert(id.clone());
+                if !run.middleware_ids.contains(&id) {
+                    run.middleware_ids.push(id.clone());
+                }
+                id
+            } else {
+                let id = self.stage_frozen_receipt(
+                    receipt,
+                    &bytes,
+                    Some(next_effect_id),
+                    &mut run.undelivered,
+                    &mut run.replayed,
+                )?;
+                run.injection_ids.insert(id.clone());
+                id
+            };
+            let _ = staged_id;
+        }
+        Ok(())
+    }
+
     /// Replay adopted session memory without a query to the memory system.
     fn replay_adopted_memory(&mut self, run: &mut RunContributions) -> Result<(), RuntimeError> {
         let mut adopted = self.repeated_memory_receipts(&BTreeSet::new())?;

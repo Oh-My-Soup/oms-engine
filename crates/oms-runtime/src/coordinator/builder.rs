@@ -25,10 +25,15 @@ use tokio::sync::broadcast;
 
 use super::{
     approval::{ApprovalPolicyConfig, DenyAllApprovalChannel},
+    compaction::{
+        CompactionPolicyConfig, CompactionSummarizer, HandoffCompactionHook,
+        ProviderCompactionSummarizer,
+    },
     contribution_blobs::ContributionBlobLoader,
     events::{ObserverLosses, publish_event},
     late_evidence::LateEvidence,
     retention::RetentionWorker,
+    retry_fallback::RetryFallbackChain,
     session::{SessionCoordinator, UserMessageState, now_unix_ms},
 };
 use crate::{
@@ -126,6 +131,10 @@ pub struct SessionCoordinatorBuilder {
     event_tx: Option<broadcast::Sender<EngineEvent>>,
     tools: ToolRegistry,
     host_caps: Option<Arc<dyn HostCapProxy>>,
+    compaction_policy: CompactionPolicyConfig,
+    compaction_summarizer: Option<Arc<dyn CompactionSummarizer>>,
+    handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
+    retry_fallback_chain: RetryFallbackChain,
     crash_hook: Option<CrashFaultPoint>,
     pre_tool_io_hook: Option<PreToolIoHook>,
 }
@@ -155,6 +164,10 @@ impl SessionCoordinatorBuilder {
             event_tx: None,
             tools: ToolRegistry::new(),
             host_caps: None,
+            compaction_policy: CompactionPolicyConfig::default(),
+            compaction_summarizer: None,
+            handoff_compaction_hook: None,
+            retry_fallback_chain: RetryFallbackChain::default(),
             crash_hook: None,
             pre_tool_io_hook: None,
         }
@@ -257,6 +270,53 @@ impl SessionCoordinatorBuilder {
         self
     }
 
+    /// Configure automatic, mid-turn tool-loop, manual-below-hysteresis, and overflow-recovery
+    /// compaction policy.
+    pub fn with_compaction_policy(mut self, policy: CompactionPolicyConfig) -> Self {
+        self.compaction_policy = policy;
+        self
+    }
+
+    /// Configure a custom [`CompactionSummarizer`] (such as [`ProviderCompactionSummarizer`] or
+    /// [`crate::LocalHandoffSummarizer`]).
+    pub fn with_compaction_summarizer(mut self, summarizer: Arc<dyn CompactionSummarizer>) -> Self {
+        self.compaction_summarizer = Some(summarizer);
+        self
+    }
+
+    /// Convenience helper wiring a [`ProviderCompactionSummarizer`] backed by `provider` (or the
+    /// session's primary provider) with automatic secret redaction when a redactor is attached.
+    pub fn with_provider_compaction_summarizer(
+        mut self,
+        provider: Option<Arc<dyn Provider>>,
+        model_override: Option<String>,
+    ) -> Self {
+        let target = provider.unwrap_or_else(|| Arc::clone(&self.provider));
+        let mut summarizer =
+            ProviderCompactionSummarizer::new(target, self.config.authorization_domain.clone());
+        if let Some(model) = model_override {
+            summarizer = summarizer.with_model_override(model);
+        }
+        if let Some(redactor) = self.redactor.clone() {
+            summarizer = summarizer.with_redactor(redactor);
+        }
+        self.compaction_summarizer = Some(Arc::new(summarizer));
+        self
+    }
+
+    /// Attach a [`HandoffCompactionHook`] evaluated before committing compaction/handoff epochs.
+    pub fn with_handoff_compaction_hook(mut self, hook: Arc<dyn HandoffCompactionHook>) -> Self {
+        self.handoff_compaction_hook = Some(hook);
+        self
+    }
+
+    /// Configure the Verus-verified [`oms_kernel::RetryController`]-backed [`RetryFallbackChain`]
+    /// for bounded pre-delta retries and ordered model/provider fallbacks.
+    pub fn with_retry_fallback_chain(mut self, chain: RetryFallbackChain) -> Self {
+        self.retry_fallback_chain = chain;
+        self
+    }
+
     pub fn with_crash_hook(mut self, crash_hook: CrashFaultPoint) -> Self {
         self.crash_hook = Some(crash_hook);
         self
@@ -356,6 +416,11 @@ impl SessionCoordinatorBuilder {
             event_tx,
             tools: self.tools,
             host_caps,
+            compaction_policy: self.compaction_policy,
+            compaction_summarizer: self.compaction_summarizer,
+            handoff_compaction_hook: self.handoff_compaction_hook,
+            retry_fallback_chain: self.retry_fallback_chain,
+            context_reset_after_entry_id: 0,
             continuation: None,
             replay_attachments: Vec::new(),
             crash_hook: self.crash_hook,

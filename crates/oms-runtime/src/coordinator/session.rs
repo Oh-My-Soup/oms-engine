@@ -31,11 +31,13 @@ use tokio::sync::broadcast;
 use super::{
     approval::ApprovalPolicyConfig,
     builder::{PreToolIoHook, SessionCoordinatorBuilder, SessionCoordinatorConfig},
+    compaction::{CompactionPolicyConfig, CompactionSummarizer, HandoffCompactionHook},
     contribution_blobs::ContributionBlobLoader,
     events::ObserverLosses,
     late_evidence::LateEvidence,
     request_plan::project_message,
     retention::RetentionWorker,
+    retry_fallback::RetryFallbackChain,
 };
 use crate::{
     error::{CrashFaultPoint, RuntimeError},
@@ -113,6 +115,11 @@ pub struct SessionCoordinator {
     pub(super) event_tx: broadcast::Sender<EngineEvent>,
     pub(super) tools: ToolRegistry,
     pub(super) host_caps: Arc<dyn HostCapProxy>,
+    pub(super) compaction_policy: CompactionPolicyConfig,
+    pub(super) compaction_summarizer: Option<Arc<dyn CompactionSummarizer>>,
+    pub(super) handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
+    pub(super) retry_fallback_chain: RetryFallbackChain,
+    pub(super) context_reset_after_entry_id: u64,
 
     pub(super) continuation: Option<Continuation>,
     pub(super) replay_attachments: Vec<ReplayAttachment>,
@@ -271,6 +278,16 @@ impl SessionCoordinator {
         self.crash_hook = hook;
     }
 
+    /// Borrow the active [`RetryFallbackChain`].
+    pub const fn retry_fallback_chain(&self) -> &RetryFallbackChain {
+        &self.retry_fallback_chain
+    }
+
+    /// Replace the active [`RetryFallbackChain`] for subsequent turns.
+    pub fn set_retry_fallback_chain(&mut self, chain: RetryFallbackChain) {
+        self.retry_fallback_chain = chain;
+    }
+
     /// Borrow all configured [`TrajectoryObserver`]s attached to this coordinator.
     pub fn observers(&self) -> &[Arc<dyn TrajectoryObserver>] {
         &self.observers
@@ -384,10 +401,7 @@ impl SessionCoordinator {
     ///
     /// [`ProviderRequestPlan::messages`]: oms_contracts::ProviderRequestPlan::messages
     pub(super) fn project_messages_for_provider(&self) -> Vec<CanonicalMessage> {
-        let base = self
-            .active_compacted_transcript
-            .as_deref()
-            .unwrap_or(&self.transcript);
+        let base = self.active_history_messages();
         base.iter().map(project_message).collect()
     }
 
