@@ -1,0 +1,376 @@
+//! Integration tests for bundled multi-provider catalog, exact micro-USD pricing, SQLite
+//! discovery cache invalidation, live discovery parsers, and `@role`/fuzzy/policy routing.
+
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use oms_contracts::{ModelRole, ModelRoleSlug, TokenUsage};
+use oms_model_catalog::{
+    BUNDLED_PROVIDERS, CatalogError, DEFAULT_MODEL_CACHE_TTL_MS, ModelCacheDb, ModelMatchKind,
+    ModelPricing, ModelRoleResolver, ModelRoutingPolicy, OFFICIAL_PROVIDERS, PricingCalculator,
+    bundled_catalog, bundled_catalog_fingerprint, parse_anthropic_models_response,
+    parse_bedrock_models_response, parse_google_models_response, parse_ollama_tags_response,
+    parse_openai_models_response, parse_provider_discovery_response,
+};
+use serde_json::json;
+
+#[test]
+fn bundled_catalog_covers_all_official_and_companion_providers() {
+    let catalog = bundled_catalog();
+    assert_eq!(catalog.schema_version(), 1);
+    assert_eq!(bundled_catalog_fingerprint().len(), 64);
+
+    let providers = catalog.provider_ids();
+    for official in OFFICIAL_PROVIDERS {
+        assert!(
+            providers.contains(official),
+            "missing official provider `{official}` from bundled catalog"
+        );
+        assert!(
+            !catalog.models_for_provider(official).is_empty(),
+            "official provider `{official}` has zero bundled models"
+        );
+    }
+    for bundled in BUNDLED_PROVIDERS {
+        assert!(
+            providers.contains(bundled),
+            "missing bundled provider `{bundled}`"
+        );
+    }
+
+    // Provider alias normalization resolves `amazon-bedrock` -> `bedrock` and `google-vertex` -> `vertex`.
+    let bedrock_sonnet = catalog
+        .find_model("amazon-bedrock", "anthropic.claude-sonnet-4-6-v1")
+        .expect("amazon-bedrock alias resolves");
+    assert_eq!(bedrock_sonnet.provider, "bedrock");
+    assert!(bedrock_sonnet.supports_vision());
+    assert!(bedrock_sonnet.supports_reasoning());
+    assert!(bedrock_sonnet.supports_cache_persistence());
+
+    let vertex_gemini = catalog
+        .find_model("google-vertex", "gemini-2.5-pro")
+        .expect("google-vertex alias resolves");
+    assert_eq!(vertex_gemini.provider, "vertex");
+    assert!(vertex_gemini.supports_audio());
+    assert_eq!(vertex_gemini.pricing.long_context_threshold, Some(200_000));
+}
+
+#[test]
+fn pricing_calculator_computes_exact_micro_usd_with_cache_and_long_context() {
+    let sonnet = bundled_catalog()
+        .find_model("anthropic", "claude-sonnet-4-6")
+        .expect("claude-sonnet-4-6 bundled");
+
+    // 100k input (40k cached, 60k uncached), 10k output, 20k cache write -> total prompt 120k (<= 200k threshold).
+    // Uncached input: 60_000 * $3 / 1M = $0.18 = 180_000 micro-USD
+    // Output: 10_000 * $15 / 1M = $0.15 = 150_000 micro-USD
+    // Cache read: 40_000 * $0.30 / 1M = $0.012 = 12_000 micro-USD
+    // Cache write: 20_000 * $3.75 / 1M = $0.075 = 75_000 micro-USD
+    // Total: 417_000 micro-USD = $0.417000
+    let usage = TokenUsage {
+        input_tokens: 100_000,
+        output_tokens: 10_000,
+        cached_input_tokens: 40_000,
+        reasoning_tokens: 2_000,
+    };
+    let normal = PricingCalculator::calculate_with_cache_write(usage, 20_000, &sonnet.pricing)
+        .expect("normal tier cost");
+    assert!(!normal.long_context_applied);
+    assert_eq!(normal.input_micro_usd, 180_000);
+    assert_eq!(normal.output_micro_usd, 150_000);
+    assert_eq!(normal.cache_read_micro_usd, 12_000);
+    assert_eq!(normal.cache_write_micro_usd, 75_000);
+    assert_eq!(normal.total_micro_usd, 417_000);
+    assert_eq!(normal.format_usd(), "$0.417000");
+
+    // Cross the 200k long-context threshold (250k input -> 2.0x multiplier!).
+    let long_usage = TokenUsage {
+        input_tokens: 250_000,
+        output_tokens: 10_000,
+        cached_input_tokens: 50_000,
+        reasoning_tokens: 0,
+    };
+    let long_cost =
+        PricingCalculator::calculate(long_usage, &sonnet.pricing).expect("long context cost");
+    assert!(long_cost.long_context_applied);
+    // Uncached 200k * $6 = 1_200_000; cached 50k * $0.60 = 30_000; output 10k * $30 = 300_000.
+    assert_eq!(long_cost.input_micro_usd, 1_200_000);
+    assert_eq!(long_cost.cache_read_micro_usd, 30_000);
+    assert_eq!(long_cost.output_micro_usd, 300_000);
+    assert_eq!(long_cost.total_micro_usd, 1_530_000);
+    assert_eq!(long_cost.format_usd(), "$1.530000");
+
+    // Checked accumulation and invalid negative/NaN pricing fail closed.
+    let combined = normal.checked_add(long_cost).expect("checked add");
+    assert_eq!(combined.total_micro_usd, 1_947_000);
+
+    let invalid_pricing = ModelPricing::new(-1.0, 5.0, 0.0, 0.0);
+    assert!(PricingCalculator::calculate(usage, &invalid_pricing).is_err());
+
+    let nan_pricing = ModelPricing::new(f64::NAN, 5.0, 0.0, 0.0);
+    assert!(PricingCalculator::calculate(usage, &nan_pricing).is_err());
+}
+
+#[test]
+fn model_cache_db_enforces_ttl_and_auto_invalidates_on_fingerprint_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("models.db");
+
+    let initial_models = bundled_catalog().models_for_provider("openai");
+    let cache = ModelCacheDb::open_with_fingerprint(&db_path, DEFAULT_MODEL_CACHE_TTL_MS, "fp-v1")
+        .expect("open cache v1");
+    cache
+        .put_provider_models("openai", &initial_models, 1_000_000, Some(60_000))
+        .expect("put models");
+
+    // Unexpired read hits cache.
+    let hit = cache
+        .get_provider_models("openai", 1_059_999)
+        .expect("read unexpired")
+        .expect("cache hit");
+    assert_eq!(hit.len(), initial_models.len());
+    assert_eq!(
+        cache.list_cached_providers(1_059_999).expect("list"),
+        vec!["openai".to_owned()]
+    );
+
+    // Expired read misses cleanly without returning stale data.
+    assert!(
+        cache
+            .get_provider_models("openai", 1_060_000)
+            .expect("read expired")
+            .is_none()
+    );
+    drop(cache);
+
+    // Reopening the same SQLite DB with a NEW bundled catalog SHA-256 fingerprint invalidates cache!
+    let upgraded_cache =
+        ModelCacheDb::open_with_fingerprint(&db_path, DEFAULT_MODEL_CACHE_TTL_MS, "fp-v2")
+            .expect("open cache v2");
+    assert!(
+        upgraded_cache
+            .get_provider_models("openai", 1_000_001)
+            .expect("read after fingerprint change")
+            .is_none(),
+        "changing bundled catalog fingerprint must auto-invalidate cached provider rows"
+    );
+}
+
+#[test]
+fn discovery_parsers_decode_all_official_provider_payload_formats() {
+    // 1. OpenRouter `/v1/models` with per-token pricing and modalities.
+    let openrouter_payload = serde_json::to_vec(&json!({
+        "data": [{
+            "id": "acme/super-coder-1",
+            "name": "Acme Super Coder",
+            "context_length": 262_144,
+            "top_provider": { "max_completion_tokens": 32768 },
+            "architecture": { "input_modalities": ["text", "image"] },
+            "supported_parameters": ["tools", "reasoning"],
+            "pricing": { "prompt": "0.0000015", "completion": "0.000006", "input_cache_read": "0.0000003" }
+        }]
+    }))
+    .unwrap();
+    let or_models = parse_openai_models_response("openrouter", &openrouter_payload).unwrap();
+    assert_eq!(or_models.len(), 1);
+    assert_eq!(or_models[0].id, "acme/super-coder-1");
+    assert_eq!(or_models[0].context_window_tokens, 262_144);
+    assert_eq!(or_models[0].max_output_tokens, 32_768);
+    assert!(or_models[0].supports_vision());
+    assert!(or_models[0].supports_reasoning());
+    assert!((or_models[0].pricing.input_usd_per_mtok - 1.5).abs() < 1e-9);
+
+    // 2. Anthropic `/v1/models` enriched from bundled catalog.
+    let anthropic_payload = serde_json::to_vec(&json!({
+        "data": [
+            { "id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6" },
+            { "id": "claude-future-5", "display_name": "Claude Future 5", "max_input_tokens": 500_000, "max_tokens": 64_000 }
+        ]
+    }))
+    .unwrap();
+    let ant_models = parse_anthropic_models_response(&anthropic_payload).unwrap();
+    assert_eq!(ant_models.len(), 2);
+    assert_eq!(ant_models[0].context_window_tokens, 1_000_000);
+    assert_eq!(ant_models[1].context_window_tokens, 500_000);
+
+    // 3. Google / Vertex models list (stripping prefixes & skipping embedding-only models).
+    let google_payload = serde_json::to_vec(&json!({
+        "models": [
+            {
+                "name": "models/gemini-2.5-pro",
+                "displayName": "Gemini 2.5 Pro",
+                "inputTokenLimit": 1_048_576,
+                "outputTokenLimit": 65_536,
+                "supportedGenerationMethods": ["generateContent", "countTokens"],
+                "thinking": true
+            },
+            {
+                "name": "models/text-embedding-004",
+                "supportedGenerationMethods": ["embedContent"]
+            }
+        ]
+    }))
+    .unwrap();
+    let google_models = parse_google_models_response("google", &google_payload).unwrap();
+    assert_eq!(google_models.len(), 1);
+    assert_eq!(google_models[0].id, "gemini-2.5-pro");
+    assert!(google_models[0].supports_reasoning());
+
+    // 4. Ollama `/api/tags`.
+    let ollama_payload = serde_json::to_vec(&json!({
+        "models": [
+            { "name": "qwen3:32b", "details": { "parameter_size": "32B" } },
+            { "name": "llava-vision:13b", "details": { "parameter_size": "13B" } }
+        ]
+    }))
+    .unwrap();
+    let ollama_models = parse_ollama_tags_response(&ollama_payload).unwrap();
+    assert_eq!(ollama_models.len(), 2);
+    assert!(ollama_models[0].pricing.is_zero_cost());
+    assert!(ollama_models[1].supports_vision());
+
+    // 5. AWS Bedrock foundation models + unified dispatcher.
+    let bedrock_payload = serde_json::to_vec(&json!({
+        "modelSummaries": [{
+            "modelId": "anthropic.claude-sonnet-4-6-v1",
+            "modelName": "Claude Sonnet 4.6",
+            "inputModalities": ["TEXT", "IMAGE"]
+        }]
+    }))
+    .unwrap();
+    let bedrock_models = parse_bedrock_models_response(&bedrock_payload).unwrap();
+    assert_eq!(bedrock_models.len(), 1);
+    assert!(bedrock_models[0].supports_vision());
+
+    let dispatched = parse_provider_discovery_response("amazon-bedrock", &bedrock_payload).unwrap();
+    assert_eq!(dispatched[0].provider, "bedrock");
+}
+
+#[test]
+fn role_resolver_handles_all_sixteen_roles_fuzzy_openrouter_and_policy_attenuation() {
+    let mut global = ModelRoutingPolicy::default();
+    global.provider_order = vec![
+        "anthropic".to_owned(),
+        "openai".to_owned(),
+        "openrouter".to_owned(),
+    ];
+    global.role_bindings.insert(
+        ModelRole::Custom(ModelRoleSlug::new("security_audit").unwrap()),
+        "anthropic/claude-opus-4-6:max".to_owned(),
+    );
+
+    let resolver = ModelRoleResolver::from_bundled(global);
+
+    // Every single one of the 15 built-in roles + Custom (16 total) resolves cleanly!
+    for role in ModelRole::BUILTIN_ROLES {
+        let selection = resolver
+            .resolve(&format!("@{role}"))
+            .unwrap_or_else(|err| panic!("failed to resolve built-in role @{role}: {err}"));
+        assert_eq!(selection.resolved_role.as_ref(), Some(role));
+    }
+    let custom_resolved = resolver.resolve("@security_audit").unwrap();
+    assert_eq!(custom_resolved.model.id, "claude-opus-4-6");
+    assert_eq!(custom_resolved.thinking_effort.as_deref(), Some("max"));
+    assert_eq!(custom_resolved.match_kind, ModelMatchKind::RoleBinding);
+
+    // Vision role must always choose a vision-capable model.
+    let vision = resolver.resolve("@vision").unwrap();
+    assert!(vision.model.supports_vision());
+
+    // Legacy `pi/smol` and `*` shorthand work too.
+    assert_eq!(
+        resolver.resolve("pi/smol").unwrap().resolved_role,
+        Some(ModelRole::Smol)
+    );
+    assert_eq!(
+        resolver.resolve("*").unwrap().resolved_role,
+        Some(ModelRole::Default)
+    );
+
+    // OpenRouter `:nitro`, `:free`, and `@upstream` routing suffixes preserve base metadata!
+    let or_nitro = resolver
+        .resolve("openrouter/anthropic/claude-sonnet-4-6:nitro:high@anthropic")
+        .unwrap();
+    assert_eq!(or_nitro.model.provider, "openrouter");
+    assert_eq!(or_nitro.model.id, "anthropic/claude-sonnet-4-6:nitro");
+    assert_eq!(or_nitro.route_suffix.as_deref(), Some("nitro"));
+    assert_eq!(or_nitro.upstream_pin.as_deref(), Some("anthropic"));
+    assert_eq!(or_nitro.thinking_effort.as_deref(), Some("high"));
+
+    let or_free = resolver
+        .resolve("openrouter/deepseek/deepseek-r1:free")
+        .unwrap();
+    assert_eq!(or_free.model.id, "deepseek/deepseek-r1:free");
+    assert_eq!(or_free.route_suffix.as_deref(), Some("free"));
+
+    // Fuzzy model-ID matching finds `claude-sonnet-4-6` from subsequence `clsn46`.
+    let fuzzy = resolver.resolve("clsn46").unwrap();
+    assert_eq!(fuzzy.model.id, "claude-sonnet-4-6");
+    assert_eq!(fuzzy.match_kind, ModelMatchKind::Fuzzy);
+
+    // Role cycle detection fails closed!
+    let mut cyclic_policy = ModelRoutingPolicy::default();
+    cyclic_policy
+        .role_bindings
+        .insert(ModelRole::Plan, "@slow".to_owned());
+    cyclic_policy
+        .role_bindings
+        .insert(ModelRole::Slow, "@plan".to_owned());
+    let cyclic_resolver = ModelRoleResolver::from_bundled(cyclic_policy);
+    assert!(matches!(
+        cyclic_resolver.resolve("@plan"),
+        Err(CatalogError::RoleCycle(_))
+    ));
+
+    // Security invariant: merging project policy NEVER weakens global restrictions!
+    let mut global_strict = ModelRoutingPolicy::default();
+    global_strict.enabled_models = vec!["anthropic/*".to_owned(), "openai/gpt-5.4*".to_owned()];
+    global_strict.disabled_providers = BTreeSet::from(["xai".to_owned()]);
+    global_strict.provider_order = vec!["anthropic".to_owned(), "openai".to_owned()];
+    global_strict.cycle_order = vec![ModelRole::Default, ModelRole::Plan];
+
+    let mut project_attempt_widen = ModelRoutingPolicy::default();
+    // Project tries to allow xai/* and openai/gpt-4o (outside global allowlist!) + keep anthropic/claude-sonnet-4-6.
+    project_attempt_widen.enabled_models = vec![
+        "xai/*".to_owned(),
+        "openai/gpt-4o".to_owned(),
+        "anthropic/claude-sonnet-4-6".to_owned(),
+    ];
+    // Project has only openai in disabled_providers (cannot re-enable globally disabled xai!).
+    project_attempt_widen.disabled_providers = BTreeSet::from(["openai".to_owned()]);
+    project_attempt_widen.provider_order = vec!["xai".to_owned(), "anthropic".to_owned()];
+    project_attempt_widen.cycle_order = vec![ModelRole::Default, ModelRole::Smol];
+    project_attempt_widen.role_bindings =
+        BTreeMap::from([(ModelRole::Default, "xai/grok-4".to_owned())]);
+
+    let merged_resolver =
+        ModelRoleResolver::from_bundled(global_strict).with_project_policy(&project_attempt_widen);
+
+    // Globally disabled `xai` stays denied even when project tries to bind `@default` to it.
+    assert!(matches!(
+        merged_resolver.resolve("@default"),
+        Err(CatalogError::PolicyDenied(_))
+    ));
+    // Project-disabled `openai` is also denied (union of disabled_providers).
+    assert!(matches!(
+        merged_resolver.resolve("openai/gpt-5.4"),
+        Err(CatalogError::PolicyDenied(_))
+    ));
+    // `anthropic/claude-opus-4-6` was in global allowlist, NOT in project allowlist -> denied (intersection).
+    assert!(matches!(
+        merged_resolver.resolve("anthropic/claude-opus-4-6"),
+        Err(CatalogError::PolicyDenied(_))
+    ));
+    // `anthropic/claude-sonnet-4-6` is in BOTH allowlists and not disabled -> allowed!
+    let allowed = merged_resolver
+        .resolve("anthropic/claude-sonnet-4-6")
+        .unwrap();
+    assert_eq!(allowed.model.id, "claude-sonnet-4-6");
+}
