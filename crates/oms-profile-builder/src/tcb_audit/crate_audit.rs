@@ -492,4 +492,53 @@ pub fn hidden() { unsafe {} } // ");
             );
         }
     }
+
+    #[test]
+    fn raw_lifetime_cannot_hide_target_module_or_audit_tokens() {
+        for payload in [
+            "#![forbid(unsafe_code)]\nmacro_rules! load { ($l:lifetime #$m:ident) => { pub mod $m; }; }\nload!('r#target);\n",
+            "#![forbid(unsafe_code)]\nmacro_rules! load { ($l:lifetime #$m:ident) => { pub mod $m; }; }\nload!('r#TARGET);\n",
+            "#![forbid(unsafe_code)]\nmacro_rules! allow_lint { ($l:lifetime #$k:ident) => { #[allow($k)] pub fn f() {} }; }\nallow_lint!('r#unsafe_code);\n",
+            "#![forbid(unsafe_code)]\nmacro_rules! feat { ($l:lifetime #$f:ident) => { const _: &str = stringify!($f); }; }\nfeat!('r#concat_idents);\n",
+            "#![forbid(unsafe_code)]\nmacro_rules! non_ascii { ($l:lifetime #$n:ident) => { pub fn $n() {} }; }\nnon_ascii!('r#caf\u{e9});\n",
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let root = tmp.path().join("ed2018-raw-lifetime-crate");
+            fs::create_dir_all(root.join("target")).expect("mkdir target");
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"ed2018-raw-lifetime-crate\"\nversion = \"0.1.0\"\nedition = \"2018\"\n\n[lib]\npath = \"lib.rs\"\n",
+            )
+            .expect("write Cargo.toml");
+            fs::write(root.join("lib.rs"), payload).expect("write lib.rs");
+            fs::write(
+                root.join("target/mod.rs"),
+                "pub unsafe fn unaudited_payload() {}\n",
+            )
+            .expect("write target/mod.rs");
+
+            let outcome = audit_crate_tcb(&root);
+            assert!(
+                outcome.is_err(),
+                "edition-ambiguous raw-lifetime payload must fail closed, got {outcome:?} for:\n{payload}"
+            );
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().join("ed2021-valid-raw-lifetime");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"ed2021-valid-raw-lifetime\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(
+            root.join("src/lib.rs"),
+            "#![forbid(unsafe_code)]\npub fn id<'r#type>(x: &'r#type str) -> &'r#type str { x }\n",
+        )
+        .expect("write lib.rs");
+
+        let audit = audit_crate_tcb(&root).expect("benign edition 2021 raw lifetime must audit");
+        assert!(audit.is_strictly_safe_rust());
+    }
 }

@@ -1,5 +1,7 @@
 //! Rust tokenizer with the literal and comment boundaries of rustc.
 
+use super::{macro_rules_check::REFUSED_MACRO_FEATURES, source_tree::is_skipped_root_dir};
+
 /// One token of Rust source. The tokenizer drops whitespace and comments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Token<'src> {
@@ -146,12 +148,17 @@ fn raw_lifetime_token(after_raw: &str) -> Result<(Token<'_>, &str), &'static str
         return Err("malformed character literal");
     }
     // Before edition 2021 `'r#name` splits as `'r`, `#`, `name`, so a string prefix (`r"`, `r#"`,
-    // `br"`, `cr"`, `b'`, `b"`, `c"`) or an audit-significant keyword would change boundaries or
-    // meaning across editions.
+    // `br"`, `cr"`, `b'`, `b"`, `c"`), an audit-significant identifier, a skipped root directory
+    // name (`target` and case/Unicode equivalents), an unstable macro feature name, or a non-ASCII
+    // identifier would change boundaries or hide tokens across editions.
     if (matches!(name, "r" | "br" | "cr" | "b" | "c") && end.starts_with(['"', '#', '\'']))
+        || !name.is_ascii()
+        || is_skipped_root_dir(name)
+        || REFUSED_MACRO_FEATURES.contains(&name)
         || matches!(
             name,
             "unsafe"
+                | "unsafe_code"
                 | "allow"
                 | "expect"
                 | "forbid"
@@ -437,6 +444,16 @@ mod tests {
             r#"m!('r#c"a"); unsafe {}"#,
             "m!('r#b'a'); unsafe {}",
             "m!('r#unsafe);",
+            "m!('r#unsafe_code);",
+            "m!('r#target);",
+            "m!('r#TARGET);",
+            "m!('r#concat_idents);",
+            "m!('r#decl_macro);",
+            "m!('r#macro_attr);",
+            "m!('r#macro_derive);",
+            "m!('r#macro_metavar_expr);",
+            "m!('r#macro_metavar_expr_concat);",
+            "m!('r#caf\u{e9});",
         ] {
             assert!(tokenize(source).is_err(), "{source}");
         }
