@@ -1,6 +1,6 @@
 //! The session snapshot that a move carries between nodes, and its digest.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oms_contracts::{
     BlobRef, BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt,
@@ -20,12 +20,11 @@ use crate::{
 };
 
 /// Domain separation prefix for 256-bit canonical session move snapshot digests.
-const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V4\0";
+const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
 
 /// Domain prefixes of digests that older builds may have left in a database.
 const SNAPSHOT_DOMAIN_V1: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
 const SNAPSHOT_DOMAIN_V2: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V2\0";
-const SNAPSHOT_DOMAIN_V3: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
 
 /// Which snapshot digest to compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,17 +33,30 @@ pub(super) enum SnapshotVersion {
     V1,
     /// Does not cover replay attachments, ID counters and the scopes of retention records.
     V2,
-    /// Hashes ambient cross-session `blob_scopes` membership alongside blob content.
+    /// Covers every field of the bundle, including each blob's intrinsic scope grants.
     V3,
-    /// Covers every session-intrinsic field of the bundle without ambient `blob_scopes` noise.
-    V4,
 }
 
 impl SnapshotVersion {
     /// The version that this build writes.
-    pub(super) const CURRENT: Self = Self::V4;
+    pub(super) const CURRENT: Self = Self::V3;
     /// Versions that only serve to recognize moves that an older build started.
-    pub(super) const OUTDATED: [Self; 3] = [Self::V1, Self::V2, Self::V3];
+    pub(super) const OUTDATED: [Self; 2] = [Self::V1, Self::V2];
+}
+
+/// Per-blob intrinsic scope grants carried by a frozen source snapshot or staged destination bundle.
+pub(super) type BlobScopeGrants = BTreeMap<String, BTreeSet<String>>;
+
+/// Extract canonical deduplicated per-blob scope grants from a bundle's blobs.
+pub(super) fn blob_scope_grants_from_blobs(blobs: &[SessionMoveBlob]) -> BlobScopeGrants {
+    let mut grants = BlobScopeGrants::new();
+    for blob in blobs {
+        let scopes = grants.entry(blob.blob_ref.as_str().to_owned()).or_default();
+        for scope in &blob.scopes {
+            scopes.insert(scope.clone());
+        }
+    }
+    grants
 }
 
 /// Content-addressed scoped blob carried inside a [`SessionMoveBundle`].
@@ -273,8 +285,7 @@ pub(super) fn compute_canonical_snapshot_digest(
     hasher.update(match version {
         SnapshotVersion::V1 => SNAPSHOT_DOMAIN_V1,
         SnapshotVersion::V2 => SNAPSHOT_DOMAIN_V2,
-        SnapshotVersion::V3 => SNAPSHOT_DOMAIN_V3,
-        SnapshotVersion::V4 => SESSION_MOVE_SNAPSHOT_DOMAIN,
+        SnapshotVersion::V3 => SESSION_MOVE_SNAPSHOT_DOMAIN,
     });
 
     // 1. Authoritative logical session metadata (excluding volatile per-node lease fields).
@@ -372,24 +383,22 @@ pub(super) fn compute_canonical_snapshot_digest(
         );
     }
 
-    // 6. Content-addressed scoped blobs (sorted by `blob_ref`, hashing metadata and raw bytes).
-    //    V4 omits ambient cross-session `blob_scopes` membership because `blob_scopes` is
-    //    database-wide and unrelated sessions writing identical bytes under `"unscoped"` or a
-    //    shared context scope must not alter a staged/committed session's canonical digest.
+    // 6. Content-addressed scoped blobs (sorted by `blob_ref`, hashing metadata, intrinsic scope
+    //    grants, and raw bytes). Ambient cross-session `blob_scopes` rows added by unrelated
+    //    sessions are filtered out when recomputing from staged/frozen SQLite state, so mutating a
+    //    bundle's carried scopes always invalidates the digest.
     let mut sorted_blobs: Vec<&SessionMoveBlob> = blobs.iter().collect();
     sorted_blobs.sort_by(|left, right| left.blob_ref.as_str().cmp(right.blob_ref.as_str()));
     hash_u64(&mut hasher, sorted_blobs.len() as u64);
     for blob in sorted_blobs {
         hash_bytes(&mut hasher, blob.blob_ref.as_str().as_bytes());
         hash_bytes(&mut hasher, blob.sha256_hex.as_bytes());
-        if version < SnapshotVersion::V4 {
-            let mut scopes: Vec<&str> = blob.scopes.iter().map(String::as_str).collect();
-            scopes.sort_unstable();
-            scopes.dedup();
-            hash_u64(&mut hasher, scopes.len() as u64);
-            for scope in scopes {
-                hash_bytes(&mut hasher, scope.as_bytes());
-            }
+        let mut scopes: Vec<&str> = blob.scopes.iter().map(String::as_str).collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        hash_u64(&mut hasher, scopes.len() as u64);
+        for scope in scopes {
+            hash_bytes(&mut hasher, scope.as_bytes());
         }
         hash_bytes(&mut hasher, &blob.bytes);
     }

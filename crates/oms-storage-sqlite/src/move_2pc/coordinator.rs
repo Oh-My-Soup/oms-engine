@@ -601,7 +601,12 @@ impl TwoPhaseMoveCoordinator {
         }
         if live_src_digest != src_meta.snapshot_digest {
             let src_conn = source.lock_conn()?;
-            if has_outdated_snapshot_digest(&src_conn, session_id, &src_meta.snapshot_digest)? {
+            if has_outdated_snapshot_digest(
+                &src_conn,
+                session_id,
+                &src_meta.snapshot_digest,
+                src_meta.blob_scope_grants.as_ref(),
+            )? {
                 return Err(SessionMoveError::OutdatedSnapshot(session_id));
             }
             return Err(SessionMoveError::DigestMismatch {

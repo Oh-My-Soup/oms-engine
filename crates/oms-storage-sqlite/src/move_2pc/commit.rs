@@ -186,8 +186,12 @@ pub fn commit_dest_move_in(
 
     check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id)?;
 
-    let (staged_rev, staged_digest) =
-        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::CURRENT)?;
+    let (staged_rev, staged_digest) = compute_session_snapshot_from_conn(
+        &tx,
+        session_id,
+        SnapshotVersion::CURRENT,
+        meta.blob_scope_grants.as_ref(),
+    )?;
     if staged_rev != coord_rec.expected_revision {
         return Err(SessionMoveError::RevisionMismatch {
             session_id,
@@ -198,7 +202,12 @@ pub fn commit_dest_move_in(
     // A commit decided by an older build cannot be aborted, so refusing its outdated digest would
     // leave the session without a writable copy. Verify the staged rows against it.
     if staged_digest != coord_rec.snapshot_digest
-        && !has_outdated_snapshot_digest(&tx, session_id, &coord_rec.snapshot_digest)?
+        && !has_outdated_snapshot_digest(
+            &tx,
+            session_id,
+            &coord_rec.snapshot_digest,
+            meta.blob_scope_grants.as_ref(),
+        )?
     {
         return Err(SessionMoveError::DigestMismatch {
             context: format!("commit_dest verification for session {session_id}"),

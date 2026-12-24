@@ -6,7 +6,7 @@ use oms_sdk::SdkError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::{
-    bundle::{SnapshotVersion, decode_digest_hex_32},
+    bundle::{BlobScopeGrants, SnapshotVersion, decode_digest_hex_32},
     error::SessionMoveError,
     snapshot::compute_session_snapshot_from_conn,
 };
@@ -15,7 +15,15 @@ use crate::{
     store::SqliteSessionStore,
 };
 
-type NodeMoveMetaRow = (i64, String, Option<i64>, Option<i64>, i64, String);
+type NodeMoveMetaRow = (
+    i64,
+    String,
+    Option<i64>,
+    Option<i64>,
+    i64,
+    String,
+    Option<String>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NodeRole {
@@ -51,6 +59,18 @@ pub(super) struct NodeMoveMeta {
     pub(super) snapshot_revision: u64,
     pub(super) snapshot_digest: PayloadDigest256,
     pub(super) snapshot_digest_hex: String,
+    pub(super) blob_scope_grants: Option<BlobScopeGrants>,
+}
+
+pub(super) struct NodeMoveMetaWrite<'a> {
+    pub(super) session_id_i64: i64,
+    pub(super) local_node_id: u64,
+    pub(super) role: NodeRole,
+    pub(super) active_tx_id: Option<u64>,
+    pub(super) peer_node_id: Option<u64>,
+    pub(super) snapshot_revision: u64,
+    pub(super) snapshot_digest_hex: &'a str,
+    pub(super) blob_scope_grants: Option<&'a BlobScopeGrants>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,7 +91,7 @@ pub(super) fn load_node_move_meta_conn(
 ) -> Result<Option<NodeMoveMeta>, SessionMoveError> {
     let row: Option<NodeMoveMetaRow> = conn
         .query_row(
-            "SELECT local_node_id, role, active_tx_id, peer_node_id, snapshot_revision, snapshot_digest_hex
+            "SELECT local_node_id, role, active_tx_id, peer_node_id, snapshot_revision, snapshot_digest_hex, blob_scopes_json
              FROM session_move_node_state WHERE session_id = ?1",
             params![session_id_i64],
             |row| {
@@ -82,13 +102,16 @@ pub(super) fn load_node_move_meta_conn(
                     row.get(3)?,
                     row.get(4)?,
                     row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some((local_i64, role_str, active_tx_opt, peer_opt, rev_i64, digest_hex)) = row else {
+    let Some((local_i64, role_str, active_tx_opt, peer_opt, rev_i64, digest_hex, blob_scopes_json)) =
+        row
+    else {
         return Ok(None);
     };
 
@@ -101,6 +124,15 @@ pub(super) fn load_node_move_meta_conn(
         Some(peer_id) => Some(i64_to_u64(peer_id, "peer_node_id")?),
         None => None,
     };
+    let blob_scope_grants = blob_scopes_json
+        .map(|raw| {
+            serde_json::from_str::<BlobScopeGrants>(&raw).map_err(|error| {
+                SdkError::Internal(format!(
+                    "corrupt blob_scopes_json in session_move_node_state: {error}"
+                ))
+            })
+        })
+        .transpose()?;
 
     Ok(Some(NodeMoveMeta {
         local_node_id: i64_to_u64(local_i64, "local_node_id")?,
@@ -110,6 +142,7 @@ pub(super) fn load_node_move_meta_conn(
         snapshot_revision: i64_to_u64(rev_i64, "snapshot_revision")?,
         snapshot_digest: PayloadDigest256::new(digest_bytes),
         snapshot_digest_hex: digest_hex,
+        blob_scope_grants,
     }))
 }
 
@@ -140,37 +173,34 @@ pub(super) fn find_node_meta_by_active_tx(
     Ok(Some((session_id, meta)))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument after the transaction is one column of session_move_node_state"
-)]
 pub(super) fn upsert_node_move_meta_tx(
     tx: &Transaction<'_>,
-    session_id_i64: i64,
-    local_node_id: u64,
-    role: NodeRole,
-    active_tx_id: Option<u64>,
-    peer_node_id: Option<u64>,
-    snapshot_revision: u64,
-    snapshot_digest_hex: &str,
+    meta: &NodeMoveMetaWrite<'_>,
 ) -> Result<(), SdkError> {
-    let local_i64 = u64_to_i64(local_node_id, "local_node_id")?;
-    let active_tx_i64 = match active_tx_id {
+    let local_i64 = u64_to_i64(meta.local_node_id, "local_node_id")?;
+    let active_tx_i64 = match meta.active_tx_id {
         Some(active_id) => Some(u64_to_i64(active_id, "active_tx_id")?),
         None => None,
     };
-    let peer_i64 = match peer_node_id {
+    let peer_i64 = match meta.peer_node_id {
         Some(peer_id) => Some(u64_to_i64(peer_id, "peer_node_id")?),
         None => None,
     };
-    let rev_i64 = u64_to_i64(snapshot_revision, "snapshot_revision")?;
+    let rev_i64 = u64_to_i64(meta.snapshot_revision, "snapshot_revision")?;
     let now_i64 = u64_to_i64(now_unix_ms(), "updated_at")?;
+    let blob_scopes_json = meta
+        .blob_scope_grants
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| {
+            SdkError::Internal(format!("failed to serialize blob_scopes_json: {error}"))
+        })?;
 
     tx.execute(
         "INSERT INTO session_move_node_state (
             session_id, local_node_id, role, active_tx_id, peer_node_id,
-            snapshot_revision, snapshot_digest_hex, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            snapshot_revision, snapshot_digest_hex, updated_at, blob_scopes_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(session_id) DO UPDATE SET
             local_node_id = excluded.local_node_id,
             role = excluded.role,
@@ -178,16 +208,18 @@ pub(super) fn upsert_node_move_meta_tx(
             peer_node_id = excluded.peer_node_id,
             snapshot_revision = excluded.snapshot_revision,
             snapshot_digest_hex = excluded.snapshot_digest_hex,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            blob_scopes_json = excluded.blob_scopes_json",
         params![
-            session_id_i64,
+            meta.session_id_i64,
             local_i64,
-            role.as_str(),
+            meta.role.as_str(),
             active_tx_i64,
             peer_i64,
             rev_i64,
-            snapshot_digest_hex,
-            now_i64
+            meta.snapshot_digest_hex,
+            now_i64,
+            blob_scopes_json
         ],
     )
     .map_err(sqlite_err)?;
@@ -329,7 +361,17 @@ pub(super) fn inspect_node_session_state(
             move_state,
             MoveState::PreparingMove | MoveState::PreparedInbound
         ) {
-        Some(compute_session_snapshot_from_conn(&conn, session_id, SnapshotVersion::CURRENT)?.1)
+        Some(
+            compute_session_snapshot_from_conn(
+                &conn,
+                session_id,
+                SnapshotVersion::CURRENT,
+                move_meta
+                    .as_ref()
+                    .and_then(|meta| meta.blob_scope_grants.as_ref()),
+            )?
+            .1,
+        )
     } else {
         None
     };
