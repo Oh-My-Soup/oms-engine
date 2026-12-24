@@ -38,6 +38,9 @@ use super::{
     request_plan::project_message,
     retention::RetentionWorker,
     retry_fallback::RetryFallbackChain,
+    session_approvals::SessionApprovalMemory,
+    speculative_compaction::IdleCompactionGate,
+    turn_recovery::TurnRecoveryPolicy,
 };
 use crate::{
     error::{CrashFaultPoint, RuntimeError},
@@ -119,6 +122,9 @@ pub struct SessionCoordinator {
     pub(super) compaction_summarizer: Option<Arc<dyn CompactionSummarizer>>,
     pub(super) handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
     pub(super) retry_fallback_chain: RetryFallbackChain,
+    pub(super) turn_recovery_policy: TurnRecoveryPolicy,
+    pub(super) idle_compaction_gate: Option<IdleCompactionGate>,
+    pub(super) session_approvals: SessionApprovalMemory,
     pub(super) context_reset_after_entry_id: u64,
 
     pub(super) continuation: Option<Continuation>,

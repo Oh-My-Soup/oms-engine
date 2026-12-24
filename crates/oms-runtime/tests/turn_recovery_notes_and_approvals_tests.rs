@@ -1,0 +1,907 @@
+//! Integration tests covering turn recovery (`TurnRecoveryPolicy`, `retry_last_turn`,
+//! stream-stall timeouts, `ThinkingLoopDetector`, `StreamMarkupHealer`), idle/speculative
+//! compaction (`IdleCompactionGate`, `SpeculativeCompactionHandle`), compaction-surviving
+//! `/notes` (`SessionNotesStore`), and runtime-remembered session approvals
+//! (`SessionApprovalMemory`).
+
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::let_underscore_must_use,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
+
+use std::{
+    collections::{BTreeSet, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ApprovalDecision, ApprovalRequest, ApprovalSeverity, BranchId, CapabilitySpec, CompactionMode,
+    ContentBlock, EngineEvent, EngineId, ExecutionContextScope, ExecutionOwner, LogicalCallId,
+    MountMode, PolicyEpoch, ProjectionConstraints, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult, ResourceHandleId,
+    SchedulingClass, SessionId, SessionNote, SessionNoteId, SpeculationClass, TokenUsage,
+    ToolCallSpec, ToolDescriptor, ToolInvocation, ToolOutput,
+};
+use oms_memory_local::LocalMemorySystem;
+use oms_provider_support::{stream_heal::StreamHealConfig, thinking_loop::ThinkingLoopConfig};
+use oms_runtime::{
+    ApprovalPolicyConfig, CompactionPolicyConfig, CompactionRequest, DEFAULT_EMPTY_STOP_NUDGE,
+    DEFAULT_STREAM_STALL_NUDGE, IdleCompactionGate, RuntimeError, SessionCoordinator,
+    SessionCoordinatorConfig, ToolRegistry, TurnRecoveryPolicy,
+};
+use oms_sdk::{Provider, SdkError, Tool, ToolExecutionContext, TrustedApprovalChannel};
+use oms_security_runtime::{LiveEpochFence, ProtectedSecret, StreamingLiteralRedactor};
+use oms_storage_sqlite::SqliteSessionStore;
+use serde_json::json;
+use tokio::sync::{broadcast, mpsc};
+
+enum ScriptedStep {
+    Text {
+        streamed_deltas: Vec<String>,
+        final_blocks: Vec<ContentBlock>,
+        finish_reason: ProviderFinishReason,
+    },
+    ToolCall {
+        call_id: u64,
+        tool_name: String,
+        arguments: serde_json::Value,
+    },
+    HangForever,
+    RunawayThinkingThenHang {
+        thinking_chunks: Vec<String>,
+    },
+}
+
+struct MockProvider {
+    steps: Mutex<VecDeque<ScriptedStep>>,
+    plans: Mutex<Vec<ProviderRequestPlan>>,
+}
+
+impl MockProvider {
+    fn new(steps: Vec<ScriptedStep>) -> Arc<Self> {
+        Arc::new(Self {
+            steps: Mutex::new(steps.into()),
+            plans: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn plans(&self) -> Vec<ProviderRequestPlan> {
+        self.plans.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Provider for MockProvider {
+    fn provider_id(&self) -> &'static str {
+        "mock-recovery-provider"
+    }
+
+    async fn projection_constraints(
+        &self,
+        _plan: &ProviderRequestPlan,
+    ) -> Result<ProjectionConstraints, SdkError> {
+        Ok(ProjectionConstraints::default())
+    }
+
+    async fn stream_turn(
+        &self,
+        plan: ProviderRequestPlan,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.plans.lock().unwrap().push(plan);
+        let step = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted provider step available");
+
+        match step {
+            ScriptedStep::Text {
+                streamed_deltas,
+                final_blocks,
+                finish_reason,
+            } => {
+                let _ = event_tx
+                    .send(ProviderEvent::RequestAcknowledged {
+                        response_id: Some("resp-text".to_owned()),
+                        acknowledged_at_unix_ms: 1_750_000_000_000,
+                    })
+                    .await;
+                for delta in streamed_deltas {
+                    let _ = event_tx.send(ProviderEvent::TextDelta { delta }).await;
+                }
+                Ok(ProviderTurnResult {
+                    response_id: Some("resp-text".to_owned()),
+                    assistant_content: final_blocks,
+                    tool_calls: Vec::new(),
+                    finish_reason,
+                    usage: TokenUsage {
+                        input_tokens: 180,
+                        output_tokens: 45,
+                        cached_input_tokens: 0,
+                        reasoning_tokens: 0,
+                    },
+                    replay_attachments: Vec::new(),
+                    continuation: None,
+                })
+            }
+            ScriptedStep::ToolCall {
+                call_id,
+                tool_name,
+                arguments,
+            } => {
+                let spec = ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(call_id),
+                    provider_call_id: Some(ProviderCallId::new(format!("call_{call_id}")).unwrap()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name,
+                    arguments_json: arguments,
+                };
+                Ok(ProviderTurnResult {
+                    response_id: Some(format!("resp-tool-{call_id}")),
+                    assistant_content: vec![ContentBlock::ToolCall(spec.clone())],
+                    tool_calls: vec![spec],
+                    finish_reason: ProviderFinishReason::ToolCalls,
+                    usage: TokenUsage {
+                        input_tokens: 140,
+                        output_tokens: 30,
+                        cached_input_tokens: 0,
+                        reasoning_tokens: 0,
+                    },
+                    replay_attachments: Vec::new(),
+                    continuation: None,
+                })
+            }
+            ScriptedStep::HangForever => std::future::pending().await,
+            ScriptedStep::RunawayThinkingThenHang { thinking_chunks } => {
+                for chunk in thinking_chunks {
+                    let _ = event_tx
+                        .send(ProviderEvent::ReasoningDelta { delta: chunk })
+                        .await;
+                }
+                std::future::pending().await
+            }
+        }
+    }
+}
+
+fn plain_text_step(text: &str) -> ScriptedStep {
+    ScriptedStep::Text {
+        streamed_deltas: vec![text.to_owned()],
+        final_blocks: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        finish_reason: ProviderFinishReason::Stop,
+    }
+}
+
+fn empty_stop_step() -> ScriptedStep {
+    ScriptedStep::Text {
+        streamed_deltas: Vec::new(),
+        final_blocks: Vec::new(),
+        finish_reason: ProviderFinishReason::Stop,
+    }
+}
+
+fn drain_events(rx: &mut broadcast::Receiver<EngineEvent>) -> Vec<EngineEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+struct WorkspaceWriteTool;
+
+#[async_trait]
+impl Tool for WorkspaceWriteTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "workspace_write".to_owned(),
+            description: "Writes text to a workspace-relative path".to_owned(),
+            input_schema_json: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "body": { "type": "string" }
+                },
+                "required": ["path", "body"]
+            }),
+            scheduling_class: SchedulingClass::Write,
+            approval_severity: ApprovalSeverity::Medium,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: vec![CapabilitySpec::FsWrite {
+                root_handle: ResourceHandleId::new("workspace").unwrap(),
+                subpath: None,
+                max_write_bytes: Some(64 * 1024),
+            }],
+            conflict_footprint: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        _ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let path = invocation
+            .arguments_json
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text {
+                text: format!("wrote {path}"),
+            }],
+            details_json: json!({ "path": path }),
+            is_error: false,
+            artifacts: Vec::new(),
+        })
+    }
+}
+
+struct CountingScopeApprovalChannel {
+    prompt_count: AtomicUsize,
+}
+
+impl CountingScopeApprovalChannel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            prompt_count: AtomicUsize::new(0),
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.prompt_count.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl TrustedApprovalChannel for CountingScopeApprovalChannel {
+    async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
+        self.prompt_count.fetch_add(1, Ordering::SeqCst);
+        Ok(ApprovalDecision::ApprovedForScope {
+            scope: ExecutionContextScope::Session {
+                session_id: req.binding.session_id,
+                branch_id: req.binding.branch_id,
+            },
+            binding: req.binding,
+            decided_at_unix_ms: 1_750_000_000_100,
+        })
+    }
+}
+
+#[tokio::test]
+async fn explicit_retry_last_turn_replays_last_user_prompt_and_fails_on_empty_session() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = MockProvider::new(vec![
+        plain_text_step("first attempt answer"),
+        plain_text_step("retried improved answer"),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(10),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .create_session()
+            .await
+            .unwrap();
+
+    // Empty session fails closed.
+    let err = coord.retry_last_turn().await.unwrap_err();
+    assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+
+    let first = coord.run_turn("explain ownership lifetimes").await.unwrap();
+    assert_eq!(first.final_text, "first attempt answer");
+
+    let retried = coord.retry_last_turn().await.unwrap();
+    assert_eq!(retried.final_text, "retried improved answer");
+
+    let plans = provider.plans();
+    assert_eq!(plans.len(), 2);
+    let last_msg = plans[1].messages.last().unwrap();
+    assert_eq!(
+        last_msg.content,
+        vec![ContentBlock::Text {
+            text: "explain ownership lifetimes".to_owned()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn empty_stop_recovery_nudges_within_bounded_budget_and_succeeds() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let (event_tx, mut event_rx) = broadcast::channel(64);
+    let provider = MockProvider::new(vec![
+        empty_stop_step(),
+        plain_text_step("Recovered non-empty answer"),
+        empty_stop_step(),
+        empty_stop_step(),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(11),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_event_sender(event_tx)
+            .with_turn_recovery_policy(TurnRecoveryPolicy::disabled().with_empty_stop_retries(1))
+            .create_session()
+            .await
+            .unwrap();
+
+    // Turn 1: empty stop on attempt 1 -> nudged recovery -> succeeds on attempt 2.
+    let summary = coord.run_turn("summarize logs").await.unwrap();
+    assert_eq!(summary.final_text, "Recovered non-empty answer");
+
+    let plans = provider.plans();
+    assert_eq!(plans.len(), 2);
+    let retry_tail = plans[1].messages.last().unwrap();
+    assert_eq!(
+        retry_tail.content,
+        vec![ContentBlock::Text {
+            text: DEFAULT_EMPTY_STOP_NUDGE.to_owned()
+        }]
+    );
+    // Ephemeral recovery nudge must NOT pollute canonical transcript!
+    assert!(coord.transcript().iter().all(|msg| {
+        !msg.content.iter().any(|block| match block {
+            ContentBlock::Text { text } => text == DEFAULT_EMPTY_STOP_NUDGE,
+            _ => false,
+        })
+    }));
+
+    let events = drain_events(&mut event_rx);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::Warning { code, .. } if code == "EMPTY_STOP_RECOVERY"
+    )));
+
+    // Turn 2: budget exhaustion (1 retry allowed) terminates after 2 attempts without looping.
+    let exhausted = coord.run_turn("still empty").await.unwrap();
+    assert_eq!(exhausted.final_text, "");
+    assert_eq!(provider.plans().len(), 4);
+}
+
+#[tokio::test]
+async fn stream_stall_timeout_cancels_hung_stream_and_recovers_within_budget() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let (event_tx, mut event_rx) = broadcast::channel(64);
+    let provider = MockProvider::new(vec![
+        ScriptedStep::HangForever,
+        plain_text_step("Recovered after stall"),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(12),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_event_sender(event_tx)
+            .with_turn_recovery_policy(
+                TurnRecoveryPolicy::disabled()
+                    .with_stream_stall_timeout(Some(Duration::from_millis(80)))
+                    .with_stream_stall_retries(1),
+            )
+            .create_session()
+            .await
+            .unwrap();
+
+    let summary = coord.run_turn("stream long output").await.unwrap();
+    assert_eq!(summary.final_text, "Recovered after stall");
+
+    let plans = provider.plans();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(
+        plans[1].messages.last().unwrap().content,
+        vec![ContentBlock::Text {
+            text: DEFAULT_STREAM_STALL_NUDGE.to_owned()
+        }]
+    );
+
+    let events = drain_events(&mut event_rx);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::Warning { code, .. } if code == "STREAM_STALL_DETECTED"
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::Warning { code, .. } if code == "STREAM_STALL_RECOVERY"
+    )));
+}
+
+#[tokio::test]
+async fn thinking_loop_detector_interrupts_runaway_reasoning_and_recovers() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let (event_tx, mut event_rx) = broadcast::channel(64);
+    let repeated_unit = "Wait let me double-check the exact same line again. ";
+    let loop_chunks: Vec<String> = (0..12).map(|_| repeated_unit.to_owned()).collect();
+    let provider = MockProvider::new(vec![
+        ScriptedStep::RunawayThinkingThenHang {
+            thinking_chunks: loop_chunks,
+        },
+        plain_text_step("Direct final answer"),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(13),
+        BranchId::new(1),
+        "deepseek-reasoner",
+    );
+    let detector_cfg = ThinkingLoopConfig::new()
+        .with_short_cycle_thresholds(60, 4, 120)
+        .with_exact_check_stride_bytes(16);
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_event_sender(event_tx)
+            .with_turn_recovery_policy(
+                TurnRecoveryPolicy::disabled()
+                    .with_thinking_loop_config(Some(detector_cfg))
+                    .with_thinking_loop_retries(1),
+            )
+            .create_session()
+            .await
+            .unwrap();
+
+    let summary = coord.run_turn("solve carefully").await.unwrap();
+    assert_eq!(summary.final_text, "Direct final answer");
+    assert_eq!(provider.plans().len(), 2);
+
+    let events = drain_events(&mut event_rx);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::Warning { code, .. } if code == "THINKING_LOOP_DETECTED"
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::Warning { code, .. } if code == "THINKING_LOOP_RECOVERY"
+    )));
+}
+
+#[tokio::test]
+async fn stream_markup_healer_strips_leaked_dsml_and_harmony_and_routes_think_blocks() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let (event_tx, mut event_rx) = broadcast::channel(64);
+    let leaked_payload = "<think>private chain of thought</think><|start|>assistant<|channel|>final<|message|>Clean visible answer<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\"></｜DSML｜invoke></｜DSML｜function_calls>";
+    // Split mid-tag to test streaming holdback healing as well.
+    let split_deltas = vec![
+        "<thi".to_owned(),
+        "nk>private chain of thought</th".to_owned(),
+        "ink><|start|>assistant<|channel|>final<|message|>Clean ".to_owned(),
+        "visible answer<｜DSML｜function_calls><｜DSML｜invoke name=\"bash\"></｜DSML｜invoke></｜DSML｜function_calls>".to_owned(),
+    ];
+    let provider = MockProvider::new(vec![ScriptedStep::Text {
+        streamed_deltas: split_deltas,
+        final_blocks: vec![ContentBlock::Text {
+            text: leaked_payload.to_owned(),
+        }],
+        finish_reason: ProviderFinishReason::Stop,
+    }]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(14),
+        BranchId::new(1),
+        "deepseek-r1",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_event_sender(event_tx)
+            .with_turn_recovery_policy(
+                TurnRecoveryPolicy::disabled()
+                    .with_stream_heal_config(Some(StreamHealConfig::default())),
+            )
+            .create_session()
+            .await
+            .unwrap();
+
+    let summary = coord.run_turn("answer cleanly").await.unwrap();
+    assert_eq!(summary.final_text, "Clean visible answer");
+    assert!(!summary.final_text.contains("<think>"));
+    assert!(!summary.final_text.contains("DSML"));
+    assert!(!summary.final_text.contains("<|start|>"));
+
+    let events = drain_events(&mut event_rx);
+    let streamed_text: String = events
+        .iter()
+        .filter_map(|ev| match ev {
+            EngineEvent::AssistantTextDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    let streamed_reasoning: String = events
+        .iter()
+        .filter_map(|ev| match ev {
+            EngineEvent::AssistantReasoningDelta { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed_text, "Clean visible answer");
+    assert_eq!(streamed_reasoning, "private chain of thought");
+
+    let assistant_msg = coord.transcript().last().unwrap();
+    assert!(assistant_msg.content.iter().any(|block| matches!(
+        block,
+        ContentBlock::Reasoning { text, .. } if text == "private chain of thought"
+    )));
+}
+
+#[tokio::test]
+async fn idle_compaction_gate_respects_warm_prefix_window_and_speculative_handle_invalidates_on_new_turn()
+ {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = MockProvider::new(vec![
+        plain_text_step(&"alpha details ".repeat(35)),
+        plain_text_step(&"beta details ".repeat(35)),
+        plain_text_step(&"gamma details ".repeat(35)),
+        plain_text_step(&"delta details ".repeat(35)),
+        plain_text_step(&"epsilon details ".repeat(35)),
+        plain_text_step(&"zeta details ".repeat(35)),
+        plain_text_step(&"eta details ".repeat(35)),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(15),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let compaction_policy = CompactionPolicyConfig {
+        allow_manual_below_hysteresis: true,
+        ..CompactionPolicyConfig::default()
+    };
+
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_compaction_policy(compaction_policy)
+            .with_idle_compaction_gate(IdleCompactionGate::new(60_000, 10))
+            .create_session()
+            .await
+            .unwrap();
+
+    coord.run_turn("first topic").await.unwrap();
+    coord.run_turn("second topic").await.unwrap();
+    coord.run_turn("third topic").await.unwrap();
+    coord.run_turn("fourth topic").await.unwrap();
+
+    // Immediately after turn activity, warm-prefix window has not elapsed -> no-op.
+    let now_approx = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    assert!(
+        coord
+            .maybe_idle_compact(now_approx.saturating_add(5_000), 450)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // After warm-prefix idle window expires, idle compaction runs once and suppresses repeat runs
+    // on the same revision.
+    let idle_result = coord
+        .maybe_idle_compact(now_approx.saturating_add(120_000), 450)
+        .await
+        .unwrap();
+    assert!(idle_result.is_some());
+    assert!(
+        coord
+            .maybe_idle_compact(now_approx.saturating_add(240_000), 450)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Launch speculative compaction on fresh turns and verify valid apply.
+    coord.run_turn("fifth topic").await.unwrap();
+    coord.run_turn("sixth topic").await.unwrap();
+    let valid_handle = coord
+        .start_speculative_compaction(CompactionRequest {
+            context_limit_tokens: 4_000,
+            mode: CompactionMode::LocalHandoff,
+            focus: Some("preserve topic history".to_owned()),
+            force_below_hysteresis: true,
+        })
+        .unwrap()
+        .expect("non-empty history produces speculative handle");
+    let applied = coord
+        .apply_speculative_compaction(valid_handle)
+        .await
+        .unwrap();
+    assert!(applied.is_some());
+
+    // Launch another speculative handle, then advance transcript -> handle must invalidate!
+    let stale_handle = coord
+        .start_speculative_compaction(CompactionRequest {
+            context_limit_tokens: 4_000,
+            mode: CompactionMode::LocalHandoff,
+            focus: None,
+            force_below_hysteresis: true,
+        })
+        .unwrap()
+        .expect("speculative handle created");
+    coord
+        .run_turn("seventh topic advances revision")
+        .await
+        .unwrap();
+    assert!(!stale_handle.is_valid_for(coord.observed_rev(), None));
+    let skipped = coord
+        .apply_speculative_compaction(stale_handle)
+        .await
+        .unwrap();
+    assert!(skipped.is_none());
+}
+
+#[tokio::test]
+async fn session_notes_survive_compaction_redact_secrets_and_inject_into_provider_plan() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let local_memory = Arc::new(LocalMemorySystem::open_in_memory().unwrap());
+    let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "secret-api-key",
+        b"sk-live-supersecret99999".to_vec(),
+        b"[REDACTED]".to_vec(),
+    )])
+    .unwrap();
+    let provider = MockProvider::new(vec![
+        plain_text_step(&"long response body ".repeat(60)),
+        plain_text_step("post compaction response"),
+        plain_text_step("post clear response"),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(16),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let compaction_policy = CompactionPolicyConfig {
+        allow_manual_below_hysteresis: true,
+        ..CompactionPolicyConfig::default()
+    };
+
+    let mut coord = SessionCoordinator::builder(
+        cfg,
+        store.clone(),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .with_local_memory(local_memory)
+    .with_redactor(redactor)
+    .with_compaction_policy(compaction_policy)
+    .create_session()
+    .await
+    .unwrap();
+
+    let note_id = SessionNoteId::new("build-rule").unwrap();
+    let saved = coord
+        .add_session_note(SessionNote {
+            id: note_id.clone(),
+            body: "Always run cargo test; never leak sk-live-supersecret99999".to_owned(),
+            created_at_ms: 1_750_000_000_000,
+            pinned: true,
+        })
+        .unwrap();
+    assert!(!saved.body.contains("sk-live-supersecret99999"));
+    assert!(saved.body.contains("Always run cargo test"));
+
+    // Turn 1 sees the session notes contribution even with LocalMemorySystem as contribution loader.
+    coord.run_turn("start work").await.unwrap();
+    let plan1 = &provider.plans()[0];
+    let notes_receipt_1 = plan1
+        .rendered_contributions
+        .iter()
+        .find(|receipt| receipt.ordering_key.contains("session_notes:"))
+        .expect("turn 1 provider plan includes session_notes contribution");
+    let notes_bytes = store
+        .load_receipt_content(&notes_receipt_1.injection_id, SessionId::new(16))
+        .unwrap();
+    let notes_text = String::from_utf8(notes_bytes).unwrap();
+    assert!(notes_text.contains("Always run cargo test"));
+    assert!(!notes_text.contains("sk-live-supersecret99999"));
+
+    // Force compaction and verify notes persist AND are still injected into Turn 2.
+    let _compacted = coord
+        .compact_session_with_options(CompactionRequest {
+            context_limit_tokens: 4_000,
+            mode: CompactionMode::LocalHandoff,
+            focus: None,
+            force_below_hysteresis: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(coord.list_session_notes().unwrap().len(), 1);
+
+    coord.run_turn("continue after compaction").await.unwrap();
+    let plan2 = &provider.plans()[1];
+    assert!(
+        plan2
+            .rendered_contributions
+            .iter()
+            .any(|receipt| receipt.ordering_key.contains("session_notes:")),
+        "session notes must survive compaction and be injected into subsequent turns"
+    );
+
+    // Clear notes and confirm Turn 3 omits session_notes.
+    assert!(coord.remove_session_note(&note_id).unwrap());
+    assert_eq!(coord.clear_session_notes().unwrap(), 0);
+    coord.run_turn("after notes cleared").await.unwrap();
+    let plan3 = &provider.plans()[2];
+    assert!(
+        !plan3
+            .rendered_contributions
+            .iter()
+            .any(|receipt| receipt.ordering_key.contains("session_notes:"))
+    );
+}
+
+#[tokio::test]
+async fn session_approval_memory_reuses_cacheable_scope_approval_but_never_bypasses_denials_restricted_paths_or_epoch_bumps()
+ {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let epochs = LiveEpochFence::initial();
+    let channel = CountingScopeApprovalChannel::new();
+
+    let mut tools = ToolRegistry::new();
+    tools.register_static(Arc::new(WorkspaceWriteTool)).unwrap();
+
+    let provider = MockProvider::new(vec![
+        // Turn 1: first call -> prompts & remembers (`S`).
+        ScriptedStep::ToolCall {
+            call_id: 1,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "v1" }),
+        },
+        plain_text_step("turn 1 done"),
+        // Turn 2: identical capability fingerprint -> reuses remembered approval (0 new prompts).
+        ScriptedStep::ToolCall {
+            call_id: 2,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "v2" }),
+        },
+        plain_text_step("turn 2 done"),
+        // Turn 3: after policy epoch bump -> must prompt again!
+        ScriptedStep::ToolCall {
+            call_id: 3,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "v3" }),
+        },
+        plain_text_step("turn 3 done"),
+        // Turn 4: after forget_all_session_approvals -> must prompt again!
+        ScriptedStep::ToolCall {
+            call_id: 4,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "v4" }),
+        },
+        plain_text_step("turn 4 done"),
+        // Turn 5 & 6: restricted `.ssh` path (`cacheable == false`) -> prompts EVERY time!
+        ScriptedStep::ToolCall {
+            call_id: 5,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": ".ssh/config", "body": "host a" }),
+        },
+        plain_text_step("turn 5 done"),
+        ScriptedStep::ToolCall {
+            call_id: 6,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": ".ssh/config", "body": "host b" }),
+        },
+        plain_text_step("turn 6 done"),
+    ]);
+
+    let mut cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(17),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    cfg.approval_policy = ApprovalPolicyConfig {
+        restricted_paths: vec![".ssh".to_owned()],
+        ..ApprovalPolicyConfig::default()
+    };
+
+    let mut coord = SessionCoordinator::builder(
+        cfg,
+        store.clone(),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .with_epochs(epochs.clone())
+    .with_tools(tools)
+    .with_approval_channel(Arc::clone(&channel) as Arc<dyn TrustedApprovalChannel>)
+    .create_session()
+    .await
+    .unwrap();
+
+    coord.run_turn("write v1").await.unwrap();
+    assert_eq!(channel.count(), 1);
+
+    // Same capability fingerprint in same session & epoch -> cached!
+    coord.run_turn("write v2").await.unwrap();
+    assert_eq!(channel.count(), 1);
+
+    // Bump policy epoch -> invalidates remembered approval!
+    epochs.advance_policy(PolicyEpoch::new(2));
+    coord.run_turn("write v3").await.unwrap();
+    assert_eq!(channel.count(), 2);
+
+    // Forget all session approvals -> forces fresh prompt!
+    assert_eq!(coord.forget_all_session_approvals(), 1);
+    coord.run_turn("write v4").await.unwrap();
+    assert_eq!(channel.count(), 3);
+
+    // Restricted folder security floor (`cacheable == false`) -> NEVER cached!
+    coord.run_turn("write ssh 1").await.unwrap();
+    assert_eq!(channel.count(), 4);
+    coord.run_turn("write ssh 2").await.unwrap();
+    assert_eq!(channel.count(), 5);
+
+    // Explicit ToolDeny NEVER bypassed even if capability fingerprint is pre-seeded in memory!
+    let deny_store = SqliteSessionStore::open_in_memory().unwrap();
+    let deny_channel = CountingScopeApprovalChannel::new();
+    let mut deny_tools = ToolRegistry::new();
+    deny_tools
+        .register_static(Arc::new(WorkspaceWriteTool))
+        .unwrap();
+    let deny_provider = MockProvider::new(vec![
+        ScriptedStep::ToolCall {
+            call_id: 1,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "blocked" }),
+        },
+        plain_text_step("handled denial"),
+    ]);
+    let mut denied_tools = BTreeSet::new();
+    denied_tools.insert("workspace_write".to_owned());
+    let mut deny_cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(18),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    deny_cfg.approval_policy = ApprovalPolicyConfig {
+        denied_tools,
+        ..ApprovalPolicyConfig::default()
+    };
+    let mut deny_coord = SessionCoordinator::builder(
+        deny_cfg,
+        deny_store,
+        Arc::clone(&deny_provider) as Arc<dyn Provider>,
+    )
+    .with_tools(deny_tools)
+    .with_approval_channel(Arc::clone(&deny_channel) as Arc<dyn TrustedApprovalChannel>)
+    .create_session()
+    .await
+    .unwrap();
+
+    // Even pre-populating a remembered fingerprint cannot bypass explicit ToolDeny.
+    deny_coord
+        .remember_session_approval("synthetic-fp")
+        .unwrap();
+    let deny_summary = deny_coord.run_turn("attempt denied tool").await.unwrap();
+    assert_eq!(deny_channel.count(), 0);
+    assert_eq!(deny_summary.tool_results.len(), 1);
+    assert!(matches!(
+        deny_summary.tool_results[0].outcome,
+        oms_contracts::ToolOutcome::Denied {
+            hard_denial: true,
+            ..
+        }
+    ));
+}

@@ -44,7 +44,16 @@ impl SessionCoordinator {
             self.prompt_budget_bytes,
             |blob_ref| {
                 let bytes = if let Some(custom_loader) = &loader {
-                    custom_loader.load_bytes(blob_ref)?
+                    match custom_loader.load_bytes(blob_ref) {
+                        Ok(bytes) => bytes,
+                        Err(oms_sdk::SdkError::NotFound(_)) => store_clone
+                            .load_blob_scoped(blob_ref, &session_blob_scope(sid))
+                            .or_else(|_| store_clone.load_blob_scoped(blob_ref, &ctx_scope))
+                            .or_else(|_| {
+                                store_clone.load_blob_scoped(blob_ref, UNSCOPED_BLOB_SCOPE)
+                            })?,
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     store_clone
                         .load_blob_scoped(blob_ref, &session_blob_scope(sid))

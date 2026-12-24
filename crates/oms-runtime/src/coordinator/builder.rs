@@ -35,6 +35,9 @@ use super::{
     retention::RetentionWorker,
     retry_fallback::RetryFallbackChain,
     session::{SessionCoordinator, UserMessageState, now_unix_ms},
+    session_approvals::SessionApprovalMemory,
+    speculative_compaction::IdleCompactionGate,
+    turn_recovery::TurnRecoveryPolicy,
 };
 use crate::{
     error::{CrashFaultPoint, RuntimeError},
@@ -144,6 +147,8 @@ pub struct SessionCoordinatorBuilder {
     provider_compaction_summarizer: Option<DeferredProviderSummarizer>,
     handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
     retry_fallback_chain: RetryFallbackChain,
+    turn_recovery_policy: TurnRecoveryPolicy,
+    idle_compaction_gate: Option<IdleCompactionGate>,
     crash_hook: Option<CrashFaultPoint>,
     pre_tool_io_hook: Option<PreToolIoHook>,
 }
@@ -178,6 +183,8 @@ impl SessionCoordinatorBuilder {
             provider_compaction_summarizer: None,
             handoff_compaction_hook: None,
             retry_fallback_chain: RetryFallbackChain::default(),
+            turn_recovery_policy: TurnRecoveryPolicy::default(),
+            idle_compaction_gate: None,
             crash_hook: None,
             pre_tool_io_hook: None,
         }
@@ -325,6 +332,19 @@ impl SessionCoordinatorBuilder {
         self
     }
 
+    /// Configure [`TurnRecoveryPolicy`] governing stream healing, thinking-loop interruption,
+    /// stream-stall timeouts, and bounded recovery nudges.
+    pub fn with_turn_recovery_policy(mut self, policy: TurnRecoveryPolicy) -> Self {
+        self.turn_recovery_policy = policy;
+        self
+    }
+
+    /// Configure an optional warm-prefix [`IdleCompactionGate`] for idle compaction eligibility.
+    pub fn with_idle_compaction_gate(mut self, gate: IdleCompactionGate) -> Self {
+        self.idle_compaction_gate = Some(gate);
+        self
+    }
+
     pub fn with_crash_hook(mut self, crash_hook: CrashFaultPoint) -> Self {
         self.crash_hook = Some(crash_hook);
         self
@@ -450,6 +470,9 @@ impl SessionCoordinatorBuilder {
             compaction_summarizer,
             handoff_compaction_hook: self.handoff_compaction_hook,
             retry_fallback_chain: self.retry_fallback_chain,
+            turn_recovery_policy: self.turn_recovery_policy,
+            idle_compaction_gate: self.idle_compaction_gate,
+            session_approvals: SessionApprovalMemory::new(),
             context_reset_after_entry_id: 0,
             continuation: None,
             replay_attachments: Vec::new(),

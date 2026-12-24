@@ -14,6 +14,7 @@ use crate::{
         approval::{ResolvedCall, prompt_severity},
         events::publish_event,
         session::SessionCoordinator,
+        session_approvals::compute_capability_fingerprint,
     },
     error::RuntimeError,
     kernel_bridge::{
@@ -149,17 +150,56 @@ impl SessionCoordinator {
                     approval_context_from_binding(&binding, call.path.as_deref()),
                 )
                 .map_err(untrusted_channel)?,
-                PolicyDecision::Prompt { .. } => {
-                    let request = self.approval_request(
-                        ApprovalRound::First,
-                        turn_id,
-                        &registered,
-                        &call,
-                        &binding,
-                        &arguments,
+                PolicyDecision::Prompt { cacheable, .. } => {
+                    let fingerprint = compute_capability_fingerprint(
+                        &spec.tool_name,
+                        &registered.module_digest,
+                        &call.capabilities,
+                        &call.handles,
                     );
-                    self.ask_user(request, call.path.as_deref(), invalidations)
-                        .await?
+                    if cacheable
+                        && self.session_approvals.is_approved_for_session(
+                            self.session_id,
+                            &fingerprint,
+                            live.policy_epoch,
+                            live.capability_epoch,
+                        )
+                    {
+                        ApprovalBinding::mint(
+                            self.approval_policy.channel_kind,
+                            approval_context_from_binding(&binding, call.path.as_deref()),
+                        )
+                        .map_err(untrusted_channel)?
+                    } else {
+                        let request = self.approval_request(
+                            ApprovalRound::First,
+                            turn_id,
+                            &registered,
+                            &call,
+                            &binding,
+                            &arguments,
+                        );
+                        let (approval, approved_for_scope) = self
+                            .ask_user(request, call.path.as_deref(), invalidations)
+                            .await?;
+                        if cacheable && approved_for_scope {
+                            if let Err(error) = self.session_approvals.remember_session_approval(
+                                self.session_id,
+                                fingerprint,
+                                live.policy_epoch,
+                                live.capability_epoch,
+                            ) {
+                                publish_event(
+                                    &self.event_tx,
+                                    EngineEvent::Warning {
+                                        code: "SESSION_APPROVAL_CACHE_SKIPPED".to_owned(),
+                                        message: self.redact_str(&error.to_string()),
+                                    },
+                                );
+                            }
+                        }
+                        approval
+                    }
                 }
             };
 
@@ -228,12 +268,15 @@ impl SessionCoordinator {
     }
 
     /// Ask over the trusted approval channel and bind the answer to exactly what was asked.
+    ///
+    /// Returns `(binding, approved_for_scope)` where `approved_for_scope` is `true` only when the
+    /// operator explicitly chose `ApprovalDecision::ApprovedForScope` (`S`).
     async fn ask_user(
         &self,
         request: ApprovalRequest,
         path: Option<&str>,
         invalidations: &mut usize,
-    ) -> Result<ApprovalBinding, Refusal> {
+    ) -> Result<(ApprovalBinding, bool), Refusal> {
         let requested = approval_context_from_binding(&request.binding, path);
         let decision = self
             .approval_channel
@@ -245,14 +288,14 @@ impl SessionCoordinator {
                     format!("the approval channel failed: {error}"),
                 )
             })?;
-        let approved = match decision {
+        let (approved, approved_for_scope) = match decision {
             ApprovalDecision::Denied {
                 reason,
                 hard_denial,
                 ..
             } => return Err(Refusal::new("user_denied", reason, hard_denial)),
-            ApprovalDecision::ApprovedOnce { binding, .. }
-            | ApprovalDecision::ApprovedForScope { binding, .. } => binding,
+            ApprovalDecision::ApprovedOnce { binding, .. } => (binding, false),
+            ApprovalDecision::ApprovedForScope { binding, .. } => (binding, true),
         };
         let approval = ApprovalBinding::mint(
             self.approval_policy.channel_kind,
@@ -267,7 +310,7 @@ impl SessionCoordinator {
                     .to_owned(),
             ));
         }
-        Ok(approval)
+        Ok((approval, approved_for_scope))
     }
 
     /// Run the post-approval middlewares and return the arguments that they changed, with the
@@ -409,7 +452,7 @@ impl SessionCoordinator {
             &binding,
             &arguments,
         );
-        let approval = self
+        let (approval, _approved_for_scope) = self
             .ask_user(request, call.path.as_deref(), invalidations)
             .await?;
         Ok((

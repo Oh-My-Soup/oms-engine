@@ -24,10 +24,14 @@ mod retention;
 mod retry_fallback;
 mod run_contributions;
 mod session;
+mod session_approvals;
 mod session_changes;
+mod session_notes;
 mod side_question;
+mod speculative_compaction;
 mod tool_batch;
 mod turn;
+mod turn_recovery;
 
 pub use approval::{ApprovalPolicyConfig, AutoApproveTrustedChannel, DenyAllApprovalChannel};
 pub use builder::{
@@ -51,4 +55,16 @@ pub use retry_fallback::{
     is_retryable_provider_error,
 };
 pub use session::{ActiveRunHandle, SessionCoordinator, UserMessageState};
+pub use session_approvals::{
+    MAX_CAPABILITY_FINGERPRINT_LEN, MAX_REMEMBERED_SESSION_APPROVALS, SessionApprovalMemory,
+    compute_capability_fingerprint,
+};
+pub use session_notes::SessionNotesStore;
+pub use speculative_compaction::{
+    DEFAULT_WARM_PREFIX_IDLE_MS, IdleCompactionGate, SpeculativeCompactionHandle,
+};
 pub use turn::TurnSummary;
+pub use turn_recovery::{
+    DEFAULT_EMPTY_STOP_NUDGE, DEFAULT_STREAM_STALL_NUDGE, DEFAULT_THINKING_LOOP_NUDGE,
+    MAX_TURN_RECOVERY_RETRIES, TurnRecoveryPolicy, TurnRecoveryTrigger,
+};

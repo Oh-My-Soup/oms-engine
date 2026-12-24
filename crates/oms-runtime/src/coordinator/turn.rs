@@ -20,6 +20,10 @@ use super::{
     retry_fallback::is_retryable_provider_error,
     run_contributions::RunContributions,
     session::{ActiveRunHandle, SessionCoordinator, UserMessageState, now_unix_ms},
+    turn_recovery::{
+        TurnRecoveryBudget, TurnRecoveryTrigger, build_ephemeral_nudge_message,
+        detect_thinking_loop_in_blocks, heal_content_blocks, is_empty_assistant_stop,
+    },
 };
 use crate::error::{CrashFaultPoint, RuntimeError};
 
@@ -53,6 +57,7 @@ struct RunState {
     broker_stale_epoch_rejections: usize,
     usage: TokenUsage,
     context_tokens: u64,
+    recovery_budget: TurnRecoveryBudget,
 }
 
 /// A provider response that is journaled but not part of the transcript yet.
@@ -174,6 +179,7 @@ impl SessionCoordinator {
             broker_stale_epoch_rejections: 0,
             usage: TokenUsage::default(),
             context_tokens: 0,
+            recovery_budget: TurnRecoveryBudget::default(),
         };
 
         for step_idx in 0..self.max_turn_steps {
@@ -370,6 +376,7 @@ impl SessionCoordinator {
         let mut retries_used_on_candidate: u32 = 0;
         let mut current_effect_id = first_effect_id;
         let mut overflow_recovered = false;
+        let mut pending_recovery_nudge: Option<String> = None;
 
         loop {
             let (target_model, target_provider, target_capabilities) = match self
@@ -389,6 +396,15 @@ impl SessionCoordinator {
             };
 
             let attempt_id = self.allocate_attempt_id()?;
+            let mut projected_messages = self.project_messages_for_provider();
+            if let Some(nudge) = &pending_recovery_nudge {
+                projected_messages.push(build_ephemeral_nudge_message(
+                    self.last_entry_id,
+                    turn_id,
+                    self.redact_str(nudge),
+                    now_unix_ms(),
+                ));
+            }
             let mut plan = ProviderRequestPlan {
                 session_id: self.session_id,
                 branch_id: self.branch_id,
@@ -396,7 +412,7 @@ impl SessionCoordinator {
                 turn_id,
                 attempt_id,
                 model: target_model,
-                messages: self.project_messages_for_provider(),
+                messages: projected_messages,
                 tools: self.tools.descriptors(),
                 rendered_contributions: run.contributions.for_request(),
                 replay_attachments: self.replay_attachments.clone(),
@@ -498,7 +514,95 @@ impl SessionCoordinator {
                 )
                 .await;
             let result = match stream_outcome.result {
-                Ok(result) => {
+                Ok(mut result) => {
+                    // Apply StreamMarkupHealer to finalized assistant content when configured.
+                    if let Some(heal_cfg) = self.turn_recovery_policy.stream_heal_config {
+                        let (healed, _stripped) =
+                            heal_content_blocks(result.assistant_content, heal_cfg);
+                        result.assistant_content = healed;
+                    }
+
+                    let loop_hit = stream_outcome.thinking_loop_detection.or_else(|| {
+                        if stream_outcome.saw_reasoning_delta {
+                            None
+                        } else {
+                            self.turn_recovery_policy
+                                .thinking_loop_config
+                                .and_then(|cfg| {
+                                    detect_thinking_loop_in_blocks(&result.assistant_content, cfg)
+                                })
+                        }
+                    });
+                    if let Some(detection) = loop_hit {
+                        let loop_err = SdkError::Internal(detection.to_string());
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the interrupted attempt is handled below; the next run reconciles any incomplete journal state"
+                        )]
+                        let _ = self
+                            .record_provider_failure(
+                                call,
+                                &loop_err,
+                                false,
+                                stream_outcome.observed_ack_ts,
+                            )
+                            .await;
+                        if let Some(sched) = self.try_prepare_recovery_retry(
+                            &mut run.recovery_budget,
+                            &mut run.contributions,
+                            TurnRecoveryTrigger::ThinkingLoop(detection),
+                            "THINKING_LOOP_RECOVERY",
+                            format!("retrying turn after thinking loop interruption: {detection}"),
+                        )? {
+                            pending_recovery_nudge = Some(sched.nudge);
+                            controller = sched.controller;
+                            active_candidate = sched.candidate;
+                            retries_used_on_candidate = 0;
+                            current_effect_id = sched.effect_id;
+                            continue;
+                        }
+                        return Err(RuntimeError::from(loop_err));
+                    }
+
+                    // Bounded automatic recovery nudge on empty assistant stop.
+                    if is_empty_assistant_stop(&result)
+                        && run
+                            .recovery_budget
+                            .has_budget(&self.turn_recovery_policy, TurnRecoveryTrigger::EmptyStop)
+                    {
+                        let empty_err = SdkError::Internal(
+                            "assistant stopped with empty output; nudging recovery".to_owned(),
+                        );
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "empty stop is retried below with a fresh effect_id"
+                        )]
+                        let _ = self
+                            .record_provider_failure(
+                                call,
+                                &empty_err,
+                                false,
+                                stream_outcome.observed_ack_ts,
+                            )
+                            .await;
+                        if let Some(sched) = self.try_prepare_recovery_retry(
+                            &mut run.recovery_budget,
+                            &mut run.contributions,
+                            TurnRecoveryTrigger::EmptyStop,
+                            "EMPTY_STOP_RECOVERY",
+                            "assistant stopped with empty output; injecting bounded recovery nudge"
+                                .to_owned(),
+                        )? {
+                            pending_recovery_nudge = Some(sched.nudge);
+                            controller = sched.controller;
+                            active_candidate = sched.candidate;
+                            retries_used_on_candidate = 0;
+                            current_effect_id = sched.effect_id;
+                            continue;
+                        }
+                        return Err(RuntimeError::from(empty_err));
+                    }
+
                     let _ = controller.mark_succeeded()?;
                     result
                 }
@@ -520,6 +624,46 @@ impl SessionCoordinator {
 
                     if was_cancelled {
                         return Err(RuntimeError::Cancelled);
+                    }
+
+                    // Bounded turn-recovery retry when monitor aborted a thinking loop.
+                    if let Some(detection) = stream_outcome.thinking_loop_detection {
+                        if let Some(sched) = self.try_prepare_recovery_retry(
+                            &mut run.recovery_budget,
+                            &mut run.contributions,
+                            TurnRecoveryTrigger::ThinkingLoop(detection),
+                            "THINKING_LOOP_RECOVERY",
+                            format!("retrying turn after thinking loop interruption: {detection}"),
+                        )? {
+                            pending_recovery_nudge = Some(sched.nudge);
+                            controller = sched.controller;
+                            active_candidate = sched.candidate;
+                            retries_used_on_candidate = 0;
+                            current_effect_id = sched.effect_id;
+                            continue;
+                        }
+                        return Err(RuntimeError::from(SdkError::Internal(
+                            detection.to_string(),
+                        )));
+                    }
+
+                    // Bounded turn-recovery retry when monitor aborted a stalled stream.
+                    if stream_outcome.stream_stalled {
+                        if let Some(sched) = self.try_prepare_recovery_retry(
+                            &mut run.recovery_budget,
+                            &mut run.contributions,
+                            TurnRecoveryTrigger::StreamStall,
+                            "STREAM_STALL_RECOVERY",
+                            "retrying turn after stream stall timeout".to_owned(),
+                        )? {
+                            pending_recovery_nudge = Some(sched.nudge);
+                            controller = sched.controller;
+                            active_candidate = sched.candidate;
+                            retries_used_on_candidate = 0;
+                            current_effect_id = sched.effect_id;
+                            continue;
+                        }
+                        return Err(RuntimeError::from(error));
                     }
                     // Strictly pre-delta invariant (`R9`, `R13`): once ANY delta has been emitted
                     // downstream, NEVER retry, fallback, or overflow-compact.
@@ -757,6 +901,9 @@ impl SessionCoordinator {
         }
 
         self.deliver_retention_in_background();
+        if let Some(gate) = self.idle_compaction_gate.as_mut() {
+            gate.record_turn_activity(now_unix_ms());
+        }
 
         publish_event(
             &self.event_tx,
