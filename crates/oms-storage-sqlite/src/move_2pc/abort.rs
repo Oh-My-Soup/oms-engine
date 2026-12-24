@@ -541,7 +541,8 @@ fn restore_source_after_abort(
                      WHERE session_id = ?4
                        AND move_state = 'PreparingMove'
                        AND move_tx_id = ?5
-                       AND lease_epoch = ?6",
+                       AND lease_epoch = ?6
+                       AND lease_epoch < ?3",
                     params![
                         updated_header_json,
                         u64_to_i64(restored_writer.as_u64(), "lease_holder")?,
@@ -577,9 +578,16 @@ fn restore_source_after_abort(
             if obs_move_tx_id.is_some() && obs_move_tx_id != Some(tx_id) {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
             }
+            // Never rewind lease_epoch or resurrect an invalidated lease on an Active session.
+            if lease_valid != 1 {
+                return Err(SessionMoveError::StaleLeaseFence {
+                    session_id,
+                    reason: "source Active session has invalidated lease".to_owned(),
+                });
+            }
             // Idempotent retry: `source` was already restored to `Active` with `lease_valid == 1`
             // and `obs_epoch >= restored_epoch`.
-            if lease_valid == 1 && obs_epoch >= restored_epoch {
+            if obs_epoch >= restored_epoch {
                 if let Some(meta) = meta_opt {
                     if meta.active_tx_id == Some(tx_id) {
                         upsert_node_move_meta_tx(
@@ -623,7 +631,9 @@ fn restore_source_after_abort(
                      WHERE session_id = ?4
                        AND move_state = 'Active'
                        AND move_tx_id IS NULL
-                       AND lease_epoch = ?5",
+                       AND lease_valid = 1
+                       AND lease_epoch = ?5
+                       AND lease_epoch < ?3",
                     params![
                         updated_header_json,
                         u64_to_i64(restored_writer.as_u64(), "lease_holder")?,

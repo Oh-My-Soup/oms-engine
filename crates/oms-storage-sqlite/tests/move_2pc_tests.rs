@@ -1870,3 +1870,67 @@ async fn a_commit_for_other_nodes_is_refused_and_can_still_be_aborted() {
     assert_eq!(source.move_state(sid).unwrap(), MoveState::Active);
     assert_eq!(dest.move_state(sid).unwrap(), MoveState::AbortedInbound);
 }
+
+#[tokio::test]
+async fn replaying_aborted_move_never_rewinds_epoch_or_resurrects_invalidated_lease() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(910);
+    let bid = BranchId::new(1);
+    let writer_1 = EngineId::new(11);
+    let writer_2 = EngineId::new(22);
+
+    seed_rich_session(&source, sid, bid, writer_1, LeaseEpoch::new(1)).await;
+
+    // Start tx_1 (epoch 1 -> PreparingMove epoch 2), then abort -> Active(writer_1, epoch 3).
+    let tx_1 = MoveTxId::new(9101);
+    let prep = prepare_source_move_out(&source, tx_1, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep).unwrap();
+    let restored = abort_two_phase_move(&coordinator, &source, &dest, tx_1, writer_1).unwrap();
+    assert_eq!(restored.lease_epoch, LeaseEpoch::new(3));
+    assert_eq!(restored.lease_holder, writer_1);
+
+    // Promote writer_2 at epoch 10, then revoke the lease via invalidate_lease().
+    source
+        .replace_lease(sid, writer_2, LeaseEpoch::new(10))
+        .unwrap();
+    source.invalidate_lease(sid).unwrap();
+
+    // Replay abort/recovery for the older aborted tx_1: MUST fail closed without rewinding
+    // lease_epoch to 3 or resurrecting lease_valid = 1 for fenced-out writer_1.
+    let err = abort_two_phase_move(&coordinator, &source, &dest, tx_1, writer_1)
+        .expect_err("replaying abort on invalidated lease must fail closed");
+    assert!(
+        matches!(err, SessionMoveError::StaleLeaseFence { .. }),
+        "expected StaleLeaseFence, got {err:?}"
+    );
+    let rec_err = recover_two_phase_session_move(&coordinator, &source, &dest, tx_1, writer_1)
+        .expect_err("replaying recovery on invalidated lease must fail closed");
+    assert!(
+        matches!(rec_err, SessionMoveError::StaleLeaseFence { .. }),
+        "expected StaleLeaseFence, got {rec_err:?}"
+    );
+
+    let after = source.load_header(sid).await.unwrap().unwrap();
+    assert_eq!(after.lease_epoch, LeaseEpoch::new(10));
+    assert_eq!(after.lease_holder, writer_2);
+
+    // Fenced-out writer_1 MUST NOT be able to write at epoch 3, and invalidated epoch 10 stays fenced!
+    let stale_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_1,
+        expected_rev: after.revision,
+        expected_lease_epoch: LeaseEpoch::new(3),
+    };
+    assert!(source.update_title(&stale_fence, "resurrected").is_err());
+    let revoked_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_2,
+        expected_rev: after.revision,
+        expected_lease_epoch: LeaseEpoch::new(10),
+    };
+    assert!(source.update_title(&revoked_fence, "revoked").is_err());
+}
