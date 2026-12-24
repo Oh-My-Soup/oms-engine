@@ -71,6 +71,7 @@ impl ModuleLaunch {
         args.push(OsString::from(connection_epoch.as_u64().to_string()));
 
         let sandbox_severity = sandbox_severity(&self.policy);
+        let sandbox_has_fs_access = sandbox_has_fs_access(&self.policy);
         let mut child = spawn_confined(&self.policy, args)?;
         let applied_confinement = child.applied_confinement().clone();
         let stderr = Arc::new(StderrTail::default());
@@ -109,6 +110,7 @@ impl ModuleLaunch {
             grant: self.grant,
             stderr,
             sandbox_severity,
+            sandbox_has_fs_access,
         })
     }
 
@@ -183,6 +185,13 @@ fn sandbox_severity(policy: &ConfinementPolicy) -> ApprovalSeverity {
     }
 }
 
+/// Whether the OS sandbox directly mounts any filesystem paths without broker mediation.
+fn sandbox_has_fs_access(policy: &ConfinementPolicy) -> bool {
+    !policy.read_only_paths.is_empty()
+        || !policy.read_write_paths.is_empty()
+        || !policy.executable_paths.is_empty()
+}
+
 /// The policy that every confined module starts from: no network, no child processes and no
 /// files (RFC-0001 §4.3).
 pub(super) fn base_policy(
@@ -226,5 +235,13 @@ mod tests {
             sandbox_severity(&policy().with_allow_subprocess(true)),
             ApprovalSeverity::High
         );
+        assert!(!sandbox_has_fs_access(&policy()));
+        assert!(sandbox_has_fs_access(&policy().with_read_only_path("/tmp")));
+        assert!(sandbox_has_fs_access(
+            &policy().with_read_write_path("/tmp")
+        ));
+        assert!(sandbox_has_fs_access(
+            &policy().with_executable_paths([std::path::PathBuf::from("/tmp")])
+        ));
     }
 }

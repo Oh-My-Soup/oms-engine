@@ -179,6 +179,70 @@ mod with_a_folder {
             host.shutdown_all().await.unwrap();
         }
     }
+
+    #[tokio::test]
+    async fn a_readonly_sandbox_module_enforces_restricted_paths_on_missing_and_parent_paths() {
+        for mode in [ApprovalMode::Default, ApprovalMode::Yolo] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut host = ToolHost::new();
+            let mut registry = ToolRegistry::new();
+            let identity = ModuleIdentity {
+                store_trust_root_id: StoreTrustRootId::new("local-test").unwrap(),
+                publisher_id: PublisherId::new("oms-test").unwrap(),
+                module_id: ModuleId::new(MODULE_ID).unwrap(),
+                version: Version::new(0, 1, 0),
+                target_triple: current_target_triple(),
+                transport: ModuleTransport::NativeRpcStdio,
+                artifact_digest: ArtifactDigest::sha256_of(b"test tool readonly"),
+            };
+            host.spawn_confined_binary_with_policy(
+                Path::new(TOOL_BINARY),
+                identity,
+                &domain(),
+                |policy| policy.with_read_only_path(dir.path()),
+                ["--module-id", MODULE_ID],
+                Arc::new(DenyAllHostCapProxy::new("no host access")),
+                &mut registry,
+            )
+            .await
+            .unwrap();
+
+            let store = SqliteSessionStore::open_in_memory().unwrap();
+            let channel = RecordingChannel::new(true);
+            let mut cfg = config();
+            cfg.approval_policy = ApprovalPolicyConfig {
+                mode,
+                restricted_paths: vec!["src/secrets".to_owned()],
+                ..ApprovalPolicyConfig::default()
+            };
+            let batches = vec![
+                vec![("flood_stderr", json!({ "query": "token" }))],
+                vec![("flood_stderr", json!({ "path": "src" }))],
+                vec![("flood_stderr", json!({ "path": "." }))],
+                vec![("flood_stderr", json!({ "path": "src/public.rs" }))],
+            ];
+            let mut coordinator = configured_session(cfg, &store, batches)
+                .with_tools(registry)
+                .with_approval_channel(Arc::clone(&channel) as _)
+                .create_session()
+                .await
+                .unwrap();
+
+            for expected_prompts in [1usize, 2, 3, 3] {
+                let results = outcomes(&mut coordinator).await;
+                assert!(
+                    matches!(results[0], ToolOutcome::Completed { .. }),
+                    "mode={mode:?} results={results:?}"
+                );
+                assert_eq!(
+                    channel.requests().len(),
+                    expected_prompts,
+                    "mode={mode:?} expected {expected_prompts} prompt(s)"
+                );
+            }
+            host.shutdown_all().await.unwrap();
+        }
+    }
 }
 
 /// The Windows sandbox cannot give a module a folder, so the module must not start without it.

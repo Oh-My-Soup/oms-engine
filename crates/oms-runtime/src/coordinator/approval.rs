@@ -215,12 +215,14 @@ impl SessionCoordinator {
 
 /// Whether the call can use files, and its module cannot report which ones.
 fn uses_unreported_files(registered: &RegisteredTool, call: &ResolvedCall) -> bool {
-    let sandbox = match &registered.backend {
+    let sandbox_uses_files = match &registered.backend {
         ToolBackend::TrustedStatic(_) => return false,
-        ToolBackend::ConfinedRpc(handle) => handle.sandbox_severity(),
-        ToolBackend::ConfinedWasm(_) => ApprovalSeverity::Low,
+        ToolBackend::ConfinedRpc(handle) => {
+            handle.sandbox_has_fs_access() || handle.sandbox_severity() > ApprovalSeverity::Low
+        }
+        ToolBackend::ConfinedWasm(_) => false,
     };
-    sandbox > ApprovalSeverity::Low
+    sandbox_uses_files
         || call.capabilities.iter().any(|capability| {
             matches!(
                 capability,
