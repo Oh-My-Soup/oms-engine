@@ -89,6 +89,25 @@ impl ModuleGrant {
         self.stored.is_some()
     }
 
+    /// Whether `self` and `other` represent the exact same grant verification status, grant store,
+    /// module identity, execution context, host workspace handle, and granted capabilities.
+    pub(super) fn same_scope(&self, other: &Self) -> bool {
+        if self.capabilities != other.capabilities {
+            return false;
+        }
+        match (&self.stored, &other.stored) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                left.store.db_path() == right.store.db_path()
+                    && left.identity == right.identity
+                    && left.context == right.context
+                    && left.capabilities == right.capabilities
+                    && left.host_workspace == right.host_workspace
+            }
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+
     /// `requested` with its unstated limits filled in from this grant, or `None` if the grant does
     /// not cover it.
     pub(crate) fn limit(&self, requested: &CapabilitySpec) -> Option<CapabilitySpec> {

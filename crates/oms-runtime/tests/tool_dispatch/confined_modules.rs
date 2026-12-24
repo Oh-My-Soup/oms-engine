@@ -1,7 +1,11 @@
 //! Calls of modules in their own confined process: what the grant allows, and what happens to a
 //! module that misbehaves. These tests need a system that can confine a process.
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 #[cfg(windows)]
 use oms_confinement::ConfinementError;
@@ -55,6 +59,10 @@ async fn try_spawn_ungranted(
     registry: &mut ToolRegistry,
     writable: Option<&Path>,
 ) -> Result<Arc<ConfinedRpcToolHandle>, RuntimeError> {
+    static NO_HOST_CAPS: OnceLock<Arc<dyn oms_sdk::HostCapProxy>> = OnceLock::new();
+    let host_caps = Arc::clone(
+        NO_HOST_CAPS.get_or_init(|| Arc::new(DenyAllHostCapProxy::new("no host access"))),
+    );
     let identity = ModuleIdentity {
         store_trust_root_id: StoreTrustRootId::new("local-test").unwrap(),
         publisher_id: PublisherId::new("oms-test").unwrap(),
@@ -73,7 +81,7 @@ async fn try_spawn_ungranted(
             None => policy,
         },
         ["--module-id", module_id],
-        Arc::new(DenyAllHostCapProxy::new("no host access")),
+        host_caps,
         registry,
     )
     .await
@@ -814,4 +822,234 @@ async fn a_module_with_a_nameless_tool_is_refused_as_a_whole() {
     );
     assert!(registry.is_empty());
     assert_eq!(host.active_process_count(), 0);
+}
+
+#[tokio::test]
+async fn start_or_reuse_never_reuses_across_mismatched_context_or_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_1 = dir.path().join("project-1");
+    let project_2 = dir.path().join("project-2");
+    std::fs::create_dir_all(&project_1).unwrap();
+    std::fs::create_dir_all(&project_2).unwrap();
+    std::fs::write(project_1.join("a.txt"), "secret-from-project-1").unwrap();
+    std::fs::write(project_2.join("a.txt"), "data-from-project-2").unwrap();
+    let context_1 = project_context_scope(&project_1);
+    let context_2 = project_context_scope(&project_2);
+
+    let read = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: Some(65_536),
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    };
+    let manifest = ModuleManifest {
+        manifest_schema_version: Version::new(0, 1, 0),
+        module_id: ModuleId::new(MODULE_ID).unwrap(),
+        publisher_id: PublisherId::new("oms-dev").unwrap(),
+        module_package_version: Version::new(0, 1, 0),
+        rust_sdk_version: Some(Version::new(0, 1, 0)),
+        target_triple: current_target_triple(),
+        transport: ModuleTransport::NativeRpcStdio,
+        trust_class: TrustClass::ConfinedNative,
+        entrypoint: Some(RelativeResourcePath::parse("bin/tool").unwrap()),
+        description: "test tool".to_owned(),
+        interfaces: vec![InterfaceDeclaration {
+            slot: ContractSlot::Tool,
+            version_range: VersionReq::parse("^0.1.0").unwrap(),
+            protocol_range: Some(VersionReq::parse("^0.1.0").unwrap()),
+            capabilities: vec![read.clone()],
+            negotiated_features: Vec::new(),
+        }],
+        verification_claim: None,
+    };
+    let binary = std::fs::read(TOOL_BINARY).unwrap();
+    let packaged = package_module_tar_gz(&manifest, &binary, &[]).unwrap();
+    let store_dir = dir.path().join("store");
+    let trust_root = StoreTrustRootId::new("local-test").unwrap();
+    let target = write_packaged_artifact_to_store(&store_dir, &trust_root, &packaged).unwrap();
+    let identity = target.module_identity();
+    let (trusted_root, _, _) = sign_local_store(
+        &store_dir,
+        trust_root,
+        &StoreKeypair::generate(),
+        vec![target],
+        1_750_000_000,
+    )
+    .unwrap();
+
+    let grants = HostGrantStore::open(dir.path().join("grants").join("grants.sqlite")).unwrap();
+    for ctx in [&context_1, &context_2] {
+        grants
+            .grant(
+                &identity,
+                ctx,
+                vec![read.clone()],
+                PolicyEpoch::initial(),
+                None,
+            )
+            .unwrap();
+    }
+    let manager = StoreManager::new(dir.path().join("data"), grants.clone());
+    for ctx in [&context_1, &context_2] {
+        manager
+            .install_from_local_store(
+                &trusted_root,
+                MODULE_ID,
+                Some("0.1.0"),
+                ctx,
+                PolicyEpoch::initial(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let epochs_1 = LiveEpochFence::initial();
+    let broker_1 = Arc::new(ConfinedFsCapBroker::new(epochs_1.clone()));
+    broker_1.register_root(
+        BrokeredRoot::open_default(ResourceHandleId::new("workspace").unwrap(), &project_1)
+            .unwrap(),
+    );
+
+    let epochs_2 = LiveEpochFence::initial();
+    let broker_2 = Arc::new(ConfinedFsCapBroker::new(epochs_2.clone()));
+    broker_2.register_root(
+        BrokeredRoot::open_default(ResourceHandleId::new("workspace").unwrap(), &project_2)
+            .unwrap(),
+    );
+
+    let mut host = ToolHost::new();
+
+    // 1. Load for context_1 + broker_1.
+    let mut reg_1 = ToolRegistry::new();
+    let handle_1 = host
+        .load_active_from_store(
+            &manager,
+            MODULE_ID,
+            &context_1,
+            PolicyEpoch::initial(),
+            &domain(),
+            Arc::clone(&broker_1),
+            &mut reg_1,
+        )
+        .await
+        .unwrap();
+
+    // 2. Loading with the SAME context_1 + SAME broker_1 reuses handle_1.
+    let mut reg_1_again = ToolRegistry::new();
+    let handle_1_again = host
+        .load_active_from_store(
+            &manager,
+            MODULE_ID,
+            &context_1,
+            PolicyEpoch::initial(),
+            &domain(),
+            Arc::clone(&broker_1),
+            &mut reg_1_again,
+        )
+        .await
+        .unwrap();
+    assert_eq!(handle_1_again.instance_id(), handle_1.instance_id());
+
+    // 3. Loading with context_1 + DIFFERENT broker_2 MUST NOT reuse handle_1!
+    let mut reg_broker_2 = ToolRegistry::new();
+    let handle_broker_2 = host
+        .load_active_from_store(
+            &manager,
+            MODULE_ID,
+            &context_1,
+            PolicyEpoch::initial(),
+            &domain(),
+            Arc::clone(&broker_2),
+            &mut reg_broker_2,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        handle_broker_2.instance_id(),
+        handle_1.instance_id(),
+        "must not reuse confined process across distinct ConfinedFsCapBroker instances"
+    );
+
+    // 4. Loading with DIFFERENT context_2 + SAME broker_2 MUST NOT reuse handle_broker_2,
+    //    calls MUST read from project_2, and revoking context_2 MUST terminate handle_2!
+    let mut reg_2 = ToolRegistry::new();
+    let handle_2 = host
+        .load_active_from_store(
+            &manager,
+            MODULE_ID,
+            &context_2,
+            PolicyEpoch::initial(),
+            &domain(),
+            Arc::clone(&broker_2),
+            &mut reg_2,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        handle_2.instance_id(),
+        handle_broker_2.instance_id(),
+        "must not reuse confined process across distinct ExecutionContextScopes"
+    );
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let batch = vec![(
+        "broker_read",
+        json!({ "root_handle": "workspace", "path": "a.txt" }),
+    )];
+    let mut coordinator = configured_session(config(), &store, vec![batch])
+        .with_epochs(epochs_2)
+        .with_tools(reg_2)
+        .create_session()
+        .await
+        .unwrap();
+    let results = outcomes(&mut coordinator).await;
+    match &results[0] {
+        ToolOutcome::Completed { output } => {
+            assert_eq!(output, &ToolOutput::text("data-from-project-2"));
+        }
+        other => panic!("expected Completed reading project-2, got {other:?}"),
+    }
+
+    // Revoking context_2 MUST terminate handle_2 (proving it monitors context_2, not context_1).
+    assert!(grants.revoke(&identity, &context_2).unwrap());
+    wait_for_exit(&handle_2).await;
+    assert!(handle_2.stop_reason().is_some());
+
+    // 5. Direct unverified spawns with distinct HostCapProxy instances MUST NOT reuse either.
+    let mut unverified_reg_first = ToolRegistry::new();
+    let proxy_1: Arc<dyn oms_sdk::HostCapProxy> = Arc::new(DenyAllHostCapProxy::new("proxy-1"));
+    let proxy_2: Arc<dyn oms_sdk::HostCapProxy> = Arc::new(DenyAllHostCapProxy::new("proxy-2"));
+    let unverified_1 = host
+        .spawn_confined_binary(
+            Path::new(TOOL_BINARY),
+            identity.clone(),
+            &domain(),
+            proxy_1,
+            &mut unverified_reg_first,
+        )
+        .await
+        .unwrap();
+    let mut unverified_reg_second = ToolRegistry::new();
+    let unverified_2 = host
+        .spawn_confined_binary(
+            Path::new(TOOL_BINARY),
+            identity,
+            &domain(),
+            proxy_2,
+            &mut unverified_reg_second,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        unverified_2.instance_id(),
+        unverified_1.instance_id(),
+        "must not reuse unverified process across distinct HostCapProxy instances"
+    );
+
+    host.shutdown_all().await.unwrap();
 }

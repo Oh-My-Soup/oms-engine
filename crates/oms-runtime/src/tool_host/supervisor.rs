@@ -66,6 +66,23 @@ struct DomainProcessKey {
     authorization_domain: String,
 }
 
+/// Underlying broker or proxy bound to a confined process, kept alive alongside the process so
+/// pointer identity comparison is free of address reuse (ABA).
+enum BrokerIdentity {
+    FsBroker(Arc<ConfinedFsCapBroker>),
+    Proxy(Arc<dyn HostCapProxy>),
+}
+
+impl BrokerIdentity {
+    fn same_broker(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::FsBroker(left), Self::FsBroker(right)) => Arc::ptr_eq(left, right),
+            (Self::Proxy(left), Self::Proxy(right)) => Arc::ptr_eq(left, right),
+            (Self::FsBroker(_), Self::Proxy(_)) | (Self::Proxy(_), Self::FsBroker(_)) => false,
+        }
+    }
+}
+
 /// A module binary to start for one authorization domain.
 struct ConfinedModule {
     entrypoint_path: PathBuf,
@@ -73,11 +90,13 @@ struct ConfinedModule {
     authorization_domain: AuthorizationDomain,
     grant: Arc<ModuleGrant>,
     host_caps: Arc<dyn HostCapProxy>,
+    broker: BrokerIdentity,
 }
 
 /// A running process and how it was started.
 struct SupervisedProcess {
     handle: Arc<ConfinedRpcToolHandle>,
+    broker: BrokerIdentity,
     policy: ConfinementPolicy,
     args: Vec<OsString>,
 }
@@ -267,9 +286,9 @@ impl ToolHost {
     /// system (`oms-confinement`) with `configure_policy` applied to the default-deny
     /// [`ConfinementPolicy`] (`allow_network = false`, `allow_subprocess = false`).
     ///
-    /// A running process is reused only for the same module, artifact digest and authorization
-    /// domain, and only if its grant, policy and arguments are the same. If one of the latter
-    /// differs, the running process is stopped and replaced.
+    /// A running process is reused only for the same module identity and authorization domain,
+    /// and only if its grant scope, host capability proxy, policy and arguments are the same. If
+    /// any of those differs, the running process is stopped and replaced.
     ///
     /// The binary runs without a host grant: calls of tools that need a capability are denied.
     #[expect(
@@ -291,12 +310,14 @@ impl ToolHost {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let broker = BrokerIdentity::Proxy(Arc::clone(&host_caps));
         let module = ConfinedModule {
             entrypoint_path: entrypoint_path.to_path_buf(),
             identity,
             authorization_domain: auth_domain.clone(),
             grant: Arc::new(ModuleGrant::nothing()),
             host_caps,
+            broker,
         };
         self.start_or_reuse(module, configure_policy, args, registry)
             .await
@@ -333,7 +354,9 @@ impl ToolHost {
         if let Some(existing) = self.processes.get(&pool_key) {
             let handle = Arc::clone(&existing.handle);
             if handle.stop_reason().is_none()
-                && handle.grant().capabilities() == module.grant.capabilities()
+                && handle.module_identity() == &module.identity
+                && handle.grant().same_scope(&module.grant)
+                && existing.broker.same_broker(&module.broker)
                 && existing.policy == policy
                 && existing.args == args
                 && handle.is_alive().await
@@ -372,6 +395,7 @@ impl ToolHost {
             pool_key,
             SupervisedProcess {
                 handle: Arc::clone(&handle),
+                broker: module.broker,
                 policy,
                 args,
             },
@@ -568,11 +592,13 @@ fn granted_module(
         host_workspace(&fs_broker)?,
     ));
     let epochs = fs_broker.epochs().clone();
+    let broker = BrokerIdentity::FsBroker(Arc::clone(&fs_broker));
     Ok(ConfinedModule {
         entrypoint_path,
         identity,
         authorization_domain: auth_domain.clone(),
         host_caps: Arc::new(GrantedHostCaps::new(fs_broker, epochs, Arc::clone(&grant))),
+        broker,
         grant,
     })
 }
