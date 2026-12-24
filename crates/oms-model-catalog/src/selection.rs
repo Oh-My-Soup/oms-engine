@@ -5,7 +5,12 @@ use std::str::FromStr;
 use oms_provider_openai::{
     ChatCompletionsCompat, MaxTokensField, OpenAiApiKind, OpenAiError, is_official_codex_endpoint,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    bundled::{CatalogModel, normalize_provider_id},
+    compat_presets::find_openai_compat_preset,
+};
 
 const KNOWN_THINKING_EFFORTS: &[&str] = &[
     "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
@@ -53,52 +58,55 @@ where
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) fn lookup_provider_entry<'a>(
+    providers_obj: &'a Map<String, Value>,
+    prov_id: &str,
+) -> Option<(&'a str, &'a Value)> {
+    let trimmed = prov_id.trim();
+    if let Some((key, val)) = providers_obj.get_key_value(trimmed) {
+        return Some((key.as_str(), val));
+    }
+    let canonical = normalize_provider_id(trimmed);
+    providers_obj
+        .iter()
+        .find(|(key, _)| normalize_provider_id(key) == canonical)
+        .map(|(key, val)| (key.as_str(), val))
+}
+
 pub(crate) fn select_provider_and_model<'a>(
     providers_obj: &'a Map<String, Value>,
     spec: &str,
-) -> Result<(&'a str, &'a Value, &'a Value, Option<String>), OpenAiError> {
+) -> Result<(&'a str, &'a Value, Value, Option<String>), OpenAiError> {
     if let Some((prov_raw, rest_raw)) = spec.split_once('/') {
         let prov_id = prov_raw.trim();
         let rest = rest_raw.trim();
-        let (provider_key, prov_val) = providers_obj.get_key_value(prov_id).ok_or_else(|| {
+        let (provider_key, prov_val) = lookup_provider_entry(providers_obj, prov_id).ok_or_else(
+            || {
+                OpenAiError::InvalidConfig(format!(
+                    "provider `{prov_id}` referenced by model selector `{spec}` was not found in models.yml"
+                ))
+            },
+        )?;
+        let models_arr = provider_models_for_selection(provider_key, prov_val)?;
+
+        let (model_id, effort_opt) = split_model_and_effort(rest, Some(&models_arr));
+        let model_val = find_model_value(&models_arr, &model_id).ok_or_else(|| {
             OpenAiError::InvalidConfig(format!(
-                "provider `{prov_id}` referenced by model selector `{spec}` was not found in models.yml"
+                "model `{model_id}` under provider `{prov_id}` was not found in models.yml"
             ))
         })?;
-        let models_arr = prov_val
-            .get("models")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                OpenAiError::InvalidConfig(format!(
-                    "provider `{prov_id}` in models.yml is missing a `models` sequence"
-                ))
-            })?;
 
-        let (model_id, effort_opt) = split_model_and_effort(rest, Some(models_arr));
-        let model_val = models_arr
-            .iter()
-            .find(|model| {
-                model.get("id").and_then(Value::as_str).map(str::trim) == Some(model_id.as_str())
-            })
-            .ok_or_else(|| {
-                OpenAiError::InvalidConfig(format!(
-                    "model `{model_id}` under provider `{prov_id}` was not found in models.yml"
-                ))
-            })?;
-
-        return Ok((provider_key.as_str(), prov_val, model_val, effort_opt));
+        return Ok((provider_key, prov_val, model_val.clone(), effort_opt));
     }
 
     // Unqualified `model[:effort]` selector: search across providers in order.
     for (prov_key, prov_val) in providers_obj {
-        let Some(models_arr) = prov_val.get("models").and_then(Value::as_array) else {
+        let Ok(models_arr) = provider_models_for_selection(prov_key, prov_val) else {
             continue;
         };
-        let (model_id, effort_opt) = split_model_and_effort(spec.trim(), Some(models_arr));
-        if let Some(model_val) = models_arr.iter().find(|model| {
-            model.get("id").and_then(Value::as_str).map(str::trim) == Some(model_id.as_str())
-        }) {
-            return Ok((prov_key.as_str(), prov_val, model_val, effort_opt));
+        let (model_id, effort_opt) = split_model_and_effort(spec.trim(), Some(&models_arr));
+        if let Some(model_val) = find_model_value(&models_arr, &model_id) {
+            return Ok((prov_key.as_str(), prov_val, model_val.clone(), effort_opt));
         }
     }
 
@@ -109,10 +117,10 @@ pub(crate) fn select_provider_and_model<'a>(
 
 pub(crate) fn select_first_provider_and_model(
     providers_obj: &Map<String, Value>,
-) -> Result<(&str, &Value, &Value, Option<String>), OpenAiError> {
+) -> Result<(&str, &Value, Value, Option<String>), OpenAiError> {
     for (prov_key, prov_val) in providers_obj {
-        if let Some(models_arr) = prov_val.get("models").and_then(Value::as_array) {
-            if let Some(first_model) = models_arr.first() {
+        if let Ok(models_arr) = provider_models_for_selection(prov_key, prov_val) {
+            if let Some(first_model) = models_arr.into_iter().next() {
                 return Ok((prov_key.as_str(), prov_val, first_model, None));
             }
         }
@@ -122,6 +130,84 @@ pub(crate) fn select_first_provider_and_model(
     ))
 }
 
+fn provider_models_for_selection(
+    provider_id: &str,
+    prov_val: &Value,
+) -> Result<Vec<Value>, OpenAiError> {
+    match prov_val.get("models") {
+        Some(Value::Array(arr)) => Ok(arr.clone()),
+        None | Some(Value::Null) => {
+            if let Some(preset) = find_openai_compat_preset(provider_id) {
+                return Ok(preset
+                    .default_models
+                    .iter()
+                    .map(catalog_model_to_json)
+                    .collect());
+            }
+            Err(OpenAiError::InvalidConfig(format!(
+                "provider `{provider_id}` in models.yml is missing a `models` sequence"
+            )))
+        }
+        Some(_) => Err(OpenAiError::InvalidConfig(format!(
+            "provider `{provider_id}` in models.yml has a non-sequence `models` entry"
+        ))),
+    }
+}
+
+fn catalog_model_to_json(model: &CatalogModel) -> Value {
+    let mut map = Map::new();
+    map.insert("id".to_owned(), Value::String(model.id.clone()));
+    map.insert("name".to_owned(), Value::String(model.display_name.clone()));
+    map.insert(
+        "contextWindow".to_owned(),
+        Value::from(model.context_window_tokens),
+    );
+    map.insert("maxTokens".to_owned(), Value::from(model.max_output_tokens));
+    map.insert(
+        "reasoning".to_owned(),
+        Value::Bool(model.capabilities.reasoning),
+    );
+    if !model.aliases.is_empty() {
+        map.insert("aliases".to_owned(), json!(model.aliases));
+    }
+    if !model.thinking_efforts.is_empty() || model.default_thinking_effort.is_some() {
+        let mut thinking = Map::new();
+        if !model.thinking_efforts.is_empty() {
+            thinking.insert("efforts".to_owned(), json!(model.thinking_efforts));
+        }
+        if let Some(default_effort) = &model.default_thinking_effort {
+            thinking.insert("default".to_owned(), Value::String(default_effort.clone()));
+        }
+        map.insert("thinking".to_owned(), Value::Object(thinking));
+    }
+    Value::Object(map)
+}
+
+fn find_model_value<'a>(models_arr: &'a [Value], needle: &str) -> Option<&'a Value> {
+    models_arr
+        .iter()
+        .find(|model| {
+            model
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| id == needle || id.eq_ignore_ascii_case(needle))
+        })
+        .or_else(|| {
+            models_arr.iter().find(|model| {
+                model
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .is_some_and(|aliases| {
+                        aliases
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|alias| alias.trim().eq_ignore_ascii_case(needle))
+                    })
+            })
+        })
+}
+
 pub(crate) fn split_model_and_effort(
     raw: &str,
     models_in_provider: Option<&Vec<Value>>,
@@ -129,9 +215,13 @@ pub(crate) fn split_model_and_effort(
     let trimmed = raw.trim();
     // If the unsplit string matches an exact model `id`, never split off a `:tag` suffix.
     if let Some(models) = models_in_provider {
-        let exact_exists = models
-            .iter()
-            .any(|model| model.get("id").and_then(Value::as_str).map(str::trim) == Some(trimmed));
+        let exact_exists = models.iter().any(|model| {
+            model
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| id == trimmed || id.eq_ignore_ascii_case(trimmed))
+        });
         if exact_exists {
             return (trimmed.to_owned(), None);
         }
@@ -154,6 +244,15 @@ pub(crate) fn infer_default_thinking_effort(model_val: &Value) -> String {
         .unwrap_or(false);
     if !reasoning {
         return "none".to_owned();
+    }
+    if let Some(default_effort) = model_val
+        .pointer("/thinking/default")
+        .or_else(|| model_val.get("defaultThinkingEffort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return default_effort.to_ascii_lowercase();
     }
     if let Some(efforts) = model_val
         .pointer("/thinking/efforts")

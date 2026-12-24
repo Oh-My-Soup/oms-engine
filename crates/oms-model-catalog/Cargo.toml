@@ -8,6 +8,7 @@ description = "Loads the OMS model catalog and sets up the credential broker for
 
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-provider-openai = { path = "../../../oms-provider-openai" }

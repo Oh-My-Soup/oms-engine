@@ -31,6 +31,15 @@ struct YamlLine {
 ///
 /// Never echoes raw line contents in error messages so malformed secret lines cannot leak.
 pub fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, OpenAiError> {
+    parse_yaml_to_json_inner(yaml_src, false)
+}
+
+/// Variant of [`parse_yaml_to_json`] that rejects duplicate mapping keys fail-closed (`CS-34`).
+pub(crate) fn parse_yaml_to_json_unique_keys(yaml_src: &str) -> Result<Value, OpenAiError> {
+    parse_yaml_to_json_inner(yaml_src, true)
+}
+
+fn parse_yaml_to_json_inner(yaml_src: &str, reject_duplicates: bool) -> Result<Value, OpenAiError> {
     let src = yaml_src.strip_prefix('\u{feff}').unwrap_or(yaml_src);
     let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
 
@@ -65,7 +74,7 @@ pub fn parse_yaml_to_json(yaml_src: &str) -> Result<Value, OpenAiError> {
 
     let mut pos = 0usize;
     let first_indent = first_line.indent;
-    let root = parse_yaml_block(&lines, &mut pos, first_indent, 0)?;
+    let root = parse_yaml_block(&lines, &mut pos, first_indent, 0, reject_duplicates)?;
     if let Some(trailing) = lines.get(pos) {
         return Err(OpenAiError::InvalidConfig(format!(
             "unexpected trailing YAML content at line {}",
@@ -171,6 +180,7 @@ fn parse_yaml_block(
     pos: &mut usize,
     expected_indent: usize,
     depth: usize,
+    reject_duplicates: bool,
 ) -> Result<Value, OpenAiError> {
     let Some(first) = lines
         .get(*pos)
@@ -180,12 +190,12 @@ fn parse_yaml_block(
     };
     let depth = nested(depth, first.line_no)?;
     if strip_yaml_seq_marker(&first.content).is_some() {
-        parse_yaml_sequence(lines, pos, first.indent, depth)
+        parse_yaml_sequence(lines, pos, first.indent, depth, reject_duplicates)
     } else if split_yaml_mapping_line(&first.content, first.line_no)?.is_some() {
-        parse_yaml_mapping(lines, pos, first.indent, depth)
+        parse_yaml_mapping(lines, pos, first.indent, depth, reject_duplicates)
     } else {
         *pos = pos.saturating_add(1);
-        parse_yaml_scalar_or_flow(&first.content, first.line_no, depth)
+        parse_yaml_scalar_or_flow(&first.content, first.line_no, depth, reject_duplicates)
     }
 }
 
@@ -194,6 +204,7 @@ fn parse_yaml_mapping(
     pos: &mut usize,
     map_indent: usize,
     depth: usize,
+    reject_duplicates: bool,
 ) -> Result<Value, OpenAiError> {
     let mut map = Map::new();
 
@@ -220,7 +231,20 @@ fn parse_yaml_mapping(
         let line_no = line.line_no;
         *pos = pos.saturating_add(1);
 
-        let val = resolve_yaml_rhs_value(lines, pos, map_indent, val_str, line_no, depth)?;
+        let val = resolve_yaml_rhs_value(
+            lines,
+            pos,
+            map_indent,
+            val_str,
+            line_no,
+            depth,
+            reject_duplicates,
+        )?;
+        if reject_duplicates && map.contains_key(&key) {
+            return Err(OpenAiError::InvalidConfig(format!(
+                "duplicate YAML mapping key at line {line_no}"
+            )));
+        }
         map.insert(key, val);
     }
 
@@ -232,6 +256,7 @@ fn parse_yaml_sequence(
     pos: &mut usize,
     seq_indent: usize,
     depth: usize,
+    reject_duplicates: bool,
 ) -> Result<Value, OpenAiError> {
     let mut arr = Vec::new();
 
@@ -257,7 +282,13 @@ fn parse_yaml_sequence(
         if rest_owned.is_empty() {
             if let Some(child) = lines.get(*pos).filter(|next| next.indent > seq_indent) {
                 let child_indent = child.indent;
-                arr.push(parse_yaml_block(lines, pos, child_indent, depth)?);
+                arr.push(parse_yaml_block(
+                    lines,
+                    pos,
+                    child_indent,
+                    depth,
+                    reject_duplicates,
+                )?);
             } else {
                 arr.push(Value::Null);
             }
@@ -267,22 +298,40 @@ fn parse_yaml_sequence(
         if let Some((first_key, first_val_str)) = split_yaml_mapping_line(&rest_owned, line_no)? {
             let mut item_map = Map::new();
             let depth = nested(depth, line_no)?;
-            let first_val =
-                resolve_yaml_rhs_value(lines, pos, item_col, first_val_str, line_no, depth)?;
+            let first_val = resolve_yaml_rhs_value(
+                lines,
+                pos,
+                item_col,
+                first_val_str,
+                line_no,
+                depth,
+                reject_duplicates,
+            )?;
             item_map.insert(first_key, first_val);
 
             if let Some(sibling) = lines.get(*pos).filter(|next| next.indent > seq_indent) {
                 let sibling_indent = sibling.indent;
-                let rest_obj = parse_yaml_mapping(lines, pos, sibling_indent, depth)?;
+                let rest_obj =
+                    parse_yaml_mapping(lines, pos, sibling_indent, depth, reject_duplicates)?;
                 if let Value::Object(more) = rest_obj {
                     for (key, value) in more {
+                        if reject_duplicates && item_map.contains_key(&key) {
+                            return Err(OpenAiError::InvalidConfig(format!(
+                                "duplicate YAML mapping key in sequence item at line {line_no}"
+                            )));
+                        }
                         item_map.insert(key, value);
                     }
                 }
             }
             arr.push(Value::Object(item_map));
         } else {
-            arr.push(parse_yaml_scalar_or_flow(&rest_owned, line_no, depth)?);
+            arr.push(parse_yaml_scalar_or_flow(
+                &rest_owned,
+                line_no,
+                depth,
+                reject_duplicates,
+            )?);
         }
     }
 
@@ -296,6 +345,7 @@ fn resolve_yaml_rhs_value(
     val_str: &str,
     line_no: usize,
     depth: usize,
+    reject_duplicates: bool,
 ) -> Result<Value, OpenAiError> {
     if matches!(val_str, "|" | "|-" | ">" | ">-") {
         let folded = val_str.starts_with('>');
@@ -324,15 +374,21 @@ fn resolve_yaml_rhs_value(
     }
 
     if !val_str.is_empty() {
-        return parse_yaml_scalar_or_flow(val_str, line_no, depth);
+        return parse_yaml_scalar_or_flow(val_str, line_no, depth, reject_duplicates);
     }
 
     if let Some(next) = lines.get(*pos) {
         if next.indent > parent_indent {
-            return parse_yaml_block(lines, pos, next.indent, depth);
+            return parse_yaml_block(lines, pos, next.indent, depth, reject_duplicates);
         }
         if next.indent == parent_indent && strip_yaml_seq_marker(&next.content).is_some() {
-            return parse_yaml_sequence(lines, pos, parent_indent, nested(depth, line_no)?);
+            return parse_yaml_sequence(
+                lines,
+                pos,
+                parent_indent,
+                nested(depth, line_no)?,
+                reject_duplicates,
+            );
         }
     }
 
@@ -422,6 +478,7 @@ fn parse_yaml_scalar_or_flow(
     raw: &str,
     line_no: usize,
     depth: usize,
+    reject_duplicates: bool,
 ) -> Result<Value, OpenAiError> {
     let scalar = raw.trim();
     if scalar.is_empty()
@@ -462,7 +519,7 @@ fn parse_yaml_scalar_or_flow(
     if let Some(parts) = flow_items(scalar, ('[', ']'), "sequence", line_no)? {
         let depth = nested(depth, line_no)?;
         let items = parts
-            .map(|part| parse_yaml_scalar_or_flow(part, line_no, depth))
+            .map(|part| parse_yaml_scalar_or_flow(part, line_no, depth, reject_duplicates))
             .collect::<Result<_, _>>()?;
         return Ok(Value::Array(items));
     }
@@ -476,7 +533,15 @@ fn parse_yaml_scalar_or_flow(
                     "invalid `key: value` inside YAML flow mapping at line {line_no}"
                 )));
             };
-            obj.insert(key, parse_yaml_scalar_or_flow(v_raw, line_no, depth)?);
+            if reject_duplicates && obj.contains_key(&key) {
+                return Err(OpenAiError::InvalidConfig(format!(
+                    "duplicate YAML flow mapping key at line {line_no}"
+                )));
+            }
+            obj.insert(
+                key,
+                parse_yaml_scalar_or_flow(v_raw, line_no, depth, reject_duplicates)?,
+            );
         }
         return Ok(Value::Object(obj));
     }

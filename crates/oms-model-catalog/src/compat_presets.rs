@@ -1,4 +1,4 @@
-//! Curated built-in OpenAI-compatible provider endpoint and model presets (`[P1-04]`).
+//! Curated built-in OpenAI-compatible provider endpoint and model presets.
 //!
 //! Covers hosted inference clouds (`deepseek`, `groq`, `fireworks`, `mistral`, `together`,
 //! `moonshot`, `minimax`) and local inference servers (`lmstudio`, `vllm`, `sglang`).
@@ -105,7 +105,6 @@ fn make_preset_model(spec: PresetModelSpec<'_>) -> CatalogModel {
 fn deepseek_preset() -> OpenAiCompatProviderPreset {
     let mut compat = ChatCompletionsCompat::default();
     compat.supports_developer_role = false;
-    compat.thinking_format = Some("deepseek".to_owned());
     OpenAiCompatProviderPreset {
         provider_id: "deepseek",
         display_name: "DeepSeek",

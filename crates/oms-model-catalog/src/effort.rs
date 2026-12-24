@@ -1,5 +1,5 @@
 //! Model-aware reasoning effort clamping, [`EffortPolicy`] resolution, Gemini 2.5 thinking
-//! budget mapping, and subagent effort ceilings (`[P1-04]`).
+//! budget mapping, and subagent effort ceilings.
 
 use std::str::FromStr;
 
@@ -27,9 +27,9 @@ pub struct ClampedEffortResult {
 /// Resolve and clamp a requested [`EffortPolicy`] onto `model`'s supported reasoning effort ladder,
 /// enforcing an optional `subagent_ceiling` and computing Gemini 2.5 thinking token budgets.
 ///
-/// For [`EffortPolicy::Inherit`] without an explicit parent effort, falls back to
-/// `subagent_ceiling` or the model's default effort (use [`clamp_effort_for_model_with_parent`]
-/// when a parent session effort is available).
+/// For [`EffortPolicy::Inherit`] without an explicit parent effort, falls back to the model's
+/// default effort and never elevates above it (still capped by `subagent_ceiling`; use
+/// [`clamp_effort_for_model_with_parent`] when a parent session effort is available).
 pub fn clamp_effort_for_model(
     model: &CatalogModel,
     requested_effort: EffortPolicy,
@@ -52,7 +52,7 @@ pub fn clamp_effort_for_model_with_parent(
     let desired = match requested_effort {
         EffortPolicy::Auto => model_default,
         EffortPolicy::Persistent(effort) => effort,
-        EffortPolicy::Inherit => parent_effort.or(subagent_ceiling).unwrap_or(model_default),
+        EffortPolicy::Inherit => parent_effort.unwrap_or(model_default),
     };
 
     let capped = match subagent_ceiling {
@@ -64,17 +64,21 @@ pub fn clamp_effort_for_model_with_parent(
         ThinkingEffort::Off
     } else if supported.contains(&capped) {
         capped
+    } else if let Some(lower_or_eq) = supported
+        .iter()
+        .copied()
+        .rev()
+        .find(|&candidate| candidate <= capped)
+    {
+        lower_or_eq
     } else {
-        // Prefer the highest supported effort <= capped; if capped is lower than the model's
-        // minimum supported effort (e.g. `Off` on Gemini 2.5 Pro which requires >= `Low`), clamp
-        // up to the minimum supported level.
-        supported
-            .iter()
-            .copied()
-            .rev()
-            .find(|&candidate| candidate <= capped)
-            .or_else(|| supported.first().copied())
-            .unwrap_or(ThinkingEffort::Off)
+        // Only fall back upward to the model's minimum supported level when it does not violate
+        // `subagent_ceiling`. A ceiling below the model's minimum supported effort clamps to `Off`.
+        let min_supported = supported.first().copied().unwrap_or(ThinkingEffort::Off);
+        match subagent_ceiling {
+            Some(ceiling) if min_supported > ceiling => ThinkingEffort::Off,
+            _ => min_supported,
+        }
     };
 
     let was_clamped = effective != desired;
@@ -90,8 +94,11 @@ pub fn clamp_effort_for_model_with_parent(
 }
 
 /// Map a clamped [`ThinkingEffort`] onto Google Gemini 2.5's integer `thinkingBudget` token count,
-/// returning `None` for non-Gemini-2.5 models.
+/// returning `None` for non-Gemini-2.5 or non-reasoning models.
 pub fn gemini_25_thinking_budget(model: &CatalogModel, effort: ThinkingEffort) -> Option<u32> {
+    if !model.capabilities.reasoning {
+        return None;
+    }
     let id_lower = model.id.to_ascii_lowercase();
     if !id_lower.contains("gemini-2.5") {
         return None;
@@ -109,6 +116,10 @@ pub fn gemini_25_thinking_budget(model: &CatalogModel, effort: ThinkingEffort) -
 
 /// Extract the canonical sorted effort ladder supported by `model`.
 pub fn supported_efforts_for_model(model: &CatalogModel) -> Vec<ThinkingEffort> {
+    if !model.capabilities.reasoning {
+        return vec![ThinkingEffort::Off];
+    }
+
     let mut parsed: Vec<ThinkingEffort> = model
         .thinking_efforts
         .iter()
@@ -119,9 +130,6 @@ pub fn supported_efforts_for_model(model: &CatalogModel) -> Vec<ThinkingEffort> 
 
     if !parsed.is_empty() {
         return parsed;
-    }
-    if !model.capabilities.reasoning {
-        return vec![ThinkingEffort::Off];
     }
 
     let id_lower = model.id.to_ascii_lowercase();
@@ -150,7 +158,7 @@ pub fn supported_efforts_for_model(model: &CatalogModel) -> Vec<ThinkingEffort> 
 }
 
 fn default_effort_for_model(model: &CatalogModel, supported: &[ThinkingEffort]) -> ThinkingEffort {
-    if !model.capabilities.reasoning && model.thinking_efforts.is_empty() {
+    if !model.capabilities.reasoning {
         return ThinkingEffort::Off;
     }
     if let Some(explicit) = model
@@ -169,7 +177,7 @@ fn default_effort_for_model(model: &CatalogModel, supported: &[ThinkingEffort]) 
     supported.last().copied().unwrap_or(ThinkingEffort::Off)
 }
 
-fn parse_effort_label(raw: &str) -> Option<ThinkingEffort> {
+pub(crate) fn parse_effort_label(raw: &str) -> Option<ThinkingEffort> {
     let lowered = raw.trim().to_ascii_lowercase();
     if lowered == "none" {
         return Some(ThinkingEffort::Off);

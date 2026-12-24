@@ -12,14 +12,39 @@ use oms_security_runtime::{
 use serde_json::Value;
 use url::Url;
 
-use crate::profile::{LoadedLiveModelProfile, ResolvedLiveModelProfile};
+use crate::{
+    compat_presets::find_openai_compat_preset,
+    multi_api::is_loopback_url,
+    profile::{LoadedLiveModelProfile, ResolvedLiveModelProfile},
+};
+
+pub(crate) struct ResolvedApiKey {
+    pub(crate) value: String,
+    pub(crate) is_placeholder: bool,
+}
+
+impl ResolvedApiKey {
+    pub(crate) const fn secret(value: String) -> Self {
+        Self {
+            value,
+            is_placeholder: false,
+        }
+    }
+
+    const fn placeholder(value: String) -> Self {
+        Self {
+            value,
+            is_placeholder: true,
+        }
+    }
+}
 
 pub(crate) fn resolve_provider_api_key<F>(
     provider_id: &str,
     provider_val: &Value,
     endpoint_url: &str,
     env_lookup: &F,
-) -> Result<String, OpenAiError>
+) -> Result<ResolvedApiKey, OpenAiError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -48,7 +73,7 @@ where
                     .map(|value| value.trim().to_owned())
                     .filter(|value| !value.is_empty())
                 {
-                    return Ok(resolved);
+                    return Ok(ResolvedApiKey::secret(resolved));
                 }
                 return Err(OpenAiError::InvalidConfig(format!(
                     "environment variable `{var_name}` referenced by provider `{provider_id}` apiKey is unset or empty"
@@ -56,8 +81,38 @@ where
             }
         }
         if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
+            return Ok(ResolvedApiKey::secret(trimmed.to_owned()));
         }
+    }
+
+    if let Some(preset) = find_openai_compat_preset(provider_id) {
+        let matches_preset_origin = same_origin(endpoint_url, preset.base_url);
+        let allow_env_lookup =
+            matches_preset_origin || (!preset.requires_api_key && is_loopback_url(endpoint_url));
+        if allow_env_lookup {
+            if let Some(env_key) = env_lookup(preset.env_api_key)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                return Ok(ResolvedApiKey::secret(env_key));
+            }
+        }
+        if !preset.requires_api_key {
+            return Ok(ResolvedApiKey::placeholder(format!(
+                "oms-local-no-api-key-{}",
+                preset.provider_id
+            )));
+        }
+        if matches_preset_origin {
+            return Err(OpenAiError::InvalidConfig(format!(
+                "provider `{provider_id}` in models.yml has no non-empty `apiKey` (and {} is unset)",
+                preset.env_api_key
+            )));
+        }
+        return Err(OpenAiError::InvalidConfig(format!(
+            "provider `{provider_id}` in models.yml has no non-empty `apiKey` ({} fallback is restricted to {}); set `apiKey: ${{{}}}` explicitly if intended for this server",
+            preset.env_api_key, preset.base_url, preset.env_api_key
+        )));
     }
 
     let openai_url = Url::parse(endpoint_url).ok().filter(|url| {
@@ -78,7 +133,7 @@ where
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
         {
-            return Ok(fallback_env);
+            return Ok(ResolvedApiKey::secret(fallback_env));
         }
         return Err(OpenAiError::InvalidConfig(format!(
             "provider `{provider_id}` in models.yml has no non-empty `apiKey` (and OPENAI_API_KEY is unset)"
@@ -88,6 +143,16 @@ where
     Err(OpenAiError::InvalidConfig(format!(
         "provider `{provider_id}` in models.yml has no non-empty `apiKey` (OPENAI_API_KEY fallback is restricted to https://api.openai.com); set `apiKey: ${{OPENAI_API_KEY}}` if that key is meant for this server, or any text if it needs none"
     )))
+}
+
+fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(l_url), Ok(r_url)) = (Url::parse(left), Url::parse(right)) else {
+        return false;
+    };
+    let (Ok(l_origin), Ok(r_origin)) = (canonical_origin(&l_url), canonical_origin(&r_url)) else {
+        return false;
+    };
+    l_origin == r_origin
 }
 
 pub(crate) struct ResolvedProfileMetadata {
@@ -104,9 +169,10 @@ pub(crate) struct ResolvedProfileMetadata {
 
 pub(crate) fn register_brokered_profile(
     meta: ResolvedProfileMetadata,
-    api_key: String,
+    resolved_key: ResolvedApiKey,
     epochs: Option<LiveEpochFence>,
 ) -> Result<LoadedLiveModelProfile, OpenAiError> {
+    let api_key = resolved_key.value;
     if api_key.trim().is_empty() {
         return Err(OpenAiError::InvalidConfig(
             "provider apiKey must not be empty".to_owned(),
@@ -122,7 +188,7 @@ pub(crate) fn register_brokered_profile(
         b"[REDACTED]".to_vec(),
     );
     let max_pattern_bytes = DEFAULT_MAX_PATTERN_BYTES.max(api_key.len());
-    let redaction_rules = if api_key.len() < MIN_REDACTED_KEY_BYTES {
+    let redaction_rules = if resolved_key.is_placeholder || api_key.len() < MIN_REDACTED_KEY_BYTES {
         Vec::new()
     } else {
         vec![protected_secret.clone()]

@@ -63,7 +63,9 @@ pub use effort::{
 };
 pub use error::CatalogError;
 pub use multi_api::{CatalogApiKind, CustomCatalogEntry};
-pub use presets::{MAX_MODEL_PRESETS, ModelPresetRegistry, ResolvedModelPreset};
+pub use presets::{
+    MAX_MODEL_PRESETS, MAX_PRESETS_FILE_BYTES, ModelPresetRegistry, ResolvedModelPreset,
+};
 pub use pricing::{
     CostBreakdown, MICRO_USD_PER_USD, MULTIPLIER_BPS_DENOM, ModelPricing, PricingCalculator,
     TOKENS_PER_MILLION,

@@ -303,3 +303,320 @@ fn model_preset_registry_upserts_lists_persists_and_resolves_against_catalog() {
     );
     assert!(resolved.clamped_effort.was_clamped);
 }
+
+#[test]
+fn effort_inherit_never_elevates_ceiling_never_bypassed_and_reasoning_false_disables_thinking() {
+    let low_default_model = CatalogModel {
+        provider: "openai".to_owned(),
+        id: "gpt-low-default".to_owned(),
+        aliases: Vec::new(),
+        display_name: "Low Default".to_owned(),
+        context_window_tokens: 128_000,
+        max_output_tokens: 16_384,
+        capabilities: ModelCapabilities {
+            reasoning: true,
+            ..ModelCapabilities::default()
+        },
+        thinking_efforts: vec!["off".to_owned(), "low".to_owned(), "high".to_owned()],
+        default_thinking_effort: Some("low".to_owned()),
+        pricing: ModelPricing::default(),
+        route_suffix: None,
+        upstream_pin: None,
+    };
+
+    // Inherit with no parent effort must NOT elevate up to subagent_ceiling (`High`).
+    let inherited = clamp_effort_for_model(
+        &low_default_model,
+        EffortPolicy::Inherit,
+        Some(ThinkingEffort::High),
+    );
+    assert_eq!(inherited.effective_effort, ThinkingEffort::Low);
+    assert!(!inherited.was_clamped);
+
+    // Subagent ceiling below a model's minimum supported effort (`Low` on Gemini 2.5 Pro)
+    // must NEVER bypass the ceiling via upward fallback to `supported.first()`.
+    let gemini_pro = CatalogModel {
+        provider: "google".to_owned(),
+        id: "gemini-2.5-pro".to_owned(),
+        aliases: Vec::new(),
+        display_name: "Gemini 2.5 Pro".to_owned(),
+        context_window_tokens: 1_048_576,
+        max_output_tokens: 65_536,
+        capabilities: ModelCapabilities {
+            reasoning: true,
+            ..ModelCapabilities::default()
+        },
+        thinking_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
+        default_thinking_effort: Some("high".to_owned()),
+        pricing: ModelPricing::default(),
+        route_suffix: None,
+        upstream_pin: None,
+    };
+    let capped_off = clamp_effort_for_model(
+        &gemini_pro,
+        EffortPolicy::Persistent(ThinkingEffort::High),
+        Some(ThinkingEffort::Off),
+    );
+    assert_eq!(capped_off.effective_effort, ThinkingEffort::Off);
+    assert!(capped_off.was_clamped);
+
+    let capped_minimal = clamp_effort_for_model(
+        &gemini_pro,
+        EffortPolicy::Auto,
+        Some(ThinkingEffort::Minimal),
+    );
+    assert_eq!(capped_minimal.effective_effort, ThinkingEffort::Off);
+    assert!(capped_minimal.was_clamped);
+
+    // reasoning=false override must disable thinking even if thinking_efforts is non-empty.
+    let disabled_reasoning = CatalogModel {
+        capabilities: ModelCapabilities {
+            reasoning: false,
+            ..ModelCapabilities::default()
+        },
+        ..gemini_pro
+    };
+    let res = clamp_effort_for_model(
+        &disabled_reasoning,
+        EffortPolicy::Persistent(ThinkingEffort::High),
+        None,
+    );
+    assert_eq!(res.supported_efforts, vec![ThinkingEffort::Off]);
+    assert_eq!(res.effective_effort, ThinkingEffort::Off);
+    assert_eq!(res.gemini_thinking_budget_tokens, None);
+}
+
+#[test]
+fn api_kind_roundtrip_inference_base_url_validation_and_override_semantics() {
+    // 1. All CatalogApiKind variants round-trip serde matching as_str() and parse().
+    for kind in [
+        CatalogApiKind::OpenAiCompletions,
+        CatalogApiKind::OpenAiResponses,
+        CatalogApiKind::OpenAiCodexResponses,
+        CatalogApiKind::AnthropicMessages,
+        CatalogApiKind::GoogleGenerativeAi,
+        CatalogApiKind::GoogleVertex,
+        CatalogApiKind::AmazonBedrock,
+        CatalogApiKind::Ollama,
+        CatalogApiKind::AzureOpenAi,
+    ] {
+        let serialized = serde_json::to_string(&kind).unwrap();
+        assert_eq!(serialized, format!("\"{}\"", kind.as_str()));
+        let back: CatalogApiKind = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(back, kind);
+        assert_eq!(CatalogApiKind::parse(kind.as_str()).unwrap(), kind);
+    }
+
+    // 2. Codex official URL and Azure /responses URL infer accurately.
+    assert_eq!(
+        CatalogApiKind::infer("openai", Some("https://chatgpt.com/backend-api")),
+        CatalogApiKind::OpenAiCodexResponses
+    );
+    assert_eq!(
+        CatalogApiKind::infer(
+            "azure",
+            Some("https://my-res.openai.azure.com/openai/v1/responses")
+        ),
+        CatalogApiKind::AzureOpenAi
+    );
+    assert_eq!(
+        CatalogApiKind::infer(
+            "custom",
+            Some("https://my-res.openai.azure.com/openai/v1/responses")
+        ),
+        CatalogApiKind::AzureOpenAi
+    );
+
+    // 3. Base URL rejects userinfo, non-loopback http, and SSRF cloud metadata hosts.
+    for bad_url in [
+        "https://user:secretpass@api.example.com/v1",
+        "http://api.example.com/v1",
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254/latest/meta-data",
+        "https://metadata.google.internal/computeMetadata/v1",
+        "file:///etc/passwd",
+    ] {
+        let yaml = format!(
+            "providers:\n  custom:\n    baseUrl: \"{bad_url}\"\n    models:\n      - id: m1\n"
+        );
+        let cat = ModelCatalog::parse_yaml(None, &yaml).unwrap();
+        let err = cat.catalog_models().unwrap_err();
+        assert!(
+            !err.to_string().contains("secretpass"),
+            "error must not leak credentials: {err}"
+        );
+    }
+
+    // 4. Cross-provider hijack prevention in resolve_catalog_entry.
+    let or_yaml = r"
+providers:
+  openrouter:
+    baseUrl: https://openrouter.ai/api/v1
+    models:
+      - id: anthropic/claude-sonnet-4-6
+";
+    let or_cat = ModelCatalog::parse_yaml(None, or_yaml).unwrap();
+    assert!(
+        or_cat
+            .resolve_catalog_entry(Some("anthropic/claude-sonnet-4-6"))
+            .is_err(),
+        "qualified anthropic/ selector must never hijack onto openrouter"
+    );
+    assert_eq!(
+        or_cat
+            .resolve_catalog_entry(Some("openrouter/anthropic/claude-sonnet-4-6"))
+            .unwrap()
+            .provider_id,
+        "openrouter"
+    );
+
+    // 5. Partial camelCase cost override preserves untouched bundled pricing, clears input
+    //    modalities on explicit `input: ["text"]`, honors Step 1 override `api`, and deduplicates
+    //    case/alias overrides without emitting duplicates.
+    let override_yaml = r"
+providers:
+  anthropic:
+    models:
+      - id: claude-sonnet-4-6
+        aliases: [sonnet-4.6]
+        vision: true
+        cost:
+          input: 3.0
+          output: 15.0
+          cacheRead: 0.3
+          cacheWrite: 3.75
+    modelOverrides:
+      Claude-Sonnet-4-6:
+        api: google-vertex
+        input: [text]
+        cost:
+          output: 18.0
+";
+    let cat = ModelCatalog::parse_yaml(None, override_yaml).unwrap();
+    let entries = cat.catalog_models().unwrap();
+    assert_eq!(entries.len(), 1, "case override must not duplicate model");
+    let entry = &entries[0];
+    assert_eq!(entry.api_kind, CatalogApiKind::GoogleVertex);
+    assert!(
+        !entry.model.capabilities.vision,
+        "input: [text] must clear vision"
+    );
+    assert!((entry.model.pricing.input_usd_per_mtok - 3.0).abs() < 1e-9);
+    assert!((entry.model.pricing.output_usd_per_mtok - 18.0).abs() < 1e-9);
+    assert!((entry.model.pricing.cache_read_usd_per_mtok - 0.3).abs() < 1e-9);
+    assert!((entry.model.pricing.cache_write_usd_per_mtok - 3.75).abs() < 1e-9);
+
+    // Unknown cost field must fail closed (not silently wipe pricing to $0.00).
+    let bad_cost_yaml = r"
+providers:
+  anthropic:
+    modelOverrides:
+      claude-sonnet-4-6:
+        cost:
+          bogusField: 12.0
+";
+    assert!(
+        ModelCatalog::parse_yaml(None, bad_cost_yaml)
+            .unwrap()
+            .catalog_models()
+            .is_err()
+    );
+
+    // discovery.rs must reject contextWindow=0 and maxTokens=0 fail-closed.
+    let zero_ctx_yaml = r#"
+providers:
+  own:
+    baseUrl: https://own.example/v1
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: bad
+        contextWindow: 0
+"#;
+    assert!(load_live_model_from_yaml_strs(None, zero_ctx_yaml, Some("own/bad"), None).is_err());
+}
+
+#[test]
+fn presets_validation_selector_effort_and_curated_preset_wiring() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Unknown-field JSON must fail closed (never accepted as empty or fallen back to YAML).
+    let bad_json = dir.path().join("bad.json");
+    std::fs::write(&bad_json, r#"{"unknown": true}"#).unwrap();
+    assert!(ModelPresetRegistry::load_from_file(&bad_json).is_err());
+
+    // Invalid JSON preset must NOT silently fall back to YAML.
+    let bad_preset_json = dir.path().join("bad_preset.json");
+    std::fs::write(
+        &bad_preset_json,
+        r#"{"presets": [{"name": "", "model": "x"}]}"#,
+    )
+    .unwrap();
+    assert!(ModelPresetRegistry::load_from_file(&bad_preset_json).is_err());
+
+    // YAML map inner `name` shadowing must fail closed.
+    let shadowing_yaml = r"
+presets:
+  alias_a:
+    name: alias_b
+    model: openai/gpt-5.4
+";
+    assert!(ModelPresetRegistry::from_yaml_str(shadowing_yaml).is_err());
+
+    // YAML duplicate keys must fail closed (no silent clobbering).
+    let dup_yaml = r"
+presets:
+  fast:
+    model: openai/gpt-5.4
+  fast:
+    model: openai/gpt-5.4-mini
+";
+    assert!(ModelPresetRegistry::from_yaml_str(dup_yaml).is_err());
+
+    // resolve_preset_with_catalog preserves selector/role thinking_effort when preset effort is Auto.
+    let mut reg = ModelPresetRegistry::new();
+    let auto_low = ModelPreset::new(
+        ModelPresetName::new("explicit_low").unwrap(),
+        "openai/gpt-5.4:low",
+    )
+    .unwrap();
+    reg.upsert_preset(auto_low).unwrap();
+    let role_resolver = ModelRoleResolver::from_bundled(ModelRoutingPolicy::default());
+    let resolved = reg
+        .resolve_preset_with_catalog("explicit_low", &role_resolver, None)
+        .unwrap();
+    assert_eq!(
+        resolved.clamped_effort.effective_effort,
+        ThinkingEffort::Low
+    );
+
+    // Curated presets: local vllm requires_api_key=false + default_models + provider aliases!
+    let vllm_yaml = "providers:\n  vllm: {}\n  lmstudio: {}\n";
+    let loaded_vllm =
+        load_live_model_from_yaml_strs(None, vllm_yaml, Some("vllm/local-model"), None).unwrap();
+    assert_eq!(
+        loaded_vllm.profile.endpoint_url,
+        "http://127.0.0.1:8000/v1/chat/completions"
+    );
+    // Provider alias `lm-studio` resolves `lmstudio` in selection.rs!
+    let loaded_lm =
+        load_live_model_from_yaml_strs(None, vllm_yaml, Some("lm-studio/local-model"), None)
+            .unwrap();
+    assert_eq!(loaded_lm.profile.provider_id, "lmstudio");
+
+    // DeepSeek preset does not ship dead `thinking_format = "deepseek"` and reads DEEPSEEK_API_KEY.
+    let ds_preset = find_openai_compat_preset("deepseek").unwrap();
+    assert_eq!(ds_preset.compat.thinking_format, None);
+    let ds_yaml = "providers:\n  deepseek: {}\n";
+    let ds_dir = tempfile::tempdir().unwrap();
+    std::fs::write(ds_dir.path().join("models.yml"), ds_yaml).unwrap();
+    let loaded_ds = oms_model_catalog::load_live_model_from_agent_dir_with_env(
+        ds_dir.path(),
+        Some("deepseek-ai/deepseek-reasoner"),
+        None,
+        |key| (key == "DEEPSEEK_API_KEY").then(|| "sk-ds-env-0123456789".to_owned()),
+    )
+    .unwrap();
+    assert_eq!(loaded_ds.profile.provider_id, "deepseek");
+    assert_eq!(loaded_ds.profile.model_id, "deepseek-reasoner");
+    assert_eq!(loaded_ds.protected_secret.literal, b"sk-ds-env-0123456789");
+}

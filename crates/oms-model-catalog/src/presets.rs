@@ -1,20 +1,27 @@
-//! Named [`ModelPreset`] registry supporting `/modelpreset` and `--preset` (`[P1-04]`).
+//! Named [`ModelPreset`] registry supporting `/modelpreset` and `--preset`.
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fmt, fs, path::Path};
 
-use oms_contracts::{ModelPreset, ModelPresetName, ThinkingEffort};
+use oms_contracts::{EffortPolicy, ModelPreset, ModelPresetName, ThinkingEffort};
+use oms_platform_fs_safe::ConfinedRoot;
 use oms_platform_user::private;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, SeqAccess, Visitor},
+};
 
 use crate::{
-    effort::{ClampedEffortResult, clamp_effort_for_model},
+    effort::{ClampedEffortResult, clamp_effort_for_model, parse_effort_label},
     error::CatalogError,
     role_resolver::{ModelRoleResolver, ResolvedModelSelection},
-    yaml::parse_yaml_to_json,
+    yaml::parse_yaml_to_json_unique_keys,
 };
 
 /// Hard upper bound on presets tracked in one [`ModelPresetRegistry`] (`CS-37`).
 pub const MAX_MODEL_PRESETS: usize = 256;
+
+/// Hard upper bound on a single serialized presets file on disk (`512 KiB`, `CS-37`).
+pub const MAX_PRESETS_FILE_BYTES: usize = 512 * 1024;
 
 /// Resolved model selection + clamped effort produced by resolving a [`ModelPreset`] against a
 /// [`ModelRoleResolver`].
@@ -26,9 +33,54 @@ pub struct ResolvedModelPreset {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PresetFileDocument {
-    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_bounded_presets")]
     presets: Vec<ModelPreset>,
+}
+
+fn deserialize_bounded_presets<'de, D>(deserializer: D) -> Result<Vec<ModelPreset>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedPresetsVisitor;
+
+    impl<'de> Visitor<'de> for BoundedPresetsVisitor {
+        type Value = Vec<ModelPreset>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "a sequence of at most {MAX_MODEL_PRESETS} model presets"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            if let Some(hint) = seq.size_hint() {
+                if hint > MAX_MODEL_PRESETS {
+                    return Err(de::Error::custom(format!(
+                        "model preset sequence exceeds limit ({MAX_MODEL_PRESETS})"
+                    )));
+                }
+            }
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_MODEL_PRESETS);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(item) = seq.next_element::<ModelPreset>()? {
+                if out.len() >= MAX_MODEL_PRESETS {
+                    return Err(de::Error::custom(format!(
+                        "model preset registry limit ({MAX_MODEL_PRESETS}) exceeded"
+                    )));
+                }
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(BoundedPresetsVisitor)
 }
 
 /// Registry of validated named [`ModelPreset`] entries keyed by [`ModelPresetName`].
@@ -57,33 +109,83 @@ impl ModelPresetRegistry {
         Ok(registry)
     }
 
-    /// Parse presets from YAML (`presets: [...]` or top-level mapping `presets: { name: { ... } }`).
+    /// Parse presets strictly from JSON (`{"presets": [...]}`), rejecting unknown fields,
+    /// oversized sequences, and duplicate preset names fail-closed (`CS-34`, `CS-37`).
+    pub fn from_json_str(raw_json: &str) -> Result<Self, CatalogError> {
+        let doc: PresetFileDocument = serde_json::from_str(raw_json)?;
+        Self::from_unique_presets(doc.presets)
+    }
+
+    /// Parse presets from YAML (`presets: [...]` or `presets: { name: { ... } }`), rejecting
+    /// unknown top-level fields, inner `name` shadowing, duplicate keys/names, and oversized
+    /// collections fail-closed (`CS-34`, `CS-37`).
     pub fn from_yaml_str(raw_yaml: &str) -> Result<Self, CatalogError> {
-        let value = parse_yaml_to_json(raw_yaml)
-            .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
-        let Some(presets_val) = value.get("presets") else {
+        if raw_yaml.trim().is_empty() {
             return Ok(Self::new());
+        }
+        let value = parse_yaml_to_json_unique_keys(raw_yaml)
+            .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
+        let Some(root_obj) = value.as_object() else {
+            return Err(CatalogError::InvalidArgument(
+                "presets YAML document must be a top-level mapping".to_owned(),
+            ));
         };
+        for key in root_obj.keys() {
+            if key != "presets" {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "unknown top-level field `{key}` in presets document"
+                )));
+            }
+        }
+        let Some(presets_val) = root_obj.get("presets") else {
+            return Err(CatalogError::InvalidArgument(
+                "presets document must contain top-level `presets` field".to_owned(),
+            ));
+        };
+
         let mut registry = Self::new();
         match presets_val {
             serde_json::Value::Array(items) => {
+                if items.len() > MAX_MODEL_PRESETS {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "model preset registry limit ({MAX_MODEL_PRESETS}) exceeded"
+                    )));
+                }
                 for item in items {
                     let preset: ModelPreset = serde_json::from_value(item.clone())?;
-                    let _prev = registry.upsert_preset(preset)?;
+                    registry.insert_unique_preset(preset)?;
                 }
             }
             serde_json::Value::Object(map) => {
+                if map.len() > MAX_MODEL_PRESETS {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "model preset registry limit ({MAX_MODEL_PRESETS}) exceeded"
+                    )));
+                }
                 for (raw_name, item) in map {
                     let mut obj = item.as_object().cloned().ok_or_else(|| {
                         CatalogError::InvalidArgument(format!(
                             "preset `{raw_name}` must be a mapping"
                         ))
                     })?;
-                    obj.entry("name".to_owned())
-                        .or_insert_with(|| serde_json::Value::String(raw_name.clone()));
+                    if let Some(inner_name) = obj.get("name") {
+                        match inner_name.as_str() {
+                            Some(inner) if inner.trim() == raw_name.trim() => {}
+                            _ => {
+                                return Err(CatalogError::InvalidArgument(format!(
+                                    "preset map key `{raw_name}` conflicts with inner `name` field"
+                                )));
+                            }
+                        }
+                    } else {
+                        obj.insert(
+                            "name".to_owned(),
+                            serde_json::Value::String(raw_name.clone()),
+                        );
+                    }
                     let preset: ModelPreset =
                         serde_json::from_value(serde_json::Value::Object(obj))?;
-                    let _prev = registry.upsert_preset(preset)?;
+                    registry.insert_unique_preset(preset)?;
                 }
             }
             _ => {
@@ -95,28 +197,27 @@ impl ModelPresetRegistry {
         Ok(registry)
     }
 
-    /// Load presets from a JSON/YAML file on disk, rejecting symlinks fail-closed.
+    /// Load presets from a regular JSON/YAML file on disk using confined atomic open
+    /// (zero symlink TOCTOU, regular-file verification, [`MAX_PRESETS_FILE_BYTES`] cap).
     pub fn load_from_file(path: &Path) -> Result<Self, CatalogError> {
-        let meta = fs::symlink_metadata(path).map_err(|error| {
+        let raw_bytes = read_confined_regular_file(path, MAX_PRESETS_FILE_BYTES)?;
+        let raw = String::from_utf8(raw_bytes).map_err(|error| {
             CatalogError::InvalidArgument(format!(
-                "failed to stat presets file `{}`: {error}",
+                "presets file `{}` is not valid UTF-8: {error}",
                 path.display()
             ))
         })?;
-        if meta.file_type().is_symlink() {
-            return Err(CatalogError::PolicyDenied(format!(
-                "refusing to read symlinked presets file `{}`",
-                path.display()
-            )));
-        }
-        let raw = fs::read_to_string(path).map_err(|error| {
-            CatalogError::InvalidArgument(format!(
-                "failed to read presets file `{}`: {error}",
-                path.display()
-            ))
-        })?;
-        if let Ok(doc) = serde_json::from_str::<PresetFileDocument>(&raw) {
-            return Self::from_presets(doc.presets);
+
+        let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+        let has_json_ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        let looks_like_json = trimmed.starts_with('{') || trimmed.starts_with('[');
+
+        // Never swallow JSON validation errors into a YAML fallback (`CS-33`, `CS-34`).
+        if has_json_ext || looks_like_json {
+            return Self::from_json_str(&raw);
         }
         Self::from_yaml_str(&raw)
     }
@@ -187,7 +288,8 @@ impl ModelPresetRegistry {
     }
 
     /// Resolve a named preset through `resolver` and clamp its [`oms_contracts::EffortPolicy`]
-    /// against the resolved model's capabilities and optional `subagent_ceiling`.
+    /// against the resolved model's capabilities and optional `subagent_ceiling`, preserving any
+    /// selector/role `thinking_effort` when the preset policy is `Auto` or `Inherit`.
     pub fn resolve_preset_with_catalog(
         &self,
         name: &str,
@@ -196,12 +298,101 @@ impl ModelPresetRegistry {
     ) -> Result<ResolvedModelPreset, CatalogError> {
         let preset = self.resolve_preset(name)?.clone();
         let selection = resolver.resolve(&preset.model)?;
-        let clamped_effort =
-            clamp_effort_for_model(&selection.model, preset.effort, subagent_ceiling);
+        let selector_effort = selection
+            .thinking_effort
+            .as_deref()
+            .and_then(parse_effort_label);
+        let clamped_effort = match (preset.effort, selector_effort) {
+            (EffortPolicy::Auto | EffortPolicy::Inherit, Some(eff)) => {
+                let mut res = clamp_effort_for_model(
+                    &selection.model,
+                    EffortPolicy::Persistent(eff),
+                    subagent_ceiling,
+                );
+                res.requested_policy = preset.effort;
+                res
+            }
+            _ => clamp_effort_for_model(&selection.model, preset.effort, subagent_ceiling),
+        };
         Ok(ResolvedModelPreset {
             preset,
             selection,
             clamped_effort,
         })
     }
+
+    fn from_unique_presets(presets: Vec<ModelPreset>) -> Result<Self, CatalogError> {
+        if presets.len() > MAX_MODEL_PRESETS {
+            return Err(CatalogError::InvalidArgument(format!(
+                "model preset registry limit ({MAX_MODEL_PRESETS}) exceeded"
+            )));
+        }
+        let mut registry = Self::new();
+        for preset in presets {
+            registry.insert_unique_preset(preset)?;
+        }
+        Ok(registry)
+    }
+
+    fn insert_unique_preset(&mut self, preset: ModelPreset) -> Result<(), CatalogError> {
+        preset.validate()?;
+        if self.presets.contains_key(&preset.name) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "duplicate model preset `{}`",
+                preset.name
+            )));
+        }
+        if self.presets.len() >= MAX_MODEL_PRESETS {
+            return Err(CatalogError::InvalidArgument(format!(
+                "model preset registry limit ({MAX_MODEL_PRESETS}) exceeded"
+            )));
+        }
+        let _ = self.presets.insert(preset.name.clone(), preset);
+        Ok(())
+    }
+}
+
+fn read_confined_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, CatalogError> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            CatalogError::InvalidArgument(format!(
+                "presets path `{}` has no valid UTF-8 file name",
+                path.display()
+            ))
+        })?;
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let root = ConfinedRoot::open(parent).map_err(|error| {
+        CatalogError::PolicyDenied(format!(
+            "refusing to open presets directory `{}`: {error}",
+            parent.display()
+        ))
+    })?;
+    let read = root
+        .read_file_bounded(file_name, max_bytes)
+        .map_err(|error| {
+            let msg = error.to_string();
+            if msg.contains("symlink") || msg.contains("outside") || msg.contains("escape") {
+                CatalogError::PolicyDenied(format!(
+                    "refusing to read presets file `{}`: {error}",
+                    path.display()
+                ))
+            } else {
+                CatalogError::InvalidArgument(format!(
+                    "failed to read presets file `{}`: {error}",
+                    path.display()
+                ))
+            }
+        })?;
+    if read.truncated {
+        return Err(CatalogError::InvalidArgument(format!(
+            "presets file `{}` exceeds maximum size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(read.bytes)
 }
