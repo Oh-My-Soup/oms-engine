@@ -53,14 +53,14 @@ pub(crate) use database_file::{harden_sqlite_db_files, prepare_private_sqlite_pa
 pub use effect_step::{EffectStepCommit, ReceiptDeliveryUpdate};
 pub use exchange_commit::GroupedExchangeCommit;
 pub use fork::{SessionForkDetails, SessionForkLineage};
-pub use gc::{GarbageCollectOptions, GarbageCollectReport};
+pub use gc::{DEFAULT_BLOB_GRACE_PERIOD_MS, GarbageCollectOptions, GarbageCollectReport};
 pub use id_counters::SessionIdCounters;
 pub(crate) use id_counters::{
     advance_id_counters_tx, load_stored_id_counters_conn, validate_id_counters,
 };
 use lease::check_and_bump_fence_tx;
 pub use memory_erasure::{MemoryErasure, is_mode_gate_key};
-pub use project_move::ProjectMoveReport;
+pub use project_move::{ProjectMoveReport, canonicalize_project_root};
 pub use prompt_history::{
     DEFAULT_MAX_PROMPT_HISTORY_ROWS, HARD_MAX_PROMPT_HISTORY_ROWS, MAX_PROMPT_HISTORY_ENTRY_BYTES,
     PromptHistoryEntry,

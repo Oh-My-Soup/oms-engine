@@ -1,7 +1,10 @@
 //! Portable session transfer (`session pack`, `session unpack`) and lease inspection
-//! (`session lease`) commands (`[P1-02]`).
+//! (`session lease`) commands.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use oms_contracts::{ExecutionContextScope, LeaseEpoch, SessionId};
 use oms_daemon::DaemonClient;
@@ -112,6 +115,10 @@ pub fn unpack_session(
 
 /// Inspect stored and (optionally) live daemon lease status for `session_ids` without taking
 /// or mutating any lease.
+///
+/// Fails closed if `daemon_socket` is specified and connecting or querying the daemon fails
+/// (`CS-33`), and evaluates lease TTL expiration so expired daemon leases report
+/// `daemon_held = false`.
 pub async fn inspect_session_leases(
     data_dir: &Path,
     session_ids: &[u64],
@@ -136,10 +143,16 @@ pub async fn inspect_session_leases(
     };
 
     let mut daemon_client = match daemon_socket {
-        Some(path) => DaemonClient::connect(path).await.ok(),
+        Some(path) => Some(DaemonClient::connect(path).await.map_err(|error| {
+            format!(
+                "failed to connect to daemon socket `{}`: {error}",
+                path.display()
+            )
+        })?),
         None => None,
     };
 
+    let now = now_unix_ms();
     let mut entries = Vec::with_capacity(target_ids.len());
     for session_id in target_ids {
         let stored = stored_rows
@@ -147,17 +160,26 @@ pub async fn inspect_session_leases(
             .find(|row| row.session_id == session_id)
             .cloned();
         let daemon_rec = match daemon_client.as_mut() {
-            Some(client) => client.inspect_lease(session_id).await.ok().flatten(),
+            Some(client) => client.inspect_lease(session_id).await.map_err(|error| {
+                format!("failed to inspect daemon lease for session {session_id}: {error}")
+            })?,
             None => None,
         };
         let (daemon_held, daemon_holder_pid, daemon_lease_epoch, daemon_move_state) =
             match daemon_rec {
-                Some(rec) => (
-                    rec.holder.is_some(),
-                    rec.holder.as_ref().map(|holder| holder.pid),
-                    Some(rec.lease_epoch.as_u64()),
-                    Some(format!("{:?}", rec.move_state)),
-                ),
+                Some(rec) => {
+                    let held = rec.is_held_and_valid(now);
+                    (
+                        held,
+                        if held {
+                            rec.holder.as_ref().map(|holder| holder.pid)
+                        } else {
+                            None
+                        },
+                        Some(rec.lease_epoch.as_u64()),
+                        Some(format!("{:?}", rec.move_state)),
+                    )
+                }
                 None => (false, None, None, None),
             };
         entries.push(SessionLeaseInspectionEntry {
@@ -185,4 +207,12 @@ pub async fn inspect_session_leases(
         }
     }
     Ok(entries)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }

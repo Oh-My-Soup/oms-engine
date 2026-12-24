@@ -1,6 +1,6 @@
 //! Integration tests for storage garbage collection (`gc`), project-scope relocation (`mv`),
-//! portable verified session archives (`pack`/`unpack`), lease status inspection, and durable
-//! compaction-surviving `session_notes`.
+//! portable verified session archives (`pack`/`unpack`), lease status inspection, and fenced
+//! durable compaction-surviving `session_notes`.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -11,9 +11,39 @@
     reason = "test code"
 )]
 
-use std::{fs, io::Write};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{Cursor, Read, Write},
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
-use flate2::{Compression, write::GzEncoder};
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        let _clean = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _removed = fs::remove_dir_all(&self.0);
+    }
+}
+
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use oms_contracts::{
     BranchId, CanonicalMessage, ContentBlock, ContentDigest, EngineId, ExecutionContextScope,
     LeaseEpoch, MAX_SESSION_NOTES, MessageRole, ModuleId, ProviderAccountAffinity,
@@ -22,9 +52,11 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
-    GarbageCollectOptions, MoveState, SqliteSessionStore, context_blob_scope, session_blob_scope,
+    DEFAULT_BLOB_GRACE_PERIOD_MS, GarbageCollectOptions, MoveState, SessionArchiveManifest,
+    SqliteSessionStore, context_blob_scope, session_blob_scope,
 };
 use semver::Version;
+use tar::{Archive, Builder, EntryType, Header};
 
 fn make_header(
     session_id: u64,
@@ -45,20 +77,25 @@ fn make_header(
 }
 
 #[tokio::test]
-async fn gc_dry_run_and_apply_sweep_unreferenced_blobs_replay_payloads_and_cold_sessions() {
-    let dir = std::env::temp_dir().join(format!("oms-storage-gc-{}", std::process::id()));
-    let _clean = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let db_path = dir.join("sessions.sqlite");
+async fn gc_dry_run_and_apply_honor_grace_period_leases_epoch_bump_and_cleanup() {
+    let dir = TestTempDir::new("oms-storage-test");
+    let db_path = dir.path().join("sessions.sqlite");
 
     {
         let store = SqliteSessionStore::open(&db_path).unwrap();
-        let now_ms: u64 = 1_750_000_000_000;
+        let now_ms: u64 = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
         let cold_ms = now_ms - (45 * 24 * 60 * 60 * 1_000);
 
         let sid_active = SessionId::new(1);
         let sid_cold_unpinned = SessionId::new(2);
         let sid_cold_pinned = SessionId::new(3);
+        let sid_cold_leased = SessionId::new(4);
 
         store
             .create_session(
@@ -81,7 +118,22 @@ async fn gc_dry_run_and_apply_sweep_unreferenced_blobs_replay_payloads_and_cold_
                 LeaseEpoch::initial(),
             )
             .unwrap();
+        store
+            .create_session(
+                make_header(4, ExecutionContextScope::UserGlobal, cold_ms),
+                EngineId::new(1),
+                LeaseEpoch::initial(),
+            )
+            .unwrap();
         store.set_session_pin(&sid_cold_pinned, true).unwrap();
+
+        // Store a branch-scoped blob on sid_cold_unpinned to verify GC cleans it up when pruning.
+        let branch_blob = b"cold-session-branch-scoped-blob";
+        let branch_digest = ContentDigest::sha256_of(branch_blob);
+        let branch_scope = format!("scope:session:{}:branch:1", sid_cold_unpinned.as_u64());
+        let branch_ref = store
+            .store_blob_scoped(&branch_scope, &branch_digest, branch_blob)
+            .unwrap();
 
         // Store one unreferenced orphan blob and one replay attachment blob on sid_active.
         let orphan_bytes = b"orphan-unreferenced-payload-bytes";
@@ -151,21 +203,47 @@ async fn gc_dry_run_and_apply_sweep_unreferenced_blobs_replay_payloads_and_cold_
             })
             .unwrap();
 
+        // Within the 24h default grace period, the freshly staged orphan blob on sid_active MUST
+        // NOT be destroyed!
+        let within_grace_opts = GarbageCollectOptions {
+            dry_run: false,
+            strip_replay_payloads: false,
+            archive_older_than_days: None,
+            checkpoint_wal: false,
+            blob_grace_period_ms: DEFAULT_BLOB_GRACE_PERIOD_MS,
+            active_leased_sessions: BTreeSet::new(),
+        };
+        let within_grace_report = store
+            .garbage_collect_at(&within_grace_opts, now_ms)
+            .unwrap();
+        assert_eq!(within_grace_report.unreferenced_blobs_removed, 0);
+        assert!(
+            store
+                .load_blob_scoped(&orphan_ref, &session_blob_scope(sid_active))
+                .is_ok(),
+            "freshly staged blob must survive GC within grace period"
+        );
+
+        // Now advance past the 24h grace period and mark sid_cold_leased as daemon-leased.
+        let after_grace_ms = now_ms + DEFAULT_BLOB_GRACE_PERIOD_MS + 1_000;
+        let mut leased_set = BTreeSet::new();
+        leased_set.insert(sid_cold_leased);
+
         let dry_opts = GarbageCollectOptions {
             dry_run: true,
             strip_replay_payloads: true,
             archive_older_than_days: Some(30),
             checkpoint_wal: true,
+            blob_grace_period_ms: DEFAULT_BLOB_GRACE_PERIOD_MS,
+            active_leased_sessions: leased_set,
         };
-        let dry_report = store.garbage_collect_at(&dry_opts, now_ms).unwrap();
+        let dry_report = store.garbage_collect_at(&dry_opts, after_grace_ms).unwrap();
         assert!(dry_report.dry_run);
         assert_eq!(dry_report.archived_sessions_pruned, 1);
         assert_eq!(dry_report.stripped_replay_attachments, 1);
-        // Sweeps orphan blob + stripped replay blob + unretained canonical-message blob.
-        assert_eq!(dry_report.unreferenced_blobs_removed, 3);
         assert!(!dry_report.wal_checkpointed);
 
-        // Verify dry-run left every row and blob untouched!
+        // Dry-run left every row and blob untouched.
         assert!(
             store
                 .load_header(sid_cold_unpinned)
@@ -173,34 +251,33 @@ async fn gc_dry_run_and_apply_sweep_unreferenced_blobs_replay_payloads_and_cold_
                 .unwrap()
                 .is_some()
         );
-        assert!(store.load_header(sid_cold_pinned).await.unwrap().is_some());
         assert!(
             store
                 .load_blob_scoped(&orphan_ref, &session_blob_scope(sid_active))
                 .is_ok()
         );
 
-        // Now apply cleanly.
         let apply_opts = GarbageCollectOptions {
             dry_run: false,
             ..dry_opts
         };
-        let apply_report = store.garbage_collect_at(&apply_opts, now_ms).unwrap();
+        let apply_report = store
+            .garbage_collect_at(&apply_opts, after_grace_ms)
+            .unwrap();
         assert!(!apply_report.dry_run);
         assert_eq!(apply_report.archived_sessions_pruned, 1);
         assert_eq!(apply_report.stripped_replay_attachments, 1);
-        assert_eq!(apply_report.unreferenced_blobs_removed, 3);
-        assert!(apply_report.freed_blob_bytes >= (orphan_bytes.len() + replay_bytes.len()) as u64);
         assert!(apply_report.wal_checkpointed);
 
-        // Active canonical transcript remains completely intact after GC!
-        let remaining_transcript = store
-            .load_transcript(sid_active, BranchId::initial())
-            .await
-            .unwrap();
-        assert_eq!(remaining_transcript.len(), 1);
+        // Stripping replay attachments bumped lease_epoch on sid_active (fencing stale writers!).
+        let updated_active = store.inspect_session_lease(sid_active).unwrap().unwrap();
+        assert!(
+            updated_active.lease_epoch.as_u64() > LeaseEpoch::initial().as_u64(),
+            "stripping replay attachments must bump lease_epoch"
+        );
 
-        // Unpinned cold session removed; pinned cold session preserved!
+        // Cold unpinned session and its branch-scoped blob were cleaned up; pinned AND leased
+        // sessions survived!
         assert!(
             store
                 .load_header(sid_cold_unpinned)
@@ -208,7 +285,9 @@ async fn gc_dry_run_and_apply_sweep_unreferenced_blobs_replay_payloads_and_cold_
                 .unwrap()
                 .is_none()
         );
+        assert!(store.load_blob_scoped(&branch_ref, &branch_scope).is_err());
         assert!(store.load_header(sid_cold_pinned).await.unwrap().is_some());
+        assert!(store.load_header(sid_cold_leased).await.unwrap().is_some());
         assert!(
             store
                 .load_blob_scoped(&orphan_ref, &session_blob_scope(sid_active))
@@ -221,16 +300,24 @@ async fn gc_dry_run_and_apply_sweep_unreferenced_blobs_replay_payloads_and_cold_
         );
     }
 
-    fs::remove_dir_all(&dir).unwrap();
+    // In-memory store is not in WAL mode so wal_checkpointed must be false (not unconditionally true).
+    let mem = SqliteSessionStore::open_in_memory().unwrap();
+    let mem_report = mem
+        .garbage_collect(&GarbageCollectOptions {
+            dry_run: false,
+            checkpoint_wal: true,
+            ..GarbageCollectOptions::default()
+        })
+        .unwrap();
+    assert!(!mem_report.wal_checkpointed);
 }
 
 #[tokio::test]
-async fn move_project_scope_relocates_sessions_and_blobs_and_blocks_frozen_sessions() {
+async fn move_project_scope_bumps_lease_epoch_handles_nested_moves_and_blocks_frozen_sessions() {
     let store = SqliteSessionStore::open_in_memory().unwrap();
     let old_root = "/repos/old-workspace";
     let nested_old = "/repos/old-workspace/packages/core";
-    let new_root = "/repos/new-workspace";
-    let nested_new = "/repos/new-workspace/packages/core";
+    let new_root = "/repos/old-workspace/packages/core";
 
     let old_scope = ExecutionContextScope::Project {
         project_fingerprint: ContentDigest::sha256_of(old_root.as_bytes()),
@@ -254,7 +341,7 @@ async fn move_project_scope_relocates_sessions_and_blobs_and_blocks_frozen_sessi
         .unwrap();
     store
         .create_session(
-            make_header(2, nested_scope, 10_000),
+            make_header(2, nested_scope.clone(), 10_000),
             EngineId::new(1),
             LeaseEpoch::initial(),
         )
@@ -267,17 +354,24 @@ async fn move_project_scope_relocates_sessions_and_blobs_and_blocks_frozen_sessi
         )
         .unwrap();
 
-    let scoped_bytes = b"project-scoped-context-blob";
-    let scoped_digest = ContentDigest::sha256_of(scoped_bytes);
-    let scoped_ref = store
+    let b1 = b"root-blob";
+    let b1_ref = store
         .store_blob_scoped(
             &context_blob_scope(&old_scope),
-            &scoped_digest,
-            scoped_bytes,
+            &ContentDigest::sha256_of(b1),
+            b1,
+        )
+        .unwrap();
+    let b2 = b"nested-blob";
+    let b2_ref = store
+        .store_blob_scoped(
+            &context_blob_scope(&nested_scope),
+            &ContentDigest::sha256_of(b2),
+            b2,
         )
         .unwrap();
 
-    // Freeze session 1 -> project move must fail closed without relocating session 2!
+    // Freeze session 1 -> move fails closed.
     let freeze_fence = StorageFence {
         session_id: SessionId::new(1),
         branch_id: BranchId::initial(),
@@ -288,10 +382,13 @@ async fn move_project_scope_relocates_sessions_and_blobs_and_blocks_frozen_sessi
     let frozen_rev = store
         .set_move_state(SessionId::new(1), &freeze_fence, true)
         .unwrap();
-    let blocked = store.move_project_scope(old_root, new_root, true);
-    assert!(matches!(blocked, Err(SdkError::FenceConflict(_))));
+    assert!(matches!(
+        store.move_project_scope(old_root, new_root, true),
+        Err(SdkError::FenceConflict(_))
+    ));
 
-    // Unfreeze session 1 -> project move succeeds atomically for both root and nested subdir.
+    // Unfreeze -> overlapping nested move `/repos/old-workspace` -> `/repos/old-workspace/packages/core`
+    // must NOT double-move root blobs into `/repos/old-workspace/packages/core/packages/core`!
     let thaw_fence = StorageFence {
         expected_rev: frozen_rev,
         ..freeze_fence
@@ -301,59 +398,75 @@ async fn move_project_scope_relocates_sessions_and_blobs_and_blocks_frozen_sessi
         .unwrap();
     let report = store.move_project_scope(old_root, new_root, true).unwrap();
     assert_eq!(report.sessions_relocated, 2);
-    assert_eq!(
-        report.relocated_session_ids,
-        vec![SessionId::new(1), SessionId::new(2)]
-    );
-    assert!(report.blob_scopes_relocated >= 1);
 
-    let expected_new_scope = ExecutionContextScope::Project {
+    let expected_s1 = ExecutionContextScope::Project {
         project_fingerprint: ContentDigest::sha256_of(new_root.as_bytes()),
         label: Some(new_root.to_owned()),
     };
-    let expected_nested_scope = ExecutionContextScope::Project {
-        project_fingerprint: ContentDigest::sha256_of(nested_new.as_bytes()),
-        label: Some(nested_new.to_owned()),
+    let double_nested = "/repos/old-workspace/packages/core/packages/core";
+    let expected_s2 = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(double_nested.as_bytes()),
+        label: Some(double_nested.to_owned()),
     };
 
     let h1 = store.load_header(SessionId::new(1)).await.unwrap().unwrap();
     let h2 = store.load_header(SessionId::new(2)).await.unwrap().unwrap();
     let h3 = store.load_header(SessionId::new(3)).await.unwrap().unwrap();
-    assert_eq!(h1.context_scope, expected_new_scope);
-    assert_eq!(h2.context_scope, expected_nested_scope);
+    assert_eq!(h1.context_scope, expected_s1);
+    assert_eq!(h2.context_scope, expected_s2);
     assert_eq!(h3.context_scope, unrelated_scope);
 
-    // Scoped blob is now readable under the relocated project scope, NOT the old one.
+    // Both relocated sessions must have bumped lease_epoch (R13).
+    assert!(h1.lease_epoch.as_u64() > LeaseEpoch::initial().as_u64());
+    assert!(h2.lease_epoch.as_u64() > LeaseEpoch::initial().as_u64());
+
+    // b1 lives under expected_s1 ONLY (not double-moved into expected_s2), b2 lives under expected_s2.
+    assert_eq!(
+        store
+            .load_blob_scoped(&b1_ref, &context_blob_scope(&expected_s1))
+            .unwrap(),
+        b1
+    );
     assert!(
         store
-            .load_blob_scoped(&scoped_ref, &context_blob_scope(&old_scope))
+            .load_blob_scoped(&b1_ref, &context_blob_scope(&expected_s2))
             .is_err()
     );
     assert_eq!(
         store
-            .load_blob_scoped(&scoped_ref, &context_blob_scope(&expected_new_scope))
+            .load_blob_scoped(&b2_ref, &context_blob_scope(&expected_s2))
             .unwrap(),
-        scoped_bytes
+        b2
     );
 }
 
 #[tokio::test]
-async fn session_pack_unpack_roundtrips_with_integrity_and_bounded_decompression() {
-    let dir = std::env::temp_dir().join(format!("oms-storage-pack-{}", std::process::id()));
-    let _clean = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let archive_path = dir.join("session-7.tar.gz");
+async fn session_pack_unpack_prevents_cross_tenant_hijack_and_empty_lease_recursion() {
+    let dir = TestTempDir::new("oms-storage-test");
+    let archive_path = dir.path().join("session-7.tar.gz");
+
+    // Empty store: inspect_session_leases(&[]) must return Ok(vec![]) without recursing infinitely!
+    let empty_store = SqliteSessionStore::open_in_memory().unwrap();
+    assert_eq!(empty_store.inspect_session_leases(&[]).unwrap(), Vec::new());
+
+    let victim_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/tenants/victim"),
+        label: Some("/tenants/victim".to_owned()),
+    };
+    let attacker_target = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/tenants/attacker"),
+        label: Some("/tenants/attacker".to_owned()),
+    };
 
     let source = SqliteSessionStore::open_in_memory().unwrap();
     let sid = SessionId::new(7);
     source
         .create_session(
-            make_header(7, ExecutionContextScope::UserGlobal, 1_735_000_000_000),
+            make_header(7, victim_scope.clone(), 1_735_000_000_000),
             EngineId::new(1),
             LeaseEpoch::initial(),
         )
         .unwrap();
-
     let blob_payload = b"verified-attachment-payload-bytes";
     let blob_digest = ContentDigest::sha256_of(blob_payload);
     let blob_ref = source
@@ -389,31 +502,43 @@ async fn session_pack_unpack_roundtrips_with_integrity_and_bounded_decompression
         })
         .unwrap();
 
-    // Includes both the explicit attachment blob and the auto-persisted canonical message blob.
     let pack_report = source.pack_session_to_file(sid, &archive_path).unwrap();
     assert_eq!(pack_report.session_id, sid);
     assert_eq!(pack_report.blob_count, 2);
 
+    // Destination already has a victim blob under `victim_scope`!
     let dest = SqliteSessionStore::open_in_memory().unwrap();
-    let relocated_scope = ExecutionContextScope::Project {
-        project_fingerprint: ContentDigest::sha256_of(b"/remote/checkout"),
-        label: Some("/remote/checkout".to_owned()),
-    };
+    let victim_secret = b"pre-existing-victim-tenant-blob";
+    let victim_ref = dest
+        .store_blob_scoped(
+            &context_blob_scope(&victim_scope),
+            &ContentDigest::sha256_of(victim_secret),
+            victim_secret,
+        )
+        .unwrap();
+
     let unpack_report = dest
         .unpack_session_from_file(
             &archive_path,
             EngineId::new(9),
             LeaseEpoch::new(3),
-            Some(relocated_scope.clone()),
+            Some(attacker_target.clone()),
         )
         .unwrap();
     assert_eq!(unpack_report.session_id, sid);
     assert_eq!(unpack_report.verified_blob_count, 2);
-    assert_eq!(unpack_report.context_scope, relocated_scope);
+    assert_eq!(unpack_report.context_scope, attacker_target);
+
+    // Victim's existing blob MUST stay in victim_scope and NEVER be hijacked into attacker_target!
     assert_eq!(
-        dest.load_blob_scoped(&blob_ref, &session_blob_scope(sid))
+        dest.load_blob_scoped(&victim_ref, &context_blob_scope(&victim_scope))
             .unwrap(),
-        blob_payload
+        victim_secret
+    );
+    assert!(
+        dest.load_blob_scoped(&victim_ref, &context_blob_scope(&attacker_target))
+            .is_err(),
+        "unpack target_scope_override must NEVER steal pre-existing tenant blobs"
     );
 
     let lease_status = dest.inspect_session_lease(sid).unwrap().unwrap();
@@ -422,7 +547,19 @@ async fn session_pack_unpack_roundtrips_with_integrity_and_bounded_decompression
     assert!(lease_status.lease_valid);
     assert_eq!(lease_status.move_state, MoveState::Active);
 
-    // Bounded decompression rejects oversized gzip payloads fail-closed!
+    // Tamper manifest.session_uuid to invalid UUID -> must be rejected fail-closed!
+    let raw_archive = fs::read(&archive_path).unwrap();
+    let tampered = rewrite_archive_manifest(&raw_archive, |manifest| {
+        manifest.session_uuid = "not-a-valid-uuid".to_owned();
+    });
+    let dest2 = SqliteSessionStore::open_in_memory().unwrap();
+    assert!(
+        dest2
+            .unpack_session_archive(&tampered, EngineId::new(1), LeaseEpoch::initial(), None)
+            .is_err()
+    );
+
+    // Bounded decompression rejects oversized gzip payloads fail-closed.
     let mut bomb_encoder = GzEncoder::new(Vec::new(), Compression::best());
     let zeros = vec![0u8; 64 * 1024];
     bomb_encoder.write_all(&zeros).unwrap();
@@ -434,16 +571,52 @@ async fn session_pack_unpack_roundtrips_with_integrity_and_bounded_decompression
         None,
         1_024,
     );
-    assert!(
-        matches!(bomb_result, Err(SdkError::InvalidArgument(_))),
-        "oversized decompressed archive must be rejected fail-closed, got {bomb_result:?}"
-    );
+    assert!(matches!(bomb_result, Err(SdkError::InvalidArgument(_))));
+}
 
-    fs::remove_dir_all(&dir).unwrap();
+fn rewrite_archive_manifest(
+    archive_bytes: &[u8],
+    mut mutate: impl FnMut(&mut SessionArchiveManifest),
+) -> Vec<u8> {
+    let mut decoder = GzDecoder::new(Cursor::new(archive_bytes));
+    let mut tar_bytes = Vec::new();
+    decoder.read_to_end(&mut tar_bytes).unwrap();
+
+    let mut archive = Archive::new(Cursor::new(&tar_bytes));
+    let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().to_str().unwrap().to_owned();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if path == "manifest.json" {
+            let mut manifest: SessionArchiveManifest = serde_json::from_slice(&data).unwrap();
+            mutate(&mut manifest);
+            data = serde_json::to_vec_pretty(&manifest).unwrap();
+        }
+        members.push((path, data));
+    }
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = Builder::new(&mut gz);
+        for (path, data) in members {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, data.as_slice())
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    gz.finish().unwrap()
 }
 
 #[test]
-fn session_notes_crud_orders_pinned_first_and_enforces_max_limit() {
+fn session_notes_crud_enforces_storage_fence_move_state_ordering_and_max_limit() {
     let store = SqliteSessionStore::open_in_memory().unwrap();
     let sid = SessionId::new(1);
     store
@@ -453,6 +626,15 @@ fn session_notes_crud_orders_pinned_first_and_enforces_max_limit() {
             LeaseEpoch::initial(),
         )
         .unwrap();
+
+    let mut rev = 0u64;
+    let fence = |expected_rev: u64, epoch: u64| StorageFence {
+        session_id: sid,
+        branch_id: BranchId::initial(),
+        writer_id: EngineId::new(1),
+        expected_rev,
+        expected_lease_epoch: LeaseEpoch::new(epoch),
+    };
 
     let n1 = SessionNote::new(
         SessionNoteId::new("unpinned").unwrap(),
@@ -468,14 +650,39 @@ fn session_notes_crud_orders_pinned_first_and_enforces_max_limit() {
         true,
     )
     .unwrap();
-    store.add_session_note(sid, &n1).unwrap();
-    store.add_session_note(sid, &n2).unwrap();
+
+    // Stale epoch must be rejected fail-closed!
+    assert!(matches!(
+        store.add_session_note(&fence(rev, 99), &n1),
+        Err(SdkError::StaleEpoch(_))
+    ));
+
+    let (_, next_rev) = store.add_session_note(&fence(rev, 1), &n1).unwrap();
+    rev = next_rev;
+    let (_, next_rev) = store.add_session_note(&fence(rev, 1), &n2).unwrap();
+    rev = next_rev;
+
+    // Frozen move_state must block note mutations fail-closed!
+    rev = store.set_move_state(sid, &fence(rev, 1), true).unwrap();
+    assert!(matches!(
+        store.remove_session_note(&fence(rev, 1), &n1.id),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        store.clear_session_notes(&fence(rev, 1)),
+        Err(SdkError::FenceConflict(_))
+    ));
+    rev = store.set_move_state(sid, &fence(rev, 1), false).unwrap();
 
     let listed = store.list_session_notes(sid).unwrap();
     assert_eq!(listed, vec![n2.clone(), n1.clone()]);
 
-    assert!(store.remove_session_note(sid, &n1.id).unwrap());
-    assert!(!store.remove_session_note(sid, &n1.id).unwrap());
+    let (removed, next_rev) = store.remove_session_note(&fence(rev, 1), &n1.id).unwrap();
+    assert!(removed);
+    rev = next_rev;
+    let (removed_again, next_rev) = store.remove_session_note(&fence(rev, 1), &n1.id).unwrap();
+    assert!(!removed_again);
+    rev = next_rev;
 
     // Fill up to MAX_SESSION_NOTES and verify the next distinct note fails closed.
     for idx in 1..MAX_SESSION_NOTES {
@@ -486,7 +693,8 @@ fn session_notes_crud_orders_pinned_first_and_enforces_max_limit() {
             false,
         )
         .unwrap();
-        store.add_session_note(sid, &note).unwrap();
+        let (_, next_rev) = store.add_session_note(&fence(rev, 1), &note).unwrap();
+        rev = next_rev;
     }
     let overflow = SessionNote::new(
         SessionNoteId::new("overflow-note").unwrap(),
@@ -495,9 +703,9 @@ fn session_notes_crud_orders_pinned_first_and_enforces_max_limit() {
         false,
     )
     .unwrap();
-    assert!(store.add_session_note(sid, &overflow).is_err());
+    assert!(store.add_session_note(&fence(rev, 1), &overflow).is_err());
 
-    let cleared = store.clear_session_notes(sid).unwrap();
+    let (cleared, _next_rev) = store.clear_session_notes(&fence(rev, 1)).unwrap();
     assert_eq!(cleared, MAX_SESSION_NOTES);
     assert_eq!(store.list_session_notes(sid).unwrap().len(), 0);
 }

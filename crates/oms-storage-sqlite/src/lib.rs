@@ -47,15 +47,16 @@ pub use schema::{
     deterministic_session_uuid, session_blob_scope,
 };
 pub use store::{
-    BlobCollection, BranchMetadata, BranchSummary, DEFAULT_MAX_PROMPT_HISTORY_ROWS,
-    DeletedSessionReport, EffectStepCommit, EntryLabel, GarbageCollectOptions,
-    GarbageCollectReport, GroupedExchangeCommit, HARD_MAX_PROMPT_HISTORY_ROWS,
-    MAX_ARCHIVE_COMPRESSED_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_MEMBER_BYTES,
-    MAX_ARCHIVE_UNCOMPRESSED_BYTES, MAX_PROMPT_HISTORY_ENTRY_BYTES, MAX_SESSION_LABEL_BYTES,
-    MemoryErasure, ProjectMoveReport, PromptHistoryEntry, ReceiptDeliveryUpdate, ResetBoundary,
-    SESSION_ARCHIVE_VERSION, ScopedRetentionRecord, SessionArchiveManifest, SessionForkDetails,
-    SessionForkLineage, SessionIdCounters, SessionListItem, SessionPackReport, SessionRefCandidate,
-    SessionRefError, SessionSummary, SessionUnpackReport, SqliteSessionStore,
-    StoredInjectionReceipt, StoredReplayAttachment, StoredSessionLeaseStatus, is_mode_gate_key,
+    BlobCollection, BranchMetadata, BranchSummary, DEFAULT_BLOB_GRACE_PERIOD_MS,
+    DEFAULT_MAX_PROMPT_HISTORY_ROWS, DeletedSessionReport, EffectStepCommit, EntryLabel,
+    GarbageCollectOptions, GarbageCollectReport, GroupedExchangeCommit,
+    HARD_MAX_PROMPT_HISTORY_ROWS, MAX_ARCHIVE_COMPRESSED_BYTES, MAX_ARCHIVE_ENTRIES,
+    MAX_ARCHIVE_MEMBER_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES, MAX_PROMPT_HISTORY_ENTRY_BYTES,
+    MAX_SESSION_LABEL_BYTES, MemoryErasure, ProjectMoveReport, PromptHistoryEntry,
+    ReceiptDeliveryUpdate, ResetBoundary, SESSION_ARCHIVE_VERSION, ScopedRetentionRecord,
+    SessionArchiveManifest, SessionForkDetails, SessionForkLineage, SessionIdCounters,
+    SessionListItem, SessionPackReport, SessionRefCandidate, SessionRefError, SessionSummary,
+    SessionUnpackReport, SqliteSessionStore, StoredInjectionReceipt, StoredReplayAttachment,
+    StoredSessionLeaseStatus, canonicalize_project_root, is_mode_gate_key,
 };
 pub use transcript_arena::TranscriptArenaRow;

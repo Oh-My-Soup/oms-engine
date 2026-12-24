@@ -13,7 +13,7 @@ use crate::{
 
 /// How long an unreferenced blob is kept. A blob is stored before the record that refers to it, so
 /// it can belong to a turn that is still running.
-const COLLECTION_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const COLLECTION_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
 
 const BLOB_REF_PREFIX: &str = "blob:sha256:";
 const SHA256_HEX_LEN: usize = 64;

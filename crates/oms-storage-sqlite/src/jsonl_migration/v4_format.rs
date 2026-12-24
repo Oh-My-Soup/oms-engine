@@ -35,13 +35,13 @@ pub(super) const V4_JOURNAL_ENTRY_TYPE: &str = "oms_journal_entry_v4";
 pub(super) const V4_REPLAY_ATTACHMENT_TYPE: &str = "oms_replay_attachment_v4";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct V4HeaderEnvelope {
+pub(crate) struct V4HeaderEnvelope {
     #[serde(rename = "type")]
     pub(super) record_type: String,
     pub(super) schema_version: u32,
     #[serde(default = "default_oms_session_schema")]
     pub(super) oms_session_schema: String,
-    pub(super) header: SessionHeader,
+    pub(crate) header: SessionHeader,
     #[serde(default)]
     pub(super) title: Option<String>,
     #[serde(default = "default_active_move_state")]
@@ -75,11 +75,11 @@ pub(super) struct V4BlobLine {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ValidatedV4Blob {
+pub(crate) struct ValidatedV4Blob {
     pub(super) blob_ref: BlobRef,
-    pub(super) sha256_hex: String,
+    pub(crate) sha256_hex: String,
     pub(super) scopes: Vec<String>,
-    pub(super) bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,9 +137,9 @@ pub(super) struct V4ReplayAttachmentLine {
 }
 
 #[derive(Debug)]
-pub(super) struct ParsedV4Document {
-    pub(super) envelope: V4HeaderEnvelope,
-    pub(super) blobs: Vec<ValidatedV4Blob>,
+pub(crate) struct ParsedV4Document {
+    pub(crate) envelope: V4HeaderEnvelope,
+    pub(crate) blobs: Vec<ValidatedV4Blob>,
     pub(super) transcript_entries: Vec<TranscriptArenaRow>,
     pub(super) adopted_receipts: Vec<V4InjectionReceiptLine>,
     pub(super) retention_records: Vec<V4RetentionRecordLine>,
@@ -147,7 +147,7 @@ pub(super) struct ParsedV4Document {
     pub(super) replay_attachments: Vec<StoredReplayAttachment>,
 }
 
-pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
+pub(crate) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
     let mut non_empty_lines: Vec<(usize, &str)> = Vec::new();
     for (idx, raw_line) in jsonl_v4.split('\n').enumerate() {
         let line_no = idx + 1;

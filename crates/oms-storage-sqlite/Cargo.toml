@@ -9,6 +9,7 @@ description = "SQLite session store for OMS"
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-move-kernel = { path = "../oms-move-kernel" }
+oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 async-trait = "0.1"

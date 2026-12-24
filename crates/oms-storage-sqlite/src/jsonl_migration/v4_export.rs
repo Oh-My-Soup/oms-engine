@@ -18,13 +18,21 @@ use super::v4_format::{
 };
 use crate::{
     schema::{
-        MoveState, UNSCOPED_BLOB_SCOPE, context_blob_scope, i64_to_u64, session_blob_scope,
-        sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
+        MoveState, UNSCOPED_BLOB_SCOPE, context_blob_scope, deterministic_session_uuid, i64_to_u64,
+        session_blob_scope, sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
     },
     session_rows::{collect_referenced_blob_refs, collect_scope_blob_refs, load_blob_in_scopes},
     store::{SqliteSessionStore, load_replay_attachment_rows_conn, load_stored_id_counters_conn},
     transcript_arena::load_transcript_arena_conn,
 };
+
+/// Single-transaction JSONL v4 export snapshot plus exact verified blobs for portable packing.
+pub(crate) struct ExportedV4Snapshot {
+    pub(crate) jsonl_v4: String,
+    pub(crate) header: SessionHeader,
+    pub(crate) session_uuid: String,
+    pub(crate) blobs: Vec<(String, Vec<u8>)>,
+}
 
 impl SqliteSessionStore {
     /// Export `session_id` into the versioned OMS v2 **JSONL v4** interchange format
@@ -36,22 +44,56 @@ impl SqliteSessionStore {
     /// [`RetentionRecord`] outbox metadata, durable [`JournalEntry`] history, replay attachments
     /// with their payloads, and the ID counters.
     pub fn export_jsonl_v4(&self, session_id: SessionId) -> Result<String, SdkError> {
+        Ok(self.export_jsonl_v4_snapshot(session_id)?.jsonl_v4)
+    }
+
+    /// Export `session_id` in one single consistent read transaction, returning the JSONL v4 text,
+    /// header, canonical session UUID, and the exact verified `(sha256_hex, bytes)` blobs included
+    /// in the export (covering session, context, and unscoped blobs).
+    pub(crate) fn export_jsonl_v4_snapshot(
+        &self,
+        session_id: SessionId,
+    ) -> Result<ExportedV4Snapshot, SdkError> {
+        struct RawExportSessionRow {
+            header_json: String,
+            title: Option<String>,
+            revision_i64: i64,
+            move_state_str: String,
+            session_uuid_opt: Option<String>,
+        }
+
         let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(sqlite_err)?;
 
-        let session_row: Option<(String, Option<String>, i64, String)> = tx
+        let session_row: Option<RawExportSessionRow> = tx
             .query_row(
-                "SELECT header_json, title, revision, move_state
+                "SELECT header_json, title, revision, move_state, session_uuid
                  FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok(RawExportSessionRow {
+                        header_json: row.get(0)?,
+                        title: row.get(1)?,
+                        revision_i64: row.get(2)?,
+                        move_state_str: row.get(3)?,
+                        session_uuid_opt: row.get(4)?,
+                    })
+                },
             )
             .optional()
             .map_err(sqlite_err)?;
 
-        let (header_json, title, revision_i64, move_state_str) = session_row
+        let RawExportSessionRow {
+            header_json,
+            title,
+            revision_i64,
+            move_state_str,
+            session_uuid_opt,
+        } = session_row
             .ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
+        let session_uuid =
+            session_uuid_opt.unwrap_or_else(|| deterministic_session_uuid(session_id));
         let move_state = MoveState::from_db_str(&move_state_str)?;
         let mut header: SessionHeader = serde_json::from_str(&header_json)
             .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
@@ -179,6 +221,7 @@ impl SqliteSessionStore {
         );
 
         let mut blob_lines: Vec<V4BlobLine> = Vec::new();
+        let mut raw_blobs: Vec<(String, Vec<u8>)> = Vec::new();
         for blob_ref_str in candidate_blob_refs {
             // Enforce scope authorization: never export bytes belonging exclusively to another session!
             let Some(stored) = load_blob_in_scopes(&tx, &blob_ref_str, &allowed_scopes)? else {
@@ -193,13 +236,15 @@ impl SqliteSessionStore {
                 )));
             }
 
+            let bytes_hex = hex::encode(&stored.bytes);
+            raw_blobs.push((stored.sha256_hex.clone(), stored.bytes));
             blob_lines.push(V4BlobLine {
                 record_type: V4_BLOB_TYPE.to_owned(),
                 schema_version: JSONL_V4_SCHEMA_VERSION,
                 blob_ref: canonical_ref,
                 sha256_hex: stored.sha256_hex,
                 scopes: stored.scopes,
-                bytes_hex: hex::encode(&stored.bytes),
+                bytes_hex,
             });
         }
 
@@ -262,7 +307,7 @@ impl SqliteSessionStore {
             record_type: JSONL_V4_HEADER_TYPE.to_owned(),
             schema_version: JSONL_V4_SCHEMA_VERSION,
             oms_session_schema: SESSION_SCHEMA_VERSION.to_owned(),
-            header,
+            header: header.clone(),
             title,
             move_state,
             id_counters,
@@ -306,7 +351,12 @@ impl SqliteSessionStore {
             )?;
         }
 
-        Ok(out)
+        Ok(ExportedV4Snapshot {
+            jsonl_v4: out,
+            header,
+            session_uuid,
+            blobs: raw_blobs,
+        })
     }
 }
 

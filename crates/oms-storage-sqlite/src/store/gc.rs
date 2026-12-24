@@ -1,20 +1,23 @@
-//! Transactional on-disk storage garbage collection (`gc`, `[P1-02]`).
+//! Transactional on-disk storage garbage collection (`gc`).
 //!
-//! Safely sweeps unreferenced `blob_scopes` / `blobs`, optionally strips provider replay
-//! payloads, optionally prunes unpinned cold sessions older than `archive_older_than_days`,
-//! and optionally runs `PRAGMA wal_checkpoint(TRUNCATE)`. Supports exact dry-run simulation
-//! (rolling back inside `BEGIN IMMEDIATE` without modifying the database) and atomic apply.
+//! Safely sweeps unreferenced `blob_scopes` / `blobs` (honoring `stored_at` grace periods),
+//! optionally strips provider replay payloads (bumping `lease_epoch`/`revision` and invalidating
+//! `continuation_json`), optionally prunes unpinned cold sessions older than
+//! `archive_older_than_days` (cleaning up 2PC metadata and branch scopes), and optionally runs
+//! `PRAGMA wal_checkpoint(TRUNCATE)`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use oms_contracts::{SessionHeader, SessionId};
+use oms_contracts::{LeaseEpoch, SessionHeader, SessionId};
 use oms_sdk::SdkError;
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
     SqliteSessionStore,
-    blobs::{referenced_blobs_tx, release_blob_scope_tx},
+    blobs::{
+        COLLECTION_GRACE_MS, referenced_blobs_tx, release_blob_scope_tx, session_id_from_blob_scope,
+    },
 };
 use crate::schema::{
     MoveState, UNSCOPED_BLOB_SCOPE, i64_to_u64, now_unix_ms, session_blob_scope, sqlite_err,
@@ -23,6 +26,13 @@ use crate::schema::{
 
 const MILLIS_PER_DAY: u64 = 24 * 60 * 60 * 1_000;
 
+/// Default grace period protecting freshly staged blobs for active turns (24 hours).
+pub const DEFAULT_BLOB_GRACE_PERIOD_MS: u64 = COLLECTION_GRACE_MS;
+
+const fn default_blob_grace_period_ms() -> u64 {
+    DEFAULT_BLOB_GRACE_PERIOD_MS
+}
+
 /// Options controlling [`SqliteSessionStore::garbage_collect`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GarbageCollectOptions {
@@ -30,14 +40,22 @@ pub struct GarbageCollectOptions {
     /// transaction without mutating the database.
     pub dry_run: bool,
     /// When `true`, strip provider replay attachments (`replay_attachments`) and their
-    /// unreferenced payload blobs from `Active` sessions.
+    /// unreferenced payload blobs from unleased `Active` sessions (bumping `lease_epoch` and
+    /// clearing `continuation_json`).
     pub strip_replay_payloads: bool,
-    /// When `Some(days)`, prune unpinned `Active` sessions whose `updated_at_unix_ms` is older
-    /// than `days` days.
+    /// When `Some(days)`, prune unpinned, unleased `Active` sessions whose `updated_at_unix_ms`
+    /// is older than `days` days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_older_than_days: Option<u64>,
     /// When `true` and `!dry_run`, run `PRAGMA wal_checkpoint(TRUNCATE)` after committing.
     pub checkpoint_wal: bool,
+    /// Grace period in milliseconds protecting recently staged unreferenced blobs on live
+    /// sessions (defaults to [`DEFAULT_BLOB_GRACE_PERIOD_MS`] = 24 hours).
+    #[serde(default = "default_blob_grace_period_ms")]
+    pub blob_grace_period_ms: u64,
+    /// Sessions currently holding live leases in `oms-daemon` that GC must never prune or mutate.
+    #[serde(default)]
+    pub active_leased_sessions: BTreeSet<SessionId>,
 }
 
 impl Default for GarbageCollectOptions {
@@ -47,6 +65,8 @@ impl Default for GarbageCollectOptions {
             strip_replay_payloads: false,
             archive_older_than_days: None,
             checkpoint_wal: false,
+            blob_grace_period_ms: DEFAULT_BLOB_GRACE_PERIOD_MS,
+            active_leased_sessions: BTreeSet::new(),
         }
     }
 }
@@ -78,8 +98,13 @@ impl SqliteSessionStore {
 
     /// Run transactional storage garbage collection evaluated at explicit `now_unix_ms`.
     ///
-    /// - Never mutates or prunes sessions whose `move_state != Active` (protects 2PC moves).
+    /// - Never mutates or prunes sessions whose `move_state != Active` or that appear in
+    ///   `options.active_leased_sessions`.
     /// - Never prunes pinned sessions when `archive_older_than_days` is set.
+    /// - Honors `blob_scopes.stored_at` grace periods on live sessions so freshly staged blobs
+    ///   for active turns are never destroyed.
+    /// - Bumps `lease_epoch` and `revision` and clears `continuation_json` whenever replay
+    ///   attachments are stripped from a session (`R13`).
     /// - When `options.dry_run` is `true`, computes exact counts/bytes inside a `BEGIN IMMEDIATE`
     ///   transaction and rolls it back so zero bytes are changed.
     pub fn garbage_collect_at(
@@ -92,21 +117,24 @@ impl SqliteSessionStore {
             ..GarbageCollectReport::default()
         };
 
+        let now_i64 = u64_to_i64(now_unix_ms, "now_unix_ms")?;
+        let blob_grace_cutoff_ms = now_unix_ms.saturating_sub(options.blob_grace_period_ms);
+
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        // 1. Load all sessions with their move_state, pinned flag, and updated_at timestamp.
+        // 1. Load all sessions with their move_state, lease_epoch, revision, pinned flag, and updated_at.
         let sessions = load_session_gc_info_tx(&tx)?;
-        let mut protected_sessions: BTreeSet<SessionId> = BTreeSet::new();
+        let mut protected_sessions: BTreeSet<SessionId> = options.active_leased_sessions.clone();
         for info in &sessions {
             if !info.move_state.permits_mutation() {
                 protected_sessions.insert(info.session_id);
             }
         }
 
-        // 2. Optional cold-archive pruning of unpinned `Active` sessions older than `days`.
+        // 2. Optional cold-archive pruning of unpinned, unleased `Active` sessions older than `days`.
         let mut pruned_session_ids: BTreeSet<SessionId> = BTreeSet::new();
         if let Some(days) = options.archive_older_than_days {
             let age_ms = days.checked_mul(MILLIS_PER_DAY).ok_or_else(|| {
@@ -116,13 +144,24 @@ impl SqliteSessionStore {
             })?;
             let cutoff_ms = now_unix_ms.saturating_sub(age_ms);
             for info in &sessions {
-                if info.move_state.permits_mutation()
+                if !protected_sessions.contains(&info.session_id)
+                    && info.move_state.permits_mutation()
                     && !info.pinned
                     && info.updated_at_unix_ms <= cutoff_ms
                 {
                     let sid_i64 = u64_to_i64(info.session_id.as_u64(), "session_id")?;
                     tx.execute(
                         "DELETE FROM sessions WHERE session_id = ?1",
+                        params![sid_i64],
+                    )
+                    .map_err(sqlite_err)?;
+                    tx.execute(
+                        "DELETE FROM session_move_node_state WHERE session_id = ?1",
+                        params![sid_i64],
+                    )
+                    .map_err(sqlite_err)?;
+                    tx.execute(
+                        "DELETE FROM session_move_tx_history WHERE session_id = ?1",
                         params![sid_i64],
                     )
                     .map_err(sqlite_err)?;
@@ -133,10 +172,11 @@ impl SqliteSessionStore {
             }
         }
 
-        // 3. Optional stripping of provider replay attachments on remaining `Active` sessions.
+        // 3. Optional stripping of provider replay attachments on remaining unleased `Active` sessions.
         if options.strip_replay_payloads {
             for info in &sessions {
-                if !info.move_state.permits_mutation()
+                if protected_sessions.contains(&info.session_id)
+                    || !info.move_state.permits_mutation()
                     || pruned_session_ids.contains(&info.session_id)
                 {
                     continue;
@@ -166,6 +206,39 @@ impl SqliteSessionStore {
                 report.stripped_replay_attachments = report
                     .stripped_replay_attachments
                     .saturating_add(deleted_rows);
+
+                // Bump lease_epoch & revision and invalidate continuation_json so no stale writer
+                // or previous_response_id can reference stripped replay attachments (R13).
+                let next_epoch = info.lease_epoch.checked_next()?;
+                let next_rev = info.revision.checked_add(1).ok_or_else(|| {
+                    SdkError::Internal(format!(
+                        "revision overflow stripping replay payloads on session {}",
+                        info.session_id
+                    ))
+                })?;
+                let mut updated_header = info.header.clone();
+                updated_header.lease_epoch = next_epoch;
+                updated_header.revision = next_rev;
+                updated_header.updated_at_unix_ms =
+                    now_unix_ms.max(updated_header.updated_at_unix_ms);
+                let header_json = serde_json::to_string(&updated_header).map_err(|error| {
+                    SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
+                })?;
+                tx.execute(
+                    "UPDATE sessions
+                     SET header_json = ?1,
+                         revision = ?2,
+                         lease_epoch = ?3,
+                         continuation_json = NULL
+                     WHERE session_id = ?4",
+                    params![
+                        header_json,
+                        u64_to_i64(next_rev, "revision")?,
+                        u64_to_i64(next_epoch.as_u64(), "lease_epoch")?,
+                        sid_i64,
+                    ],
+                )
+                .map_err(sqlite_err)?;
 
                 // Release any replay payload blob no longer referenced by other session tables.
                 let still_referenced = referenced_blobs_tx(&tx, sid_i64, &scope)?;
@@ -197,39 +270,85 @@ impl SqliteSessionStore {
             }
         }
 
-        // 4. Sweep unreferenced `blob_scopes` across live and deleted sessions (skipping frozen/2PC
-        //    sessions and preserving unscoped blobs).
+        // 4. Sweep unreferenced `blob_scopes` across live and deleted sessions (including
+        //    `scope:session:<id>:branch:<bid>` scopes), skipping protected sessions and honoring
+        //    `stored_at` grace periods on live sessions.
         let live_sessions: BTreeMap<SessionId, MoveState> = load_session_gc_info_tx(&tx)?
             .into_iter()
             .map(|info| (info.session_id, info.move_state))
             .collect();
 
-        let all_scope_rows: Vec<(String, String)> = {
+        let all_scope_rows: Vec<(String, String, i64)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT blob_ref, session_scope FROM blob_scopes ORDER BY session_scope ASC, blob_ref ASC",
+                    "SELECT blob_ref, session_scope, stored_at
+                     FROM blob_scopes
+                     ORDER BY session_scope ASC, blob_ref ASC",
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
                 })
                 .map_err(sqlite_err)?;
             rows.collect::<Result<_, _>>().map_err(sqlite_err)?
         };
 
-        let mut referenced_by_session: BTreeMap<SessionId, BTreeSet<String>> = BTreeMap::new();
-        for (blob_ref, scope_name) in all_scope_rows {
+        let mut referenced_by_scope: BTreeMap<(SessionId, String), BTreeSet<String>> =
+            BTreeMap::new();
+        for (blob_ref, scope_name, stored_at_i64) in all_scope_rows {
             if scope_name == UNSCOPED_BLOB_SCOPE {
                 continue;
             }
-            if let Some(session_id) = parse_session_scope(&scope_name) {
-                if protected_sessions.contains(&session_id) {
-                    continue;
+            let Some(session_id) = session_id_from_blob_scope(&scope_name) else {
+                continue;
+            };
+            if protected_sessions.contains(&session_id) {
+                continue;
+            }
+            match live_sessions.get(&session_id) {
+                None => {
+                    // Session was deleted or cold-archived: its session & branch scopes are orphaned.
+                    report.unreferenced_blob_scopes_removed =
+                        report.unreferenced_blob_scopes_removed.saturating_add(1);
+                    if let Some(freed) = release_blob_scope_tx(&tx, &blob_ref, &scope_name)? {
+                        report.unreferenced_blobs_removed =
+                            report.unreferenced_blobs_removed.saturating_add(1);
+                        report.freed_blob_bytes = report.freed_blob_bytes.saturating_add(freed);
+                    }
                 }
-                match live_sessions.get(&session_id) {
-                    None => {
-                        // Session was deleted or cold-archived: its session scope is orphaned.
+                Some(move_state) if move_state.permits_mutation() => {
+                    let stored_at = u64::try_from(stored_at_i64).unwrap_or(0);
+                    if options.blob_grace_period_ms > 0 {
+                        if stored_at == 0 {
+                            // Unknown age: start its grace period now rather than sweeping early.
+                            tx.execute(
+                                "UPDATE blob_scopes SET stored_at = ?1
+                                 WHERE blob_ref = ?2 AND session_scope = ?3 AND stored_at = 0",
+                                params![now_i64, blob_ref, scope_name],
+                            )
+                            .map_err(sqlite_err)?;
+                            continue;
+                        }
+                        if stored_at > blob_grace_cutoff_ms {
+                            continue;
+                        }
+                    }
+
+                    let cache_key = (session_id, scope_name.clone());
+                    let refs = match referenced_by_scope.entry(cache_key) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+                            let computed = referenced_blobs_tx(&tx, sid_i64, &scope_name)?;
+                            entry.insert(computed)
+                        }
+                    };
+                    if !refs.contains(&blob_ref) {
                         report.unreferenced_blob_scopes_removed =
                             report.unreferenced_blob_scopes_removed.saturating_add(1);
                         if let Some(freed) = release_blob_scope_tx(&tx, &blob_ref, &scope_name)? {
@@ -238,29 +357,8 @@ impl SqliteSessionStore {
                             report.freed_blob_bytes = report.freed_blob_bytes.saturating_add(freed);
                         }
                     }
-                    Some(move_state) if move_state.permits_mutation() => {
-                        let refs = match referenced_by_session.entry(session_id) {
-                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-                                let computed = referenced_blobs_tx(&tx, sid_i64, &scope_name)?;
-                                entry.insert(computed)
-                            }
-                        };
-                        if !refs.contains(&blob_ref) {
-                            report.unreferenced_blob_scopes_removed =
-                                report.unreferenced_blob_scopes_removed.saturating_add(1);
-                            if let Some(freed) = release_blob_scope_tx(&tx, &blob_ref, &scope_name)?
-                            {
-                                report.unreferenced_blobs_removed =
-                                    report.unreferenced_blobs_removed.saturating_add(1);
-                                report.freed_blob_bytes =
-                                    report.freed_blob_bytes.saturating_add(freed);
-                            }
-                        }
-                    }
-                    Some(_) => {}
                 }
+                Some(_) => {}
             }
         }
 
@@ -301,7 +399,8 @@ impl SqliteSessionStore {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })
                 .map_err(sqlite_err)?;
-            report.wal_checkpointed = true;
+            report.wal_checkpointed =
+                busy == 0 && log >= 0 && checkpointed >= 0 && checkpointed >= log;
             report.wal_busy_frames = u64::try_from(busy).unwrap_or(0);
             report.wal_log_frames = u64::try_from(log).unwrap_or(0);
             report.wal_checkpointed_frames = u64::try_from(checkpointed).unwrap_or(0);
@@ -313,6 +412,9 @@ impl SqliteSessionStore {
 
 struct SessionGcInfo {
     session_id: SessionId,
+    header: SessionHeader,
+    revision: u64,
+    lease_epoch: LeaseEpoch,
     move_state: MoveState,
     pinned: bool,
     updated_at_unix_ms: u64,
@@ -320,38 +422,40 @@ struct SessionGcInfo {
 
 fn load_session_gc_info_tx(tx: &Transaction<'_>) -> Result<Vec<SessionGcInfo>, SdkError> {
     let mut stmt = tx
-        .prepare("SELECT session_id, header_json, move_state, pinned FROM sessions ORDER BY session_id ASC")
+        .prepare(
+            "SELECT session_id, header_json, revision, lease_epoch, move_state, pinned
+             FROM sessions ORDER BY session_id ASC",
+        )
         .map_err(sqlite_err)?;
     let rows = stmt
         .query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
             ))
         })
         .map_err(sqlite_err)?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (sid_i64, header_json, move_state_str, pinned_i64) = row.map_err(sqlite_err)?;
+        let (sid_i64, header_json, rev_i64, epoch_i64, move_state_str, pinned_i64) =
+            row.map_err(sqlite_err)?;
         let header: SessionHeader = serde_json::from_str(&header_json)
             .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
+        let updated_at_unix_ms = header.updated_at_unix_ms;
         out.push(SessionGcInfo {
             session_id: SessionId::new(i64_to_u64(sid_i64, "session_id")?),
+            header,
+            revision: i64_to_u64(rev_i64, "revision")?,
+            lease_epoch: LeaseEpoch::new(i64_to_u64(epoch_i64, "lease_epoch")?),
             move_state: MoveState::from_db_str(&move_state_str)?,
             pinned: pinned_i64 != 0,
-            updated_at_unix_ms: header.updated_at_unix_ms,
+            updated_at_unix_ms,
         });
     }
     Ok(out)
-}
-
-fn parse_session_scope(scope: &str) -> Option<SessionId> {
-    scope
-        .strip_prefix("session:")
-        .and_then(|id| id.parse::<u64>().ok())
-        .filter(|&id| id >= 1)
-        .map(SessionId::new)
 }

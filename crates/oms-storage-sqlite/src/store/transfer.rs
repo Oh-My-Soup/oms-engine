@@ -1,5 +1,5 @@
 //! Portable single-file session archive transfer (`pack` / `unpack`) and lease status
-//! inspection (`lease`, `[P1-02]`).
+//! inspection (`lease`).
 //!
 //! Archive format (gzip-compressed deterministic tar):
 //! - `manifest.json` — SHA-256 manifest covering `session.jsonl` and every `blobs/<sha256>`
@@ -7,8 +7,9 @@
 //! - `blobs/<sha256>` — every scoped blob referenced by the session
 //!
 //! Enforces strict bounded decompression (`CS-37`) via `Read::take(limit + 1)` on both the
-//! decompressed tar stream AND each member, rejecting zip bombs, path traversal, symlinks,
-//! duplicate members, and SHA-256 mismatches fail-closed before touching SQLite.
+//! decompressed tar stream AND each member, cross-checks `manifest.json`, `session.jsonl`, and
+//! `blobs/<sha256>` byte-for-byte before touching SQLite, and reads archive files through
+//! [`ConfinedRoot`] without symlink TOCTOU (`CS-48`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,20 +22,20 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use oms_contracts::{
     ContentDigest, EngineId, ExecutionContextScope, LeaseEpoch, SessionHeader, SessionId,
 };
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use oms_platform_user::private;
 use oms_sdk::SdkError;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, EntryType, Header};
 
 use super::SqliteSessionStore;
 use crate::{
+    jsonl_migration::{ParsedV4Document, parse_and_validate_v4},
     schema::{
-        MoveState, UNSCOPED_BLOB_SCOPE, compute_sha256_hex, context_blob_scope,
-        deterministic_session_uuid, i64_to_u64, now_unix_ms, session_blob_scope, sqlite_err,
-        u64_to_i64,
+        MoveState, compute_sha256_hex, deterministic_session_uuid, i64_to_u64, now_unix_ms,
+        sqlite_err, u64_to_i64, validate_session_uuid,
     },
-    session_rows::{collect_scope_blob_refs, load_blob_in_scopes},
 };
 
 /// Archive format version emitted by `pack_session_archive` and accepted by `unpack_session_archive`.
@@ -112,59 +113,19 @@ pub struct StoredSessionLeaseStatus {
 
 impl SqliteSessionStore {
     /// Pack `session_id` into a verified portable single-file gzip-tar archive containing
-    /// `manifest.json`, `session.jsonl` (JSONL v4), and all scoped `blobs/<sha256>`.
+    /// `manifest.json`, `session.jsonl` (JSONL v4), and every authorized `blobs/<sha256>`
+    /// captured from a single consistent SQLite read transaction.
     pub fn pack_session_archive(
         &self,
         session_id: SessionId,
     ) -> Result<(Vec<u8>, SessionPackReport), SdkError> {
-        let jsonl_v4 = self.export_jsonl_v4(session_id)?;
-        let jsonl_bytes = jsonl_v4.as_bytes();
+        let snapshot = self.export_jsonl_v4_snapshot(session_id)?;
+        let jsonl_bytes = snapshot.jsonl_v4.as_bytes();
         let jsonl_v4_sha256 = compute_sha256_hex(jsonl_bytes);
-
-        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-        let (header, session_uuid, blobs): (SessionHeader, String, Vec<(String, Vec<u8>)>) = {
-            let mut conn = self.lock_conn()?;
-            let tx = conn.transaction().map_err(sqlite_err)?;
-            let row: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT header_json, session_uuid FROM sessions WHERE session_id = ?1",
-                    params![sid_i64],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
-            let (header_json, uuid_opt) =
-                row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
-            let header: SessionHeader = serde_json::from_str(&header_json)
-                .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
-            let session_uuid = uuid_opt.unwrap_or_else(|| deterministic_session_uuid(session_id));
-
-            let sess_scope = session_blob_scope(session_id);
-            let ctx_scope = context_blob_scope(&header.context_scope);
-            let allowed_scopes = [sess_scope.as_str(), ctx_scope.as_str(), UNSCOPED_BLOB_SCOPE];
-
-            let mut candidate_refs = BTreeSet::new();
-            collect_scope_blob_refs(&tx, &sess_scope, &mut candidate_refs)?;
-
-            let mut packed_blobs = Vec::new();
-            for blob_ref_str in candidate_refs {
-                if let Some(stored) = load_blob_in_scopes(&tx, &blob_ref_str, &allowed_scopes)? {
-                    let computed = compute_sha256_hex(&stored.bytes);
-                    if computed != stored.sha256_hex {
-                        return Err(SdkError::Internal(format!(
-                            "blob `{blob_ref_str}` digest mismatch while packing session {session_id}"
-                        )));
-                    }
-                    packed_blobs.push((stored.sha256_hex, stored.bytes));
-                }
-            }
-            tx.commit().map_err(sqlite_err)?;
-            (header, session_uuid, packed_blobs)
-        };
 
         let mut blob_digests = BTreeMap::new();
         let mut total_uncompressed_bytes = u64::try_from(jsonl_bytes.len()).unwrap_or(u64::MAX);
-        for (sha_hex, bytes) in &blobs {
+        for (sha_hex, bytes) in &snapshot.blobs {
             let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             blob_digests.insert(sha_hex.clone(), byte_len);
             total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(byte_len);
@@ -173,8 +134,8 @@ impl SqliteSessionStore {
         let manifest = SessionArchiveManifest {
             archive_version: SESSION_ARCHIVE_VERSION,
             session_id,
-            session_uuid: session_uuid.clone(),
-            context_scope: header.context_scope,
+            session_uuid: snapshot.session_uuid.clone(),
+            context_scope: snapshot.header.context_scope,
             jsonl_v4_sha256: jsonl_v4_sha256.clone(),
             jsonl_v4_bytes: u64::try_from(jsonl_bytes.len()).unwrap_or(u64::MAX),
             blob_digests,
@@ -193,7 +154,7 @@ impl SqliteSessionStore {
             let mut tar_builder = Builder::new(&mut gz_encoder);
             append_tar_member(&mut tar_builder, MANIFEST_MEMBER, &manifest_bytes)?;
             append_tar_member(&mut tar_builder, SESSION_JSONL_MEMBER, jsonl_bytes)?;
-            for (sha_hex, bytes) in &blobs {
+            for (sha_hex, bytes) in &snapshot.blobs {
                 let member_path = format!("{BLOBS_PREFIX}{sha_hex}");
                 append_tar_member(&mut tar_builder, &member_path, bytes)?;
             }
@@ -207,10 +168,10 @@ impl SqliteSessionStore {
 
         let report = SessionPackReport {
             session_id,
-            session_uuid,
+            session_uuid: snapshot.session_uuid,
             compressed_bytes: compressed.len(),
             uncompressed_bytes: total_uncompressed_bytes,
-            blob_count: blobs.len(),
+            blob_count: snapshot.blobs.len(),
             manifest_sha256,
             jsonl_v4_sha256,
         };
@@ -251,7 +212,8 @@ impl SqliteSessionStore {
     }
 
     /// Verify and unpack a portable single-file session archive into this SQLite store with
-    /// strict bounded decompression (`CS-37`) and SHA-256 verification before any write.
+    /// strict bounded decompression (`CS-37`), full manifest-vs-JSONL-vs-blob cross-verification,
+    /// and a single atomic `BEGIN IMMEDIATE` transaction (never modifying other tenants' blobs).
     pub fn unpack_session_archive(
         &self,
         archive_bytes: &[u8],
@@ -293,52 +255,22 @@ impl SqliteSessionStore {
         let effective_limit = max_uncompressed_bytes.min(MAX_ARCHIVE_UNCOMPRESSED_BYTES);
         let tar_bytes = decompress_gzip_bounded(archive_bytes, effective_limit)?;
         let extracted = parse_and_verify_tar_archive(&tar_bytes)?;
+        let validated_uuid = validate_session_uuid(&extracted.manifest.session_uuid)?;
 
-        let mut header = self.import_jsonl_v4(&extracted.jsonl_v4, writer_id, lease_epoch)?;
+        let parsed = parse_and_validate_v4(&extracted.jsonl_v4)?;
+        verify_manifest_matches_parsed_v4(&extracted.manifest, &parsed, &extracted.blobs)?;
 
-        // Restore the packed session UUID and optional relocated target scope cleanly.
-        if let Some(new_scope) = target_scope_override {
-            let sid_i64 = u64_to_i64(header.session_id.as_u64(), "session_id")?;
-            let old_ctx_scope = context_blob_scope(&header.context_scope);
-            let new_ctx_scope = context_blob_scope(&new_scope);
-            header.context_scope = new_scope;
-            let header_json = serde_json::to_string(&header).map_err(|error| {
-                SdkError::Internal(format!("failed to serialize updated header: {error}"))
-            })?;
-            let mut conn = self.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err)?;
-            tx.execute(
-                "UPDATE sessions SET header_json = ?1, session_uuid = ?2 WHERE session_id = ?3",
-                params![header_json, extracted.manifest.session_uuid, sid_i64],
-            )
-            .map_err(sqlite_err)?;
-            if old_ctx_scope != new_ctx_scope {
-                tx.execute(
-                    "UPDATE OR REPLACE blob_scopes SET session_scope = ?1 WHERE session_scope = ?2",
-                    params![new_ctx_scope, old_ctx_scope],
-                )
-                .map_err(sqlite_err)?;
-            }
-            tx.commit().map_err(sqlite_err)?;
-        } else {
-            let sid_i64 = u64_to_i64(header.session_id.as_u64(), "session_id")?;
-            let mut conn = self.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err)?;
-            tx.execute(
-                "UPDATE sessions SET session_uuid = ?1 WHERE session_id = ?2",
-                params![extracted.manifest.session_uuid, sid_i64],
-            )
-            .map_err(sqlite_err)?;
-            tx.commit().map_err(sqlite_err)?;
-        }
+        let header = self.import_parsed_v4(
+            parsed,
+            writer_id,
+            lease_epoch,
+            Some(&validated_uuid),
+            target_scope_override,
+        )?;
 
         Ok(SessionUnpackReport {
             session_id: header.session_id,
-            session_uuid: extracted.manifest.session_uuid,
+            session_uuid: validated_uuid,
             active_branch_id: header.active_branch_id.as_u64(),
             revision: header.revision,
             verified_blob_count: extracted.manifest.blob_digests.len(),
@@ -347,8 +279,8 @@ impl SqliteSessionStore {
         })
     }
 
-    /// Read and unpack a portable session archive file from disk (rejecting symlinks and
-    /// oversized files before allocating).
+    /// Read and unpack a portable session archive file from disk via [`ConfinedRoot`] bounded
+    /// regular-file reading (zero symlink TOCTOU, bounded read `CS-37`/`CS-48`).
     pub fn unpack_session_from_file(
         &self,
         archive_path: &Path,
@@ -356,38 +288,7 @@ impl SqliteSessionStore {
         lease_epoch: LeaseEpoch,
         target_scope_override: Option<ExecutionContextScope>,
     ) -> Result<SessionUnpackReport, SdkError> {
-        let meta = fs::symlink_metadata(archive_path).map_err(|error| {
-            SdkError::NotFound(format!(
-                "failed to stat session archive `{}`: {error}",
-                archive_path.display()
-            ))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(SdkError::CapabilityDenied(format!(
-                "refusing to unpack symlinked session archive `{}`",
-                archive_path.display()
-            )));
-        }
-        if !meta.is_file() {
-            return Err(SdkError::InvalidArgument(format!(
-                "session archive `{}` is not a regular file",
-                archive_path.display()
-            )));
-        }
-        let max_len_u64 = u64::try_from(MAX_ARCHIVE_COMPRESSED_BYTES).unwrap_or(u64::MAX);
-        if meta.len() > max_len_u64 {
-            return Err(SdkError::InvalidArgument(format!(
-                "session archive `{}` size {} exceeds limit {MAX_ARCHIVE_COMPRESSED_BYTES}",
-                archive_path.display(),
-                meta.len()
-            )));
-        }
-        let bytes = fs::read(archive_path).map_err(|error| {
-            SdkError::Internal(format!(
-                "failed to read session archive `{}`: {error}",
-                archive_path.display()
-            ))
-        })?;
+        let bytes = read_archive_file_confined(archive_path)?;
         self.unpack_session_archive(&bytes, writer_id, lease_epoch, target_scope_override)
     }
 
@@ -451,17 +352,7 @@ impl SqliteSessionStore {
         &self,
         session_ids: &[SessionId],
     ) -> Result<Vec<StoredSessionLeaseStatus>, SdkError> {
-        if !session_ids.is_empty() {
-            let mut out = Vec::with_capacity(session_ids.len());
-            for &session_id in session_ids {
-                if let Some(status) = self.inspect_session_lease(session_id)? {
-                    out.push(status);
-                }
-            }
-            return Ok(out);
-        }
-
-        let ids: Vec<SessionId> = {
+        let target_ids: Vec<SessionId> = if session_ids.is_empty() {
             let conn = self.lock_conn()?;
             let mut stmt = conn
                 .prepare("SELECT session_id FROM sessions ORDER BY session_id ASC")
@@ -475,14 +366,141 @@ impl SqliteSessionStore {
                 parsed.push(SessionId::new(i64_to_u64(raw_id, "session_id")?));
             }
             parsed
+        } else {
+            session_ids.to_vec()
         };
-        self.inspect_session_leases(&ids)
+
+        let mut out = Vec::with_capacity(target_ids.len());
+        for session_id in target_ids {
+            if let Some(status) = self.inspect_session_lease(session_id)? {
+                out.push(status);
+            }
+        }
+        Ok(out)
     }
 }
 
 struct ExtractedArchive {
     manifest: SessionArchiveManifest,
     jsonl_v4: String,
+    blobs: BTreeMap<String, Vec<u8>>,
+}
+
+fn read_archive_file_confined(archive_path: &Path) -> Result<Vec<u8>, SdkError> {
+    let file_name = archive_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            SdkError::InvalidArgument(format!(
+                "invalid session archive file path `{}`",
+                archive_path.display()
+            ))
+        })?;
+    let parent = match archive_path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let root = ConfinedRoot::open(parent).map_err(|error| map_fs_safe_err(archive_path, error))?;
+    let bounded = root
+        .read_file_bounded(file_name, MAX_ARCHIVE_COMPRESSED_BYTES)
+        .map_err(|error| map_fs_safe_err(archive_path, error))?;
+    if bounded.truncated {
+        return Err(SdkError::InvalidArgument(format!(
+            "session archive `{}` exceeds compressed size limit {MAX_ARCHIVE_COMPRESSED_BYTES}",
+            archive_path.display()
+        )));
+    }
+    Ok(bounded.bytes)
+}
+
+fn map_fs_safe_err(archive_path: &Path, error: FsSafeError) -> SdkError {
+    match error {
+        FsSafeError::SymlinkBlocked { .. } => SdkError::CapabilityDenied(format!(
+            "refusing to unpack symlinked session archive `{}`",
+            archive_path.display()
+        )),
+        FsSafeError::NotFound { .. } => SdkError::NotFound(format!(
+            "session archive `{}` not found",
+            archive_path.display()
+        )),
+        FsSafeError::NotARegularFile { .. } | FsSafeError::InvalidPath { .. } => {
+            SdkError::InvalidArgument(format!(
+                "session archive `{}` is not a valid regular file: {error}",
+                archive_path.display()
+            ))
+        }
+        other => SdkError::Internal(format!(
+            "failed to read session archive `{}`: {other}",
+            archive_path.display()
+        )),
+    }
+}
+
+fn verify_manifest_matches_parsed_v4(
+    manifest: &SessionArchiveManifest,
+    parsed: &ParsedV4Document,
+    tar_blobs: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), SdkError> {
+    if parsed.envelope.header.session_id != manifest.session_id {
+        return Err(SdkError::InvalidArgument(format!(
+            "manifest session_id ({}) does not match session.jsonl ({})",
+            manifest.session_id, parsed.envelope.header.session_id
+        )));
+    }
+    if parsed.envelope.header.context_scope != manifest.context_scope {
+        return Err(SdkError::InvalidArgument(
+            "manifest context_scope does not match session.jsonl".to_owned(),
+        ));
+    }
+
+    let mut expected_total = manifest.jsonl_v4_bytes;
+    for &byte_len in manifest.blob_digests.values() {
+        expected_total = expected_total.checked_add(byte_len).ok_or_else(|| {
+            SdkError::InvalidArgument("manifest total_uncompressed_bytes overflow".to_owned())
+        })?;
+    }
+    if manifest.total_uncompressed_bytes != expected_total {
+        return Err(SdkError::InvalidArgument(format!(
+            "manifest total_uncompressed_bytes ({}) does not match sum of members ({expected_total})",
+            manifest.total_uncompressed_bytes
+        )));
+    }
+
+    let mut jsonl_blobs: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for blob in &parsed.blobs {
+        if jsonl_blobs
+            .insert(blob.sha256_hex.as_str(), blob.bytes.as_slice())
+            .is_some()
+        {
+            return Err(SdkError::InvalidArgument(format!(
+                "duplicate inline blob `{}` in session.jsonl",
+                blob.sha256_hex
+            )));
+        }
+    }
+
+    if jsonl_blobs.len() != tar_blobs.len() || jsonl_blobs.len() != manifest.blob_digests.len() {
+        return Err(SdkError::InvalidArgument(format!(
+            "session.jsonl blob count ({}) does not match verified tar blobs ({}) / manifest ({})",
+            jsonl_blobs.len(),
+            tar_blobs.len(),
+            manifest.blob_digests.len()
+        )));
+    }
+
+    for (sha_hex, tar_bytes) in tar_blobs {
+        let Some(&jsonl_bytes) = jsonl_blobs.get(sha_hex.as_str()) else {
+            return Err(SdkError::InvalidArgument(format!(
+                "verified tar blob `blobs/{sha_hex}` is absent from session.jsonl"
+            )));
+        };
+        if jsonl_bytes != tar_bytes.as_slice() {
+            return Err(SdkError::InvalidArgument(format!(
+                "inline session.jsonl bytes for blob `{sha_hex}` do not match `blobs/{sha_hex}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn append_tar_member<W: std::io::Write>(
@@ -658,7 +676,11 @@ fn parse_and_verify_tar_archive(tar_bytes: &[u8]) -> Result<ExtractedArchive, Sd
     let jsonl_v4 = String::from_utf8(raw_jsonl).map_err(|error| {
         SdkError::InvalidArgument(format!("`session.jsonl` is not valid UTF-8: {error}"))
     })?;
-    Ok(ExtractedArchive { manifest, jsonl_v4 })
+    Ok(ExtractedArchive {
+        manifest,
+        jsonl_v4,
+        blobs,
+    })
 }
 
 fn validate_archive_member_path(path: &str) -> Result<(), SdkError> {

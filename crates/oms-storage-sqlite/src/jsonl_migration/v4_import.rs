@@ -1,12 +1,18 @@
 //! Import of a JSONL v4 export into the store.
 
-use oms_contracts::{ContractError, EngineId, LeaseEpoch, SessionHeader};
+use oms_contracts::{ContractError, EngineId, ExecutionContextScope, LeaseEpoch, SessionHeader};
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use super::{error::JsonlMigrationError, v4_format::parse_and_validate_v4};
+use super::{
+    error::JsonlMigrationError,
+    v4_format::{ParsedV4Document, parse_and_validate_v4},
+};
 use crate::{
-    schema::{UNSCOPED_BLOB_SCOPE, context_blob_scope, session_blob_scope, sqlite_err, u64_to_i64},
+    schema::{
+        UNSCOPED_BLOB_SCOPE, context_blob_scope, deterministic_session_uuid, session_blob_scope,
+        sqlite_err, u64_to_i64, validate_session_uuid,
+    },
     session_rows::{
         MAX_IMPORTED_ROW_NUMBER, TranscriptWriter, insert_journal_row_tx, insert_receipt_row_tx,
         insert_retention_row_tx,
@@ -30,6 +36,22 @@ impl SqliteSessionStore {
         writer_id: EngineId,
         lease_epoch: LeaseEpoch,
     ) -> Result<SessionHeader, SdkError> {
+        let parsed = parse_and_validate_v4(jsonl_v4)?;
+        self.import_parsed_v4(parsed, writer_id, lease_epoch, None, None)
+    }
+
+    /// Atomically import an already-validated [`ParsedV4Document`] in a single `BEGIN IMMEDIATE`
+    /// transaction, optionally assigning a validated `session_uuid` and remapping ONLY this
+    /// imported session's context scope (`header`, imported `blob_scopes`, imported
+    /// `injection_receipts`, and imported `retention_outbox`) without touching any other tenant.
+    pub(crate) fn import_parsed_v4(
+        &self,
+        mut parsed: ParsedV4Document,
+        writer_id: EngineId,
+        lease_epoch: LeaseEpoch,
+        session_uuid_override: Option<&str>,
+        target_scope_override: Option<ExecutionContextScope>,
+    ) -> Result<SessionHeader, SdkError> {
         if writer_id.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
                 "writer_id",
@@ -41,8 +63,6 @@ impl SqliteSessionStore {
             )));
         }
 
-        // 1. Parse and validate all v4 lines, digests, and arena DAG invariants in memory first.
-        let parsed = parse_and_validate_v4(jsonl_v4)?;
         let mut header = parsed.envelope.header;
         if header.session_id.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
@@ -58,6 +78,37 @@ impl SqliteSessionStore {
         header.lease_epoch = lease_epoch;
 
         let session_id = header.session_id;
+        let session_uuid = match session_uuid_override {
+            Some(raw_uuid) => validate_session_uuid(raw_uuid)?,
+            None => deterministic_session_uuid(session_id),
+        };
+
+        let original_context_scope = header.context_scope.clone();
+        let original_ctx_blob_scope = context_blob_scope(&original_context_scope);
+
+        if let Some(new_scope) = target_scope_override {
+            let new_ctx_blob_scope = context_blob_scope(&new_scope);
+            header.context_scope = new_scope.clone();
+            // Remap ONLY this imported session's own records in memory before inserting into SQLite.
+            for blob in &mut parsed.blobs {
+                for scope in &mut blob.scopes {
+                    if scope == &original_ctx_blob_scope {
+                        new_ctx_blob_scope.clone_into(scope);
+                    }
+                }
+            }
+            for rec_line in &mut parsed.adopted_receipts {
+                if rec_line.receipt.visibility_scope == original_context_scope {
+                    rec_line.receipt.visibility_scope = new_scope.clone();
+                }
+            }
+            for ret_line in &mut parsed.retention_records {
+                if ret_line.scope.as_ref() == Some(&original_context_scope) {
+                    ret_line.scope = Some(new_scope.clone());
+                }
+            }
+        }
+
         let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         if session_id_i64 > MAX_IMPORTED_ROW_NUMBER {
             return Err(JsonlMigrationError::InvalidFormat {
@@ -78,7 +129,7 @@ impl SqliteSessionStore {
         let sess_scope = session_blob_scope(session_id);
         let ctx_scope = context_blob_scope(&header.context_scope);
 
-        // 2. Commit everything atomically inside a single `BEGIN IMMEDIATE` transaction.
+        // Commit everything atomically inside a single `BEGIN IMMEDIATE` transaction.
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -100,18 +151,28 @@ impl SqliteSessionStore {
 
         tx.execute(
             "INSERT INTO sessions
-                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'Active')",
+                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, session_uuid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'Active', ?7)",
             params![
                 session_id_i64,
                 header_json,
                 parsed.envelope.title.as_deref(),
                 revision_i64,
                 lease_holder_i64,
-                lease_epoch_i64
+                lease_epoch_i64,
+                session_uuid
             ],
         )
-        .map_err(sqlite_err)?;
+        .map_err(|err| match &err {
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                SdkError::FenceConflict(format!(
+                    "session UUID `{session_uuid}` is already assigned to another session"
+                ))
+            }
+            _ => sqlite_err(err),
+        })?;
 
         // Persist & digest-verify all blobs before committing referencing receipts/messages (RFC §8.2).
         for blob in &parsed.blobs {

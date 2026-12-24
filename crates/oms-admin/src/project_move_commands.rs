@@ -1,9 +1,9 @@
-//! Project-scope workspace relocation command (`oms mv`, `[P1-02]`).
+//! Project-scope workspace relocation command (`oms mv`).
 
-use std::{fs, path::Path};
+use std::{fs, io::ErrorKind, path::Path};
 
 use oms_memory_local::LocalMemorySystem;
-use oms_storage_sqlite::SqliteSessionStore;
+use oms_storage_sqlite::{SqliteSessionStore, canonicalize_project_root};
 use serde::Serialize;
 
 use crate::{
@@ -27,6 +27,10 @@ pub struct AdminProjectMoveReport {
 
 /// Move a project workspace (unless `virtual_only` is `true`) and transactionally relocate its
 /// OMS session and local memory scopes.
+///
+/// Validates filesystem preconditions, session DB move states, and memory DB integrity BEFORE
+/// renaming on disk, uses `oms_platform_user::rename` (with Windows retry, `CS-49`), refuses
+/// symlinked `memory.sqlite`, and rolls back prior steps if any downstream step fails.
 pub fn move_project(
     data_dir: &Path,
     old_root: &Path,
@@ -34,20 +38,25 @@ pub fn move_project(
     virtual_only: bool,
     json_output: bool,
 ) -> AdminResult<AdminProjectMoveReport> {
-    let old_str = old_root.to_str().ok_or_else(|| {
+    let old_raw = old_root.to_str().ok_or_else(|| {
         format!(
             "source project path `{}` is not valid UTF-8",
             old_root.display()
         )
     })?;
-    let new_str = new_root.to_str().ok_or_else(|| {
+    let new_raw = new_root.to_str().ok_or_else(|| {
         format!(
             "destination project path `{}` is not valid UTF-8",
             new_root.display()
         )
     })?;
 
-    let mut filesystem_moved = false;
+    // Canonicalize BEFORE any filesystem rename so `old_root` is resolved cleanly on macOS/Windows.
+    let old_canon = canonicalize_project_root(old_raw)
+        .map_err(|error| format!("invalid source project path `{old_raw}`: {error}"))?;
+    let new_canon = canonicalize_project_root(new_raw)
+        .map_err(|error| format!("invalid destination project path `{new_raw}`: {error}"))?;
+
     if !virtual_only {
         let src_meta = fs::symlink_metadata(old_root).map_err(|error| {
             format!(
@@ -67,13 +76,54 @@ pub fn move_project(
                 old_root.display()
             ));
         }
-        if fs::symlink_metadata(new_root).is_ok() {
-            return Err(format!(
-                "destination path `{}` already exists",
-                new_root.display()
-            ));
+        match fs::symlink_metadata(new_root) {
+            Ok(_) => {
+                return Err(format!(
+                    "destination path `{}` already exists",
+                    new_root.display()
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "failed to inspect destination path `{}`: {error}",
+                    new_root.display()
+                ));
+            }
         }
-        fs::rename(old_root, new_root).map_err(|error| {
+        if let Some(dest_parent) = new_root.parent() {
+            if !dest_parent.as_os_str().is_empty() {
+                let parent_meta = fs::symlink_metadata(dest_parent).map_err(|error| {
+                    format!(
+                        "destination parent directory `{}` not found: {error}",
+                        dest_parent.display()
+                    )
+                })?;
+                if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                    return Err(format!(
+                        "destination parent `{}` is not a regular directory",
+                        dest_parent.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    // Open and validate DBs BEFORE mutating the filesystem so frozen 2PC sessions or corrupt
+    // databases fail closed without moving directories on disk.
+    let sessions_db = data_dir.join("sessions.sqlite");
+    let store = SqliteSessionStore::open(&sessions_db)
+        .map_err(|error| format!("failed to open `{}`: {error}", sessions_db.display()))?;
+    store
+        .validate_move_project_scope(&old_canon, &new_canon)
+        .map_err(|error| format!("pre-flight project move validation failed: {error}"))?;
+
+    let memory_db = data_dir.join("memory.sqlite");
+    let memory = open_optional_memory_db_nofollow(&memory_db)?;
+
+    let mut filesystem_moved = false;
+    if !virtual_only {
+        oms_platform_user::rename(old_root, new_root).map_err(|error| {
             format!(
                 "failed to move directory `{}` to `{}`: {error}",
                 old_root.display(),
@@ -83,20 +133,31 @@ pub fn move_project(
         filesystem_moved = true;
     }
 
-    let sessions_db = data_dir.join("sessions.sqlite");
-    let store = SqliteSessionStore::open(&sessions_db)
-        .map_err(|error| format!("failed to open `{}`: {error}", sessions_db.display()))?;
-    let session_report = store
-        .move_project_scope(old_str, new_str, virtual_only)
-        .map_err(|error| format!("failed to relocate session project scope: {error}"))?;
+    let session_report = match store.move_project_scope(&old_canon, &new_canon, virtual_only) {
+        Ok(report) => report,
+        Err(error) => {
+            let rollback_note = rollback_filesystem(filesystem_moved, new_root, old_root);
+            return Err(format!(
+                "failed to relocate session project scope: {error}{rollback_note}"
+            ));
+        }
+    };
 
-    let memory_db = data_dir.join("memory.sqlite");
-    let memory_scopes_relocated = if memory_db.is_file() {
-        let memory = LocalMemorySystem::open(&memory_db)
-            .map_err(|error| format!("failed to open `{}`: {error}", memory_db.display()))?;
-        memory
-            .move_project_scope(old_str, new_str)
-            .map_err(|error| format!("failed to relocate memory project scope: {error}"))?
+    let memory_scopes_relocated = if let Some(mem) = memory {
+        match mem.move_project_scope(&old_canon, &new_canon) {
+            Ok(count) => count,
+            Err(error) => {
+                let mut notes = String::new();
+                if let Err(rb_err) = store.move_project_scope(&new_canon, &old_canon, true) {
+                    notes.push_str("; session scope rollback failed: ");
+                    notes.push_str(&rb_err.to_string());
+                }
+                notes.push_str(&rollback_filesystem(filesystem_moved, new_root, old_root));
+                return Err(format!(
+                    "failed to relocate memory project scope: {error}{notes}"
+                ));
+            }
+        }
     } else {
         0
     };
@@ -134,4 +195,41 @@ pub fn move_project(
         ))?;
     }
     Ok(report)
+}
+
+fn open_optional_memory_db_nofollow(memory_db: &Path) -> AdminResult<Option<LocalMemorySystem>> {
+    match fs::symlink_metadata(memory_db) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "failed to inspect `{}`: {error}",
+            memory_db.display()
+        )),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked memory database `{}`",
+                    memory_db.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "memory database `{}` is not a regular file",
+                    memory_db.display()
+                ));
+            }
+            let memory = LocalMemorySystem::open(memory_db)
+                .map_err(|error| format!("failed to open `{}`: {error}", memory_db.display()))?;
+            Ok(Some(memory))
+        }
+    }
+}
+
+fn rollback_filesystem(moved: bool, new_root: &Path, old_root: &Path) -> String {
+    if !moved {
+        return String::new();
+    }
+    match oms_platform_user::rename(new_root, old_root) {
+        Ok(()) => " (filesystem move rolled back)".to_owned(),
+        Err(rb_err) => format!("; filesystem rollback failed: {rb_err}"),
+    }
 }

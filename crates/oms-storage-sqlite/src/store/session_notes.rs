@@ -1,25 +1,32 @@
-//! Durable compaction-surviving `session_notes` persistence (`SessionNote`, `[P1-03]`).
+//! Durable compaction-surviving `session_notes` persistence (`SessionNote`).
+//!
+//! All mutating CRUD operations execute under atomic [`StorageFence`] write-lease + `MoveState`
+//! CAS fencing (`R13`/`R14`) so prompt-injected notes cannot be modified by stale writers or
+//! during 2PC session moves.
 
-use oms_contracts::{ContractError, MAX_SESSION_NOTES, SessionId, SessionNote, SessionNoteId};
+use oms_contracts::{
+    ContractError, MAX_SESSION_NOTES, SessionId, SessionNote, SessionNoteId, StorageFence,
+};
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
-use super::SqliteSessionStore;
+use super::{SqliteSessionStore, lease::check_and_bump_fence_tx};
 use crate::schema::{i64_to_u64, sqlite_err, u64_to_i64};
 
 impl SqliteSessionStore {
-    /// Insert or replace a validated [`SessionNote`] attached to `session_id`.
+    /// Insert or replace a validated [`SessionNote`] attached to `fence.session_id` under atomic
+    /// fenced write-lease + `MoveState::Active` CAS (`R13`/`R14`).
     ///
     /// Notes live in `session_notes`, separate from `canonical_transcript`, so they survive
     /// transcript compaction and context resets. Fails closed if adding a new note would exceed
-    /// [`MAX_SESSION_NOTES`] (`CS-37`).
+    /// [`MAX_SESSION_NOTES`] (`CS-37`). Returns `(note, new_revision)`.
     pub fn add_session_note(
         &self,
-        session_id: SessionId,
+        fence: &StorageFence,
         note: &SessionNote,
-    ) -> Result<SessionNote, SdkError> {
+    ) -> Result<(SessionNote, u64), SdkError> {
         note.validate()?;
-        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
         let created_i64 = u64_to_i64(note.created_at_ms, "created_at_ms")?;
         let pinned_i64 = i64::from(note.pinned);
 
@@ -28,19 +35,7 @@ impl SqliteSessionStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let session_exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM sessions WHERE session_id = ?1",
-                params![sid_i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
-        if session_exists.is_none() {
-            return Err(SdkError::NotFound(format!(
-                "session {session_id} not found"
-            )));
-        }
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
 
         let already_exists: Option<i64> = tx
             .query_row(
@@ -87,7 +82,7 @@ impl SqliteSessionStore {
         .map_err(sqlite_err)?;
 
         tx.commit().map_err(sqlite_err)?;
-        Ok(note.clone())
+        Ok((note.clone(), new_rev))
     }
 
     /// List all notes persisted for `session_id`, ordered deterministically with pinned notes
@@ -126,17 +121,19 @@ impl SqliteSessionStore {
         Ok(notes)
     }
 
-    /// Remove a single session note by `note_id`. Returns `true` if a note was removed.
+    /// Remove a single session note by `note_id` under atomic fenced CAS (`R13`/`R14`).
+    /// Returns `(removed, new_revision)`.
     pub fn remove_session_note(
         &self,
-        session_id: SessionId,
+        fence: &StorageFence,
         note_id: &SessionNoteId,
-    ) -> Result<bool, SdkError> {
-        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    ) -> Result<(bool, u64), SdkError> {
+        let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
         let deleted = tx
             .execute(
                 "DELETE FROM session_notes WHERE session_id = ?1 AND note_id = ?2",
@@ -144,16 +141,18 @@ impl SqliteSessionStore {
             )
             .map_err(sqlite_err)?;
         tx.commit().map_err(sqlite_err)?;
-        Ok(deleted > 0)
+        Ok((deleted > 0, new_rev))
     }
 
-    /// Clear all notes attached to `session_id`, returning the number of notes removed.
-    pub fn clear_session_notes(&self, session_id: SessionId) -> Result<usize, SdkError> {
-        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    /// Clear all notes attached to `fence.session_id` under atomic fenced CAS (`R13`/`R14`).
+    /// Returns `(removed_count, new_revision)`.
+    pub fn clear_session_notes(&self, fence: &StorageFence) -> Result<(usize, u64), SdkError> {
+        let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
         let deleted = tx
             .execute(
                 "DELETE FROM session_notes WHERE session_id = ?1",
@@ -161,6 +160,6 @@ impl SqliteSessionStore {
             )
             .map_err(sqlite_err)?;
         tx.commit().map_err(sqlite_err)?;
-        Ok(deleted)
+        Ok((deleted, new_rev))
     }
 }

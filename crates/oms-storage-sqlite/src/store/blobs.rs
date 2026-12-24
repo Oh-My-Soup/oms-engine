@@ -10,7 +10,7 @@ use crate::schema::{MoveState, now_unix_ms, sqlite_err, u64_to_i64, verify_diges
 mod collection;
 
 pub use collection::BlobCollection;
-pub(super) use collection::{referenced_blobs_tx, release_blob_scope_tx};
+pub(super) use collection::{COLLECTION_GRACE_MS, referenced_blobs_tx, release_blob_scope_tx};
 
 impl SqliteSessionStore {
     /// Persist a scoped immutable content blob after verifying `SHA-256(bytes) == digest`.
@@ -206,7 +206,7 @@ pub(super) fn load_blob_scoped_conn(
 
 /// Parse the owning [`SessionId`] from a session-scoped blob scope (`"session:<id>"` or
 /// `"scope:session:<id>:branch:<bid>"`).
-fn session_id_from_blob_scope(scope: &str) -> Option<SessionId> {
+pub(super) fn session_id_from_blob_scope(scope: &str) -> Option<SessionId> {
     if let Some(id_str) = scope.strip_prefix("session:") {
         return id_str
             .parse::<u64>()
