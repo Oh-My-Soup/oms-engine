@@ -3,11 +3,18 @@
 use std::{
     path::Path,
     sync::{Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use oms_platform_user::private;
 use oms_sdk::SdkError;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+
+/// How long to wait for a database that another connection has locked.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause between two attempts to switch a locked database to WAL mode.
+const BUSY_PAUSE: Duration = Duration::from_millis(5);
 
 /// Held while [`prepare_private_sqlite_file`] has a database file open. Closing any descriptor of a
 /// file drops all POSIX locks that the process holds on it, including those of a SQLite connection
@@ -60,10 +67,31 @@ pub(super) fn harden_sqlite_db_files(path: &Path) -> Result<(), SdkError> {
     Ok(())
 }
 
+/// Switch the database to WAL mode and return the mode that it has now.
+///
+/// SQLite does not use its busy timeout for this switch. It fails at once while another connection
+/// does the same or closes, so wait here.
+fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
+    let start = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
+            Err(error) if is_locked(&error) && start.elapsed() < BUSY_TIMEOUT => {
+                thread::sleep(BUSY_PAUSE);
+            }
+            switched => return switched,
+        }
+    }
+}
+
+fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
 pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<(), SdkError> {
-    let mode: String = conn
-        .query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))
-        .map_err(sqlite_err)?;
+    let mode = enable_wal(conn).map_err(sqlite_err)?;
     if expect_wal && !mode.eq_ignore_ascii_case("wal") {
         return Err(SdkError::Internal(format!(
             "failed to enable WAL mode for LocalMemorySystem; got `{mode}`"
