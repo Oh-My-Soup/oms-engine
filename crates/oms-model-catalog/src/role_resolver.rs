@@ -452,7 +452,16 @@ impl ModelRoleResolver {
         raw_selector: &str,
         resolved_role: Option<ModelRole>,
     ) -> Result<ResolvedModelSelection, CatalogError> {
-        if let Some(provider) = &parsed.provider {
+        let has_openrouter_variant =
+            parsed.openrouter_route_suffix.is_some() || parsed.upstream_pin.is_some();
+
+        if has_openrouter_variant {
+            if !self.policy.is_provider_allowed("openrouter") {
+                return Err(CatalogError::PolicyDenied(
+                    "provider `openrouter` is disabled by routing policy".to_owned(),
+                ));
+            }
+        } else if let Some(provider) = &parsed.provider {
             if !self.policy.is_provider_allowed(provider) {
                 return Err(CatalogError::PolicyDenied(format!(
                     "provider `{provider}` is disabled by routing policy"
@@ -467,8 +476,41 @@ impl ModelRoleResolver {
             ));
         }
 
-        let has_openrouter_variant =
-            parsed.openrouter_route_suffix.is_some() || parsed.upstream_pin.is_some();
+        let combined_query = match &parsed.provider {
+            Some(prov) => format!("{prov}/{}", parsed.model_query),
+            None => parsed.model_query.clone(),
+        };
+
+        // Phase 0: OpenRouter route/upstream variant selectors (`:nitro`, `:free`, `@upstream`).
+        // Evaluate against `openrouter` BEFORE direct provider exact matching so unprefixed
+        // selectors like `anthropic/claude-sonnet-4-6:nitro` route to OpenRouter even when
+        // direct `anthropic` is also permitted by policy.
+        if has_openrouter_variant {
+            let or_query = if parsed.provider.as_deref() == Some("openrouter") {
+                parsed.model_query.as_str()
+            } else {
+                combined_query.as_str()
+            };
+            if let Some(found) =
+                find_exact_in_provider(&allowed, "openrouter", or_query).or_else(|| {
+                    (parsed.provider.as_deref() == Some("openrouter"))
+                        .then(|| find_exact_in_provider(&allowed, "openrouter", &combined_query))
+                        .flatten()
+                })
+            {
+                return build_selection(
+                    found,
+                    parsed,
+                    resolved_role,
+                    ModelMatchKind::OpenRouterRouteVariant,
+                );
+            }
+            if self.matches_disallowed_model(Some("openrouter"), or_query) {
+                return Err(CatalogError::PolicyDenied(format!(
+                    "model `{raw_selector}` is excluded by enabled_models/disabled_providers policy"
+                )));
+            }
+        }
 
         // Phase 1: Exact `provider/id` or `provider/alias` (including OpenRouter nested `org/model` ids).
         if let Some(provider) = &parsed.provider {
@@ -492,13 +534,8 @@ impl ModelRoleResolver {
             }
         }
 
-        // Phase 1b: Handle unprefixed OpenRouter `org/model` selectors like `anthropic/claude-sonnet-4-6:nitro`
-        // where `provider` parsed as `"anthropic"` because of the slash inside OpenRouter's model id!
-        let combined_query = match &parsed.provider {
-            Some(prov) => format!("{prov}/{}", parsed.model_query),
-            None => parsed.model_query.clone(),
-        };
-        if has_openrouter_variant || parsed.provider.as_deref() == Some("openrouter") {
+        // Phase 1b: Handle unprefixed OpenRouter `org/model` selectors when `provider == "openrouter"`.
+        if parsed.provider.as_deref() == Some("openrouter") {
             if let Some(found) = find_exact_in_provider(&allowed, "openrouter", &combined_query)
                 .or_else(|| find_exact_in_provider(&allowed, "openrouter", &parsed.model_query))
             {
@@ -542,26 +579,36 @@ impl ModelRoleResolver {
             )));
         }
 
-        // Restrict substring/fuzzy candidates to requested provider if explicitly named AND known.
-        let search_pool: Vec<&CatalogModel> = match &parsed.provider {
-            Some(provider)
-                if allowed
-                    .iter()
-                    .any(|model| normalize_provider_id(&model.provider) == *provider) =>
-            {
-                allowed
-                    .iter()
-                    .copied()
-                    .filter(|model| normalize_provider_id(&model.provider) == *provider)
-                    .collect()
-            }
-            _ => allowed,
-        };
-        let match_needle = match &parsed.provider {
-            Some(_) if search_pool.len() < self.allowed_models().len() => {
+        // Restrict substring/fuzzy candidates to requested provider if explicitly named AND known
+        // (or strictly to `openrouter` when an OpenRouter-only suffix/pin was specified).
+        let (search_pool, match_needle): (Vec<&CatalogModel>, &str) = if has_openrouter_variant {
+            let or_pool = allowed
+                .iter()
+                .copied()
+                .filter(|model| normalize_provider_id(&model.provider) == "openrouter")
+                .collect();
+            let needle = if parsed.provider.as_deref() == Some("openrouter") {
                 parsed.model_query.as_str()
+            } else {
+                bare_query
+            };
+            (or_pool, needle)
+        } else {
+            match &parsed.provider {
+                Some(provider)
+                    if allowed
+                        .iter()
+                        .any(|model| normalize_provider_id(&model.provider) == *provider) =>
+                {
+                    let filtered = allowed
+                        .iter()
+                        .copied()
+                        .filter(|model| normalize_provider_id(&model.provider) == *provider)
+                        .collect();
+                    (filtered, parsed.model_query.as_str())
+                }
+                _ => (allowed, bare_query),
             }
-            _ => bare_query,
         };
 
         // Phase 4: Case-insensitive substring match (preferring alias/non-dated IDs).

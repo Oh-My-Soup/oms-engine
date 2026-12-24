@@ -374,3 +374,137 @@ fn role_resolver_handles_all_sixteen_roles_fuzzy_openrouter_and_policy_attenuati
         .unwrap();
     assert_eq!(allowed.model.id, "claude-sonnet-4-6");
 }
+
+#[test]
+fn provider_qualified_allowlist_cannot_be_bypassed_by_openrouter_nested_model_ids() {
+    let mut global = ModelRoutingPolicy::default();
+    global.enabled_models = vec!["anthropic/*".to_owned(), "openai/gpt-5.4".to_owned()];
+    let resolver = ModelRoleResolver::from_bundled(global.clone());
+
+    // Direct provider models are permitted.
+    assert_eq!(
+        resolver
+            .resolve("anthropic/claude-sonnet-4-6")
+            .unwrap()
+            .model
+            .provider,
+        "anthropic"
+    );
+    assert_eq!(
+        resolver.resolve("openai/gpt-5.4").unwrap().model.provider,
+        "openai"
+    );
+
+    // OpenRouter models with nested `anthropic/...` or `openai/...` IDs MUST be denied!
+    assert!(
+        resolver
+            .allowed_models()
+            .iter()
+            .all(|model| model.provider != "openrouter")
+    );
+    assert!(matches!(
+        resolver.resolve("openrouter/anthropic/claude-sonnet-4-6"),
+        Err(CatalogError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        resolver.resolve("openrouter/openai/gpt-5.4"),
+        Err(CatalogError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        resolver.resolve("anthropic/claude-sonnet-4-6:nitro"),
+        Err(CatalogError::PolicyDenied(_))
+    ));
+
+    // Even if a project policy tries to explicitly allow OpenRouter, global allowlist blocks it.
+    let mut project_try_openrouter = ModelRoutingPolicy::default();
+    project_try_openrouter.enabled_models =
+        vec!["openrouter/anthropic/claude-sonnet-4-6".to_owned()];
+    let merged =
+        ModelRoleResolver::from_bundled(global).with_project_policy(&project_try_openrouter);
+    assert_eq!(merged.allowed_models().len(), 0);
+    assert!(matches!(
+        merged.resolve("openrouter/anthropic/claude-sonnet-4-6"),
+        Err(CatalogError::PolicyDenied(_))
+    ));
+
+    // Explicitly allowing `openrouter/anthropic/*` permits OpenRouter Anthropic routes cleanly.
+    let mut explicit_or_policy = ModelRoutingPolicy::default();
+    explicit_or_policy.enabled_models = vec!["openrouter/anthropic/*".to_owned()];
+    let explicit_or = ModelRoleResolver::from_bundled(explicit_or_policy);
+    let selected = explicit_or
+        .resolve("openrouter/anthropic/claude-sonnet-4-6:nitro")
+        .unwrap();
+    assert_eq!(selected.model.provider, "openrouter");
+    assert_eq!(selected.model.id, "anthropic/claude-sonnet-4-6:nitro");
+}
+
+#[test]
+fn unprefixed_openrouter_suffix_and_single_provider_substring_resolve_cleanly() {
+    // Both direct `anthropic` and `openrouter` are allowed: unprefixed `:nitro` and `@upstream`
+    // MUST route to OpenRouter instead of failing with InvalidArgument on direct `anthropic`.
+    let resolver = ModelRoleResolver::from_bundled(ModelRoutingPolicy::default());
+    let unprefixed_nitro = resolver
+        .resolve("anthropic/claude-sonnet-4-6:nitro")
+        .unwrap();
+    assert_eq!(unprefixed_nitro.model.provider, "openrouter");
+    assert_eq!(
+        unprefixed_nitro.model.id,
+        "anthropic/claude-sonnet-4-6:nitro"
+    );
+    assert_eq!(unprefixed_nitro.route_suffix.as_deref(), Some("nitro"));
+    assert_eq!(
+        unprefixed_nitro.match_kind,
+        ModelMatchKind::OpenRouterRouteVariant
+    );
+
+    let unprefixed_pin = resolver
+        .resolve("anthropic/claude-sonnet-4-6@anthropic")
+        .unwrap();
+    assert_eq!(unprefixed_pin.model.provider, "openrouter");
+    assert_eq!(unprefixed_pin.upstream_pin.as_deref(), Some("anthropic"));
+    assert_eq!(
+        unprefixed_pin.match_kind,
+        ModelMatchKind::OpenRouterRouteVariant
+    );
+
+    // Single-provider allowlist: `provider/substring` MUST strip `provider/` and match `substring`.
+    let mut single_provider_policy = ModelRoutingPolicy::default();
+    single_provider_policy.enabled_models = vec!["anthropic/*".to_owned()];
+    let single_provider_resolver = ModelRoleResolver::from_bundled(single_provider_policy);
+    let sub = single_provider_resolver
+        .resolve("anthropic/sonnet-4")
+        .unwrap();
+    assert_eq!(sub.model.provider, "anthropic");
+    assert_eq!(sub.model.id, "claude-sonnet-4-6");
+    assert_eq!(sub.match_kind, ModelMatchKind::Substring);
+}
+
+#[test]
+fn discovery_parsers_clear_text_capability_for_image_or_audio_only_models() {
+    let payload = serde_json::to_vec(&json!({
+        "data": [
+            {
+                "id": "acme/image-only-1",
+                "architecture": { "input_modalities": ["image"] }
+            },
+            {
+                "id": "acme/audio-only-1",
+                "architecture": { "input_modalities": ["audio"] }
+            },
+            {
+                "id": "acme/text-and-image-1",
+                "architecture": { "input_modalities": ["text", "image"] }
+            }
+        ]
+    }))
+    .unwrap();
+
+    let models = parse_openai_models_response("openrouter", &payload).unwrap();
+    assert_eq!(models.len(), 3);
+    assert!(!models[0].capabilities.text);
+    assert!(models[0].capabilities.vision);
+    assert!(!models[1].capabilities.text);
+    assert!(models[1].capabilities.audio);
+    assert!(models[2].capabilities.text);
+    assert!(models[2].capabilities.vision);
+}

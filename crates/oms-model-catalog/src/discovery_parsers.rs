@@ -438,12 +438,14 @@ fn strip_google_model_prefix(raw: &str) -> &str {
 
 fn apply_modality_list(capabilities: &mut ModelCapabilities, modalities: &[Value]) {
     let mut saw_any = false;
+    let mut saw_text = false;
     for entry in modalities {
         let Some(kind) = entry.as_str() else {
             continue;
         };
         saw_any = true;
         if kind.eq_ignore_ascii_case("text") {
+            saw_text = true;
             capabilities.text = true;
         } else if kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("vision") {
             capabilities.vision = true;
@@ -451,7 +453,7 @@ fn apply_modality_list(capabilities: &mut ModelCapabilities, modalities: &[Value
             capabilities.audio = true;
         }
     }
-    if saw_any && !capabilities.text {
+    if saw_any && !saw_text {
         capabilities.text = false;
     }
 }

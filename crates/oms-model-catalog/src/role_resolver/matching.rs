@@ -222,20 +222,26 @@ pub(super) fn best_fuzzy_match<'pool>(
 }
 
 pub(super) fn matches_any_pattern(patterns: &[String], model: &CatalogModel) -> bool {
-    let qualified = model.qualified_id().to_ascii_lowercase();
+    let qualified = format!(
+        "{}/{}",
+        normalize_provider_id(&model.provider),
+        model.id.to_ascii_lowercase()
+    );
     let bare = model.id.to_ascii_lowercase();
     patterns.iter().any(|pattern| {
         let lower_pat = pattern.trim().to_ascii_lowercase();
         if lower_pat.is_empty() {
             return false;
         }
-        // Normalize provider alias prefix in patterns like `amazon-bedrock/*`.
-        let normalized_pat = if let Some((prov, rest)) = lower_pat.split_once('/') {
-            format!("{}/{rest}", normalize_provider_id(prov))
+        // Provider-qualified patterns (containing `/`) MUST match only against `provider/id`,
+        // never against `bare`, so direct-provider allowlists like `anthropic/*` or
+        // `openai/gpt-5.4` cannot be bypassed via OpenRouter model IDs (`openrouter/anthropic/...`).
+        if let Some((prov, rest)) = lower_pat.split_once('/') {
+            let normalized_pat = format!("{}/{rest}", normalize_provider_id(prov));
+            wildcard_match(&normalized_pat, &qualified)
         } else {
-            lower_pat
-        };
-        wildcard_match(&normalized_pat, &qualified) || wildcard_match(&normalized_pat, &bare)
+            wildcard_match(&lower_pat, &qualified) || wildcard_match(&lower_pat, &bare)
+        }
     })
 }
 
