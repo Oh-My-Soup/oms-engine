@@ -93,9 +93,22 @@ pub fn execute_two_phase_session_move(
         dest_node_id,
         Some(observed.lease_epoch),
     )?;
-    coordinator.register_pending_move(&prepared_src)?;
-    let prepared_dst =
-        prepare_dest_move_in_checked(coordinator, dest, tx_id, &prepared_src.bundle)?;
+    let registered = coordinator.register_pending_move(&prepared_src)?;
+    let staged_dest_prepare_epoch = if registered.decision == CoordinatorDecision::Commit {
+        // Coordinator already decided `Commit` for this unfinished move; skip re-preparing `dest`
+        // and roll forward idempotently through commit and source finalization.
+        let dest_pre_obs = inspect_node_session_state(dest, session_id, false)?;
+        match &dest_pre_obs {
+            Some(dest_obs) if dest_obs.move_state == MoveState::PreparedInbound => {
+                LeaseEpoch::new(dest_obs.lease_epoch)
+            }
+            Some(dest_obs) => LeaseEpoch::new(dest_obs.lease_epoch.saturating_sub(1).max(1)),
+            None => LeaseEpoch::new(registered.dest_lease_epoch.max(1)),
+        }
+    } else {
+        prepare_dest_move_in_checked(coordinator, dest, tx_id, &prepared_src.bundle)?
+            .dest_lease_epoch
+    };
     let coord_rec =
         coordinator.record_commit_decision(source, dest, tx_id, session_id, new_dest_writer)?;
     let dest_header = commit_dest_move_in(coordinator, dest, tx_id, session_id, new_dest_writer)?;
@@ -110,7 +123,7 @@ pub fn execute_two_phase_session_move(
         snapshot_digest: prepared_src.snapshot_digest(),
         snapshot_digest_hex: prepared_src.snapshot_digest_hex,
         source_final_epoch: prepared_src.source_lease_epoch,
-        staged_dest_prepare_epoch: prepared_dst.dest_lease_epoch,
+        staged_dest_prepare_epoch,
         dest_active_epoch: dest_header.lease_epoch,
         dest_lease_holder: dest_header.lease_holder,
         dest_header,

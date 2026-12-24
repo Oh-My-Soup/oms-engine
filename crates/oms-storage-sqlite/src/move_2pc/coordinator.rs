@@ -199,6 +199,13 @@ impl TwoPhaseMoveCoordinator {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&tx, session_id)? {
+            if max_committed.as_u64() > tx_id.as_u64() {
+                return Err(SessionMoveError::CommitAlreadyDecided {
+                    tx_id: tx_id.as_u64(),
+                });
+            }
+        }
         match load_coordinator_tx_conn(&tx, tx_id.as_u64())? {
             Some(existing)
                 if existing.session_id != session_id
@@ -256,7 +263,6 @@ impl TwoPhaseMoveCoordinator {
         if tx_id.as_u64() == 0 {
             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
         }
-        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let conn = self.lock_conn()?;
         if let Some(existing) = load_coordinator_tx_conn(&conn, tx_id.as_u64())? {
             if existing.session_id != session_id {
@@ -276,9 +282,8 @@ impl TwoPhaseMoveCoordinator {
                 CoordinatorDecision::Pending => {}
             }
         }
-        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&conn, session_id_i64)?
-        {
-            if tx_id.as_u64() <= max_committed {
+        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&conn, session_id)? {
+            if tx_id.as_u64() <= max_committed.as_u64() {
                 return Err(SessionMoveError::CommitAlreadyDecided {
                     tx_id: tx_id.as_u64(),
                 });
@@ -294,11 +299,9 @@ impl TwoPhaseMoveCoordinator {
         tx_id: MoveTxId,
         session_id: SessionId,
     ) -> Result<(), SessionMoveError> {
-        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let conn = self.lock_conn()?;
-        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&conn, session_id_i64)?
-        {
-            if max_committed > tx_id.as_u64() {
+        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&conn, session_id)? {
+            if max_committed.as_u64() > tx_id.as_u64() {
                 return Err(SessionMoveError::CommitAlreadyDecided {
                     tx_id: tx_id.as_u64(),
                 });
@@ -453,14 +456,13 @@ impl TwoPhaseMoveCoordinator {
         let src_obs = inspect_node_session_state(source, session_id, true)?;
         let dst_obs = inspect_node_session_state(dest, session_id, true)?;
 
-        let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&tx, session_id_i64)? {
-            if max_committed > tx_id.as_u64() {
+        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&tx, session_id)? {
+            if max_committed.as_u64() > tx_id.as_u64() {
                 return Err(SessionMoveError::CommitAlreadyDecided {
                     tx_id: tx_id.as_u64(),
                 });
@@ -838,8 +840,9 @@ fn initialize_coordinator_schema(conn: &Connection) -> Result<(), SdkError> {
 
 fn load_max_committed_tx_for_session_conn(
     conn: &Connection,
-    session_id_i64: i64,
-) -> Result<Option<u64>, SessionMoveError> {
+    session_id: SessionId,
+) -> Result<Option<MoveTxId>, SessionMoveError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let max_opt: Option<i64> = conn
         .query_row(
             "SELECT MAX(tx_id) FROM move_2pc_transactions
@@ -849,7 +852,7 @@ fn load_max_committed_tx_for_session_conn(
         )
         .map_err(sqlite_err)?;
     match max_opt {
-        Some(max_i64) => Ok(Some(i64_to_u64(max_i64, "tx_id")?)),
+        Some(max_i64) => Ok(Some(MoveTxId::new(i64_to_u64(max_i64, "tx_id")?))),
         None => Ok(None),
     }
 }

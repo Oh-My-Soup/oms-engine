@@ -184,7 +184,7 @@ pub fn commit_dest_move_in(
         ));
     }
 
-    check_tx_not_completed_or_superseded_conn(&tx, session_id_i64, tx_id.as_u64())?;
+    check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id)?;
 
     let (staged_rev, staged_digest) =
         compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::CURRENT)?;
@@ -285,12 +285,7 @@ pub fn commit_dest_move_in(
         ));
     }
 
-    record_node_tx_outcome_tx(
-        &tx,
-        session_id_i64,
-        tx_id.as_u64(),
-        RecordedTxOutcome::Committed,
-    )?;
+    record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Committed)?;
 
     tx.commit().map_err(sqlite_err)?;
     drop(conn);
@@ -464,12 +459,7 @@ pub fn finalize_source_moved_out(
         if changed != 1 {
             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
         }
-        record_node_tx_outcome_tx(
-            &tx,
-            session_id_i64,
-            tx_id.as_u64(),
-            RecordedTxOutcome::MovedOut,
-        )?;
+        record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::MovedOut)?;
     }
 
     tx.commit().map_err(sqlite_err)?;

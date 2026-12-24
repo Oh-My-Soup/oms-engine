@@ -454,7 +454,7 @@ pub fn prepare_dest_move_in(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
 
-    check_tx_not_completed_or_superseded_conn(&tx, session_id_i64, tx_id.as_u64())?;
+    check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id)?;
 
     let existing_session: Option<(i64, i64, i64, String)> = tx
         .query_row(

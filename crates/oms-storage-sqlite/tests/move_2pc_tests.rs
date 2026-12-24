@@ -2141,3 +2141,140 @@ async fn delayed_replayed_prepare_dest_cannot_resurrect_dual_active_split_brain(
         .update_title(&node3_fence, "sole active owner")
         .unwrap();
 }
+
+#[tokio::test]
+async fn execute_two_phase_session_move_rolls_forward_unfinished_commit() {
+    let bid = BranchId::new(1);
+    let writer_1 = EngineId::new(11);
+    let writer_2 = EngineId::new(22);
+    let writer_3 = EngineId::new(33);
+
+    // Case A: crash after `record_commit_decision`, before `commit_dest_move_in` (`dest` is still
+    // `PreparedInbound`, `source` is still `PreparingMove`).
+    {
+        let source = SqliteSessionStore::open_in_memory().unwrap();
+        let dest = SqliteSessionStore::open_in_memory().unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        let sid = SessionId::new(931);
+        seed_rich_session(&source, sid, bid, writer_1, LeaseEpoch::new(1)).await;
+
+        let tx_id = coordinator
+            .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+            .unwrap();
+        let prep_src =
+            prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep_src).unwrap();
+        let prep_dst = prepare_dest_move_in(&dest, tx_id, &prep_src.bundle).unwrap();
+        coordinator
+            .record_commit_decision(&source, &dest, tx_id, sid, writer_2)
+            .unwrap();
+
+        let report = execute_two_phase_session_move(
+            &coordinator,
+            &source,
+            &dest,
+            tx_id,
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            writer_2,
+        )
+        .expect("retrying unfinished Commit before commit_dest_move_in must roll forward");
+        assert_eq!(report.staged_dest_prepare_epoch, prep_dst.dest_lease_epoch);
+        assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+        assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+    }
+
+    // Case B: crash after `commit_dest_move_in`, before `finalize_source_moved_out` (`dest` is
+    // already `Active`, `source` is still `PreparingMove`).
+    {
+        let source = SqliteSessionStore::open_in_memory().unwrap();
+        let dest = SqliteSessionStore::open_in_memory().unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        let sid = SessionId::new(932);
+        seed_rich_session(&source, sid, bid, writer_1, LeaseEpoch::new(1)).await;
+
+        let tx_id = coordinator
+            .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+            .unwrap();
+        let prep_src =
+            prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep_src).unwrap();
+        prepare_dest_move_in(&dest, tx_id, &prep_src.bundle).unwrap();
+        coordinator
+            .record_commit_decision(&source, &dest, tx_id, sid, writer_2)
+            .unwrap();
+        commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_2).unwrap();
+
+        let report = execute_two_phase_session_move(
+            &coordinator,
+            &source,
+            &dest,
+            tx_id,
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            writer_2,
+        )
+        .expect("retrying unfinished Commit after commit_dest_move_in must finalize source");
+        assert_eq!(report.dest_lease_holder, writer_2);
+        assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+        assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+    }
+
+    // Case C: if `dest` committed `tx_1` and then moved onward to `node3` via `tx_2` while `node1`
+    // remained stuck in `PreparingMove`, retrying superseded `tx_1` MUST still fail closed.
+    {
+        let node1 = SqliteSessionStore::open_in_memory().unwrap();
+        let node2 = SqliteSessionStore::open_in_memory().unwrap();
+        let node3 = SqliteSessionStore::open_in_memory().unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        let sid = SessionId::new(933);
+        seed_rich_session(&node1, sid, bid, writer_1, LeaseEpoch::new(1)).await;
+
+        let tx_1 = coordinator
+            .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+            .unwrap();
+        let prep_src =
+            prepare_source_move_out(&node1, tx_1, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep_src).unwrap();
+        prepare_dest_move_in(&node2, tx_1, &prep_src.bundle).unwrap();
+        coordinator
+            .record_commit_decision(&node1, &node2, tx_1, sid, writer_2)
+            .unwrap();
+        commit_dest_move_in(&coordinator, &node2, tx_1, sid, writer_2).unwrap();
+        // Deliberately skip `finalize_source_moved_out` on `node1`, then move `node2 -> node3`.
+        let tx_2 = coordinator
+            .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(3))
+            .unwrap();
+        execute_two_phase_session_move(
+            &coordinator,
+            &node2,
+            &node3,
+            tx_2,
+            sid,
+            NodeId::new(2),
+            NodeId::new(3),
+            writer_3,
+        )
+        .unwrap();
+
+        let err = execute_two_phase_session_move(
+            &coordinator,
+            &node1,
+            &node2,
+            tx_1,
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            writer_2,
+        )
+        .expect_err("superseded tx_1 must fail closed even if node1 remained PreparingMove");
+        assert!(
+            matches!(err, SessionMoveError::CommitAlreadyDecided { tx_id } if tx_id == tx_1.as_u64()),
+            "expected CommitAlreadyDecided for tx_1, got {err:?}"
+        );
+        assert_eq!(node2.move_state(sid).unwrap(), MoveState::MovedOut);
+        assert_eq!(node3.move_state(sid).unwrap(), MoveState::Active);
+    }
+}

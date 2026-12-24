@@ -322,13 +322,13 @@ pub fn abort_two_phase_move(
     };
 
     // Step 2: Clean staged inbound payload rows on `dest` and mark `AbortedInbound` (`lease_valid = 0`).
-    clean_and_mark_dest_aborted_inbound(dest, session_id, tx_id.as_u64())?;
+    clean_and_mark_dest_aborted_inbound(dest, session_id, tx_id)?;
 
     // Step 3: Restore `source` to `Active` with `lease_valid = 1` and bumped `lease_epoch`!
     let restored_header = restore_source_after_abort(
         source,
         session_id,
-        tx_id.as_u64(),
+        tx_id,
         effective_writer,
         target_restored_epoch,
     )?;
@@ -395,10 +395,10 @@ fn load_session_header_sync(
 fn clean_and_mark_dest_aborted_inbound(
     dest: &SqliteSessionStore,
     session_id: SessionId,
-    tx_id: u64,
+    tx_id: MoveTxId,
 ) -> Result<(), SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-    let tx_id_i64 = u64_to_i64(tx_id, "move_tx_id")?;
+    let tx_id_i64 = u64_to_i64(tx_id.as_u64(), "move_tx_id")?;
     let mut conn = dest.lock_conn()?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -425,12 +425,14 @@ fn clean_and_mark_dest_aborted_inbound(
     let meta = load_node_move_meta_conn(&tx, session_id_i64)?;
 
     let owned_by_tx = meta.as_ref().is_some_and(|node_meta| {
-        node_meta.role == NodeRole::Destination && node_meta.active_tx_id == Some(tx_id)
-    }) && (obs_move_tx_id.is_none() || obs_move_tx_id == Some(tx_id));
+        node_meta.role == NodeRole::Destination && node_meta.active_tx_id == Some(tx_id.as_u64())
+    }) && (obs_move_tx_id.is_none() || obs_move_tx_id == Some(tx_id.as_u64()));
 
     if owned_by_tx {
         if move_state == MoveState::Active {
-            return Err(SessionMoveError::CommitAlreadyDecided { tx_id });
+            return Err(SessionMoveError::CommitAlreadyDecided {
+                tx_id: tx_id.as_u64(),
+            });
         }
         if matches!(
             move_state,
@@ -450,7 +452,7 @@ fn clean_and_mark_dest_aborted_inbound(
             if changed != 1 {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
             }
-            record_node_tx_outcome_tx(&tx, session_id_i64, tx_id, RecordedTxOutcome::Aborted)?;
+            record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Aborted)?;
         }
     }
 
@@ -461,12 +463,12 @@ fn clean_and_mark_dest_aborted_inbound(
 fn restore_source_after_abort(
     source: &SqliteSessionStore,
     session_id: SessionId,
-    tx_id: u64,
+    tx_id: MoveTxId,
     restored_writer: EngineId,
     restored_epoch: u64,
 ) -> Result<SessionHeader, SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-    let tx_id_i64 = u64_to_i64(tx_id, "move_tx_id")?;
+    let tx_id_i64 = u64_to_i64(tx_id.as_u64(), "move_tx_id")?;
     let mut conn = source.lock_conn()?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -514,9 +516,9 @@ fn restore_source_after_abort(
         MoveState::PreparingMove => {
             // Both rows must name this transaction, so that a newer prepared move is never undone.
             let meta_matches = meta_opt.as_ref().is_some_and(|meta| {
-                meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id)
+                meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64())
             });
-            if obs_move_tx_id != Some(tx_id) || !meta_matches {
+            if obs_move_tx_id != Some(tx_id.as_u64()) || !meta_matches {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
             }
             if restored_epoch <= obs_epoch {
@@ -571,13 +573,13 @@ fn restore_source_after_abort(
                     &meta.snapshot_digest_hex,
                 )?;
             }
-            record_node_tx_outcome_tx(&tx, session_id_i64, tx_id, RecordedTxOutcome::Aborted)?;
+            record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Aborted)?;
 
             tx.commit().map_err(sqlite_err)?;
             Ok(header)
         }
         MoveState::Active => {
-            if obs_move_tx_id.is_some() && obs_move_tx_id != Some(tx_id) {
+            if obs_move_tx_id.is_some() && obs_move_tx_id != Some(tx_id.as_u64()) {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
             }
             // Never rewind lease_epoch or resurrect an invalidated lease on an Active session.
@@ -591,7 +593,7 @@ fn restore_source_after_abort(
             // and `obs_epoch >= restored_epoch`.
             if obs_epoch >= restored_epoch {
                 if let Some(meta) = meta_opt {
-                    if meta.active_tx_id == Some(tx_id) {
+                    if meta.active_tx_id == Some(tx_id.as_u64()) {
                         upsert_node_move_meta_tx(
                             &tx,
                             session_id_i64,
@@ -609,7 +611,7 @@ fn restore_source_after_abort(
             }
 
             if let Some(ref meta) = meta_opt {
-                if meta.active_tx_id.is_some() && meta.active_tx_id != Some(tx_id) {
+                if meta.active_tx_id.is_some() && meta.active_tx_id != Some(tx_id.as_u64()) {
                     return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
                 }
             }
@@ -661,7 +663,7 @@ fn restore_source_after_abort(
                     &meta.snapshot_digest_hex,
                 )?;
             }
-            record_node_tx_outcome_tx(&tx, session_id_i64, tx_id, RecordedTxOutcome::Aborted)?;
+            record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Aborted)?;
 
             tx.commit().map_err(sqlite_err)?;
             Ok(header)
