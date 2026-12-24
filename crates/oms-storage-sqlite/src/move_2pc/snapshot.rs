@@ -6,15 +6,15 @@ use oms_contracts::{
     BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt, JournalEntry,
     RetentionRecord, RetentionStatus, SessionHeader, SessionId,
 };
-use oms_move_kernel::PayloadDigest256;
+use oms_move_kernel::{MoveTxId, NodeId, PayloadDigest256};
 use oms_sdk::SdkError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
 use super::{
     bundle::{
-        SessionMoveBlob, SessionMoveBundle, SessionMoveReceiptRecord, SnapshotVersion,
-        compute_canonical_snapshot_digest,
+        BlobScopeGrants, SessionMoveBlob, SessionMoveBundle, SessionMoveReceiptRecord,
+        SnapshotVersion, compute_canonical_snapshot_digest,
     },
     error::SessionMoveError,
 };
@@ -49,13 +49,18 @@ type AuthoritativeSessionState = (
     BTreeMap<String, ExecutionContextScope>,
 );
 
+pub(super) struct BundleExportContext {
+    pub(super) tx_id: MoveTxId,
+    pub(super) source_node_id: NodeId,
+    pub(super) dest_node_id: NodeId,
+    pub(super) source_pre_prepare_epoch: u64,
+}
+
 pub(super) fn export_session_move_bundle_conn(
     conn: &Connection,
     session_id: SessionId,
-    tx_id: u64,
-    source_node_id: u64,
-    dest_node_id: u64,
-    source_pre_prepare_epoch: u64,
+    context: &BundleExportContext,
+    scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<SessionMoveBundle, SessionMoveError> {
     let (
         header,
@@ -68,7 +73,7 @@ pub(super) fn export_session_move_bundle_conn(
         replay_attachments,
         id_counters,
         retention_scopes,
-    ) = read_authoritative_session_state_conn(conn, session_id)?;
+    ) = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
 
     let digest = compute_canonical_snapshot_digest(
         SnapshotVersion::CURRENT,
@@ -87,10 +92,10 @@ pub(super) fn export_session_move_bundle_conn(
     let snapshot_digest_hex = hex::encode(snapshot_digest_bytes);
 
     Ok(SessionMoveBundle {
-        tx_id,
-        source_node_id,
-        dest_node_id,
-        source_pre_prepare_epoch,
+        tx_id: context.tx_id.as_u64(),
+        source_node_id: context.source_node_id.as_u64(),
+        dest_node_id: context.dest_node_id.as_u64(),
+        source_pre_prepare_epoch: context.source_pre_prepare_epoch,
         header,
         title,
         transcript_arena,
@@ -111,9 +116,11 @@ pub(super) fn has_outdated_snapshot_digest(
     conn: &Connection,
     session_id: SessionId,
     digest: &PayloadDigest256,
+    scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<bool, SessionMoveError> {
     for version in SnapshotVersion::OUTDATED {
-        if compute_session_snapshot_from_conn(conn, session_id, version)?.1 == *digest {
+        if compute_session_snapshot_from_conn(conn, session_id, version, scope_grants)?.1 == *digest
+        {
             return Ok(true);
         }
     }
@@ -124,6 +131,7 @@ pub(super) fn compute_session_snapshot_from_conn(
     conn: &Connection,
     session_id: SessionId,
     version: SnapshotVersion,
+    scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<(u64, PayloadDigest256), SessionMoveError> {
     let (
         header,
@@ -136,7 +144,7 @@ pub(super) fn compute_session_snapshot_from_conn(
         replay_attachments,
         id_counters,
         retention_scopes,
-    ) = read_authoritative_session_state_conn(conn, session_id)?;
+    ) = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
 
     let digest = compute_canonical_snapshot_digest(
         version,
@@ -157,6 +165,7 @@ pub(super) fn compute_session_snapshot_from_conn(
 fn read_authoritative_session_state_conn(
     conn: &Connection,
     session_id: SessionId,
+    scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<AuthoritativeSessionState, SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let session_row: Option<(String, Option<String>, i64)> = conn
@@ -306,12 +315,28 @@ fn read_authoritative_session_state_conn(
     for blob_ref_str in candidate_blob_refs {
         let Some(StoredBlob {
             sha256_hex,
-            scopes,
+            mut scopes,
             bytes,
         }) = load_blob_in_scopes(conn, &blob_ref_str, &allowed_scopes)?
         else {
             continue;
         };
+
+        if let Some(grants) = scope_grants {
+            let granted_for_blob = grants.get(&blob_ref_str);
+            scopes.retain(|scope| {
+                is_session_owned_blob_scope(
+                    session_id,
+                    &header.context_scope,
+                    scope,
+                    &sess_scope,
+                    &ctx_scope,
+                ) || granted_for_blob.is_some_and(|allowed| allowed.contains(scope))
+            });
+            if scopes.is_empty() {
+                continue;
+            }
+        }
 
         let digest = ContentDigest::from_hex(&sha256_hex).map_err(SdkError::from)?;
         let Ok((canonical_ref, computed_hex)) = verify_digest_and_blob_ref(&digest, &bytes) else {
@@ -385,6 +410,28 @@ fn read_authoritative_session_state_conn(
         id_counters,
         retention_scopes,
     ))
+}
+
+/// Return whether `scope` belongs exclusively to `session_id` (and is therefore fenced against
+/// concurrent writes while `session_id` is frozen or staged).
+fn is_session_owned_blob_scope(
+    session_id: SessionId,
+    context_scope: &ExecutionContextScope,
+    scope: &str,
+    sess_scope: &str,
+    ctx_scope: &str,
+) -> bool {
+    if scope == sess_scope {
+        return true;
+    }
+    scope == ctx_scope
+        && matches!(
+            context_scope,
+            ExecutionContextScope::Session {
+                session_id: sid,
+                ..
+            } if *sid == session_id
+        )
 }
 
 pub(super) fn stage_transcript_arena_tx(

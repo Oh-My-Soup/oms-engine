@@ -16,8 +16,9 @@ use super::{
     error::SessionMoveError,
     kernel_view::{build_committed_machine_view, build_pending_p1_machine, ensure_machine_inv},
     node_state::{
-        NodeRole, RecordedTxOutcome, find_node_meta_by_active_tx, inspect_node_session_state,
-        load_node_move_meta_conn, record_node_tx_outcome_tx, upsert_node_move_meta_tx,
+        NodeMoveMetaWrite, NodeRole, RecordedTxOutcome, find_node_meta_by_active_tx,
+        inspect_node_session_state, load_node_move_meta_conn, record_node_tx_outcome_tx,
+        upsert_node_move_meta_tx,
     },
     snapshot::purge_session_child_rows_and_blobs_tx,
 };
@@ -564,13 +565,16 @@ fn restore_source_after_abort(
             if let Some(meta) = meta_opt {
                 upsert_node_move_meta_tx(
                     &tx,
-                    session_id_i64,
-                    meta.local_node_id,
-                    NodeRole::Source,
-                    None,
-                    None,
-                    meta.snapshot_revision,
-                    &meta.snapshot_digest_hex,
+                    &NodeMoveMetaWrite {
+                        session_id_i64,
+                        local_node_id: meta.local_node_id,
+                        role: NodeRole::Source,
+                        active_tx_id: None,
+                        peer_node_id: None,
+                        snapshot_revision: meta.snapshot_revision,
+                        snapshot_digest_hex: &meta.snapshot_digest_hex,
+                        blob_scope_grants: None,
+                    },
                 )?;
             }
             record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Aborted)?;
@@ -596,13 +600,16 @@ fn restore_source_after_abort(
                     if meta.active_tx_id == Some(tx_id.as_u64()) {
                         upsert_node_move_meta_tx(
                             &tx,
-                            session_id_i64,
-                            meta.local_node_id,
-                            NodeRole::Source,
-                            None,
-                            None,
-                            meta.snapshot_revision,
-                            &meta.snapshot_digest_hex,
+                            &NodeMoveMetaWrite {
+                                session_id_i64,
+                                local_node_id: meta.local_node_id,
+                                role: NodeRole::Source,
+                                active_tx_id: None,
+                                peer_node_id: None,
+                                snapshot_revision: meta.snapshot_revision,
+                                snapshot_digest_hex: &meta.snapshot_digest_hex,
+                                blob_scope_grants: None,
+                            },
                         )?;
                     }
                 }
@@ -654,13 +661,16 @@ fn restore_source_after_abort(
             if let Some(meta) = meta_opt {
                 upsert_node_move_meta_tx(
                     &tx,
-                    session_id_i64,
-                    meta.local_node_id,
-                    NodeRole::Source,
-                    None,
-                    None,
-                    meta.snapshot_revision,
-                    &meta.snapshot_digest_hex,
+                    &NodeMoveMetaWrite {
+                        session_id_i64,
+                        local_node_id: meta.local_node_id,
+                        role: NodeRole::Source,
+                        active_tx_id: None,
+                        peer_node_id: None,
+                        snapshot_revision: meta.snapshot_revision,
+                        snapshot_digest_hex: &meta.snapshot_digest_hex,
+                        blob_scope_grants: None,
+                    },
                 )?;
             }
             record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Aborted)?;

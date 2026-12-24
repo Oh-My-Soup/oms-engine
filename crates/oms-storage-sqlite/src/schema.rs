@@ -299,7 +299,8 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             peer_node_id        INTEGER CHECK (peer_node_id IS NULL OR peer_node_id >= 1),
             snapshot_revision   INTEGER NOT NULL CHECK (snapshot_revision >= 0),
             snapshot_digest_hex TEXT NOT NULL CHECK (length(snapshot_digest_hex) = 64),
-            updated_at          INTEGER NOT NULL
+            updated_at          INTEGER NOT NULL,
+            blob_scopes_json    TEXT
         );
 
         -- 8. Provider replay attachments of completed exchanges (RFC-0001 §4.4 Slot 1).
@@ -425,6 +426,7 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
         let receipt_cols = table_columns(conn, "injection_receipts")?;
         let blob_scope_cols = table_columns(conn, "blob_scopes")?;
         let outbox_cols = table_columns(conn, "retention_outbox")?;
+        let move_state_cols = table_columns(conn, "session_move_node_state")?;
         let session_migrations: &[(&str, &str)] = &[
             (
                 "move_tx_id",
@@ -516,6 +518,12 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
         if !outbox_cols.contains("scope_json") {
             conn.execute_batch("ALTER TABLE retention_outbox ADD COLUMN scope_json TEXT;")
                 .map_err(sqlite_err)?;
+        }
+        if !move_state_cols.contains("blob_scopes_json") {
+            conn.execute_batch(
+                "ALTER TABLE session_move_node_state ADD COLUMN blob_scopes_json TEXT;",
+            )
+            .map_err(sqlite_err)?;
         }
         // Records of older versions belong to the scope that their session still has. An older
         // version can write more of them later, so this runs at every start.

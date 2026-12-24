@@ -1,5 +1,7 @@
 //! Phase 1: freeze the source and stage the snapshot on the destination.
 
+use std::collections::HashSet;
+
 use oms_contracts::{LeaseEpoch, SessionHeader, SessionId};
 use oms_move_kernel::{
     CoordinatorDecision, DestNodeState, LeaseEpoch as KernelLeaseEpoch, Move2pcMachine,
@@ -11,17 +13,18 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use super::{
     bundle::{
         PreparedDestMove, PreparedSourceMove, SessionMoveBundle, SnapshotVersion,
-        parse_and_verify_declared_bundle_digest, verify_bundle_blob_integrity,
+        blob_scope_grants_from_blobs, parse_and_verify_declared_bundle_digest,
+        verify_bundle_blob_integrity,
     },
     coordinator::TwoPhaseMoveCoordinator,
     error::SessionMoveError,
     kernel_view::{build_pending_p1_machine, ensure_lease_epoch, ensure_machine_inv},
     node_state::{
-        NodeRole, check_tx_not_completed_or_superseded_conn, load_node_move_meta_conn,
-        upsert_node_move_meta_tx,
+        NodeMoveMetaWrite, NodeRole, check_tx_not_completed_or_superseded_conn,
+        load_node_move_meta_conn, upsert_node_move_meta_tx,
     },
     snapshot::{
-        compute_session_snapshot_from_conn, export_session_move_bundle_conn,
+        BundleExportContext, compute_session_snapshot_from_conn, export_session_move_bundle_conn,
         has_outdated_snapshot_digest, purge_session_rows_tx, stage_execution_journal_tx,
         stage_injection_receipts_tx, stage_replay_state_tx, stage_retention_outbox_tx,
         stage_transcript_arena_tx,
@@ -204,13 +207,17 @@ pub(super) fn freeze_source(
         ensure_lease_epoch(session_id, observed_epoch, idemp_epoch)?;
 
         let pre_prepare_epoch = observed_epoch.saturating_sub(1).max(1);
+        let export_context = BundleExportContext {
+            tx_id,
+            source_node_id,
+            dest_node_id,
+            source_pre_prepare_epoch: pre_prepare_epoch,
+        };
         let bundle = export_session_move_bundle_conn(
             &tx,
             session_id,
-            tx_id.as_u64(),
-            source_node_id.as_u64(),
-            dest_node_id.as_u64(),
-            pre_prepare_epoch,
+            &export_context,
+            meta.blob_scope_grants.as_ref(),
         )?;
         if bundle.snapshot_digest() != meta.snapshot_digest {
             if bundle.has_outdated_digest(&meta.snapshot_digest)? {
@@ -285,15 +292,15 @@ pub(super) fn freeze_source(
         }
     }
 
-    let mut bundle = export_session_move_bundle_conn(
-        &tx,
-        session_id,
-        tx_id.as_u64(),
-        source_node_id.as_u64(),
-        dest_node_id.as_u64(),
-        observed_epoch,
-    )?;
+    let export_context = BundleExportContext {
+        tx_id,
+        source_node_id,
+        dest_node_id,
+        source_pre_prepare_epoch: observed_epoch,
+    };
+    let mut bundle = export_session_move_bundle_conn(&tx, session_id, &export_context, None)?;
     let snapshot_digest = bundle.snapshot_digest();
+    let blob_scope_grants = blob_scope_grants_from_blobs(&bundle.blobs);
 
     let existing_active_tx = match &existing_meta {
         Some(meta) if meta.role == NodeRole::Source => meta.active_tx_id.map(MoveTxId::new),
@@ -368,13 +375,16 @@ pub(super) fn freeze_source(
 
     upsert_node_move_meta_tx(
         &tx,
-        session_id_i64,
-        source_node_id.as_u64(),
-        NodeRole::Source,
-        Some(tx_id.as_u64()),
-        Some(dest_node_id.as_u64()),
-        observed_rev,
-        &bundle.snapshot_digest_hex,
+        &NodeMoveMetaWrite {
+            session_id_i64,
+            local_node_id: source_node_id.as_u64(),
+            role: NodeRole::Source,
+            active_tx_id: Some(tx_id.as_u64()),
+            peer_node_id: Some(dest_node_id.as_u64()),
+            snapshot_revision: observed_rev,
+            snapshot_digest_hex: &bundle.snapshot_digest_hex,
+            blob_scope_grants: Some(&blob_scope_grants),
+        },
     )?;
 
     tx.commit().map_err(sqlite_err)?;
@@ -443,8 +453,15 @@ pub fn prepare_dest_move_in(
     let sess_scope = session_blob_scope(session_id);
     let ctx_scope = context_blob_scope(&bundle.header.context_scope);
 
-    // Pre-verify every blob's SHA-256 and scope authorization before touching SQLite rows!
+    // Pre-verify every blob's uniqueness, SHA-256, and scope authorization before touching SQLite rows!
+    let mut seen_blob_refs: HashSet<&str> = HashSet::with_capacity(bundle.blobs.len());
     for blob in &bundle.blobs {
+        if !seen_blob_refs.insert(blob.blob_ref.as_str()) {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "duplicate blob `{}` in move bundle",
+                blob.blob_ref
+            )));
+        }
         verify_bundle_blob_integrity(blob, &sess_scope, &ctx_scope)?;
     }
 
@@ -489,10 +506,19 @@ pub fn prepare_dest_move_in(
                 }
 
                 // Recompute both currently staged SQLite digest AND incoming retry bundle digest!
-                let (staged_rev, staged_digest) =
-                    compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::CURRENT)?;
+                let (staged_rev, staged_digest) = compute_session_snapshot_from_conn(
+                    &tx,
+                    session_id,
+                    SnapshotVersion::CURRENT,
+                    meta.blob_scope_grants.as_ref(),
+                )?;
                 if staged_digest != meta.snapshot_digest
-                    && has_outdated_snapshot_digest(&tx, session_id, &meta.snapshot_digest)?
+                    && has_outdated_snapshot_digest(
+                        &tx,
+                        session_id,
+                        &meta.snapshot_digest,
+                        meta.blob_scope_grants.as_ref(),
+                    )?
                 {
                     return Err(SessionMoveError::OutdatedSnapshot(session_id));
                 }
@@ -625,6 +651,20 @@ pub fn prepare_dest_move_in(
         }
     }
 
+    // Verify the incoming bundle's canonical digest (including every blob's intrinsic scope grants)
+    // before writing any blobs or session rows to destination SQLite!
+    let incoming_digest = bundle.compute_canonical_digest()?;
+    if incoming_digest != expected_digest {
+        if bundle.has_outdated_digest(&expected_digest)? {
+            return Err(SessionMoveError::OutdatedSnapshot(session_id));
+        }
+        return Err(SessionMoveError::DigestMismatch {
+            context: format!("incoming destination bundle for session {session_id}"),
+            expected: hex::encode(expected_digest.as_bytes()),
+            actual: hex::encode(incoming_digest.as_bytes()),
+        });
+    }
+
     // Build `Move2pcMachine` in verified `p1` (`source = PreparingMove`, `dest = Unallocated`)!
     let pre_src = SourceNodeState::new_active(
         source_node_id,
@@ -698,10 +738,17 @@ pub fn prepare_dest_move_in(
         bundle.id_counters,
     )?;
 
+    let bundle_grants = blob_scope_grants_from_blobs(&bundle.blobs);
+
     // 3. Recompute `(staged_rev, staged_digest)` directly from the staged SQLite rows on `dest`
-    //    and drive `Move2pcMachine::prepare_dest`! Any 1-byte mismatch aborts & rolls back `tx`!
-    let (staged_rev, staged_digest) =
-        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::CURRENT)?;
+    //    (excluding ambient destination-only blob scopes from unrelated sessions) and drive
+    //    `Move2pcMachine::prepare_dest`! Any 1-byte mismatch aborts & rolls back `tx`!
+    let (staged_rev, staged_digest) = compute_session_snapshot_from_conn(
+        &tx,
+        session_id,
+        SnapshotVersion::CURRENT,
+        Some(&bundle_grants),
+    )?;
     let dest_epoch = machine
         .prepare_dest(SessionRev::new(staged_rev), staged_digest)
         .map_err(|error| match error {
@@ -735,13 +782,16 @@ pub fn prepare_dest_move_in(
     let staged_digest_hex = hex::encode(staged_digest.as_bytes());
     upsert_node_move_meta_tx(
         &tx,
-        session_id_i64,
-        dest_node_id.as_u64(),
-        NodeRole::Destination,
-        Some(tx_id.as_u64()),
-        Some(source_node_id.as_u64()),
-        staged_rev,
-        &staged_digest_hex,
+        &NodeMoveMetaWrite {
+            session_id_i64,
+            local_node_id: dest_node_id.as_u64(),
+            role: NodeRole::Destination,
+            active_tx_id: Some(tx_id.as_u64()),
+            peer_node_id: Some(source_node_id.as_u64()),
+            snapshot_revision: staged_rev,
+            snapshot_digest_hex: &staged_digest_hex,
+            blob_scope_grants: Some(&bundle_grants),
+        },
     )?;
 
     tx.commit().map_err(sqlite_err)?;
