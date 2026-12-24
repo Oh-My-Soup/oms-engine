@@ -27,8 +27,9 @@ pub use account_tag::account_tag;
 pub use credential_bounds::CredentialBounds;
 pub use epochs::{LiveEpochFence, LiveEpochs};
 pub use fs_broker::{
-    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES,
-    DEFAULT_MAX_WRITE_BYTES,
+    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_GREP_MAX_FILE_BYTES, DEFAULT_MAX_LIST_ENTRIES,
+    DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_WRITE_BYTES, DEFAULT_WORKSPACE_HANDLE, MAX_EXTRA_ROOTS,
+    MAX_GLOB_RESULTS, MAX_GREP_FILES_SCANNED, MAX_GREP_MATCHES, RootRegistrationPolicy,
 };
 pub use http_broker::{
     BrokerSecretEntry, DEFAULT_CREDENTIAL_HEADER, DEFAULT_MAX_REDIRECTS,

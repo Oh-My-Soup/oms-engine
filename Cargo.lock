@@ -1539,14 +1539,18 @@ dependencies = [
 name = "oms-model-catalog"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "oms-contracts",
  "oms-platform-user",
  "oms-provider-openai",
  "oms-sdk",
  "oms-security-runtime",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "thiserror",
  "tokio",
  "url",
 ]
@@ -1584,9 +1588,11 @@ dependencies = [
 name = "oms-platform-user"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
  "libc",
  "tokio",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1686,8 +1692,10 @@ dependencies = [
  "async-trait",
  "oms-contracts",
  "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-redaction-kernel",
  "oms-sdk",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

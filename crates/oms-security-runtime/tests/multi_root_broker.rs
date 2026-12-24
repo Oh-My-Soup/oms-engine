@@ -1,0 +1,265 @@
+//! Multi-root `--add-dir` registration, `$HOME` protection, symlink rejection, `R13`
+//! default-deny boundaries, and confined `fs_stat`/`fs_glob`/`fs_grep` tests.
+
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    reason = "test code"
+)]
+
+use std::fs;
+
+use oms_contracts::{RelativeResourcePath, ResourceHandleId};
+use oms_sdk::{
+    HostCapProxy, HostFsEntryKind, HostFsGlobRequest, HostFsGrepRequest, HostFsReadRequest,
+    HostFsStatRequest, HostFsWriteRequest, SdkError,
+};
+use oms_security_runtime::{
+    ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, DEFAULT_WORKSPACE_HANDLE, LiveEpochFence,
+    RootRegistrationPolicy,
+};
+
+#[tokio::test]
+async fn repeatable_extra_roots_work_alongside_workspace_with_default_deny_writes() {
+    let base = tempfile::tempdir().unwrap();
+    let fake_home = base.path().join("home");
+    let workspace = fake_home.join("project");
+    let extra_docs = fake_home.join("docs");
+    let extra_shared = fake_home.join("shared");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::create_dir_all(&extra_docs).unwrap();
+    fs::create_dir_all(&extra_shared).unwrap();
+
+    fs::write(workspace.join("src/main.rs"), "fn main() { /* alpha */ }\n").unwrap();
+    fs::write(extra_docs.join("guide.md"), "OMS guide beta\n").unwrap();
+    fs::write(extra_shared.join("notes.txt"), "shared notes gamma\n").unwrap();
+
+    let epochs = LiveEpochFence::initial();
+    let broker = ConfinedFsCapBroker::new(epochs.clone());
+
+    let ws_policy = RootRegistrationPolicy::with_system_home_protection()
+        .with_protected_home_dir(&fake_home)
+        .with_write_enabled(DEFAULT_MAX_WRITE_BYTES);
+    let ws_handle = broker
+        .register_workspace_root(&workspace, &ws_policy)
+        .unwrap();
+    assert_eq!(ws_handle.as_str(), DEFAULT_WORKSPACE_HANDLE);
+    assert_eq!(broker.is_root_writable(&ws_handle), Some(true));
+
+    // Repeatable `--add-dir` defaults to read-only (`R13` default-deny!).
+    let extra_policy =
+        RootRegistrationPolicy::with_system_home_protection().with_protected_home_dir(&fake_home);
+    let extra_handles = broker
+        .register_extra_dirs(&[extra_docs, extra_shared], &extra_policy)
+        .unwrap();
+    assert_eq!(extra_handles.len(), 2);
+    assert_eq!(extra_handles[0].as_str(), "extra-1");
+    assert_eq!(extra_handles[1].as_str(), "extra-2");
+    assert_eq!(broker.is_root_writable(&extra_handles[0]), Some(false));
+    assert_eq!(broker.is_root_writable(&extra_handles[1]), Some(false));
+    assert_eq!(
+        broker.list_roots(),
+        vec![
+            ResourceHandleId::new("extra-1").unwrap(),
+            ResourceHandleId::new("extra-2").unwrap(),
+            ResourceHandleId::new("workspace").unwrap(),
+        ]
+    );
+
+    let live = epochs.current();
+    // Read across workspace and extra roots succeeds.
+    let doc_read = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: extra_handles[0].clone(),
+            relative_path: RelativeResourcePath::parse("guide.md").unwrap(),
+            offset: 0,
+            max_bytes: 1024,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(doc_read.content, b"OMS guide beta\n");
+
+    // Writing to read-only extra root fails closed (`R13`).
+    let write_err = broker
+        .fs_write(HostFsWriteRequest {
+            root_handle: extra_handles[0].clone(),
+            relative_path: RelativeResourcePath::parse("evil.txt").unwrap(),
+            content: b"nope".to_vec(),
+            create_parents: false,
+            overwrite: true,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(write_err, SdkError::CapabilityDenied(_)));
+
+    // Unregistered handle fails closed (`R13`).
+    let unknown_err = broker
+        .fs_read(HostFsReadRequest {
+            root_handle: ResourceHandleId::new("extra-99").unwrap(),
+            relative_path: RelativeResourcePath::parse("guide.md").unwrap(),
+            offset: 0,
+            max_bytes: 64,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown_err, SdkError::CapabilityDenied(_)));
+
+    // Confined `fs_stat`, `fs_glob`, and `fs_grep` work across roots with epoch enforcement.
+    let stat = broker
+        .fs_stat(HostFsStatRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::parse("src/main.rs").unwrap(),
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert!(stat.exists);
+    assert_eq!(stat.kind, Some(HostFsEntryKind::File));
+
+    let glob = broker
+        .fs_glob(HostFsGlobRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::root(),
+            pattern: "**/*.rs".to_owned(),
+            max_results: 16,
+            include_hidden: false,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(glob.entries.len(), 1);
+    assert_eq!(glob.entries[0].relative_path.as_str(), "src/main.rs");
+
+    let grep = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::root(),
+            pattern: "alpha".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: Some("*.rs".to_owned()),
+            max_matches: 16,
+            max_file_bytes: Some(1024 * 1024),
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(grep.matches.len(), 1);
+    assert_eq!(grep.matches[0].line_number, 1);
+
+    // Advancing lease epoch immediately rejects stale fs_stat/fs_glob/fs_grep requests!
+    epochs.bump_lease().unwrap();
+    let stale = broker
+        .fs_stat(HostFsStatRequest {
+            root_handle: ws_handle,
+            relative_path: RelativeResourcePath::parse("src/main.rs").unwrap(),
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, SdkError::StaleEpoch(_)));
+}
+
+#[test]
+fn extra_root_registration_blocks_home_oms_state_data_dir_and_symlinks() {
+    let base = tempfile::tempdir().unwrap();
+    let fake_home = base.path().join("home");
+    let oms_state = fake_home.join(".oms").join("agent");
+    let data_dir = base.path().join("oms-data");
+    let safe_dir = fake_home.join("safe-lib");
+    fs::create_dir_all(&oms_state).unwrap();
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&safe_dir).unwrap();
+
+    let policy = RootRegistrationPolicy::with_system_home_protection()
+        .with_protected_home_dir(&fake_home)
+        .with_protected_data_dir(&data_dir);
+    let broker = ConfinedFsCapBroker::new(LiveEpochFence::initial());
+
+    // Exact `$HOME` rejected.
+    let err_home = broker
+        .register_extra_root(
+            ResourceHandleId::new("bad-home").unwrap(),
+            &fake_home,
+            &policy,
+        )
+        .unwrap_err();
+    assert!(matches!(err_home, SdkError::CapabilityDenied(_)));
+
+    // Ancestor containing `$HOME` rejected.
+    let err_parent = broker
+        .register_extra_root(
+            ResourceHandleId::new("bad-parent").unwrap(),
+            base.path(),
+            &policy,
+        )
+        .unwrap_err();
+    assert!(matches!(err_parent, SdkError::CapabilityDenied(_)));
+
+    // `$HOME/.oms` credential/grant subtree rejected.
+    let err_oms = broker
+        .register_extra_root(
+            ResourceHandleId::new("bad-oms").unwrap(),
+            &oms_state,
+            &policy,
+        )
+        .unwrap_err();
+    assert!(matches!(err_oms, SdkError::CapabilityDenied(_)));
+
+    // Protected `--data-dir` rejected.
+    let err_data = broker
+        .register_extra_root(
+            ResourceHandleId::new("bad-data").unwrap(),
+            &data_dir,
+            &policy,
+        )
+        .unwrap_err();
+    assert!(matches!(err_data, SdkError::CapabilityDenied(_)));
+
+    // Atomic batch rejection: if one dir in `--add-dir` is unsafe, ZERO dirs are registered!
+    let batch_err = broker
+        .register_extra_dirs(&[safe_dir.clone(), fake_home.clone()], &policy)
+        .unwrap_err();
+    assert!(matches!(batch_err, SdkError::CapabilityDenied(_)));
+    assert_eq!(broker.list_roots(), Vec::<ResourceHandleId>::new());
+
+    // Symlink root pointing to a safe directory is still rejected fail-closed!
+    #[cfg(unix)]
+    {
+        let link_path = base.path().join("symlink-to-safe");
+        std::os::unix::fs::symlink(&safe_dir, &link_path).unwrap();
+        let err_symlink = broker
+            .register_extra_root(
+                ResourceHandleId::new("bad-link").unwrap(),
+                &link_path,
+                &policy,
+            )
+            .unwrap_err();
+        assert!(matches!(err_symlink, SdkError::CapabilityDenied(_)));
+    }
+
+    // Valid project-adjacent extra dir registers cleanly.
+    broker
+        .register_extra_root(ResourceHandleId::new("lib").unwrap(), &safe_dir, &policy)
+        .unwrap();
+    assert!(broker.has_root(&ResourceHandleId::new("lib").unwrap()));
+}
