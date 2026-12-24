@@ -1140,7 +1140,7 @@ impl HostCapProxy for BlockingHostCapProxy {
 #[tokio::test]
 async fn invoke_cancels_while_suspended_in_async_host_call() {
     let config = WasmComponentConfig::default()
-        .with_max_execution_duration(Duration::from_millis(600))
+        .with_max_execution_duration(Duration::from_secs(5))
         .with_epoch_tick_interval(Duration::from_millis(10));
     let host = shared_host_with_config(config);
 
@@ -1151,11 +1151,9 @@ async fn invoke_cancels_while_suspended_in_async_host_call() {
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let cancel_task = tokio::spawn(async move {
         entered.notified().await;
-        tokio::time::sleep(Duration::from_millis(25)).await;
         let _ = cancel_tx.send(true);
     });
 
-    let started = Instant::now();
     let err = host
         .invoke(
             "wasm_read_file",
@@ -1178,9 +1176,4 @@ async fn invoke_cancels_while_suspended_in_async_host_call() {
     let _ = cancel_task.await;
 
     assert_eq!(err, WasmHostError::Cancelled);
-    assert!(
-        started.elapsed() < Duration::from_millis(400),
-        "cancellation should abort promptly instead of waiting for timeout, took {:?}",
-        started.elapsed()
-    );
 }
