@@ -1,6 +1,9 @@
 //! Registered tools and the backends that run them.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use oms_contracts::{
     ArtifactDigest, AuthorizationDomain, CapabilitySpec, ConflictFootprint, ToolDescriptor,
@@ -171,13 +174,20 @@ impl ToolRegistry {
     }
 
     /// A module must not take over the name of a built-in tool or of a tool of another module,
-    /// because the user could no longer tell which code runs. It may replace its own tools.
+    /// because the user could no longer tell which code runs, nor declare duplicate tool names
+    /// within a single registration batch. It may replace its own tools across reloads.
     fn ensure_names_are_free<'a>(
         &self,
         module: &str,
         tool_ids: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), RuntimeError> {
+        let mut seen = BTreeSet::new();
         for tool_id in tool_ids {
+            if !seen.insert(tool_id) {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "module `{module}` reported duplicate tool `{tool_id}`"
+                )));
+            }
             let Some(existing) = self.tools.get(tool_id) else {
                 continue;
             };
@@ -391,5 +401,15 @@ mod tests {
         registry
             .ensure_names_are_free("test/first", ["custom_tool", "search"])
             .unwrap();
+    }
+
+    #[test]
+    fn module_cannot_register_duplicate_tool_ids_in_one_batch() {
+        let registry = ToolRegistry::new();
+        let err = registry
+            .ensure_names_are_free("test/dup", ["foo", "bar", "foo"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate tool `foo`"), "{err}");
     }
 }

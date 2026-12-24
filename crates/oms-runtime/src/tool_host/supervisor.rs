@@ -498,23 +498,16 @@ impl ToolHost {
                 let tools = host
                     .load_tools_with_caps(|_| grant.capabilities().to_vec())
                     .await?;
-                let expected_tool_ids: BTreeSet<&str> = report
-                    .discovered_tools
-                    .iter()
-                    .map(|tool| tool.tool_id.as_str())
-                    .collect();
-                let runtime_tool_ids: BTreeSet<String> =
+                let runtime_tool_ids: Vec<String> =
                     tools.iter().map(|tool| tool.descriptor().tool_id).collect();
-                let runtime_refs: BTreeSet<&str> =
-                    runtime_tool_ids.iter().map(String::as_str).collect();
-                if runtime_refs != expected_tool_ids {
-                    return Err(RuntimeError::Store(StoreError::TamperDetected {
-                        module_id: report.identity.module_id.as_str().to_owned(),
-                        reason: format!(
-                            "runtime WebAssembly component tools {runtime_refs:?} disagree with verified install-time tools {expected_tool_ids:?}"
-                        ),
-                    }));
-                }
+                verify_runtime_wasm_tools(
+                    report.identity.module_id.as_str(),
+                    report
+                        .discovered_tools
+                        .iter()
+                        .map(|tool| tool.tool_id.as_str()),
+                    runtime_tool_ids.iter().map(String::as_str),
+                )?;
                 let registered: Vec<Arc<WasmComponentTool>> =
                     tools.into_iter().map(Arc::new).collect();
                 registry.register_wasm_batch(
@@ -552,6 +545,46 @@ impl ToolHost {
         shutdown_all_collect_first_error(handles, |handle| async move { handle.shutdown().await })
             .await
     }
+}
+
+/// Verify that runtime WebAssembly tool IDs contain no duplicates and exactly match the
+/// verified install-time tool set.
+fn verify_runtime_wasm_tools<'a>(
+    module_id: &str,
+    expected: impl IntoIterator<Item = &'a str>,
+    runtime: impl IntoIterator<Item = &'a str>,
+) -> Result<(), StoreError> {
+    let mut expected_tool_ids: BTreeSet<&'a str> = BTreeSet::new();
+    for tool_id in expected {
+        if !expected_tool_ids.insert(tool_id) {
+            return Err(StoreError::TamperDetected {
+                module_id: module_id.to_owned(),
+                reason: format!(
+                    "verified install-time WebAssembly component tools contain duplicate tool_id '{tool_id}'"
+                ),
+            });
+        }
+    }
+    let mut runtime_tool_ids: BTreeSet<&'a str> = BTreeSet::new();
+    for tool_id in runtime {
+        if !runtime_tool_ids.insert(tool_id) {
+            return Err(StoreError::TamperDetected {
+                module_id: module_id.to_owned(),
+                reason: format!(
+                    "runtime WebAssembly component reported duplicate tool_id '{tool_id}'"
+                ),
+            });
+        }
+    }
+    if runtime_tool_ids != expected_tool_ids {
+        return Err(StoreError::TamperDetected {
+            module_id: module_id.to_owned(),
+            reason: format!(
+                "runtime WebAssembly component tools {runtime_tool_ids:?} disagree with verified install-time tools {expected_tool_ids:?}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// The grant that authorizes the module, or the error that says why there is none.
@@ -667,6 +700,33 @@ mod tests {
         assert!(
             err.to_string().contains("handle-1-failed"),
             "expected first error 'handle-1-failed', got: {err}"
+        );
+    }
+
+    #[test]
+    fn runtime_wasm_tool_verification_rejects_duplicate_tool_ids() {
+        verify_runtime_wasm_tools("demo/comp", ["alpha", "beta"], ["beta", "alpha"])
+            .expect("matching unique runtime tool sets must pass");
+
+        let dup_runtime = verify_runtime_wasm_tools("demo/comp", ["foo"], ["foo", "foo"])
+            .expect_err("duplicate runtime tool IDs must fail closed");
+        assert!(
+            matches!(dup_runtime, StoreError::TamperDetected { ref reason, .. } if reason.contains("duplicate tool_id 'foo'")),
+            "expected TamperDetected for duplicate runtime tool ID, got {dup_runtime:?}"
+        );
+
+        let dup_expected = verify_runtime_wasm_tools("demo/comp", ["foo", "foo"], ["foo"])
+            .expect_err("duplicate install-time tool IDs must fail closed");
+        assert!(
+            matches!(dup_expected, StoreError::TamperDetected { ref reason, .. } if reason.contains("duplicate tool_id 'foo'")),
+            "expected TamperDetected for duplicate install-time tool ID, got {dup_expected:?}"
+        );
+
+        let mismatch = verify_runtime_wasm_tools("demo/comp", ["foo"], ["bar"])
+            .expect_err("mismatched runtime tool IDs must fail closed");
+        assert!(
+            matches!(mismatch, StoreError::TamperDetected { .. }),
+            "expected TamperDetected for mismatched tools, got {mismatch:?}"
         );
     }
 }
