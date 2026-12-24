@@ -117,7 +117,31 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
         report_a.manifest.workspace_tcb_digest,
         report_b.manifest.workspace_tcb_digest
     );
-    assert!(report_a.manifest.interactive_agent_loop);
+    assert_eq!(
+        report_a
+            .assembled
+            .attestation
+            .workspace_tcb_digest
+            .as_deref(),
+        Some(report_a.manifest.workspace_tcb_digest.as_str()),
+        "signed TCB_BUILD_ATTESTATION.json must cryptographically bind workspace_tcb_digest"
+    );
+    // Honest capability flag: linkage-probe operational bundle is not an interactive agent loop.
+    assert!(!report_a.manifest.interactive_agent_loop);
+    // RFC-0002 CS-35: release panic MUST be "unwind", NEVER "abort".
+    assert_eq!(report_a.manifest.cargo_profile_spec.release_panic, "unwind");
+    // Host absolute paths must NEVER appear in workspace_path_dependencies.
+    for (dep_name, coord) in &report_a
+        .manifest
+        .cargo_profile_spec
+        .workspace_path_dependencies
+    {
+        assert!(
+            !coord.starts_with('/') && !coord.contains('\\'),
+            "dependency `{dep_name}` leaked raw host path `{coord}`"
+        );
+    }
+
     for core_crate in [
         "oms-contracts",
         "oms-sdk",
@@ -136,16 +160,24 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
     }
 
     let cargo_toml = fs::read_to_string(&report_a.assembled.cargo_toml_path).unwrap();
+    assert!(cargo_toml.contains("rust-version = \"1.100.1\""));
     assert!(cargo_toml.contains("[profile.release]"));
+    assert!(cargo_toml.contains("panic = \"unwind\""));
+    assert!(!cargo_toml.contains("panic = \"abort\""));
     assert!(cargo_toml.contains("oms-runtime"));
     assert!(cargo_toml.contains("oms-daemon"));
 
     let main_rs = fs::read_to_string(&report_a.assembled.main_rs_path).unwrap();
-    assert!(main_rs.contains("INTERACTIVE_AGENT_LOOP: bool = true"));
+    assert!(main_rs.contains("INTERACTIVE_AGENT_LOOP: bool = false"));
+    assert!(main_rs.contains("use oms_storage_sqlite as _;"));
+    assert!(main_rs.contains("use oms_memory_local as _;"));
+    assert!(main_rs.contains("use oms_security_runtime as _;"));
+    assert!(main_rs.contains("use oms_daemon as _;"));
+    assert!(main_rs.contains("use oms_model_catalog as _;"));
     assert!(main_rs.contains("--print-runtime-manifest"));
     assert!(out_a.path().join(OPERATIONAL_MANIFEST_FILENAME).is_file());
 
-    // Tampering with workspace_tcb_digest fails verification closed.
+    // Tampering with workspace_tcb_digest, core_tcb_crates, slots, or release_panic fails closed.
     let mut tampered = OperationalRuntimeBuildManifest::from_json_str(
         &fs::read_to_string(&report_a.manifest_path).unwrap(),
     )
@@ -155,6 +187,63 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
         tampered.verify(&report_a.assembled.attestation),
         Err(ProfileBuildError::AttestationVerificationFailed(_))
     ));
+
+    let mut spoofed_panic = report_a.manifest.clone();
+    spoofed_panic.cargo_profile_spec.release_panic = "abort".to_owned();
+    assert!(matches!(
+        spoofed_panic.verify(&report_a.assembled.attestation),
+        Err(ProfileBuildError::AttestationVerificationFailed(_))
+    ));
+
+    let mut spoofed_slots = report_a.manifest.clone();
+    spoofed_slots.slots.clear();
+    assert!(matches!(
+        spoofed_slots.verify(&report_a.assembled.attestation),
+        Err(ProfileBuildError::AttestationVerificationFailed(_))
+    ));
+
+    let mut spoofed_core = report_a.manifest.clone();
+    spoofed_core.core_tcb_crates.remove("oms-daemon");
+    assert!(matches!(
+        spoofed_core.verify(&report_a.assembled.attestation),
+        Err(ProfileBuildError::AttestationVerificationFailed(_))
+    ));
+}
+
+#[test]
+fn operational_runtime_without_openai_opt_in_does_not_transitively_link_oms_model_catalog() {
+    let profile = operational_profile("ops_no_provider", "oms_ops_no_provider");
+    let opt_in = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "ops_no_provider".to_owned(),
+        approved_by: "release-operator".to_owned(),
+        approved_modules: Vec::new(),
+    };
+    let out = TempDir::new().unwrap();
+    let report = assemble_operational_runtime_profile(
+        &profile,
+        &opt_in,
+        out.path(),
+        &AssembleOptions::default(),
+    )
+    .unwrap();
+
+    assert!(
+        !report
+            .manifest
+            .core_tcb_crates
+            .contains_key("oms-model-catalog"),
+        "oms-model-catalog must NOT be linked when oms-provider-openai is unapproved"
+    );
+    let cargo_toml = fs::read_to_string(&report.assembled.cargo_toml_path).unwrap();
+    assert!(!cargo_toml.contains("oms-model-catalog"));
+    assert!(!cargo_toml.contains("oms-provider-openai"));
+    assert!(cargo_toml.contains("oms-daemon"));
+    assert!(cargo_toml.contains("oms-storage-sqlite"));
+    report
+        .manifest
+        .verify(&report.assembled.attestation)
+        .unwrap();
 }
 
 #[test]

@@ -11,6 +11,7 @@ use ed25519_dalek::SigningKey;
 use super::{
     bundle::AssembleOptions,
     codegen::CodegenModuleEntry,
+    operational::OperationalRuntimeBuildManifest,
     toolchain::{
         augmented_toolchain_path, cargo_registry_cache_dir, resolve_rustc, resolve_tool_binary,
     },
@@ -21,15 +22,28 @@ use crate::{
     spec::{ProfileBuildKind, ProfileSpec},
 };
 
+pub(super) struct BinaryVerifyContext<'a> {
+    pub(super) profile: &'a ProfileSpec,
+    pub(super) build_kind: ProfileBuildKind,
+    pub(super) cargo_toml_path: &'a Path,
+    pub(super) output_dir: &'a Path,
+    pub(super) expected_attestation: &'a TcbBuildAttestation,
+    pub(super) expected_operational_manifest: Option<&'a OperationalRuntimeBuildManifest>,
+    pub(super) expected_entries: &'a [CodegenModuleEntry],
+    pub(super) options: &'a AssembleOptions,
+}
+
 pub(super) fn compile_and_verify_profile_binary(
-    profile: &ProfileSpec,
-    build_kind: ProfileBuildKind,
-    cargo_toml_path: &Path,
-    output_dir: &Path,
-    expected_attestation: &TcbBuildAttestation,
-    expected_entries: &[CodegenModuleEntry],
-    options: &AssembleOptions,
+    ctx: &BinaryVerifyContext<'_>,
 ) -> Result<PathBuf, ProfileBuildError> {
+    let profile = ctx.profile;
+    let build_kind = ctx.build_kind;
+    let cargo_toml_path = ctx.cargo_toml_path;
+    let output_dir = ctx.output_dir;
+    let expected_attestation = ctx.expected_attestation;
+    let expected_operational_manifest = ctx.expected_operational_manifest;
+    let expected_entries = ctx.expected_entries;
+    let options = ctx.options;
     let cargo_bin = resolve_tool_binary(options.cargo_bin.as_deref(), "cargo");
     let rustc_bin = resolve_rustc(options.rustc_bin.as_deref());
     let target_dir = options
@@ -222,7 +236,7 @@ pub(super) fn compile_and_verify_profile_binary(
         || desc_json
             .get("interactive_agent_loop")
             .and_then(serde_json::Value::as_bool)
-            != Some(build_kind.is_operational_runtime())
+            != Some(false)
         || desc_json
             .get("profile_name")
             .and_then(serde_json::Value::as_str)
@@ -236,6 +250,50 @@ pub(super) fn compile_and_verify_profile_binary(
             flag: "--describe".to_owned(),
             reason: format!("unexpected --describe payload: {desc_json}"),
         });
+    }
+
+    // 4. For `OperationalRuntime`, verify `<binary> --print-runtime-manifest` parses, passes
+    //    `OperationalRuntimeBuildManifest::verify` against `expected_attestation`, and matches
+    //    the assembled `OPERATIONAL_RUNTIME_MANIFEST.json`.
+    if build_kind.is_operational_runtime() {
+        let Some(expected_manifest) = expected_operational_manifest else {
+            return Err(ProfileBuildError::BinaryVerificationFailed {
+                flag: "--print-runtime-manifest".to_owned(),
+                reason: "missing expected operational runtime manifest".to_owned(),
+            });
+        };
+        let manifest_out = Command::new(&binary_path)
+            .arg("--print-runtime-manifest")
+            .output()
+            .map_err(|error| ProfileBuildError::BinaryVerificationFailed {
+                flag: "--print-runtime-manifest".to_owned(),
+                reason: error.to_string(),
+            })?;
+        if !manifest_out.status.success() {
+            return Err(ProfileBuildError::BinaryVerificationFailed {
+                flag: "--print-runtime-manifest".to_owned(),
+                reason: format!(
+                    "exit={:?}, stderr={}",
+                    manifest_out.status.code(),
+                    String::from_utf8_lossy(&manifest_out.stderr)
+                ),
+            });
+        }
+        let manifest_stdout = String::from_utf8(manifest_out.stdout).map_err(|error| {
+            ProfileBuildError::BinaryVerificationFailed {
+                flag: "--print-runtime-manifest".to_owned(),
+                reason: format!("invalid UTF-8 output: {error}"),
+            }
+        })?;
+        let parsed_manifest = OperationalRuntimeBuildManifest::from_json_str(&manifest_stdout)?;
+        parsed_manifest.verify(expected_attestation)?;
+        if &parsed_manifest != expected_manifest {
+            return Err(ProfileBuildError::BinaryVerificationFailed {
+                flag: "--print-runtime-manifest".to_owned(),
+                reason: "printed runtime manifest did not match assembled OPERATIONAL_RUNTIME_MANIFEST.json"
+                    .to_owned(),
+            });
+        }
     }
 
     Ok(binary_path)

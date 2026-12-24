@@ -27,9 +27,10 @@ pub mod spec;
 pub mod tcb_audit;
 
 pub use assembler::{
-    AssembleOptions, AssembledProfileReport, OPERATIONAL_MANIFEST_FILENAME,
-    OPERATIONAL_MANIFEST_SCHEMA_VERSION, OperationalProfileReport, OperationalRuntimeBuildManifest,
-    OperationalSlotRecord, WorkspaceCargoProfileSpec, assemble_operational_runtime_profile,
+    AssembleOptions, AssembledProfileReport, MAX_OPERATIONAL_MANIFEST_BYTES,
+    OPERATIONAL_MANIFEST_FILENAME, OPERATIONAL_MANIFEST_SCHEMA_VERSION, OperationalProfileReport,
+    OperationalRuntimeBuildManifest, OperationalSlotRecord, REQUIRED_RELEASE_PANIC_STRATEGY,
+    WORKSPACE_TCB_DIGEST_DOMAIN, WorkspaceCargoProfileSpec, assemble_operational_runtime_profile,
     assemble_profile_bundle, assemble_profile_bundle_with_kind,
 };
 pub use attestation::{

@@ -15,7 +15,8 @@ pub use bundle::{
     assemble_profile_bundle_with_kind,
 };
 pub use operational::{
-    OPERATIONAL_MANIFEST_FILENAME, OPERATIONAL_MANIFEST_SCHEMA_VERSION, OperationalProfileReport,
-    OperationalRuntimeBuildManifest, OperationalSlotRecord, WorkspaceCargoProfileSpec,
-    assemble_operational_runtime_profile,
+    MAX_OPERATIONAL_MANIFEST_BYTES, OPERATIONAL_MANIFEST_FILENAME,
+    OPERATIONAL_MANIFEST_SCHEMA_VERSION, OperationalProfileReport, OperationalRuntimeBuildManifest,
+    OperationalSlotRecord, REQUIRED_RELEASE_PANIC_STRATEGY, WORKSPACE_TCB_DIGEST_DOMAIN,
+    WorkspaceCargoProfileSpec, assemble_operational_runtime_profile,
 };

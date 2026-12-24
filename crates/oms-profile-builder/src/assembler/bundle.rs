@@ -8,12 +8,13 @@ use std::{
 use ed25519_dalek::SigningKey;
 
 use super::{
-    binary_check::compile_and_verify_profile_binary,
+    binary_check::{BinaryVerifyContext, compile_and_verify_profile_binary},
     codegen::{CodegenModuleEntry, render_cargo_toml, render_main_rs},
     confined_artifact::validate_confined_artifact,
     operational::{
         OPERATIONAL_MANIFEST_FILENAME, OPERATIONAL_MANIFEST_SCHEMA_VERSION,
-        OperationalRuntimeBuildManifest, OperationalSlotRecord, WorkspaceCargoProfileSpec,
+        OperationalRuntimeBuildManifest, OperationalSlotRecord, REQUIRED_RELEASE_PANIC_STRATEGY,
+        WorkspaceCargoProfileSpec,
     },
     output_files::{
         canonicalize_rejecting_symlink, ensure_dir_not_symlink, write_file_rejecting_symlink,
@@ -32,7 +33,7 @@ use crate::{
         PROFILE_SCHEMA_VERSION, ProfileBuildKind, ProfileSpec, ProfileTransport,
         RegistrationAdapterKind,
     },
-    tcb_audit::compute_crate_tcb_digest,
+    tcb_audit::audit_crate_tcb,
 };
 
 /// Configuration options for [`assemble_profile_bundle`].
@@ -41,7 +42,8 @@ pub struct AssembleOptions {
     /// Optional Ed25519 signing key to sign `TCB_BUILD_ATTESTATION.json`.
     pub signing_key: Option<SigningKey>,
     /// When `true`, invokes `cargo build` on the generated crate and verifies
-    /// `<binary> --print-attestation` and `<binary> --list-modules`.
+    /// `<binary> --print-attestation`, `--list-modules`, `--describe`, and (for
+    /// `OperationalRuntime`) `--print-runtime-manifest`.
     pub compile_binary: bool,
     /// Compile with `--release` when `compile_binary` is `true` (defaults to `false`).
     pub release_mode: bool,
@@ -71,6 +73,43 @@ struct StagedConfinedArtifact {
     rel_path: String,
     transport: ProfileTransport,
     bytes: Vec<u8>,
+}
+
+/// Audit a core or operational workspace crate fail-closed:
+/// - Rejects symlinks on the crate directory (caller already verified parent `crates/`).
+/// - Runs full `audit_crate_tcb` (not merely `compute_crate_tcb_digest`).
+/// - Enforces exact `crate_name`, zero `build.rs`, zero `proc-macro`, and strict safe Rust
+///   (`#![forbid(unsafe_code)]`, zero `allow(unsafe_code)`, zero `unsafe` tokens).
+fn audit_core_tcb_crate(
+    parent_crates_dir: &Path,
+    expected_crate_name: &str,
+) -> Result<(PathBuf, String), ProfileBuildError> {
+    let crate_dir = canonicalize_rejecting_symlink(&parent_crates_dir.join(expected_crate_name))?;
+    let audit = audit_crate_tcb(&crate_dir)?;
+    if audit.crate_name != expected_crate_name {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "core crate directory `{}` declares `[package].name = `{}` (expected `{expected_crate_name}`)",
+            crate_dir.display(),
+            audit.crate_name
+        )));
+    }
+    if audit.has_build_rs {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "core TCB crate `{expected_crate_name}` must not contain a build script"
+        )));
+    }
+    if audit.is_proc_macro {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "core TCB crate `{expected_crate_name}` must not be a proc-macro crate"
+        )));
+    }
+    if !audit.is_strictly_safe_rust() {
+        return Err(ProfileBuildError::InvalidProfileSpec(format!(
+            "core TCB crate `{expected_crate_name}` failed strict safe-Rust audit (forbids_unsafe={}, allows_unsafe_attr={}, has_unsafe_token={})",
+            audit.forbids_unsafe, audit.allows_unsafe_attr, audit.has_unsafe_token
+        )));
+    }
+    Ok((crate_dir, audit.tree_sha256))
 }
 
 /// Verify TCB opt-ins, audit all static source trees and confined artifacts, emit a deterministic
@@ -121,18 +160,18 @@ pub fn assemble_profile_bundle_with_kind(
         )));
     }
 
-    // 1. Resolve and audit core OMS workspace paths & TCB crates (including Verus `oms-kernel`).
+    // 1. Resolve and audit core OMS workspace paths & intermediate `crates/` directories against
+    //    symlinks, then fully audit core TCB crates (including Verus `oms-kernel`).
     let contracts_ws = canonicalize_rejecting_symlink(&profile.contracts_workspace_path)?;
     let engine_ws = canonicalize_rejecting_symlink(&profile.engine_workspace_path)?;
+    let contracts_crates_dir = canonicalize_rejecting_symlink(&contracts_ws.join("crates"))?;
+    let engine_crates_dir = canonicalize_rejecting_symlink(&engine_ws.join("crates"))?;
 
-    let oms_contracts_dir = contracts_ws.join("crates/oms-contracts");
-    let oms_sdk_dir = contracts_ws.join("crates/oms-sdk");
-    let oms_kernel_dir = engine_ws.join("crates/oms-kernel");
-    let oms_runtime_dir = engine_ws.join("crates/oms-runtime");
-
-    let oms_contracts_sha = compute_crate_tcb_digest(&oms_contracts_dir)?;
-    let oms_sdk_sha = compute_crate_tcb_digest(&oms_sdk_dir)?;
-    let verus_kernel_tree_sha256 = compute_crate_tcb_digest(&oms_kernel_dir)?;
+    let (oms_contracts_dir, oms_contracts_sha) =
+        audit_core_tcb_crate(&contracts_crates_dir, "oms-contracts")?;
+    let (oms_sdk_dir, oms_sdk_sha) = audit_core_tcb_crate(&contracts_crates_dir, "oms-sdk")?;
+    let (_oms_kernel_dir, verus_kernel_tree_sha256) =
+        audit_core_tcb_crate(&engine_crates_dir, "oms-kernel")?;
 
     let mut core_tcb_crates = BTreeMap::new();
     core_tcb_crates.insert("oms-contracts".to_owned(), oms_contracts_sha);
@@ -140,27 +179,45 @@ pub fn assemble_profile_bundle_with_kind(
     core_tcb_crates.insert("oms-sdk".to_owned(), oms_sdk_sha);
 
     let mut cargo_path_deps: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut logical_dep_coords: BTreeMap<String, String> = BTreeMap::new();
     cargo_path_deps.insert("oms-contracts".to_owned(), oms_contracts_dir);
+    logical_dep_coords.insert(
+        "oms-contracts".to_owned(),
+        "oms-contracts/crates/oms-contracts".to_owned(),
+    );
     cargo_path_deps.insert("oms-sdk".to_owned(), oms_sdk_dir);
+    logical_dep_coords.insert(
+        "oms-sdk".to_owned(),
+        "oms-contracts/crates/oms-sdk".to_owned(),
+    );
 
     if profile.link_oms_runtime {
-        let oms_runtime_sha = compute_crate_tcb_digest(&oms_runtime_dir)?;
+        let (oms_runtime_dir, oms_runtime_sha) =
+            audit_core_tcb_crate(&engine_crates_dir, "oms-runtime")?;
         core_tcb_crates.insert("oms-runtime".to_owned(), oms_runtime_sha);
         cargo_path_deps.insert("oms-runtime".to_owned(), oms_runtime_dir);
+        logical_dep_coords.insert(
+            "oms-runtime".to_owned(),
+            "oms-engine/crates/oms-runtime".to_owned(),
+        );
     }
 
+    let mut linked_operational_crate_idents: Vec<String> = Vec::new();
     if build_kind.is_operational_runtime() {
         for crate_name in [
             "oms-storage-sqlite",
             "oms-memory-local",
             "oms-security-runtime",
             "oms-daemon",
-            "oms-model-catalog",
         ] {
-            let crate_dir = engine_ws.join("crates").join(crate_name);
-            let crate_sha = compute_crate_tcb_digest(&crate_dir)?;
+            let (crate_dir, crate_sha) = audit_core_tcb_crate(&engine_crates_dir, crate_name)?;
             core_tcb_crates.insert(crate_name.to_owned(), crate_sha);
             cargo_path_deps.insert(crate_name.to_owned(), crate_dir);
+            logical_dep_coords.insert(
+                crate_name.to_owned(),
+                format!("oms-engine/crates/{crate_name}"),
+            );
+            linked_operational_crate_idents.push(crate_name.replace('-', "_"));
         }
     }
 
@@ -193,6 +250,10 @@ pub fn assemble_profile_bundle_with_kind(
                     }
                 } else {
                     cargo_path_deps.insert(verified.audit.crate_name.clone(), canonical_crate_dir);
+                    logical_dep_coords.insert(
+                        verified.audit.crate_name.clone(),
+                        format!("static-module/{}", verified.audit.crate_name),
+                    );
                 }
                 linked_static_crate_idents
                     .insert(verified.audit.crate_name.clone(), crate_ident.clone());
@@ -273,6 +334,26 @@ pub fn assemble_profile_bundle_with_kind(
         }
     }
 
+    // `oms-model-catalog` unconditionally depends on `oms-provider-openai`. Only link
+    // `oms-model-catalog` into `OperationalRuntime` when the operator explicitly declared and
+    // approved `oms-provider-openai` as a `TrustedStatic` module in `tcb-opt-in.toml`, so an
+    // unapproved provider crate is NEVER transitively pulled into the binary TCB.
+    if build_kind.is_operational_runtime()
+        && static_tcb_crates
+            .iter()
+            .any(|rec| rec.crate_name == "oms-provider-openai")
+    {
+        let (catalog_dir, catalog_sha) =
+            audit_core_tcb_crate(&engine_crates_dir, "oms-model-catalog")?;
+        core_tcb_crates.insert("oms-model-catalog".to_owned(), catalog_sha);
+        cargo_path_deps.insert("oms-model-catalog".to_owned(), catalog_dir);
+        logical_dep_coords.insert(
+            "oms-model-catalog".to_owned(),
+            "oms-engine/crates/oms-model-catalog".to_owned(),
+        );
+        linked_operational_crate_idents.push("oms_model_catalog".to_owned());
+    }
+
     if cargo_path_deps.contains_key(&profile.binary_name) {
         return Err(ProfileBuildError::InvalidProfileSpec(format!(
             "binary_name `{}` collides with linked dependency crate name `{}`",
@@ -280,7 +361,51 @@ pub fn assemble_profile_bundle_with_kind(
         )));
     }
 
-    // 4. Build and optionally sign `TCB_BUILD_ATTESTATION.json`.
+    // 4a. When building `OperationalRuntime`, construct the manifest and compute its
+    //     domain-separated `workspace_tcb_digest` BEFORE signing `TCB_BUILD_ATTESTATION.json` so
+    //     the Ed25519 signature binds `workspace_tcb_digest` and the full operational manifest.
+    let mut operational_manifest = if build_kind.is_operational_runtime() {
+        let mut slots: Vec<OperationalSlotRecord> = codegen_entries
+            .iter()
+            .map(|entry| OperationalSlotRecord {
+                module_id: entry.module_id.clone(),
+                slot: entry.slot_kind.as_str().to_owned(),
+                transport: entry.transport.as_str().to_owned(),
+                crate_name: entry.crate_name.clone(),
+                sha256: entry.verified_sha256.clone(),
+                bundled_rel_path: entry.bundled_rel_path.clone(),
+            })
+            .collect();
+        slots.sort();
+        let mut manifest = OperationalRuntimeBuildManifest {
+            manifest_schema_version: OPERATIONAL_MANIFEST_SCHEMA_VERSION.to_owned(),
+            build_kind,
+            profile_name: profile.profile_name.clone(),
+            binary_name: profile.binary_name.clone(),
+            interactive_agent_loop: false,
+            attestation_sha256: String::new(),
+            verus_kernel_tree_sha256: verus_kernel_tree_sha256.clone(),
+            workspace_tcb_digest: String::new(),
+            core_tcb_crates: core_tcb_crates.clone(),
+            cargo_profile_spec: WorkspaceCargoProfileSpec {
+                package_name: profile.binary_name.clone(),
+                binary_name: profile.binary_name.clone(),
+                edition: "2021".to_owned(),
+                rust_version: "1.100.1".to_owned(),
+                workspace_path_dependencies: logical_dep_coords,
+                release_opt_level: "3".to_owned(),
+                release_lto: "thin".to_owned(),
+                release_panic: REQUIRED_RELEASE_PANIC_STRATEGY.to_owned(),
+            },
+            slots,
+        };
+        manifest.workspace_tcb_digest = manifest.compute_workspace_tcb_digest()?;
+        Some(manifest)
+    } else {
+        None
+    };
+
+    // 4b. Build and optionally sign `TCB_BUILD_ATTESTATION.json` binding `workspace_tcb_digest`.
     let attestation = TcbBuildAttestation::build_and_sign(
         TcbBuildAttestationPayload {
             attestation_schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
@@ -293,58 +418,18 @@ pub fn assemble_profile_bundle_with_kind(
             core_tcb_crates,
             static_tcb_crates,
             bundled_confined_artifacts,
+            workspace_tcb_digest: operational_manifest
+                .as_ref()
+                .map(|manifest| manifest.workspace_tcb_digest.clone()),
         },
         options.signing_key.as_ref(),
     )?;
     let attestation_json = attestation.to_deterministic_json_string()?;
 
-    // 4b. When building `OperationalRuntime`, build the validated workspace Cargo profile spec +
-    //     build manifest + workspace TCB digest.
-    let operational_manifest_json = if build_kind.is_operational_runtime() {
-        let mut dep_paths = BTreeMap::new();
-        for (crate_name, dep_path) in &cargo_path_deps {
-            let path_str = dep_path.to_str().ok_or_else(|| {
-                ProfileBuildError::InvalidProfileSpec(format!(
-                    "non-UTF-8 dependency path `{}`",
-                    dep_path.display()
-                ))
-            })?;
-            dep_paths.insert(crate_name.clone(), path_str.to_owned());
-        }
-        let slots: Vec<OperationalSlotRecord> = codegen_entries
-            .iter()
-            .map(|entry| OperationalSlotRecord {
-                module_id: entry.module_id.clone(),
-                slot: entry.slot_kind.as_str().to_owned(),
-                transport: entry.transport.as_str().to_owned(),
-                crate_name: entry.crate_name.clone(),
-                sha256: entry.verified_sha256.clone(),
-                bundled_rel_path: entry.bundled_rel_path.clone(),
-            })
-            .collect();
-        let mut manifest = OperationalRuntimeBuildManifest {
-            manifest_schema_version: OPERATIONAL_MANIFEST_SCHEMA_VERSION.to_owned(),
-            build_kind,
-            profile_name: profile.profile_name.clone(),
-            binary_name: profile.binary_name.clone(),
-            interactive_agent_loop: true,
-            attestation_sha256: attestation.attestation_sha256.clone(),
-            verus_kernel_tree_sha256: attestation.verus_kernel_tree_sha256.clone(),
-            workspace_tcb_digest: String::new(),
-            core_tcb_crates: attestation.core_tcb_crates.clone(),
-            cargo_profile_spec: WorkspaceCargoProfileSpec {
-                package_name: profile.binary_name.clone(),
-                binary_name: profile.binary_name.clone(),
-                edition: "2021".to_owned(),
-                rust_version: "1.100.1".to_owned(),
-                workspace_path_dependencies: dep_paths,
-                release_opt_level: "3".to_owned(),
-                release_lto: "thin".to_owned(),
-                release_panic: "abort".to_owned(),
-            },
-            slots,
-        };
-        manifest.workspace_tcb_digest = manifest.compute_workspace_tcb_digest()?;
+    let operational_manifest_json = if let Some(ref mut manifest) = operational_manifest {
+        manifest
+            .attestation_sha256
+            .clone_from(&attestation.attestation_sha256);
         manifest.verify(&attestation)?;
         Some(manifest.to_deterministic_json_string()?)
     } else {
@@ -356,6 +441,7 @@ pub fn assemble_profile_bundle_with_kind(
     let main_rs_text = render_main_rs(
         profile,
         build_kind,
+        &linked_operational_crate_idents,
         &linked_static_crate_idents,
         &codegen_entries,
         &attestation.attestation_sha256,
@@ -396,17 +482,19 @@ pub fn assemble_profile_bundle_with_kind(
         }
     }
 
-    // 7. Optionally compile the generated binary crate and verify `--print-attestation` & `--list-modules`.
+    // 7. Optionally compile the generated binary crate and verify `--print-attestation`,
+    //    `--list-modules`, `--describe`, and `--print-runtime-manifest`.
     let compiled_binary_path = if options.compile_binary {
-        let bin_path = compile_and_verify_profile_binary(
+        let bin_path = compile_and_verify_profile_binary(&BinaryVerifyContext {
             profile,
             build_kind,
-            &cargo_toml_path,
+            cargo_toml_path: &cargo_toml_path,
             output_dir,
-            &attestation,
-            &codegen_entries,
+            expected_attestation: &attestation,
+            expected_operational_manifest: operational_manifest.as_ref(),
+            expected_entries: &codegen_entries,
             options,
-        )?;
+        })?;
         Some(bin_path)
     } else {
         None

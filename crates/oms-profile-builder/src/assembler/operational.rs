@@ -1,12 +1,13 @@
-//! Operational runtime profile build manifest, workspace Cargo profile spec, and workspace TCB
-//! digest verification (`ProfileBuildKind::OperationalRuntime`, `[P1-06]`).
+//! Operational runtime profile build manifest, workspace Cargo profile spec, and domain-separated
+//! workspace TCB digest verification (`ProfileBuildKind::OperationalRuntime`).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 use oms_contracts::ArtifactDigest;
+use oms_platform_fs_safe::ConfinedRoot;
 use serde::{Deserialize, Serialize};
 
 use super::bundle::{AssembleOptions, AssembledProfileReport, assemble_profile_bundle_with_kind};
@@ -14,7 +15,7 @@ use crate::{
     attestation::{TcbBuildAttestation, canonical_json_bytes},
     error::ProfileBuildError,
     opt_in::TcbOptInManifest,
-    spec::{ProfileBuildKind, ProfileSpec},
+    spec::{ProfileBuildKind, ProfileSpec, ProfileTransport},
     tcb_audit::sha256_hex,
 };
 
@@ -24,7 +25,20 @@ pub const OPERATIONAL_MANIFEST_SCHEMA_VERSION: &str = "0.1.0";
 /// Deterministic filename emitted for operational runtime profile build manifests.
 pub const OPERATIONAL_MANIFEST_FILENAME: &str = "OPERATIONAL_RUNTIME_MANIFEST.json";
 
+/// Domain separator prepended to canonical manifest bytes before hashing `workspace_tcb_digest`.
+pub const WORKSPACE_TCB_DIGEST_DOMAIN: &[u8] = b"oms-workspace-tcb-digest:v1\0";
+
+/// Maximum serialized byte size permitted when reading `OPERATIONAL_RUNTIME_MANIFEST.json` (`CS-37`).
+pub const MAX_OPERATIONAL_MANIFEST_BYTES: usize = 512 * 1024;
+
+/// Required panic strategy in `[profile.release]` (`RFC-0002 CS-35`).
+pub const REQUIRED_RELEASE_PANIC_STRATEGY: &str = "unwind";
+
 /// Validated Cargo workspace profile specification emitted for operational runtime builds.
+///
+/// `workspace_path_dependencies` stores strictly deterministic, host-independent workspace-relative
+/// coordinates (never host absolute paths) so `workspace_tcb_digest` is reproducible across
+/// checkouts and never leaks host filesystem paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceCargoProfileSpec {
     pub package_name: String,
@@ -38,7 +52,7 @@ pub struct WorkspaceCargoProfileSpec {
 }
 
 /// Slot wiring descriptor included in [`OperationalRuntimeBuildManifest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OperationalSlotRecord {
     pub module_id: String,
     pub slot: String,
@@ -52,7 +66,8 @@ pub struct OperationalSlotRecord {
 
 /// Complete validated operational runtime build manifest (`OPERATIONAL_RUNTIME_MANIFEST.json`)
 /// binding Cargo workspace profile dependencies, slot wiring, Verus kernel digest, and
-/// `workspace_tcb_digest`.
+/// domain-separated `workspace_tcb_digest` (which is cryptographically signed inside
+/// `TCB_BUILD_ATTESTATION.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationalRuntimeBuildManifest {
     pub manifest_schema_version: String,
@@ -74,7 +89,7 @@ struct WorkspaceTcbDigestPayload<'a> {
     build_kind: &'a str,
     profile_name: &'a str,
     binary_name: &'a str,
-    attestation_sha256: &'a str,
+    interactive_agent_loop: bool,
     verus_kernel_tree_sha256: &'a str,
     core_tcb_crates: &'a BTreeMap<String, String>,
     cargo_profile_spec: &'a WorkspaceCargoProfileSpec,
@@ -87,14 +102,15 @@ impl OperationalRuntimeBuildManifest {
         serde_json::from_str(raw).map_err(|error| ProfileBuildError::JsonError(error.to_string()))
     }
 
-    /// Compute the deterministic canonical `workspace_tcb_digest` for this manifest.
+    /// Compute the deterministic, domain-separated `workspace_tcb_digest` over all manifest
+    /// fields bound into `TCB_BUILD_ATTESTATION.json`.
     pub(super) fn compute_workspace_tcb_digest(&self) -> Result<String, ProfileBuildError> {
         let payload = WorkspaceTcbDigestPayload {
             manifest_schema_version: &self.manifest_schema_version,
             build_kind: self.build_kind.as_str(),
             profile_name: &self.profile_name,
             binary_name: &self.binary_name,
-            attestation_sha256: &self.attestation_sha256,
+            interactive_agent_loop: self.interactive_agent_loop,
             verus_kernel_tree_sha256: &self.verus_kernel_tree_sha256,
             core_tcb_crates: &self.core_tcb_crates,
             cargo_profile_spec: &self.cargo_profile_spec,
@@ -103,10 +119,14 @@ impl OperationalRuntimeBuildManifest {
         let value = serde_json::to_value(&payload)
             .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;
         let canonical = canonical_json_bytes(&value)?;
-        Ok(sha256_hex(&canonical))
+        let domain_prefixed = [WORKSPACE_TCB_DIGEST_DOMAIN, canonical.as_slice()].concat();
+        Ok(sha256_hex(&domain_prefixed))
     }
 
-    /// Verify `workspace_tcb_digest` and cross-check every binding against `attestation`.
+    /// Verify `workspace_tcb_digest`, Cargo profile safety (`CS-35` `panic = "unwind"`,
+    /// host-independent relative dependency coordinates), and every cross-binding against
+    /// `attestation` (`workspace_tcb_digest`, `attestation_sha256`, `core_tcb_crates`, `slots`,
+    /// and `cargo_profile_spec`).
     pub fn verify(&self, attestation: &TcbBuildAttestation) -> Result<(), ProfileBuildError> {
         if self.manifest_schema_version != OPERATIONAL_MANIFEST_SCHEMA_VERSION {
             return Err(ProfileBuildError::AttestationVerificationFailed(format!(
@@ -114,12 +134,20 @@ impl OperationalRuntimeBuildManifest {
                 self.manifest_schema_version
             )));
         }
-        if self.build_kind != ProfileBuildKind::OperationalRuntime || !self.interactive_agent_loop {
+        if self.build_kind != ProfileBuildKind::OperationalRuntime {
             return Err(ProfileBuildError::AttestationVerificationFailed(
                 "operational runtime manifest must declare OperationalRuntime build_kind"
                     .to_owned(),
             ));
         }
+        if self.interactive_agent_loop {
+            return Err(ProfileBuildError::AttestationVerificationFailed(
+                "operational linkage-probe manifest must not claim interactive_agent_loop = true"
+                    .to_owned(),
+            ));
+        }
+        validate_cargo_profile_spec(&self.cargo_profile_spec, &self.binary_name)?;
+
         ArtifactDigest::from_hex(&self.workspace_tcb_digest).map_err(|error| {
             ProfileBuildError::AttestationVerificationFailed(format!(
                 "malformed workspace_tcb_digest: {error}"
@@ -132,6 +160,14 @@ impl OperationalRuntimeBuildManifest {
                 self.workspace_tcb_digest
             )));
         }
+
+        // Verify cryptographic binding into the signed `TCB_BUILD_ATTESTATION.json`.
+        if attestation.workspace_tcb_digest.as_deref() != Some(self.workspace_tcb_digest.as_str()) {
+            return Err(ProfileBuildError::AttestationVerificationFailed(
+                "TCB_BUILD_ATTESTATION.json does not bind this manifest's workspace_tcb_digest"
+                    .to_owned(),
+            ));
+        }
         if self.attestation_sha256 != attestation.attestation_sha256
             || self.verus_kernel_tree_sha256 != attestation.verus_kernel_tree_sha256
             || self.profile_name != attestation.profile_name
@@ -142,6 +178,51 @@ impl OperationalRuntimeBuildManifest {
                 "operational runtime manifest does not match TCB_BUILD_ATTESTATION.json".to_owned(),
             ));
         }
+
+        // Cross-check `core_tcb_crates` verbatim against `attestation.core_tcb_crates`.
+        if self.core_tcb_crates != attestation.core_tcb_crates {
+            return Err(ProfileBuildError::AttestationVerificationFailed(
+                "operational runtime manifest core_tcb_crates does not match attestation"
+                    .to_owned(),
+            ));
+        }
+
+        // Cross-check `slots` 1-to-1 against `attestation.static_tcb_crates` and
+        // `attestation.bundled_confined_artifacts`.
+        let expected_slots = expected_slots_from_attestation(attestation);
+        let mut actual_slots = self.slots.clone();
+        actual_slots.sort();
+        if actual_slots != expected_slots {
+            return Err(ProfileBuildError::AttestationVerificationFailed(
+                "operational runtime manifest slots do not match attested modules".to_owned(),
+            ));
+        }
+
+        // Cross-check `cargo_profile_spec.workspace_path_dependencies` keys against the exact set
+        // of linked core crates (excluding `oms-kernel`, which is audited as Verus kernel tree)
+        // plus attested static TCB crates.
+        let mut expected_dep_crates: BTreeSet<String> = attestation
+            .core_tcb_crates
+            .keys()
+            .filter(|name| name.as_str() != "oms-kernel")
+            .cloned()
+            .collect();
+        for static_rec in &attestation.static_tcb_crates {
+            expected_dep_crates.insert(static_rec.crate_name.clone());
+        }
+        let actual_dep_crates: BTreeSet<String> = self
+            .cargo_profile_spec
+            .workspace_path_dependencies
+            .keys()
+            .cloned()
+            .collect();
+        if actual_dep_crates != expected_dep_crates {
+            return Err(ProfileBuildError::AttestationVerificationFailed(
+                "operational runtime manifest cargo_profile_spec dependencies do not match attested crate set"
+                    .to_owned(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -154,6 +235,95 @@ impl OperationalRuntimeBuildManifest {
     }
 }
 
+fn validate_cargo_profile_spec(
+    spec: &WorkspaceCargoProfileSpec,
+    expected_binary_name: &str,
+) -> Result<(), ProfileBuildError> {
+    if spec.package_name != expected_binary_name || spec.binary_name != expected_binary_name {
+        return Err(ProfileBuildError::AttestationVerificationFailed(
+            "cargo_profile_spec package_name/binary_name does not match manifest binary_name"
+                .to_owned(),
+        ));
+    }
+    if spec.release_panic != REQUIRED_RELEASE_PANIC_STRATEGY {
+        return Err(ProfileBuildError::AttestationVerificationFailed(format!(
+            "cargo_profile_spec release_panic must be `{REQUIRED_RELEASE_PANIC_STRATEGY}` (CS-35), got `{}`",
+            spec.release_panic
+        )));
+    }
+    if spec.edition.trim().is_empty() || spec.rust_version.trim().is_empty() {
+        return Err(ProfileBuildError::AttestationVerificationFailed(
+            "cargo_profile_spec must declare non-empty edition and rust_version".to_owned(),
+        ));
+    }
+    for (crate_name, coord) in &spec.workspace_path_dependencies {
+        if !is_deterministic_relative_coord(coord) {
+            return Err(ProfileBuildError::AttestationVerificationFailed(format!(
+                "cargo_profile_spec dependency `{crate_name}` must use a deterministic relative coordinate, not a host path"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_deterministic_relative_coord(coord: &str) -> bool {
+    if coord.is_empty()
+        || coord.starts_with('/')
+        || coord.starts_with('\\')
+        || coord.contains("..")
+        || coord.contains('\0')
+        || coord.contains('\\')
+    {
+        return false;
+    }
+    // Reject Windows drive-prefixed paths like `C:/...`.
+    let bytes = coord.as_bytes();
+    !(bytes.len() >= 2
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':'))
+}
+
+fn expected_slots_from_attestation(
+    attestation: &TcbBuildAttestation,
+) -> Vec<OperationalSlotRecord> {
+    let mut slots = Vec::with_capacity(
+        attestation
+            .static_tcb_crates
+            .len()
+            .saturating_add(attestation.bundled_confined_artifacts.len()),
+    );
+    for rec in &attestation.static_tcb_crates {
+        slots.push(OperationalSlotRecord {
+            module_id: rec.module_id.clone(),
+            slot: rec.slot.clone(),
+            transport: ProfileTransport::TrustedStatic.as_str().to_owned(),
+            crate_name: Some(rec.crate_name.clone()),
+            sha256: rec.tree_sha256.clone(),
+            bundled_rel_path: None,
+        });
+    }
+    for rec in &attestation.bundled_confined_artifacts {
+        let transport_str = match rec.trust_class {
+            oms_contracts::TrustClass::ConfinedComponent => {
+                ProfileTransport::ConfinedComponent.as_str()
+            }
+            oms_contracts::TrustClass::ConfinedNative => ProfileTransport::ConfinedNative.as_str(),
+            oms_contracts::TrustClass::TrustedStatic => ProfileTransport::TrustedStatic.as_str(),
+            oms_contracts::TrustClass::PrivilegedService => "privileged_service",
+        };
+        slots.push(OperationalSlotRecord {
+            module_id: rec.module_id.clone(),
+            slot: rec.slot.clone(),
+            transport: transport_str.to_owned(),
+            crate_name: None,
+            sha256: rec.sha256.clone(),
+            bundled_rel_path: Some(rec.bundled_rel_path.clone()),
+        });
+    }
+    slots.sort();
+    slots
+}
+
 /// Complete assembly report returned by [`assemble_operational_runtime_profile`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationalProfileReport {
@@ -164,8 +334,8 @@ pub struct OperationalProfileReport {
 }
 
 /// Assemble a validated [`ProfileBuildKind::OperationalRuntime`] workspace Cargo profile crate,
-/// `TCB_BUILD_ATTESTATION.json`, and `OPERATIONAL_RUNTIME_MANIFEST.json` with deterministic
-/// `workspace_tcb_digest`.
+/// signed `TCB_BUILD_ATTESTATION.json`, and `OPERATIONAL_RUNTIME_MANIFEST.json` with deterministic
+/// domain-separated `workspace_tcb_digest`.
 pub fn assemble_operational_runtime_profile(
     profile: &ProfileSpec,
     opt_in: &TcbOptInManifest,
@@ -180,8 +350,37 @@ pub fn assemble_operational_runtime_profile(
         options,
     )?;
     let manifest_path = output_dir.join(OPERATIONAL_MANIFEST_FILENAME);
-    let raw_manifest = std::fs::read_to_string(&manifest_path)
-        .map_err(|error| ProfileBuildError::io(&manifest_path, error))?;
+    let root = ConfinedRoot::open(output_dir).map_err(|error| ProfileBuildError::Io {
+        path: output_dir.to_path_buf(),
+        reason: format!("failed to confine output directory: {error}"),
+    })?;
+    let bounded = root
+        .read_file_bounded(
+            OPERATIONAL_MANIFEST_FILENAME,
+            MAX_OPERATIONAL_MANIFEST_BYTES,
+        )
+        .map_err(|error| {
+            let reason = error.to_string();
+            if reason.contains("symlink") || reason.contains("escape") || reason.contains("outside")
+            {
+                ProfileBuildError::SymlinkRejected {
+                    path: manifest_path.clone(),
+                }
+            } else {
+                ProfileBuildError::Io {
+                    path: manifest_path.clone(),
+                    reason,
+                }
+            }
+        })?;
+    if bounded.truncated {
+        return Err(ProfileBuildError::AttestationVerificationFailed(format!(
+            "operational runtime manifest exceeds maximum size ({MAX_OPERATIONAL_MANIFEST_BYTES} bytes)"
+        )));
+    }
+    let raw_manifest = String::from_utf8(bounded.bytes).map_err(|error| {
+        ProfileBuildError::JsonError(format!("manifest is not valid UTF-8: {error}"))
+    })?;
     let manifest = OperationalRuntimeBuildManifest::from_json_str(&raw_manifest)?;
     manifest.verify(&assembled.attestation)?;
     Ok(OperationalProfileReport {

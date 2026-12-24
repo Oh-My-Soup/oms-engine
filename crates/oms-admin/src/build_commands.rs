@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use oms_profile_builder::{
-    AssembleOptions, AssembledProfileReport, OperationalProfileReport, ProfileSpec,
-    TCB_OPT_IN_SCHEMA_VERSION, TcbOptInManifest, assemble_operational_runtime_profile,
-    assemble_profile_bundle, audit_crate_tcb,
+    AssembleOptions, AssembledProfileReport, OperationalProfileReport,
+    OperationalRuntimeBuildManifest, ProfileSpec, TCB_OPT_IN_SCHEMA_VERSION, TcbOptInManifest,
+    assemble_operational_runtime_profile, assemble_profile_bundle, audit_crate_tcb,
 };
 use serde::Serialize;
 
@@ -163,6 +163,54 @@ pub fn build_profile(request: BuildProfileRequest<'_>, json_output: bool) -> Adm
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub struct BuildOperationalProfileOutput {
+    pub profile_name: String,
+    pub binary_name: String,
+    pub output_dir: PathBuf,
+    pub cargo_toml_path: PathBuf,
+    pub main_rs_path: PathBuf,
+    pub attestation_path: PathBuf,
+    pub attestation_sha256: String,
+    pub verus_kernel_tree_sha256: String,
+    pub signed: bool,
+    pub signer_public_key_hex: Option<String>,
+    pub signature_hex: Option<String>,
+    pub static_tcb_crates_count: usize,
+    pub bundled_confined_artifacts_count: usize,
+    pub bundled_artifact_paths: Vec<PathBuf>,
+    pub compiled_binary_path: Option<PathBuf>,
+    pub manifest_path: PathBuf,
+    pub workspace_tcb_digest: String,
+    pub manifest: OperationalRuntimeBuildManifest,
+}
+
+impl From<&OperationalProfileReport> for BuildOperationalProfileOutput {
+    fn from(report: &OperationalProfileReport) -> Self {
+        let base = BuildProfileOutput::from(report.assembled.clone());
+        Self {
+            profile_name: base.profile_name,
+            binary_name: base.binary_name,
+            output_dir: base.output_dir,
+            cargo_toml_path: base.cargo_toml_path,
+            main_rs_path: base.main_rs_path,
+            attestation_path: base.attestation_path,
+            attestation_sha256: base.attestation_sha256,
+            verus_kernel_tree_sha256: base.verus_kernel_tree_sha256,
+            signed: base.signed,
+            signer_public_key_hex: base.signer_public_key_hex,
+            signature_hex: base.signature_hex,
+            static_tcb_crates_count: base.static_tcb_crates_count,
+            bundled_confined_artifacts_count: base.bundled_confined_artifacts_count,
+            bundled_artifact_paths: base.bundled_artifact_paths,
+            compiled_binary_path: base.compiled_binary_path,
+            manifest_path: report.manifest_path.clone(),
+            workspace_tcb_digest: report.manifest.workspace_tcb_digest.clone(),
+            manifest: report.manifest.clone(),
+        }
+    }
+}
+
 /// Assemble an operational runtime static profile crate (`ProfileBuildKind::OperationalRuntime`)
 /// emitting `OPERATIONAL_RUNTIME_MANIFEST.json` alongside `TCB_BUILD_ATTESTATION.json`.
 pub fn build_operational_profile(
@@ -199,7 +247,8 @@ pub fn build_operational_profile(
     let out = BuildProfileOutput::from(report.assembled.clone());
 
     if json_output {
-        print_json(&report.manifest)?;
+        let json_payload = BuildOperationalProfileOutput::from(&report);
+        print_json(&json_payload)?;
     } else {
         print_build_summary(&out)?;
         print_line(format_args!(

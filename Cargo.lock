@@ -1476,6 +1476,8 @@ name = "oms-daemon"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
+ "oms-confinement",
  "oms-contracts",
  "oms-kernel",
  "oms-platform-ipc",
@@ -1545,6 +1547,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "oms-contracts",
+ "oms-platform-fs-safe",
  "oms-platform-user",
  "oms-provider-openai",
  "oms-sdk",
@@ -1718,6 +1721,7 @@ dependencies = [
  "hex",
  "oms-contracts",
  "oms-move-kernel",
+ "oms-platform-fs-safe",
  "oms-platform-user",
  "oms-sdk",
  "rusqlite",
