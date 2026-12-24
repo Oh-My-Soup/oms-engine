@@ -154,6 +154,27 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
              erased_at   INTEGER NOT NULL
          );
 
+         -- Phase 1 rollout consolidation outputs tracked per retained exchange idempotency key.
+         CREATE TABLE IF NOT EXISTS memory_rollouts (
+             rollout_key  TEXT PRIMARY KEY,
+             scope_key    TEXT NOT NULL,
+             summary_text TEXT NOT NULL,
+             created_at   INTEGER NOT NULL,
+             consolidated INTEGER NOT NULL DEFAULT 0 CHECK (consolidated IN (0, 1))
+         );
+         CREATE INDEX IF NOT EXISTS idx_memory_rollouts_scope
+             ON memory_rollouts (scope_key, consolidated, created_at);
+
+         -- Deterministic inverted keyword index over `memory_notes` (rebuilt by `rebuild_index`).
+         CREATE TABLE IF NOT EXISTS memory_note_index (
+             scope_key TEXT NOT NULL,
+             note_key  TEXT NOT NULL,
+             token     TEXT NOT NULL,
+             PRIMARY KEY (scope_key, note_key, token)
+         );
+         CREATE INDEX IF NOT EXISTS idx_memory_note_index_token
+             ON memory_note_index (scope_key, token);
+
          COMMIT;",
     )
     .map_err(sqlite_err)?;

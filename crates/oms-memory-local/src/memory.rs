@@ -2,6 +2,7 @@
 //! scoped per [`ExecutionContextScope`] (RFC-0001 §4.4 Slot 2).
 
 mod database;
+mod maintenance;
 mod retention;
 
 use std::{
@@ -14,6 +15,7 @@ use database::{
     configure_and_init, harden_sqlite_db_files, prepare_private_sqlite_file, sqlite_err,
     truncate_wal,
 };
+pub use maintenance::{MemoryDiagnosticsReport, MemoryIndexRebuildReport, MemoryMaintenanceStats};
 use oms_contracts::{
     ArtifactDigest, BlobRef, BranchId, ContentDigest, ExecutionContextScope, ModuleId,
     ModuleIdentity, ModuleTransport, PromptContribution, PromptRegion, PublisherId,
@@ -241,6 +243,8 @@ impl LocalMemorySystem {
         )
         .map_err(sqlite_err)?;
 
+        let _indexed = maintenance::index_note_tx(&tx, &skey, key, content)?;
+
         tx.commit().map_err(sqlite_err)?;
 
         Ok(MemoryNote {
@@ -321,6 +325,8 @@ impl LocalMemorySystem {
         )
         .map_err(sqlite_err)?;
 
+        let _indexed = maintenance::index_note_tx(&tx, &skey, key, new_content)?;
+
         prune_orphaned_blobs_tx(&tx)?;
         tx.commit().map_err(sqlite_err)?;
 
@@ -356,6 +362,7 @@ impl LocalMemorySystem {
             )
             .map_err(sqlite_err)?;
 
+        maintenance::remove_note_index_tx(&tx, &skey, key.as_ref())?;
         prune_orphaned_blobs_tx(&tx)?;
         tx.commit().map_err(sqlite_err)?;
         Ok(deleted > 0)
@@ -574,6 +581,7 @@ impl LocalMemorySystem {
         )
         .map_err(sqlite_err)?;
 
+        maintenance::remove_scope_index_tx(&tx, &skey)?;
         prune_orphaned_blobs_tx(&tx)?;
 
         tx.commit().map_err(sqlite_err)?;
