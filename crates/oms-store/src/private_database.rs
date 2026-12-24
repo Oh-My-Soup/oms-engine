@@ -4,16 +4,23 @@ use std::{
     io::{self, ErrorKind},
     path::Path,
     sync::{Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use oms_platform_fs_safe::names::is_git_dir_name;
 use oms_platform_user::{canonicalize, private};
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
 use crate::{
     durable_files::{check_trusted, ensure_trusted_dir},
     error::StoreError,
 };
+
+/// How long to wait for a database that another connection has locked.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause between two attempts to switch a locked database to WAL mode.
+const BUSY_PAUSE: Duration = Duration::from_millis(5);
 
 /// Closing any descriptor of a file drops all POSIX locks that the process holds on it. Without
 /// this lock, one thread could close the file that it created while another one already uses it
@@ -60,10 +67,10 @@ pub(crate) fn open(db_path: &Path, subject: &str) -> Result<Connection, StoreErr
         .map_err(|error| StoreError::io(format!("chmod 0o600 '{}'", db_path.display()), error))?;
 
     let conn = Connection::open(db_path)?;
+    enable_wal(&conn)?;
     conn.execute_batch(
         "
         PRAGMA busy_timeout = 5000;
-        PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL;
         PRAGMA fullfsync = ON;
         PRAGMA checkpoint_fullfsync = ON;
@@ -72,6 +79,29 @@ pub(crate) fn open(db_path: &Path, subject: &str) -> Result<Connection, StoreErr
         ",
     )?;
     Ok(conn)
+}
+
+/// Switch the database to WAL mode and return the mode that it has now.
+///
+/// SQLite does not use its busy timeout for this switch. It fails at once while another connection
+/// does the same or closes, so wait here.
+fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
+    let start = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
+            Err(error) if is_locked(&error) && start.elapsed() < BUSY_TIMEOUT => {
+                thread::sleep(BUSY_PAUSE);
+            }
+            switched => return switched,
+        }
+    }
+}
+
+fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 fn create_private(path: &Path) -> io::Result<()> {
@@ -102,7 +132,7 @@ pub(crate) fn ensure_outside_project(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Barrier};
 
     use tempfile::TempDir;
 
@@ -141,5 +171,23 @@ mod tests {
             Err(StoreError::GrantStorePathUnsafe(_))
         ));
         assert!(!root.path().join("other.sqlite").exists());
+    }
+
+    /// SQLite does not wait for other connections when it switches a new database to WAL mode.
+    #[test]
+    fn a_new_database_can_be_opened_many_times_at_once() {
+        let root = TempDir::new().unwrap();
+        let start = Barrier::new(8);
+        for round in 0..50 {
+            let path = root.path().join(format!("{round}.sqlite"));
+            thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        start.wait();
+                        HostGrantStore::open(&path).unwrap();
+                    });
+                }
+            });
+        }
     }
 }

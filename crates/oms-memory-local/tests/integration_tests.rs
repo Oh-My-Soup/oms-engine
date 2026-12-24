@@ -11,7 +11,11 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Barrier,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
 };
 
 use oms_contracts::{
@@ -1549,4 +1553,22 @@ async fn a_clock_that_was_set_back_does_not_undo_a_deletion() {
         .retain_exchange(record, b"content", &scope)
         .await
         .unwrap();
+}
+
+/// SQLite does not wait for other connections when it switches a new database to WAL mode.
+#[test]
+fn a_new_database_can_be_opened_many_times_at_once() {
+    let tmp = TempDirGuard::new("open_at_once");
+    let start = Barrier::new(8);
+    for round in 0..50 {
+        let path = tmp.dir.join(format!("{round}.sqlite"));
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    LocalMemorySystem::open(&path).unwrap();
+                });
+            }
+        });
+    }
 }
