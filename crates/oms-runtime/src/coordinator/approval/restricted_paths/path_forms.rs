@@ -7,7 +7,7 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod windows;
 
 use std::borrow::Cow;
@@ -25,13 +25,13 @@ pub(super) enum PathForm<'a> {
     Plain(Vec<Cow<'a, str>>),
     /// A path that does not say in which folder the file is.
     #[cfg_attr(
-        target_os = "linux",
+        all(target_os = "linux", not(test)),
         expect(dead_code, reason = "Linux has no such paths")
     )]
     Unclear,
     /// No file can have this path.
     #[cfg_attr(
-        unix,
+        all(unix, not(test)),
         expect(dead_code, reason = "Unix allows every character in a name")
     )]
     NoPath,

@@ -165,13 +165,14 @@ fn is_path_in_folder(
     })
 }
 
-/// The decoded path of a `file://` URI of this machine.
+/// The decoded path of a `file://` URI of this machine, stripping any `?query` or `#fragment`.
 fn file_uri_path(uri: &str) -> Option<String> {
     let rest = uri.get(FILE_SCHEME.len()..)?;
     let encoded = rest.strip_prefix("localhost").unwrap_or(rest);
     if !encoded.starts_with('/') {
         return None;
     }
+    let encoded = encoded.split(['?', '#']).next().unwrap_or(encoded);
     let mut decoded = Vec::with_capacity(encoded.len());
     let mut bytes = encoded.bytes();
     while let Some(byte) = bytes.next() {
@@ -606,5 +607,35 @@ mod tests {
         ] {
             assert!(!is_restricted(&json!({ "text": text })), "{text}");
         }
+        for arguments in [
+            json!({ "glob": "secrets/*" }),
+            json!({ "pattern": r"secrets\*.pem" }),
+            json!({ "uri": "file:///C:/Users/me/ws/secrets/key.txt?raw=1" }),
+            json!({ "uri": "file:///C:/Users/me/ws/secrets#section" }),
+        ] {
+            assert!(is_restricted(&arguments), "{arguments}");
+        }
+    }
+
+    #[test]
+    fn file_uri_with_query_or_fragment_cannot_bypass_restricted_paths() {
+        for arguments in [
+            json!({ "uri": "file:///ws/secrets?x" }),
+            json!({ "uri": "file:///ws/secrets#x" }),
+            json!({ "uri": "file:///ws/secrets/?raw=1" }),
+            json!({ "uri": "file:///ws/secrets/key.txt?raw=1#top" }),
+            json!({ "glob": "secrets/*" }),
+            json!({ "pattern": "secrets/?.pem" }),
+        ] {
+            assert!(
+                is_restricted_in(Some("/ws"), &["secrets"], &arguments),
+                "{arguments}"
+            );
+        }
+        assert!(!is_restricted_in(
+            Some("/ws"),
+            &["secrets"],
+            &json!({ "uri": "file:///ws/public/readme.md?raw=1#intro" }),
+        ));
     }
 }

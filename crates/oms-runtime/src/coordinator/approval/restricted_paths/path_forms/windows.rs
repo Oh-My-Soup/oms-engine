@@ -6,8 +6,9 @@ use super::{PathForm, has_drive};
 
 pub(in super::super) const SEPARATORS: [char; 2] = ['/', '\\'];
 
-/// Characters that no path contains. A path in the plain form may contain `:`.
-const FORBIDDEN: [char; 6] = ['<', '>', '"', '|', '?', '*'];
+/// Characters that no path contains. A path in the plain form may contain `:`, and wildcard
+/// patterns (`*`, `?`) stay parseable so directory prefixes like `secrets\*` are still checked.
+const FORBIDDEN: [char; 4] = ['<', '>', '"', '|'];
 
 pub(in super::super) fn workspace_root(root: &str) -> Option<String> {
     let root = root.replace('\\', "/");
@@ -115,4 +116,43 @@ fn unclear_unless_text<'a>(rest: &str) -> PathForm<'a> {
 
 fn is_text(path: &str) -> bool {
     path.contains(|character: char| character.is_control() || FORBIDDEN.contains(&character))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_wildcard_paths_are_not_dropped_as_no_path() {
+        assert_eq!(SEPARATORS, ['/', '\\']);
+        let root = workspace_root(r"C:\Users\me\ws").expect("valid windows root");
+        assert_eq!(root, "/c:/Users/me/ws");
+        assert_eq!(without_system_links(&["c:", "Users"]), &["c:", "Users"]);
+
+        for raw in [
+            "secrets/*",
+            r"secrets\*.pem",
+            r"secrets\?.key",
+            r"C:\Users\me\ws\secrets\*.txt",
+            r"D:\keys\*",
+            "/c/Users/me/ws/secrets/*",
+        ] {
+            assert!(
+                matches!(plain_forms(raw, Some(&root)), PathForm::Plain(_)),
+                "wildcard path `{raw}` must remain Plain on Windows so directory prefixes are checked"
+            );
+        }
+
+        assert!(matches!(
+            plain_forms(r"D:*.pem", Some(&root)),
+            PathForm::Unclear
+        ));
+
+        for text in ["// see secrets/key", "a\nb/c", "x: y/z", "<a href=\"/b\">"] {
+            assert!(
+                matches!(plain_forms(text, Some(&root)), PathForm::NoPath),
+                "non-path text `{text}` should stay NoPath"
+            );
+        }
+    }
 }
