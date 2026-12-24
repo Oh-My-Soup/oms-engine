@@ -592,6 +592,21 @@ pub(super) fn purge_session_child_rows_and_blobs_tx(
         params![session_id_i64],
     )
     .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM branch_metadata WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM entry_labels WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM context_reset_boundaries WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
 
     tx.execute(
         "DELETE FROM blob_scopes WHERE session_scope = ?1 OR session_scope LIKE ?2",

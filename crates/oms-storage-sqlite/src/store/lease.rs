@@ -5,7 +5,9 @@ use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::SqliteSessionStore;
-use crate::schema::{MoveState, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64};
+use crate::schema::{
+    MoveState, deterministic_session_uuid, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64,
+};
 
 impl SqliteSessionStore {
     /// Create a new session with an initial active write lease.
@@ -55,16 +57,18 @@ impl SqliteSessionStore {
             )));
         }
 
+        let session_uuid = deterministic_session_uuid(header.session_id);
         tx.execute(
             "INSERT INTO sessions
-                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, 1, 'Active')",
+                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, session_uuid)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, 1, 'Active', ?6)",
             params![
                 session_id_i64,
                 header_json,
                 revision_i64,
                 lease_holder_i64,
-                lease_epoch_i64
+                lease_epoch_i64,
+                session_uuid
             ],
         )
         .map_err(sqlite_err)?;

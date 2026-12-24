@@ -22,7 +22,8 @@ const NEWEST_FIRST: &str =
     "json_extract(sessions.header_json, '$.updated_at_unix_ms') DESC, sessions.session_id DESC";
 
 const SUMMARY_COLUMNS: &str = "sessions.header_json, sessions.title, sessions.move_state,
-    sessions.parent_session_id, sessions.fork_from_branch_id, sessions.fork_label";
+    sessions.parent_session_id, sessions.fork_from_branch_id, sessions.fork_label,
+    sessions.pinned";
 
 /// What a user needs to recognize a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +34,8 @@ pub struct SessionSummary {
     /// Where the session was forked from.
     pub fork: Option<SessionForkLineage>,
     pub active_branch: BranchSummary,
+    /// Whether this session is pinned by the user.
+    pub pinned: bool,
 }
 
 /// What a user needs to recognize a branch.
@@ -60,7 +63,7 @@ impl SqliteSessionStore {
             .prepare(&format!(
                 "SELECT {SUMMARY_COLUMNS} FROM sessions
                  WHERE {IS_RESUMABLE}
-                 ORDER BY {NEWEST_FIRST}
+                 ORDER BY sessions.pinned DESC, {NEWEST_FIRST}
                  LIMIT ?1"
             ))
             .map_err(sqlite_err)?;
@@ -199,6 +202,7 @@ struct SummaryRow {
     parent_session_id: Option<i64>,
     fork_from_branch_id: Option<i64>,
     fork_label: Option<String>,
+    pinned: i64,
 }
 
 impl SummaryRow {
@@ -210,6 +214,7 @@ impl SummaryRow {
             parent_session_id: row.get(3)?,
             fork_from_branch_id: row.get(4)?,
             fork_label: row.get(5)?,
+            pinned: row.get(6)?,
         })
     }
 
@@ -226,6 +231,7 @@ impl SummaryRow {
                 self.fork_from_branch_id,
                 self.fork_label,
             )?,
+            pinned: self.pinned != 0,
         })
     }
 }

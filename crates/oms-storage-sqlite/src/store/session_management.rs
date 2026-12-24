@@ -1,0 +1,571 @@
+//! Session lifecycle deletion, pinning, UUID helpers, durable in-place context-reset
+//! boundaries (`/clear`), and entry bookmark labels (`[P0-09]`).
+
+use oms_contracts::{BranchId, CanonicalMessage, SessionId};
+use oms_sdk::SdkError;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use super::SqliteSessionStore;
+use crate::schema::{
+    MoveState, deterministic_session_uuid, i64_to_u64, now_unix_ms, session_blob_scope, sqlite_err,
+    u64_to_i64, validate_session_uuid,
+};
+
+/// Maximum length in bytes for a context-reset reason or entry bookmark label (`CS-37`).
+pub const MAX_SESSION_LABEL_BYTES: usize = 256;
+
+/// Summary returned by [`SqliteSessionStore::delete_session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedSessionReport {
+    pub session_id: SessionId,
+    pub removed_blobs: usize,
+    pub freed_bytes: u64,
+}
+
+/// Durable in-place context-reset boundary inserted by `/clear` without destroying prior audit rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetBoundary {
+    pub seq: u64,
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub after_entry_id: u64,
+    pub reason: String,
+    pub created_at_unix_ms: u64,
+}
+
+/// Named bookmark label attached to a canonical transcript entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryLabel {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub entry_id: u64,
+    pub label: String,
+    pub updated_at_unix_ms: u64,
+}
+
+impl SqliteSessionStore {
+    /// Cleanly delete a session, all its dependent rows, and any scoped blobs that are no longer
+    /// referenced by any other session scope in a single atomic `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Refuses fail-closed to delete a session actively mid-2PC move (`PreparingMove` or
+    /// `PreparedInbound`). Shared blobs still authorized for another session/fork are preserved.
+    pub fn delete_session(&self, session_id: &SessionId) -> Result<DeletedSessionReport, SdkError> {
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let sess_scope = session_blob_scope(*session_id);
+        let branch_scope_pattern = format!("scope:session:{}:branch:%", session_id.as_u64());
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        let move_state_opt: Option<String> = tx
+            .query_row(
+                "SELECT move_state FROM sessions WHERE session_id = ?1",
+                params![sid_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let Some(move_state_str) = move_state_opt else {
+            return Err(SdkError::NotFound(format!(
+                "session {session_id} not found"
+            )));
+        };
+        let move_state = MoveState::from_db_str(&move_state_str)?;
+        if matches!(
+            move_state,
+            MoveState::PreparingMove | MoveState::PreparedInbound
+        ) {
+            return Err(SdkError::FenceConflict(format!(
+                "cannot delete session {session_id} while 2PC move_state is {}",
+                move_state.as_str()
+            )));
+        }
+
+        let candidate_blobs: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT DISTINCT blob_ref FROM blob_scopes
+                     WHERE session_scope = ?1 OR session_scope LIKE ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![&sess_scope, &branch_scope_pattern], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
+
+        // Deleting from `sessions` cascades across transcript, journal, receipts, retention,
+        // replay attachments, branch_metadata, entry_labels, and context_reset_boundaries.
+        tx.execute(
+            "DELETE FROM sessions WHERE session_id = ?1",
+            params![sid_i64],
+        )
+        .map_err(sqlite_err)?;
+        tx.execute(
+            "DELETE FROM session_move_node_state WHERE session_id = ?1",
+            params![sid_i64],
+        )
+        .map_err(sqlite_err)?;
+        tx.execute(
+            "DELETE FROM session_move_tx_history WHERE session_id = ?1",
+            params![sid_i64],
+        )
+        .map_err(sqlite_err)?;
+
+        tx.execute(
+            "DELETE FROM blob_scopes
+             WHERE session_scope = ?1 OR session_scope LIKE ?2",
+            params![&sess_scope, &branch_scope_pattern],
+        )
+        .map_err(sqlite_err)?;
+
+        let mut removed_blobs: usize = 0;
+        let mut freed_bytes: u64 = 0;
+        for blob_ref in candidate_blobs {
+            let freed: Option<i64> = tx
+                .query_row(
+                    "DELETE FROM blobs
+                     WHERE blob_ref = ?1
+                       AND NOT EXISTS (SELECT 1 FROM blob_scopes WHERE blob_ref = ?1)
+                     RETURNING LENGTH(bytes)",
+                    params![blob_ref],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if let Some(len_i64) = freed {
+                removed_blobs = removed_blobs.saturating_add(1);
+                freed_bytes = freed_bytes.saturating_add(i64_to_u64(len_i64, "LENGTH(bytes)")?);
+            }
+        }
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(DeletedSessionReport {
+            session_id: *session_id,
+            removed_blobs,
+            freed_bytes,
+        })
+    }
+
+    /// Pin or unpin a session so pinned sessions are surfaced prominently in summaries and lists.
+    pub fn set_session_pin(&self, session_id: &SessionId, pinned: bool) -> Result<(), SdkError> {
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+        let changed = tx
+            .execute(
+                "UPDATE sessions SET pinned = ?1 WHERE session_id = ?2",
+                params![i64::from(pinned), sid_i64],
+            )
+            .map_err(sqlite_err)?;
+        if changed == 0 {
+            return Err(SdkError::NotFound(format!(
+                "session {session_id} not found"
+            )));
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Return whether `session_id` is currently pinned.
+    pub fn is_session_pinned(&self, session_id: &SessionId) -> Result<bool, SdkError> {
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let conn = self.lock_conn()?;
+        let row: Option<i64> = conn
+            .query_row(
+                "SELECT pinned FROM sessions WHERE session_id = ?1",
+                params![sid_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let pinned_int =
+            row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
+        Ok(pinned_int != 0)
+    }
+
+    /// Assign an explicit canonical UUID (`8-4-4-4-12` hex) to an existing session.
+    pub fn set_session_uuid(&self, session_id: &SessionId, uuid: &str) -> Result<String, SdkError> {
+        let normalized = validate_session_uuid(uuid)?;
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+        let changed = tx
+            .execute(
+                "UPDATE sessions SET session_uuid = ?1 WHERE session_id = ?2",
+                params![&normalized, sid_i64],
+            )
+            .map_err(|err| match &err {
+                rusqlite::Error::SqliteFailure(code, _)
+                    if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    SdkError::FenceConflict(format!(
+                        "session UUID `{normalized}` is already assigned to another session"
+                    ))
+                }
+                _ => sqlite_err(err),
+            })?;
+        if changed == 0 {
+            return Err(SdkError::NotFound(format!(
+                "session {session_id} not found"
+            )));
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok(normalized)
+    }
+
+    /// Read the stable canonical UUID of `session_id` (deriving the deterministic UUID if a
+    /// legacy row had `NULL`).
+    pub fn session_uuid(&self, session_id: &SessionId) -> Result<String, SdkError> {
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let conn = self.lock_conn()?;
+        let row: Option<Option<String>> = conn
+            .query_row(
+                "SELECT session_uuid FROM sessions WHERE session_id = ?1",
+                params![sid_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let opt =
+            row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
+        Ok(opt.unwrap_or_else(|| deterministic_session_uuid(*session_id)))
+    }
+
+    /// Insert a durable in-place context-reset boundary (`/clear`) after the current tip entry of
+    /// `(session_id, branch_id)` without deleting or mutating any prior canonical transcript or
+    /// execution journal audit rows.
+    ///
+    /// Also invalidates any persisted ephemeral provider continuation (`continuation_json = NULL`).
+    pub fn insert_reset_boundary(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        reason: &str,
+    ) -> Result<ResetBoundary, SdkError> {
+        let validated_reason = validate_bounded_text("reset reason", reason)?;
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        let move_state_opt: Option<String> = tx
+            .query_row(
+                "SELECT move_state FROM sessions WHERE session_id = ?1",
+                params![sid_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let Some(move_state_str) = move_state_opt else {
+            return Err(SdkError::NotFound(format!(
+                "session {session_id} not found"
+            )));
+        };
+        let move_state = MoveState::from_db_str(&move_state_str)?;
+        if !move_state.permits_mutation() {
+            return Err(SdkError::FenceConflict(format!(
+                "cannot insert reset boundary for session {session_id}: move_state is {}",
+                move_state.as_str()
+            )));
+        }
+
+        let after_entry_i64: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(entry_id), 0)
+                 FROM canonical_transcript
+                 WHERE session_id = ?1 AND branch_id = ?2",
+                params![sid_i64, bid_i64],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        let created_at = now_unix_ms();
+
+        tx.execute(
+            "INSERT INTO context_reset_boundaries
+                (session_id, branch_id, after_entry_id, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                sid_i64,
+                bid_i64,
+                after_entry_i64,
+                validated_reason,
+                u64_to_i64(created_at, "created_at")?
+            ],
+        )
+        .map_err(sqlite_err)?;
+        let seq_i64 = tx.last_insert_rowid();
+
+        tx.execute(
+            "UPDATE sessions SET continuation_json = NULL WHERE session_id = ?1",
+            params![sid_i64],
+        )
+        .map_err(sqlite_err)?;
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(ResetBoundary {
+            seq: i64_to_u64(seq_i64, "seq")?,
+            session_id: *session_id,
+            branch_id: *branch_id,
+            after_entry_id: i64_to_u64(after_entry_i64, "after_entry_id")?,
+            reason: validated_reason,
+            created_at_unix_ms: created_at,
+        })
+    }
+
+    /// Load all durable context-reset boundaries recorded on `(session_id, branch_id)` in order.
+    pub fn load_reset_boundaries(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+    ) -> Result<Vec<ResetBoundary>, SdkError> {
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, after_entry_id, reason, created_at
+                 FROM context_reset_boundaries
+                 WHERE session_id = ?1 AND branch_id = ?2
+                 ORDER BY seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![sid_i64, bid_i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq_i64, after_i64, reason, created_i64) = row.map_err(sqlite_err)?;
+            out.push(ResetBoundary {
+                seq: i64_to_u64(seq_i64, "seq")?,
+                session_id: *session_id,
+                branch_id: *branch_id,
+                after_entry_id: i64_to_u64(after_i64, "after_entry_id")?,
+                reason,
+                created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return the most recent durable context-reset boundary on `(session_id, branch_id)`, if any.
+    pub fn latest_reset_boundary(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+    ) -> Result<Option<ResetBoundary>, SdkError> {
+        Ok(self.load_reset_boundaries(session_id, branch_id)?.pop())
+    }
+
+    /// Load canonical messages on `(session_id, branch_id)` strictly after the most recent
+    /// context-reset boundary (or the entire branch transcript when no reset boundary exists).
+    pub fn load_active_transcript_since_reset(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+    ) -> Result<Vec<CanonicalMessage>, SdkError> {
+        let cutoff = self
+            .latest_reset_boundary(session_id, branch_id)?
+            .map_or(0, |boundary| boundary.after_entry_id);
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = u64_to_i64(cutoff, "after_entry_id")?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_json FROM canonical_transcript
+                 WHERE session_id = ?1 AND branch_id = ?2 AND entry_id > ?3
+                 ORDER BY entry_id ASC, seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![sid_i64, bid_i64, cutoff_i64], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(sqlite_err)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let json = row.map_err(sqlite_err)?;
+            let message: CanonicalMessage = serde_json::from_str(&json)
+                .map_err(|err| SdkError::Internal(format!("corrupt message_json: {err}")))?;
+            messages.push(message);
+        }
+        Ok(messages)
+    }
+
+    /// Attach or replace a bookmark label on `(session_id, branch_id, entry_id)`.
+    pub fn set_entry_label(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        entry_id: u64,
+        label: &str,
+    ) -> Result<EntryLabel, SdkError> {
+        if entry_id == 0 {
+            return Err(SdkError::InvalidArgument(
+                "entry_id must be >= 1".to_owned(),
+            ));
+        }
+        let validated_label = validate_bounded_text("entry label", label)?;
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let entry_i64 = u64_to_i64(entry_id, "entry_id")?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM canonical_transcript
+                 WHERE session_id = ?1 AND branch_id = ?2 AND entry_id = ?3",
+                params![sid_i64, bid_i64, entry_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if exists.is_none() {
+            return Err(SdkError::NotFound(format!(
+                "entry {entry_id} not found on branch {branch_id} of session {session_id}"
+            )));
+        }
+
+        let updated_at = now_unix_ms();
+        tx.execute(
+            "INSERT INTO entry_labels (session_id, branch_id, entry_id, label, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (session_id, branch_id, entry_id)
+             DO UPDATE SET label = excluded.label, updated_at = excluded.updated_at",
+            params![
+                sid_i64,
+                bid_i64,
+                entry_i64,
+                validated_label,
+                u64_to_i64(updated_at, "updated_at")?
+            ],
+        )
+        .map_err(sqlite_err)?;
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(EntryLabel {
+            session_id: *session_id,
+            branch_id: *branch_id,
+            entry_id,
+            label: validated_label,
+            updated_at_unix_ms: updated_at,
+        })
+    }
+
+    /// List all entry bookmark labels on `(session_id, branch_id)` ordered by `entry_id ASC`.
+    pub fn list_entry_labels(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+    ) -> Result<Vec<EntryLabel>, SdkError> {
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT entry_id, label, updated_at
+                 FROM entry_labels
+                 WHERE session_id = ?1 AND branch_id = ?2
+                 ORDER BY entry_id ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![sid_i64, bid_i64], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(sqlite_err)?;
+
+        let mut labels = Vec::new();
+        for row in rows {
+            let (entry_i64, label, updated_i64) = row.map_err(sqlite_err)?;
+            labels.push(EntryLabel {
+                session_id: *session_id,
+                branch_id: *branch_id,
+                entry_id: i64_to_u64(entry_i64, "entry_id")?,
+                label,
+                updated_at_unix_ms: i64_to_u64(updated_i64, "updated_at")?,
+            });
+        }
+        Ok(labels)
+    }
+
+    /// Remove any bookmark label on `(session_id, branch_id, entry_id)`. Returns `true` if a
+    /// label was present and deleted.
+    pub fn clear_entry_label(
+        &self,
+        session_id: &SessionId,
+        branch_id: &BranchId,
+        entry_id: u64,
+    ) -> Result<bool, SdkError> {
+        if entry_id == 0 {
+            return Err(SdkError::InvalidArgument(
+                "entry_id must be >= 1".to_owned(),
+            ));
+        }
+        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let entry_i64 = u64_to_i64(entry_id, "entry_id")?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM entry_labels
+                 WHERE session_id = ?1 AND branch_id = ?2 AND entry_id = ?3",
+                params![sid_i64, bid_i64, entry_i64],
+            )
+            .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(deleted > 0)
+    }
+}
+
+fn validate_bounded_text(field: &str, raw: &str) -> Result<String, SdkError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SdkError::InvalidArgument(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if trimmed.len() > MAX_SESSION_LABEL_BYTES {
+        return Err(SdkError::InvalidArgument(format!(
+            "{field} exceeds maximum length of {MAX_SESSION_LABEL_BYTES} bytes"
+        )));
+    }
+    if trimmed.bytes().any(|byte| byte == 0) {
+        return Err(SdkError::InvalidArgument(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}

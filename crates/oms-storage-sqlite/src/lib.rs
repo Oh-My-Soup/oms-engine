@@ -43,12 +43,16 @@ pub use oms_move_kernel::{
     CoordinatorDecision, MoveKernelError, MoveTxId, NodeId, NodeMoveMode, PayloadDigest256,
 };
 pub use schema::{
-    MoveState, UNSCOPED_BLOB_SCOPE, blob_ref_for_digest, context_blob_scope, session_blob_scope,
+    MoveState, UNSCOPED_BLOB_SCOPE, blob_ref_for_digest, context_blob_scope,
+    deterministic_session_uuid, session_blob_scope,
 };
 pub use store::{
-    BlobCollection, BranchSummary, EffectStepCommit, GroupedExchangeCommit, MemoryErasure,
-    ReceiptDeliveryUpdate, ScopedRetentionRecord, SessionForkLineage, SessionIdCounters,
-    SessionListItem, SessionSummary, SqliteSessionStore, StoredInjectionReceipt,
-    StoredReplayAttachment, is_mode_gate_key,
+    BlobCollection, BranchMetadata, BranchSummary, DEFAULT_MAX_PROMPT_HISTORY_ROWS,
+    DeletedSessionReport, EffectStepCommit, EntryLabel, GroupedExchangeCommit,
+    HARD_MAX_PROMPT_HISTORY_ROWS, MAX_PROMPT_HISTORY_ENTRY_BYTES, MAX_SESSION_LABEL_BYTES,
+    MemoryErasure, PromptHistoryEntry, ReceiptDeliveryUpdate, ResetBoundary, ScopedRetentionRecord,
+    SessionForkDetails, SessionForkLineage, SessionIdCounters, SessionListItem,
+    SessionRefCandidate, SessionRefError, SessionSummary, SqliteSessionStore,
+    StoredInjectionReceipt, StoredReplayAttachment, is_mode_gate_key,
 };
 pub use transcript_arena::TranscriptArenaRow;

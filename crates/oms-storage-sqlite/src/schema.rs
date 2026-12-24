@@ -168,7 +168,11 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             continuation_json   TEXT,
             parent_session_id   INTEGER CHECK (parent_session_id IS NULL OR parent_session_id >= 1),
             fork_from_branch_id INTEGER CHECK (fork_from_branch_id IS NULL OR fork_from_branch_id >= 1),
-            fork_label          TEXT
+            fork_label          TEXT,
+            pinned              INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+            session_uuid        TEXT,
+            fork_from_entry_id  INTEGER CHECK (fork_from_entry_id IS NULL OR fork_from_entry_id >= 1),
+            fork_trigger        TEXT
         );
 
         -- 2. History #1: Durable Execution Journal (crash recovery, MayHaveDispatched, outcomes).
@@ -329,6 +333,55 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             PRIMARY KEY (session_id, tx_id)
         );
 
+        -- 11. Branch provenance metadata for entry-level branching and summary branches.
+        CREATE TABLE IF NOT EXISTS branch_metadata (
+            session_id          INTEGER NOT NULL,
+            branch_id           INTEGER NOT NULL CHECK (branch_id >= 1),
+            parent_branch_id    INTEGER CHECK (parent_branch_id IS NULL OR parent_branch_id >= 1),
+            branch_of_entry_id  INTEGER CHECK (branch_of_entry_id IS NULL OR branch_of_entry_id >= 1),
+            fork_trigger        TEXT,
+            summary_text        TEXT,
+            created_at          INTEGER NOT NULL,
+            PRIMARY KEY (session_id, branch_id),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+
+        -- 12. Entry bookmark labels (named markers attached to transcript entries).
+        CREATE TABLE IF NOT EXISTS entry_labels (
+            session_id      INTEGER NOT NULL,
+            branch_id       INTEGER NOT NULL CHECK (branch_id >= 1),
+            entry_id        INTEGER NOT NULL CHECK (entry_id >= 1),
+            label           TEXT NOT NULL,
+            updated_at      INTEGER NOT NULL,
+            PRIMARY KEY (session_id, branch_id, entry_id),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_entry_labels_session_branch
+            ON entry_labels (session_id, branch_id, label);
+
+        -- 13. Durable in-place context-reset boundaries (`/clear`) preserving audit rows.
+        CREATE TABLE IF NOT EXISTS context_reset_boundaries (
+            seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      INTEGER NOT NULL,
+            branch_id       INTEGER NOT NULL CHECK (branch_id >= 1),
+            after_entry_id  INTEGER NOT NULL CHECK (after_entry_id >= 0),
+            reason          TEXT NOT NULL,
+            created_at      INTEGER NOT NULL,
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_context_reset_boundaries_branch
+            ON context_reset_boundaries (session_id, branch_id, seq);
+
+        -- 14. Persistent bounded cross-session prompt history (`CS-37`).
+        CREATE TABLE IF NOT EXISTS prompt_history (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id      INTEGER,
+            prompt_text     TEXT NOT NULL,
+            created_at      INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_prompt_history_created
+            ON prompt_history (created_at DESC, id DESC);
+
         COMMIT;",
     )
     .map_err(sqlite_err)?;
@@ -408,6 +461,22 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
                 "fork_label",
                 "ALTER TABLE sessions ADD COLUMN fork_label TEXT;",
             ),
+            (
+                "pinned",
+                "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));",
+            ),
+            (
+                "session_uuid",
+                "ALTER TABLE sessions ADD COLUMN session_uuid TEXT;",
+            ),
+            (
+                "fork_from_entry_id",
+                "ALTER TABLE sessions ADD COLUMN fork_from_entry_id INTEGER CHECK (fork_from_entry_id IS NULL OR fork_from_entry_id >= 1);",
+            ),
+            (
+                "fork_trigger",
+                "ALTER TABLE sessions ADD COLUMN fork_trigger TEXT;",
+            ),
         ];
 
         for &(col, ddl) in session_migrations {
@@ -450,9 +519,31 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
 
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_injection_receipts_provider_effect
-                ON injection_receipts (session_id, provider_effect_id);",
+                ON injection_receipts (session_id, provider_effect_id);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_uuid
+                ON sessions (session_uuid) WHERE session_uuid IS NOT NULL;",
         )
         .map_err(sqlite_err)?;
+
+        // Backfill deterministic UUIDs for any legacy sessions missing `session_uuid`.
+        let missing_uuids: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT session_id FROM sessions WHERE session_uuid IS NULL")
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, i64>(0))
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
+        for sid_i64 in missing_uuids {
+            let sid = SessionId::new(i64_to_u64(sid_i64, "session_id")?);
+            let uuid = deterministic_session_uuid(sid);
+            conn.execute(
+                "UPDATE sessions SET session_uuid = ?1 WHERE session_id = ?2 AND session_uuid IS NULL",
+                rusqlite::params![uuid, sid_i64],
+            )
+            .map_err(sqlite_err)?;
+        }
 
         // Backfill `sessions.move_tx_id` for legacy DBs mid-2PC move from `session_move_node_state`.
         conn.execute(
@@ -494,6 +585,64 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
 /// Canonical session scope key for blob authorization (`"session:<id>"`).
 pub fn session_blob_scope(session_id: SessionId) -> String {
     format!("session:{}", session_id.as_u64())
+}
+
+/// Derive a deterministic canonical lowercase hyphenated RFC-4122-style UUID for `session_id`
+/// so pre-existing migrated sessions and freshly created sessions always carry a unique UUID.
+pub fn deterministic_session_uuid(session_id: SessionId) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"oms-session-uuid-v1:");
+    hasher.update(session_id.as_u64().to_be_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    for (slot, byte) in bytes.iter_mut().zip(digest.iter().copied()) {
+        *slot = byte;
+    }
+    // Set RFC-4122 version 5 (0b0101) and variant (0b10xx).
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+/// Validate and normalize a canonical 36-character hyphenated UUID (`8-4-4-4-12` hex).
+pub(crate) fn validate_session_uuid(raw: &str) -> Result<String, SdkError> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let bytes = trimmed.as_bytes();
+    let valid_len = bytes.len() == 36;
+    let valid_hyphens = valid_len
+        && bytes.get(8) == Some(&b'-')
+        && bytes.get(13) == Some(&b'-')
+        && bytes.get(18) == Some(&b'-')
+        && bytes.get(23) == Some(&b'-');
+    let valid_hex = valid_hyphens
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, &byte)| matches!(idx, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit());
+    if !valid_hex {
+        return Err(SdkError::InvalidArgument(format!(
+            "invalid session UUID `{raw}`; expected canonical 8-4-4-4-12 hex format"
+        )));
+    }
+    Ok(trimmed)
 }
 
 /// Canonical execution context scope key for scoped blobs & receipt authorization.
