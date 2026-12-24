@@ -12,6 +12,7 @@ use oms_sdk::{CancelSignal, SdkError};
 use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::json;
 
+pub(super) use super::turn_recovery::extract_text_from_blocks;
 use super::{
     compaction::is_context_overflow_error,
     events::publish_event,
@@ -21,8 +22,9 @@ use super::{
     run_contributions::RunContributions,
     session::{ActiveRunHandle, SessionCoordinator, UserMessageState, now_unix_ms},
     turn_recovery::{
-        TurnRecoveryBudget, TurnRecoveryTrigger, build_ephemeral_nudge_message,
+        TurnRecoveryBudget, TurnRecoveryTrigger, accumulate_usage, build_ephemeral_nudge_message,
         detect_thinking_loop_in_blocks, heal_content_blocks, is_empty_assistant_stop,
+        runtime_error_code,
     },
 };
 use crate::error::{CrashFaultPoint, RuntimeError};
@@ -92,7 +94,23 @@ impl SessionCoordinator {
         user_prompt: &str,
         cancel: CancelSignal,
     ) -> Result<TurnSummary, RuntimeError> {
-        self.user_message_state = UserMessageState::NotCommitted;
+        self.run_turn_cancellable_with_user_mode(user_prompt, true, cancel)
+            .await
+    }
+
+    /// Internal turn entry point allowing `retry_last_turn` to reuse an already-committed
+    /// trailing `User` message without inserting duplicate back-to-back user turns.
+    pub(super) async fn run_turn_cancellable_with_user_mode(
+        &mut self,
+        user_prompt: &str,
+        commit_new_user_message: bool,
+        cancel: CancelSignal,
+    ) -> Result<TurnSummary, RuntimeError> {
+        self.user_message_state = if commit_new_user_message {
+            UserMessageState::NotCommitted
+        } else {
+            UserMessageState::Committed
+        };
         let run_id = self.allocate_run_id()?;
         let initial_turn_id = self.allocate_turn_id()?;
         // The IDs leave the process with the event below, so another process must not use them.
@@ -114,7 +132,13 @@ impl SessionCoordinator {
 
         let mut current_turn_id = initial_turn_id;
         let result = self
-            .run_turn_cancellable_inner(run_id, &mut current_turn_id, user_prompt, cancel)
+            .run_turn_cancellable_inner(
+                run_id,
+                &mut current_turn_id,
+                user_prompt,
+                commit_new_user_message,
+                cancel,
+            )
             .await;
 
         drop(shown_run);
@@ -143,6 +167,7 @@ impl SessionCoordinator {
         run_id: RunId,
         current_turn_id: &mut TurnId,
         user_prompt: &str,
+        commit_new_user_message: bool,
         cancel: CancelSignal,
     ) -> Result<TurnSummary, RuntimeError> {
         if cancel.is_cancelled() {
@@ -152,8 +177,10 @@ impl SessionCoordinator {
 
         // Everything below stores, sends or emits the prompt, so only the redacted text is used.
         let user_prompt = self.redact_str(user_prompt);
-        self.commit_user_message(run_id, *current_turn_id, &user_prompt)
-            .await?;
+        if commit_new_user_message {
+            self.commit_user_message(run_id, *current_turn_id, &user_prompt)
+                .await?;
+        }
         if cancel.is_cancelled() {
             return Err(RuntimeError::Cancelled);
         }
@@ -535,37 +562,38 @@ impl SessionCoordinator {
                     });
                     if let Some(detection) = loop_hit {
                         let loop_err = SdkError::Internal(detection.to_string());
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "the interrupted attempt is handled below; the next run reconciles any incomplete journal state"
-                        )]
-                        let _ = self
-                            .record_provider_failure(
-                                call,
-                                &loop_err,
-                                false,
-                                stream_outcome.observed_ack_ts,
-                            )
-                            .await;
-                        if let Some(sched) = self.try_prepare_recovery_retry(
-                            &mut run.recovery_budget,
-                            &mut run.contributions,
-                            TurnRecoveryTrigger::ThinkingLoop(detection),
-                            "THINKING_LOOP_RECOVERY",
-                            format!("retrying turn after thinking loop interruption: {detection}"),
-                        )? {
-                            pending_recovery_nudge = Some(sched.nudge);
-                            controller = sched.controller;
-                            active_candidate = sched.candidate;
-                            retries_used_on_candidate = 0;
-                            current_effect_id = sched.effect_id;
-                            continue;
+                        self.record_provider_failure(
+                            call,
+                            &loop_err,
+                            false,
+                            stream_outcome.observed_ack_ts,
+                        )
+                        .await?;
+                        // Pre-delta invariant (`R9`, `R13`): never retry once any delta was emitted.
+                        if !stream_outcome.emitted_any_delta {
+                            if let Some(sched) = self.try_prepare_recovery_retry(
+                                &mut run.recovery_budget,
+                                &mut run.contributions,
+                                TurnRecoveryTrigger::ThinkingLoop(detection),
+                                "THINKING_LOOP_RECOVERY",
+                                format!(
+                                    "retrying turn after thinking loop interruption: {detection}"
+                                ),
+                            )? {
+                                pending_recovery_nudge = Some(sched.nudge);
+                                controller = sched.controller;
+                                active_candidate = sched.candidate;
+                                retries_used_on_candidate = 0;
+                                current_effect_id = sched.effect_id;
+                                continue;
+                            }
                         }
                         return Err(RuntimeError::from(loop_err));
                     }
 
-                    // Bounded automatic recovery nudge on empty assistant stop.
-                    if is_empty_assistant_stop(&result)
+                    // Bounded automatic recovery nudge on pre-delta empty assistant stop.
+                    if !stream_outcome.emitted_any_delta
+                        && is_empty_assistant_stop(&result)
                         && run
                             .recovery_budget
                             .has_budget(&self.turn_recovery_policy, TurnRecoveryTrigger::EmptyStop)
@@ -573,18 +601,13 @@ impl SessionCoordinator {
                         let empty_err = SdkError::Internal(
                             "assistant stopped with empty output; nudging recovery".to_owned(),
                         );
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "empty stop is retried below with a fresh effect_id"
-                        )]
-                        let _ = self
-                            .record_provider_failure(
-                                call,
-                                &empty_err,
-                                false,
-                                stream_outcome.observed_ack_ts,
-                            )
-                            .await;
+                        self.record_provider_failure(
+                            call,
+                            &empty_err,
+                            false,
+                            stream_outcome.observed_ack_ts,
+                        )
+                        .await?;
                         if let Some(sched) = self.try_prepare_recovery_retry(
                             &mut run.recovery_budget,
                             &mut run.contributions,
@@ -609,11 +632,7 @@ impl SessionCoordinator {
                 Err(error) => {
                     let was_cancelled =
                         cancel.is_cancelled() || matches!(error, SdkError::Cancelled(_));
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "the provider error is handled below, and the next run reconciles a call without a terminal entry"
-                    )]
-                    let _ = self
+                    let record_res = self
                         .record_provider_failure(
                             call,
                             &error,
@@ -626,7 +645,22 @@ impl SessionCoordinator {
                         return Err(RuntimeError::Cancelled);
                     }
 
-                    // Bounded turn-recovery retry when monitor aborted a thinking loop.
+                    // Strictly pre-delta invariant (`R9`, `R13`): once ANY delta has been emitted
+                    // downstream, NEVER retry, fallback, stall-recover, loop-recover, or compact.
+                    if stream_outcome.emitted_any_delta {
+                        if let Some(detection) = stream_outcome.thinking_loop_detection {
+                            return Err(RuntimeError::from(SdkError::Internal(
+                                detection.to_string(),
+                            )));
+                        }
+                        return Err(RuntimeError::from(error));
+                    }
+
+                    // Propagate lease/storage failures from recording the failed attempt before
+                    // attempting ANY retry or fallback (`R13`).
+                    record_res?;
+
+                    // Bounded pre-delta turn-recovery retry when monitor aborted a thinking loop.
                     if let Some(detection) = stream_outcome.thinking_loop_detection {
                         if let Some(sched) = self.try_prepare_recovery_retry(
                             &mut run.recovery_budget,
@@ -647,7 +681,7 @@ impl SessionCoordinator {
                         )));
                     }
 
-                    // Bounded turn-recovery retry when monitor aborted a stalled stream.
+                    // Bounded pre-delta turn-recovery retry when monitor aborted a stalled stream.
                     if stream_outcome.stream_stalled {
                         if let Some(sched) = self.try_prepare_recovery_retry(
                             &mut run.recovery_budget,
@@ -663,11 +697,6 @@ impl SessionCoordinator {
                             current_effect_id = sched.effect_id;
                             continue;
                         }
-                        return Err(RuntimeError::from(error));
-                    }
-                    // Strictly pre-delta invariant (`R9`, `R13`): once ANY delta has been emitted
-                    // downstream, NEVER retry, fallback, or overflow-compact.
-                    if stream_outcome.emitted_any_delta {
                         return Err(RuntimeError::from(error));
                     }
 
@@ -935,49 +964,5 @@ impl SessionCoordinator {
     pub(super) fn note_adopted_exchange(&mut self, attachments: Vec<ReplayAttachment>) {
         self.replay_attachments.extend(attachments);
         self.session_start_memory_retrieved = true;
-    }
-}
-
-pub(super) fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
-    let mut parts = Vec::new();
-    for block in blocks {
-        if let ContentBlock::Text { text } = block {
-            if !text.is_empty() {
-                parts.push(text.as_str());
-            }
-        }
-    }
-    parts.join("")
-}
-
-fn accumulate_usage(total: &mut TokenUsage, delta: TokenUsage) {
-    total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
-    total.cached_input_tokens = total
-        .cached_input_tokens
-        .saturating_add(delta.cached_input_tokens);
-    total.reasoning_tokens = total
-        .reasoning_tokens
-        .saturating_add(delta.reasoning_tokens);
-}
-
-fn runtime_error_code(err: &RuntimeError) -> &'static str {
-    match err {
-        RuntimeError::Cancelled | RuntimeError::Sdk(SdkError::Cancelled(_)) => "CANCELLED",
-        RuntimeError::StaleEpoch(_) => "STALE_EPOCH",
-        RuntimeError::FenceConflict(_) => "FENCE_CONFLICT",
-        RuntimeError::MalformedNativeCorrelation(_) => "MALFORMED_NATIVE_CORRELATION",
-        RuntimeError::ApprovalInvalidated(_) => "APPROVAL_INVALIDATED",
-        RuntimeError::UntrustedApprovalChannel(_) => "UNTRUSTED_APPROVAL_CHANNEL",
-        RuntimeError::CapabilityDenied(_) => "CAPABILITY_DENIED",
-        RuntimeError::DelegationDenied => "DELEGATION_DENIED",
-        RuntimeError::AuthorityAmplification => "AUTHORITY_AMPLIFICATION",
-        RuntimeError::SessionNotFound(_) => "SESSION_NOT_FOUND",
-        RuntimeError::ToolNotFound(_) => "TOOL_NOT_FOUND",
-        RuntimeError::SchemaValidation { .. } => "SCHEMA_VALIDATION",
-        RuntimeError::MaxTurnsExceeded { .. } => "MAX_TURNS_EXCEEDED",
-        RuntimeError::CrashInjected(_) => "CRASH_INJECTED",
-        RuntimeError::Sdk(SdkError::TimedOut(_)) => "TIMED_OUT",
-        _ => "TURN_FAILED",
     }
 }

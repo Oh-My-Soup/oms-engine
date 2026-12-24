@@ -1,7 +1,10 @@
 //! Runs one provider request and forwards its redacted deltas, tracking strictly whether any
 //! observable output delta was emitted downstream (`R9`, `R13`), while optionally applying
-//! [`StreamMarkupHealer`], [`ThinkingLoopDetector`], and per-event stream-stall monitoring
-//! (`[P1-03]`).
+//! [`StreamMarkupHealer`], [`ThinkingLoopDetector`], and per-event stream-stall monitoring.
+//!
+//! Only flushes buffered healer/loop-detector/redactor tails on a clean `Ok` provider completion;
+//! cancelled or errored streams never emit post-cancel deltas or trigger spurious `ThinkingLoop`
+//! detections on EOF.
 
 use std::sync::{
     Arc, Mutex, PoisonError,
@@ -17,7 +20,7 @@ use oms_provider_support::{
 };
 use oms_sdk::{CancelSignal, Provider, SdkError};
 use oms_security_runtime::StreamingLiteralRedactor;
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use super::{events::publish_event, redaction::StreamingUtf8Redactor, session::SessionCoordinator};
 
@@ -49,6 +52,7 @@ impl SessionCoordinator {
         mut cancel: CancelSignal,
     ) -> StreamAttemptResult {
         let (prov_tx, mut prov_rx) = mpsc::channel::<ProviderEvent>(64);
+        let (clean_eof_tx, clean_eof_rx) = oneshot::channel::<bool>();
         let event_tx = self.event_tx.clone();
         let session_id = self.session_id;
         let mut text = DeltaRedactor::new(self.redactor.clone());
@@ -65,6 +69,7 @@ impl SessionCoordinator {
         let loop_slot_writer = Arc::clone(&loop_slot);
         let internal_abort = Arc::new(Notify::new());
         let internal_abort_writer = Arc::clone(&internal_abort);
+        let mut forwarder_cancel = cancel.clone();
 
         let stream_heal_config = self.turn_recovery_policy.stream_heal_config;
         let thinking_loop_config = self.turn_recovery_policy.thinking_loop_config;
@@ -73,7 +78,7 @@ impl SessionCoordinator {
         let forwarder = tokio::spawn(async move {
             let mut healer = stream_heal_config.map(StreamMarkupHealer::with_config);
             let mut loop_detector = thinking_loop_config.map(ThinkingLoopDetector::new);
-            let mut aborted_by_monitor = false;
+            let mut aborted = false;
 
             let publish_text = |delta: String| {
                 if !delta.is_empty() {
@@ -105,29 +110,54 @@ impl SessionCoordinator {
 
             loop {
                 let next_ev = match stream_stall_timeout {
-                    Some(timeout) => match tokio::time::timeout(timeout, prov_rx.recv()).await {
-                        Ok(ev) => ev,
-                        Err(_elapsed) => {
-                            stalled_writer.store(true, Ordering::Release);
-                            aborted_by_monitor = true;
-                            publish_event(
-                                &event_tx,
-                                EngineEvent::Warning {
-                                    code: "STREAM_STALL_DETECTED".to_owned(),
-                                    message: format!(
-                                        "provider stream stalled for {}ms without emitting events",
-                                        timeout.as_millis()
-                                    ),
-                                },
-                            );
-                            internal_abort_writer.notify_one();
-                            break;
+                    Some(timeout) => {
+                        tokio::select! {
+                            biased;
+                            () = forwarder_cancel.cancelled() => {
+                                aborted = true;
+                                break;
+                            }
+                            timed = tokio::time::timeout(timeout, prov_rx.recv()) => match timed {
+                                Ok(ev) => ev,
+                                Err(_elapsed) => {
+                                    stalled_writer.store(true, Ordering::Release);
+                                    aborted = true;
+                                    publish_event(
+                                        &event_tx,
+                                        EngineEvent::Warning {
+                                            code: "STREAM_STALL_DETECTED".to_owned(),
+                                            message: format!(
+                                                "provider stream stalled for {}ms without emitting events",
+                                                timeout.as_millis()
+                                            ),
+                                        },
+                                    );
+                                    internal_abort_writer.notify_one();
+                                    break;
+                                }
+                            }
                         }
-                    },
-                    None => prov_rx.recv().await,
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            () = forwarder_cancel.cancelled() => {
+                                aborted = true;
+                                break;
+                            }
+                            ev = prov_rx.recv() => ev,
+                        }
+                    }
                 };
 
                 let Some(ev) = next_ev else {
+                    // Only flush buffered healer/loop-detector/redactor tails when the provider
+                    // completed cleanly with `Ok(...)` (never on cancelled or errored streams).
+                    let clean_eof = clean_eof_rx.await.unwrap_or(false);
+                    if !clean_eof || forwarder_cancel.is_cancelled() {
+                        aborted = true;
+                        break;
+                    }
                     if let Some(ref mut active_healer) = healer {
                         let tail = active_healer.flush();
                         if !tail.thinking_delta.is_empty() {
@@ -140,7 +170,7 @@ impl SessionCoordinator {
                                         &internal_abort_writer,
                                         detection,
                                     );
-                                    aborted_by_monitor = true;
+                                    aborted = true;
                                     break;
                                 }
                             }
@@ -158,7 +188,7 @@ impl SessionCoordinator {
                                 &internal_abort_writer,
                                 detection,
                             );
-                            aborted_by_monitor = true;
+                            aborted = true;
                         }
                     }
                     break;
@@ -186,7 +216,7 @@ impl SessionCoordinator {
                                             &internal_abort_writer,
                                             detection,
                                         );
-                                        aborted_by_monitor = true;
+                                        aborted = true;
                                         break;
                                     }
                                 }
@@ -215,7 +245,7 @@ impl SessionCoordinator {
                                         &internal_abort_writer,
                                         detection,
                                     );
-                                    aborted_by_monitor = true;
+                                    aborted = true;
                                     break;
                                 }
                             }
@@ -243,7 +273,7 @@ impl SessionCoordinator {
                 }
             }
 
-            if !aborted_by_monitor {
+            if !aborted && !forwarder_cancel.is_cancelled() {
                 publish_text(text.finish());
                 publish_reasoning(reasoning.finish());
             }
@@ -251,11 +281,20 @@ impl SessionCoordinator {
 
         let stream_res = tokio::select! {
             biased;
-            () = cancel.cancelled() => Err(SdkError::Cancelled("provider stream cancelled".to_owned())),
-            () = internal_abort.notified() => Err(SdkError::TimedOut(
-                "provider stream aborted by turn recovery monitor".to_owned(),
-            )),
-            res = provider.stream_turn(plan, prov_tx) => res,
+            () = cancel.cancelled() => {
+                let _sent = clean_eof_tx.send(false);
+                Err(SdkError::Cancelled("provider stream cancelled".to_owned()))
+            }
+            () = internal_abort.notified() => {
+                let _sent = clean_eof_tx.send(false);
+                Err(SdkError::TimedOut(
+                    "provider stream aborted by turn recovery monitor".to_owned(),
+                ))
+            }
+            res = provider.stream_turn(plan, prov_tx) => {
+                let _sent = clean_eof_tx.send(res.is_ok());
+                res
+            }
         };
         #[expect(
             clippy::let_underscore_must_use,

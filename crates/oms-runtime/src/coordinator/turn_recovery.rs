@@ -1,18 +1,18 @@
 //! Turn recovery policy (`TurnRecoveryPolicy`), explicit `retry_last_turn`, bounded
 //! empty-stop / stream-stall / thinking-loop recovery nudges, and integration with
-//! `oms_provider_support::{ThinkingLoopDetector, StreamMarkupHealer}` (`[P1-03]`, `CS-37`).
+//! `oms_provider_support::{ThinkingLoopDetector, StreamMarkupHealer}` (`CS-37`).
 
 use std::time::Duration;
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, EffectId, EngineEvent, MessageRole, ProviderFinishReason,
-    ProviderTurnResult, TurnId,
+    CanonicalMessage, ContentBlock, EffectId, EffectLifecycleState, EngineEvent, MessageRole,
+    ProviderFinishReason, ProviderTurnResult, SchedulingClass, TokenUsage, TurnId,
 };
 use oms_provider_support::{
     stream_heal::{StreamHealConfig, StreamMarkupHealer},
     thinking_loop::{ThinkingLoopConfig, ThinkingLoopDetection, ThinkingLoopDetector},
 };
-use oms_sdk::CancelSignal;
+use oms_sdk::{CancelSignal, SdkError, SessionStore};
 
 use super::{
     events::publish_event, run_contributions::RunContributions, session::SessionCoordinator,
@@ -34,7 +34,7 @@ pub const DEFAULT_STREAM_STALL_NUDGE: &str = "The previous stream stalled before
 pub const DEFAULT_THINKING_LOOP_NUDGE: &str = "Your reasoning entered a repetitive loop and was interrupted. Stop repeating yourself and provide a concise, direct next step or final answer.";
 
 /// Bounded recovery policy governing stream healing, thinking-loop interruption, stream-stall
-/// timeouts, and automatic recovery nudges (`[P1-03]`, `CS-37`).
+/// timeouts, and automatic recovery nudges (`CS-37`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnRecoveryPolicy {
     /// Maximum automatic recovery retries when the assistant stops with empty output (`0..=4`).
@@ -383,39 +383,150 @@ impl SessionCoordinator {
     }
 
     /// Cooperative-cancellable variant of [`Self::retry_last_turn`].
+    ///
+    /// - Reconciles any interrupted prior run first.
+    /// - Fails closed (`R13`) if the prior turn left any [`EffectLifecycleState::OutcomeUnknown`]
+    ///   entry or dispatched any non-idempotent (`SchedulingClass != Read`) host tool batch.
+    /// - Reuses an already-committed trailing `User` message when the prior turn failed before
+    ///   committing an `Assistant` reply (never duplicating back-to-back `User` messages).
     pub async fn retry_last_turn_cancellable(
         &mut self,
         cancel: CancelSignal,
     ) -> Result<TurnSummary, RuntimeError> {
         self.reconcile_interrupted_run().await?;
 
-        let last_user_prompt = self
-            .active_history_messages()
-            .into_iter()
+        let history = self.active_history_messages();
+        let Some((last_user_idx, last_user_msg)) = history
+            .iter()
+            .enumerate()
             .rev()
-            .find(|msg| msg.role == MessageRole::User)
-            .and_then(|msg| {
-                let mut parts = Vec::new();
-                for block in &msg.content {
-                    if let ContentBlock::Text { text } = block {
-                        if !text.trim().is_empty() {
-                            parts.push(text.as_str());
-                        }
-                    }
-                }
-                if parts.is_empty() {
-                    None
-                } else {
-                    Some(parts.join("\n"))
-                }
-            })
-            .ok_or_else(|| {
-                RuntimeError::InvalidArgument(
-                    "cannot retry_last_turn: no prior user prompt exists in active transcript"
-                        .to_owned(),
-                )
-            })?;
+            .find(|(_, msg)| msg.role == MessageRole::User)
+        else {
+            return Err(RuntimeError::InvalidArgument(
+                "cannot retry_last_turn: no prior user prompt exists in active transcript"
+                    .to_owned(),
+            ));
+        };
 
-        self.run_turn_cancellable(&last_user_prompt, cancel).await
+        let last_user_turn_id = last_user_msg.turn_id;
+        let mut parts = Vec::new();
+        for block in &last_user_msg.content {
+            if let ContentBlock::Text { text } = block {
+                if !text.trim().is_empty() {
+                    parts.push(text.as_str());
+                }
+            }
+        }
+        if parts.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "cannot retry_last_turn: last user message has no text content".to_owned(),
+            ));
+        }
+        let last_user_prompt = parts.join("\n");
+
+        // Enforce R13 fail-closed safety: never blindly replay after a tool OutcomeUnknown,
+        // crash-recovered/acknowledged provider OutcomeUnknown, or a non-idempotent tool batch
+        // in the prior turn.
+        let journal = self.store.load_journal(self.session_id).await?;
+        for entry in &journal {
+            if entry.branch_id != self.branch_id || entry.turn_id < last_user_turn_id {
+                continue;
+            }
+            if entry.state == EffectLifecycleState::OutcomeUnknown {
+                let is_tool_effect = entry.logical_call_id.is_some();
+                let is_crash_recovered = entry
+                    .payload_json
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("crash_recovery_outcome_unknown");
+                let was_acknowledged = entry.payload_json.get("acknowledged_at_unix_ms").is_some();
+                if is_tool_effect || is_crash_recovered || was_acknowledged {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "cannot retry_last_turn: prior turn {} contains an OutcomeUnknown effect (journal_seq {})",
+                        entry.turn_id.as_u64(),
+                        entry.journal_seq
+                    )));
+                }
+            }
+            if entry.logical_call_id.is_some()
+                && matches!(
+                    entry.state,
+                    EffectLifecycleState::DispatchCommitted
+                        | EffectLifecycleState::Dispatched
+                        | EffectLifecycleState::Completed
+                        | EffectLifecycleState::Failed
+                )
+            {
+                let tool_name = entry
+                    .payload_json
+                    .get("tool_name")
+                    .and_then(serde_json::Value::as_str);
+                let is_idempotent_read = tool_name
+                    .and_then(|name| self.tools.get(name))
+                    .is_some_and(|reg| reg.descriptor.scheduling_class == SchedulingClass::Read);
+                if !is_idempotent_read {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "cannot retry_last_turn: prior turn {} dispatched non-idempotent tool `{}`",
+                        entry.turn_id.as_u64(),
+                        tool_name.unwrap_or("unknown")
+                    )));
+                }
+            }
+        }
+
+        // If the prior turn failed after committing the trailing User message (before any
+        // Assistant reply), reuse that User message instead of committing a duplicate back-to-back
+        // User message!
+        let trailing_unanswered_user = last_user_idx.saturating_add(1) == history.len();
+        self.run_turn_cancellable_with_user_mode(
+            &last_user_prompt,
+            !trailing_unanswered_user,
+            cancel,
+        )
+        .await
+    }
+}
+
+pub(super) fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
+    let mut parts = Vec::new();
+    for block in blocks {
+        if let ContentBlock::Text { text } = block {
+            if !text.is_empty() {
+                parts.push(text.as_str());
+            }
+        }
+    }
+    parts.join("")
+}
+
+pub(super) fn accumulate_usage(total: &mut TokenUsage, delta: TokenUsage) {
+    total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
+    total.cached_input_tokens = total
+        .cached_input_tokens
+        .saturating_add(delta.cached_input_tokens);
+    total.reasoning_tokens = total
+        .reasoning_tokens
+        .saturating_add(delta.reasoning_tokens);
+}
+
+pub(super) fn runtime_error_code(err: &RuntimeError) -> &'static str {
+    match err {
+        RuntimeError::Cancelled | RuntimeError::Sdk(SdkError::Cancelled(_)) => "CANCELLED",
+        RuntimeError::StaleEpoch(_) => "STALE_EPOCH",
+        RuntimeError::FenceConflict(_) => "FENCE_CONFLICT",
+        RuntimeError::MalformedNativeCorrelation(_) => "MALFORMED_NATIVE_CORRELATION",
+        RuntimeError::ApprovalInvalidated(_) => "APPROVAL_INVALIDATED",
+        RuntimeError::UntrustedApprovalChannel(_) => "UNTRUSTED_APPROVAL_CHANNEL",
+        RuntimeError::CapabilityDenied(_) => "CAPABILITY_DENIED",
+        RuntimeError::DelegationDenied => "DELEGATION_DENIED",
+        RuntimeError::AuthorityAmplification => "AUTHORITY_AMPLIFICATION",
+        RuntimeError::SessionNotFound(_) => "SESSION_NOT_FOUND",
+        RuntimeError::ToolNotFound(_) => "TOOL_NOT_FOUND",
+        RuntimeError::SchemaValidation { .. } => "SCHEMA_VALIDATION",
+        RuntimeError::MaxTurnsExceeded { .. } => "MAX_TURNS_EXCEEDED",
+        RuntimeError::CrashInjected(_) => "CRASH_INJECTED",
+        RuntimeError::Sdk(SdkError::TimedOut(_)) => "TIMED_OUT",
+        _ => "TURN_FAILED",
     }
 }

@@ -44,8 +44,8 @@ pub use coordinator::{
     ObserverLosses, PreToolIoHook, ProviderCompactionSummarizer, RecoveredEffect, RecoveryReport,
     RetryDelayMode, RetryFallbackChain, RewindResult, SessionApprovalMemory, SessionCoordinator,
     SessionCoordinatorBuilder, SessionCoordinatorConfig, SessionNotesStore,
-    SpeculativeCompactionHandle, TurnRecoveryPolicy, TurnRecoveryTrigger, TurnSummary,
-    UserMessageState, compute_capability_fingerprint, erase_memory_scope,
+    SpeculativeCompactionHandle, SpeculativeFence, TurnRecoveryPolicy, TurnRecoveryTrigger,
+    TurnSummary, UserMessageState, compute_capability_fingerprint, erase_memory_scope,
     is_context_overflow_error, is_retryable_provider_error,
 };
 pub use error::{CrashFaultPoint, RuntimeError};

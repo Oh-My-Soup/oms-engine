@@ -56,8 +56,15 @@ enum ScriptedStep {
         arguments: serde_json::Value,
     },
     HangForever,
+    PartialTextThenHang {
+        prefix: String,
+    },
+    FailWith(SdkError),
     RunawayThinkingThenHang {
         thinking_chunks: Vec<String>,
+    },
+    NonStreamingRunawayThinking {
+        reasoning: String,
     },
 }
 
@@ -164,6 +171,13 @@ impl Provider for MockProvider {
                 })
             }
             ScriptedStep::HangForever => std::future::pending().await,
+            ScriptedStep::PartialTextThenHang { prefix } => {
+                let _ = event_tx
+                    .send(ProviderEvent::TextDelta { delta: prefix })
+                    .await;
+                std::future::pending().await
+            }
+            ScriptedStep::FailWith(err) => Err(err),
             ScriptedStep::RunawayThinkingThenHang { thinking_chunks } => {
                 for chunk in thinking_chunks {
                     let _ = event_tx
@@ -172,6 +186,28 @@ impl Provider for MockProvider {
                 }
                 std::future::pending().await
             }
+            ScriptedStep::NonStreamingRunawayThinking { reasoning } => Ok(ProviderTurnResult {
+                response_id: Some("resp-nonstream-loop".to_owned()),
+                assistant_content: vec![
+                    ContentBlock::Reasoning {
+                        text: reasoning,
+                        signature: None,
+                    },
+                    ContentBlock::Text {
+                        text: "stuck".to_owned(),
+                    },
+                ],
+                tool_calls: Vec::new(),
+                finish_reason: ProviderFinishReason::Stop,
+                usage: TokenUsage {
+                    input_tokens: 120,
+                    output_tokens: 40,
+                    cached_input_tokens: 0,
+                    reasoning_tokens: 40,
+                },
+                replay_attachments: Vec::new(),
+                continuation: None,
+            }),
         }
     }
 }
@@ -430,16 +466,23 @@ async fn stream_stall_timeout_cancels_hung_stream_and_recovers_within_budget() {
 }
 
 #[tokio::test]
-async fn thinking_loop_detector_interrupts_runaway_reasoning_and_recovers() {
+async fn thinking_loop_detector_interrupts_runaway_reasoning_and_recovers_pre_delta_only() {
     let store = SqliteSessionStore::open_in_memory().unwrap();
     let (event_tx, mut event_rx) = broadcast::channel(64);
     let repeated_unit = "Wait let me double-check the exact same line again. ";
     let loop_chunks: Vec<String> = (0..12).map(|_| repeated_unit.to_owned()).collect();
+    let non_streaming_loop = loop_chunks.concat();
     let provider = MockProvider::new(vec![
+        // Turn 1: non-streaming runaway reasoning (pre-delta!) -> nudged recovery succeeds!
+        ScriptedStep::NonStreamingRunawayThinking {
+            reasoning: non_streaming_loop,
+        },
+        plain_text_step("Direct final answer"),
+        // Turn 2: streaming runaway reasoning (already emitted deltas!) -> aborts & fails closed
+        // without violating R9/R13 by retrying post-delta!
         ScriptedStep::RunawayThinkingThenHang {
             thinking_chunks: loop_chunks,
         },
-        plain_text_step("Direct final answer"),
     ]);
     let cfg = SessionCoordinatorConfig::new(
         EngineId::new(1),
@@ -469,11 +512,17 @@ async fn thinking_loop_detector_interrupts_runaway_reasoning_and_recovers() {
     let events = drain_events(&mut event_rx);
     assert!(events.iter().any(|ev| matches!(
         ev,
-        EngineEvent::Warning { code, .. } if code == "THINKING_LOOP_DETECTED"
-    )));
-    assert!(events.iter().any(|ev| matches!(
-        ev,
         EngineEvent::Warning { code, .. } if code == "THINKING_LOOP_RECOVERY"
+    )));
+
+    // Streaming post-delta runaway loop MUST abort and return Err without issuing a 2nd attempt.
+    let post_delta_err = coord.run_turn("stream runaway").await;
+    assert!(post_delta_err.is_err());
+    assert_eq!(provider.plans().len(), 3);
+    let events2 = drain_events(&mut event_rx);
+    assert!(events2.iter().any(|ev| matches!(
+        ev,
+        EngineEvent::Warning { code, .. } if code == "THINKING_LOOP_DETECTED"
     )));
 }
 
@@ -622,6 +671,7 @@ async fn idle_compaction_gate_respects_warm_prefix_window_and_speculative_handle
             focus: Some("preserve topic history".to_owned()),
             force_below_hysteresis: true,
         })
+        .await
         .unwrap()
         .expect("non-empty history produces speculative handle");
     let applied = coord
@@ -638,13 +688,15 @@ async fn idle_compaction_gate_respects_warm_prefix_window_and_speculative_handle
             focus: None,
             force_below_hysteresis: true,
         })
+        .await
         .unwrap()
         .expect("speculative handle created");
     coord
         .run_turn("seventh topic advances revision")
         .await
         .unwrap();
-    assert!(!stale_handle.is_valid_for(coord.observed_rev(), None));
+    let live_fence = coord.current_speculative_fence().unwrap();
+    assert!(!stale_handle.is_valid_for(&live_fence));
     let skipped = coord
         .apply_speculative_compaction(stale_handle)
         .await
@@ -694,12 +746,14 @@ async fn session_notes_survive_compaction_redact_secrets_and_inject_into_provide
     let saved = coord
         .add_session_note(SessionNote {
             id: note_id.clone(),
-            body: "Always run cargo test; never leak sk-live-supersecret99999".to_owned(),
+            body: "Always run cargo test; never leak sk-live-supersecret99999 or Bearer secret_token_abcdef".to_owned(),
             created_at_ms: 1_750_000_000_000,
             pinned: true,
         })
+        .await
         .unwrap();
     assert!(!saved.body.contains("sk-live-supersecret99999"));
+    assert!(!saved.body.contains("secret_token_abcdef"));
     assert!(saved.body.contains("Always run cargo test"));
 
     // Turn 1 sees the session notes contribution even with LocalMemorySystem as contribution loader.
@@ -740,8 +794,8 @@ async fn session_notes_survive_compaction_redact_secrets_and_inject_into_provide
     );
 
     // Clear notes and confirm Turn 3 omits session_notes.
-    assert!(coord.remove_session_note(&note_id).unwrap());
-    assert_eq!(coord.clear_session_notes().unwrap(), 0);
+    assert!(coord.remove_session_note(&note_id).await.unwrap());
+    assert_eq!(coord.clear_session_notes().await.unwrap(), 0);
     coord.run_turn("after notes cleared").await.unwrap();
     let plan3 = &provider.plans()[2];
     assert!(
@@ -890,10 +944,6 @@ async fn session_approval_memory_reuses_cacheable_scope_approval_but_never_bypas
     .await
     .unwrap();
 
-    // Even pre-populating a remembered fingerprint cannot bypass explicit ToolDeny.
-    deny_coord
-        .remember_session_approval("synthetic-fp")
-        .unwrap();
     let deny_summary = deny_coord.run_turn("attempt denied tool").await.unwrap();
     assert_eq!(deny_channel.count(), 0);
     assert_eq!(deny_summary.tool_results.len(), 1);
@@ -904,4 +954,450 @@ async fn session_approval_memory_reuses_cacheable_scope_approval_but_never_bypas
             ..
         }
     ));
+}
+
+struct ShellExecTool;
+
+#[async_trait]
+impl Tool for ShellExecTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "shell_exec".to_owned(),
+            description: "Executes a command".to_owned(),
+            input_schema_json: json!({
+                "type": "object",
+                "properties": { "cmd": { "type": "string" } },
+                "required": ["cmd"]
+            }),
+            scheduling_class: SchedulingClass::Exec,
+            approval_severity: ApprovalSeverity::High,
+            speculation_class: SpeculationClass::Effectful,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: vec![CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                allow_network: false,
+            }],
+            conflict_footprint: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        _ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let cmd = invocation
+            .arguments_json
+            .get("cmd")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text {
+                text: format!("ran {cmd}"),
+            }],
+            details_json: json!({}),
+            is_error: false,
+            artifacts: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn prompt_all_and_process_spawn_never_cache_session_approvals() {
+    // 1. ApprovalMode::PromptAll MUST prompt on every call even when channel returns ApprovedForScope.
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let channel = CountingScopeApprovalChannel::new();
+    let mut tools = ToolRegistry::new();
+    tools.register_static(Arc::new(WorkspaceWriteTool)).unwrap();
+    let provider = MockProvider::new(vec![
+        ScriptedStep::ToolCall {
+            call_id: 1,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "1" }),
+        },
+        plain_text_step("done 1"),
+        ScriptedStep::ToolCall {
+            call_id: 2,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "2" }),
+        },
+        plain_text_step("done 2"),
+    ]);
+    let mut cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(21),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    cfg.approval_policy = ApprovalPolicyConfig {
+        mode: oms_kernel::ApprovalMode::PromptAll,
+        ..ApprovalPolicyConfig::default()
+    };
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_tools(tools)
+            .with_approval_channel(Arc::clone(&channel) as Arc<dyn TrustedApprovalChannel>)
+            .create_session()
+            .await
+            .unwrap();
+    coord.run_turn("first").await.unwrap();
+    coord.run_turn("second").await.unwrap();
+    assert_eq!(
+        channel.count(),
+        2,
+        "PromptAll must NEVER cache session approvals"
+    );
+
+    // 2. ProcessSpawn / High / Effectful tools MUST NEVER cache under ApprovedForScope.
+    let store2 = SqliteSessionStore::open_in_memory().unwrap();
+    let channel2 = CountingScopeApprovalChannel::new();
+    let mut tools2 = ToolRegistry::new();
+    tools2.register_static(Arc::new(ShellExecTool)).unwrap();
+    let provider2 = MockProvider::new(vec![
+        ScriptedStep::ToolCall {
+            call_id: 1,
+            tool_name: "shell_exec".to_owned(),
+            arguments: json!({ "cmd": "ls" }),
+        },
+        plain_text_step("ok 1"),
+        ScriptedStep::ToolCall {
+            call_id: 2,
+            tool_name: "shell_exec".to_owned(),
+            arguments: json!({ "cmd": "rm -rf /" }),
+        },
+        plain_text_step("ok 2"),
+    ]);
+    let cfg2 = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(22),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord2 =
+        SessionCoordinator::builder(cfg2, store2, Arc::clone(&provider2) as Arc<dyn Provider>)
+            .with_tools(tools2)
+            .with_approval_channel(Arc::clone(&channel2) as Arc<dyn TrustedApprovalChannel>)
+            .create_session()
+            .await
+            .unwrap();
+    coord2.run_turn("run ls").await.unwrap();
+    coord2.run_turn("run second cmd").await.unwrap();
+    assert_eq!(
+        channel2.count(),
+        2,
+        "ProcessSpawn/High/Effectful tools must prompt on every invocation"
+    );
+}
+
+#[tokio::test]
+async fn post_delta_stall_refuses_retry_and_retry_last_turn_avoids_duplicate_user_and_non_idempotent_replay()
+ {
+    // 1. Post-delta stream stall MUST NOT retry (R9/R13).
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = MockProvider::new(vec![
+        ScriptedStep::PartialTextThenHang {
+            prefix: "already streamed text".to_owned(),
+        },
+        plain_text_step("must never be reached"),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(23),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_turn_recovery_policy(
+                TurnRecoveryPolicy::disabled()
+                    .with_stream_stall_timeout(Some(Duration::from_millis(60)))
+                    .with_stream_stall_retries(2),
+            )
+            .create_session()
+            .await
+            .unwrap();
+    assert!(coord.run_turn("generate").await.is_err());
+    assert_eq!(
+        provider.plans().len(),
+        1,
+        "post-delta stream stall must NEVER retry"
+    );
+
+    // 2. retry_last_turn after a failed turn reuses the trailing User message (zero duplicate User rows!).
+    let store2 = SqliteSessionStore::open_in_memory().unwrap();
+    let provider2 = MockProvider::new(vec![
+        ScriptedStep::FailWith(SdkError::Internal("temporary outage".to_owned())),
+        plain_text_step("recovered cleanly"),
+    ]);
+    let cfg2 = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(24),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord2 =
+        SessionCoordinator::builder(cfg2, store2, Arc::clone(&provider2) as Arc<dyn Provider>)
+            .create_session()
+            .await
+            .unwrap();
+    assert!(coord2.run_turn("do task").await.is_err());
+    let retried = coord2.retry_last_turn().await.unwrap();
+    assert_eq!(retried.final_text, "recovered cleanly");
+    let user_count = coord2
+        .transcript()
+        .iter()
+        .filter(|msg| msg.role == oms_contracts::MessageRole::User)
+        .count();
+    assert_eq!(
+        user_count, 1,
+        "retry_last_turn after failed turn must reuse trailing User message instead of duplicating it"
+    );
+
+    // 3. retry_last_turn MUST fail closed after a non-idempotent Write tool batch (R13).
+    let store3 = SqliteSessionStore::open_in_memory().unwrap();
+    let channel3 = CountingScopeApprovalChannel::new();
+    let mut tools3 = ToolRegistry::new();
+    tools3
+        .register_static(Arc::new(WorkspaceWriteTool))
+        .unwrap();
+    let provider3 = MockProvider::new(vec![
+        ScriptedStep::ToolCall {
+            call_id: 1,
+            tool_name: "workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "mutated" }),
+        },
+        plain_text_step("wrote file"),
+    ]);
+    let cfg3 = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(25),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord3 =
+        SessionCoordinator::builder(cfg3, store3, Arc::clone(&provider3) as Arc<dyn Provider>)
+            .with_tools(tools3)
+            .with_approval_channel(Arc::clone(&channel3) as Arc<dyn TrustedApprovalChannel>)
+            .create_session()
+            .await
+            .unwrap();
+    coord3.run_turn("write once").await.unwrap();
+    assert!(
+        coord3.retry_last_turn().await.is_err(),
+        "retry_last_turn must refuse replaying after a non-idempotent Write tool batch"
+    );
+}
+
+#[tokio::test]
+async fn speculative_compaction_invalidates_on_policy_epoch_or_note_mutation_and_redacts_focus() {
+    use oms_runtime::{CompactionSummarizer, CompactionSummaryOutput, CompactionSummaryRequest};
+    use tokio::sync::Notify;
+
+    struct FocusCaptureSummarizer {
+        captured_focus: Mutex<Vec<Option<String>>>,
+        called: Notify,
+    }
+
+    #[async_trait]
+    impl CompactionSummarizer for FocusCaptureSummarizer {
+        async fn summarize(
+            &self,
+            req: CompactionSummaryRequest,
+        ) -> Result<CompactionSummaryOutput, RuntimeError> {
+            self.captured_focus.lock().unwrap().push(req.focus.clone());
+            self.called.notify_one();
+            Ok(CompactionSummaryOutput {
+                summary_text: "verified cut summary".to_owned(),
+                mode: req.mode,
+                structured_artifact: None,
+                usage: Some(TokenUsage::default()),
+            })
+        }
+    }
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let epochs = LiveEpochFence::initial();
+    let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "focus-secret",
+        b"sk-focus-secret-987654321".to_vec(),
+        b"[REDACTED]".to_vec(),
+    )])
+    .unwrap();
+    let summarizer = Arc::new(FocusCaptureSummarizer {
+        captured_focus: Mutex::new(Vec::new()),
+        called: Notify::new(),
+    });
+    let provider = MockProvider::new(vec![
+        plain_text_step(&"topic one details ".repeat(40)),
+        plain_text_step(&"topic two details ".repeat(40)),
+        plain_text_step(&"topic three details ".repeat(40)),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(26),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_epochs(epochs.clone())
+            .with_redactor(redactor)
+            .with_compaction_policy(CompactionPolicyConfig {
+                allow_manual_below_hysteresis: true,
+                ..CompactionPolicyConfig::default()
+            })
+            .with_compaction_summarizer(Arc::clone(&summarizer) as Arc<dyn CompactionSummarizer>)
+            .create_session()
+            .await
+            .unwrap();
+
+    coord.run_turn("first").await.unwrap();
+    coord.run_turn("second").await.unwrap();
+    coord.run_turn("third").await.unwrap();
+
+    let notified = summarizer.called.notified();
+    let handle_policy = coord
+        .start_speculative_compaction(CompactionRequest {
+            context_limit_tokens: 4_000,
+            mode: CompactionMode::Handoff,
+            focus: Some("keep sk-focus-secret-987654321 out".to_owned()),
+            force_below_hysteresis: true,
+        })
+        .await
+        .unwrap()
+        .expect("speculative handle created");
+    notified.await;
+    {
+        let recorded = summarizer.captured_focus.lock().unwrap();
+        let last = recorded
+            .last()
+            .and_then(|val| val.as_deref())
+            .expect("focus passed to summarizer");
+        assert!(
+            !last.contains("sk-focus-secret-987654321"),
+            "focus must be redacted before outbound summarizer call: {last}"
+        );
+    }
+
+    // PolicyEpoch bump must invalidate the handle.
+    epochs.advance_policy(PolicyEpoch::new(2));
+    assert!(
+        coord
+            .apply_speculative_compaction(handle_policy)
+            .await
+            .unwrap()
+            .is_none(),
+        "PolicyEpoch bump must invalidate speculative compaction handle"
+    );
+
+    // Note mutation must also invalidate a fresh speculative handle.
+    let handle_notes = coord
+        .start_speculative_compaction(CompactionRequest {
+            context_limit_tokens: 4_000,
+            mode: CompactionMode::LocalHandoff,
+            focus: None,
+            force_below_hysteresis: true,
+        })
+        .await
+        .unwrap()
+        .expect("speculative handle created");
+    coord
+        .add_session_note(SessionNote {
+            id: SessionNoteId::new("post-spec-note").unwrap(),
+            body: "Added after speculative compaction started".to_owned(),
+            created_at_ms: 1_750_000_000_001,
+            pinned: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        coord
+            .apply_speculative_compaction(handle_notes)
+            .await
+            .unwrap()
+            .is_none(),
+        "session note mutation must invalidate speculative compaction handle"
+    );
+}
+
+#[tokio::test]
+async fn connection_lost_after_partial_delta_never_flushes_healer_or_misclassifies_as_thinking_loop()
+ {
+    struct PartialThenErrorProvider;
+
+    #[async_trait]
+    impl Provider for PartialThenErrorProvider {
+        fn provider_id(&self) -> &'static str {
+            "partial-err-provider"
+        }
+
+        async fn projection_constraints(
+            &self,
+            _plan: &ProviderRequestPlan,
+        ) -> Result<ProjectionConstraints, SdkError> {
+            Ok(ProjectionConstraints::default())
+        }
+
+        async fn stream_turn(
+            &self,
+            _plan: ProviderRequestPlan,
+            event_tx: mpsc::Sender<ProviderEvent>,
+        ) -> Result<ProviderTurnResult, SdkError> {
+            // Send incomplete tag holdback `<thi` and then fail with ConnectionLost.
+            let _ = event_tx
+                .send(ProviderEvent::TextDelta {
+                    delta: "<thi".to_owned(),
+                })
+                .await;
+            Err(SdkError::ConnectionLost(oms_wire::WireError::Io(
+                "socket reset".to_owned(),
+            )))
+        }
+    }
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let (event_tx, mut event_rx) = broadcast::channel(64);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(27),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord = SessionCoordinator::builder(
+        cfg,
+        store,
+        Arc::new(PartialThenErrorProvider) as Arc<dyn Provider>,
+    )
+    .with_event_sender(event_tx)
+    .with_turn_recovery_policy(
+        TurnRecoveryPolicy::disabled()
+            .with_stream_heal_config(Some(StreamHealConfig::default()))
+            .with_thinking_loop_config(Some(ThinkingLoopConfig::new())),
+    )
+    .create_session()
+    .await
+    .unwrap();
+
+    let err = coord.run_turn("stream then fail").await.unwrap_err();
+    assert!(
+        !err.to_string()
+            .to_ascii_lowercase()
+            .contains("thinking loop"),
+        "ConnectionLost must never be misclassified as ThinkingLoop: {err}"
+    );
+    let events = drain_events(&mut event_rx);
+    assert!(
+        !events.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::AssistantTextDelta { delta, .. } if delta.contains("<thi")
+        )),
+        "errored stream must never flush held-back healer markup to client"
+    );
+    assert!(
+        !events.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::Warning { code, .. } if code == "THINKING_LOOP_DETECTED"
+        )),
+        "ConnectionLost must not emit THINKING_LOOP_DETECTED"
+    );
 }

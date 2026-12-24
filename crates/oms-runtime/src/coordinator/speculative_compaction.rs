@@ -1,23 +1,56 @@
 //! Warm-prefix idle compaction gate ([`IdleCompactionGate`]) and async background
-//! pre-computation handle ([`SpeculativeCompactionHandle`], `[P1-03]`).
+//! pre-computation handle ([`SpeculativeCompactionHandle`]).
+//!
+//! Security & correctness invariants (`R13`, `B3`, `CS-55`):
+//! - `start_speculative_compaction` enforces `!needs_reconciliation`, SQLite `validate_fence`,
+//!   `LiveEpochFence` validation, kernel provider admission (`NetworkConnect` / `SecretUse`),
+//!   and `request.focus` secret redaction BEFORE spawning any outbound LLM summarization call.
+//! - Computes the exact verified compaction cut via `oms-compaction-kernel` and
+//!   `oms-kernel::plan_compaction`, and `PrecomputedSummarizer` verifies exact
+//!   `(dropped_entry_ids, retained_entry_ids, mode, focus)` match so a stale or shifted cut can
+//!   never cause silent context loss.
+//! - [`SpeculativeCompactionHandle`] fences `(session_id, branch_id, base_revision,
+//!   base_last_entry_id, lease_epoch, policy_epoch, capability_epoch, notes_digest)`.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use async_trait::async_trait;
-use oms_contracts::CompactionMode;
+use oms_compaction_kernel::{
+    ShakeStage, fits_hysteresis_budget, select_minimal_shake_stage, stage_cost,
+};
+use oms_contracts::{
+    BranchId, CanonicalMessage, CapabilityEpoch, CompactionMode, ContentDigest, LeaseEpoch,
+    MessageRole, PolicyEpoch, SessionId,
+};
+use oms_kernel::{
+    EntryKind, FencedWriteGuard, LeaseState, MoveState as KernelMoveState,
+    Revision as KernelRevision, SessionArena, WriterId as KernelWriterId,
+};
+use oms_security_runtime::StreamingLiteralRedactor;
+use serde_json::json;
 use tokio::task::JoinHandle;
 
 use super::{
     compaction::{
         CompactionRequest, CompactionResult, CompactionSummarizer, CompactionSummaryOutput,
-        CompactionSummaryRequest, LocalHandoffSummarizer,
+        CompactionSummaryRequest, LocalHandoffSummarizer, build_summary_canonical_message,
+        staging::{
+            compute_protected_flags, estimate_message_tokens, exchange_group_ids,
+            protect_provider_spans, stage_messages,
+        },
     },
     session::{SessionCoordinator, now_unix_ms},
 };
-use crate::error::RuntimeError;
+use crate::{
+    error::RuntimeError,
+    kernel_bridge::{content_digest_from_json, digest256_from_bytes, to_kernel_branch_id},
+};
 
 /// Default warm-prefix idle delay before automatic idle compaction may run (5 minutes).
 pub const DEFAULT_WARM_PREFIX_IDLE_MS: u64 = 5 * 60 * 1_000;
@@ -105,12 +138,27 @@ impl IdleCompactionGate {
     }
 }
 
-/// Handle to an asynchronous background compaction summary pre-computation that is strictly
-/// invalidated if the session transcript advances past `(base_revision, base_last_entry_id)`.
+/// Complete session, branch, revision, epoch, and notes snapshot fencing a speculative
+/// compaction pre-computation (`R13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeculativeFence {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub base_revision: u64,
+    pub base_last_entry_id: Option<u64>,
+    pub lease_epoch: LeaseEpoch,
+    pub policy_epoch: PolicyEpoch,
+    pub capability_epoch: CapabilityEpoch,
+    pub notes_digest: ContentDigest,
+}
+
+/// Handle to an asynchronous background compaction summary pre-computation strictly fenced to
+/// its [`SpeculativeFence`] and verified `(dropped_entry_ids, retained_entry_ids)` cut.
 pub struct SpeculativeCompactionHandle {
-    base_revision: u64,
-    base_last_entry_id: Option<u64>,
+    fence: SpeculativeFence,
     request: CompactionRequest,
+    expected_dropped_entry_ids: Vec<u64>,
+    expected_retained_entry_ids: Vec<u64>,
     invalidated: Arc<AtomicBool>,
     task: Option<JoinHandle<Result<CompactionSummaryOutput, RuntimeError>>>,
 }
@@ -119,8 +167,15 @@ impl std::fmt::Debug for SpeculativeCompactionHandle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SpeculativeCompactionHandle")
-            .field("base_revision", &self.base_revision)
-            .field("base_last_entry_id", &self.base_last_entry_id)
+            .field("fence", &self.fence)
+            .field(
+                "expected_dropped_count",
+                &self.expected_dropped_entry_ids.len(),
+            )
+            .field(
+                "expected_retained_count",
+                &self.expected_retained_entry_ids.len(),
+            )
             .field("invalidated", &self.invalidated.load(Ordering::Acquire))
             .field("is_finished", &self.is_finished())
             .finish_non_exhaustive()
@@ -128,39 +183,59 @@ impl std::fmt::Debug for SpeculativeCompactionHandle {
 }
 
 impl SpeculativeCompactionHandle {
-    /// Spawn a background pre-computation task bound strictly to `(base_revision, base_last_entry_id)`.
-    pub fn start(
-        base_revision: u64,
-        base_last_entry_id: Option<u64>,
+    fn start(
+        fence: SpeculativeFence,
         request: CompactionRequest,
         summary_request: CompactionSummaryRequest,
         summarizer: Arc<dyn CompactionSummarizer>,
+        redactor: Option<StreamingLiteralRedactor>,
     ) -> Self {
+        let expected_dropped_entry_ids: Vec<u64> = summary_request
+            .dropped_messages
+            .iter()
+            .map(|msg| msg.entry_id)
+            .collect();
+        let expected_retained_entry_ids: Vec<u64> = summary_request
+            .retained_messages
+            .iter()
+            .map(|msg| msg.entry_id)
+            .collect();
         let invalidated = Arc::new(AtomicBool::new(false));
         let invalidated_bg = Arc::clone(&invalidated);
         let task = tokio::spawn(async move {
             if invalidated_bg.load(Ordering::Acquire) {
                 return Err(RuntimeError::Cancelled);
             }
-            summarizer.summarize(summary_request).await
+            let mut output = summarizer.summarize(summary_request).await?;
+            if let Some(active_redactor) = redactor {
+                let bytes = active_redactor.redact_bytes(output.summary_text.as_bytes());
+                output.summary_text = String::from_utf8_lossy(&bytes).into_owned();
+            }
+            Ok(output)
         });
         Self {
-            base_revision,
-            base_last_entry_id,
+            fence,
             request,
+            expected_dropped_entry_ids,
+            expected_retained_entry_ids,
             invalidated,
             task: Some(task),
         }
     }
 
+    /// Borrow the complete [`SpeculativeFence`] captured when pre-computation started.
+    pub const fn fence(&self) -> &SpeculativeFence {
+        &self.fence
+    }
+
     /// Revision of the session snapshot against which pre-computation started.
     pub const fn base_revision(&self) -> u64 {
-        self.base_revision
+        self.fence.base_revision
     }
 
     /// Tip transcript `entry_id` against which pre-computation started.
     pub const fn base_last_entry_id(&self) -> Option<u64> {
-        self.base_last_entry_id
+        self.fence.base_last_entry_id
     }
 
     /// Borrow the compaction request bound to this speculative handle.
@@ -168,11 +243,10 @@ impl SpeculativeCompactionHandle {
         &self.request
     }
 
-    /// Returns `true` iff this handle has not been invalidated AND matches the live session state.
-    pub fn is_valid_for(&self, current_revision: u64, current_last_entry_id: Option<u64>) -> bool {
-        !self.invalidated.load(Ordering::Acquire)
-            && self.base_revision == current_revision
-            && self.base_last_entry_id == current_last_entry_id
+    /// Returns `true` iff this handle has not been invalidated AND matches `current_fence`
+    /// (session, branch, revision, tip entry, lease/policy/capability epochs, and notes digest).
+    pub fn is_valid_for(&self, current_fence: &SpeculativeFence) -> bool {
+        !self.invalidated.load(Ordering::Acquire) && self.fence == *current_fence
     }
 
     /// Returns `true` if the background pre-computation task has completed.
@@ -188,16 +262,14 @@ impl SpeculativeCompactionHandle {
         }
     }
 
-    /// Await the pre-computed summary ONLY if the transcript has NOT advanced past
-    /// `(base_revision, base_last_entry_id)`.
+    /// Await the pre-computed summary ONLY if the live session state still matches `self.fence`.
     ///
     /// Returns `Ok(None)` and aborts the background work if invalidated or stale.
     pub async fn await_if_valid(
         mut self,
-        current_revision: u64,
-        current_last_entry_id: Option<u64>,
-    ) -> Result<Option<CompactionSummaryOutput>, RuntimeError> {
-        if !self.is_valid_for(current_revision, current_last_entry_id) {
+        current_fence: &SpeculativeFence,
+    ) -> Result<Option<(CompactionSummaryOutput, Vec<u64>, Vec<u64>)>, RuntimeError> {
+        if !self.is_valid_for(current_fence) {
             self.invalidate();
             return Ok(None);
         }
@@ -207,10 +279,12 @@ impl SpeculativeCompactionHandle {
         let output = handle.await.map_err(|error| {
             RuntimeError::Internal(format!("speculative compaction task failed: {error}"))
         })??;
-        if !self.is_valid_for(current_revision, current_last_entry_id) {
+        if !self.is_valid_for(current_fence) {
             return Ok(None);
         }
-        Ok(Some(output))
+        let dropped = std::mem::take(&mut self.expected_dropped_entry_ids);
+        let retained = std::mem::take(&mut self.expected_retained_entry_ids);
+        Ok(Some((output, dropped, retained)))
     }
 }
 
@@ -222,16 +296,47 @@ impl Drop for SpeculativeCompactionHandle {
 
 struct PrecomputedSummarizer {
     output: CompactionSummaryOutput,
+    expected_dropped_entry_ids: Vec<u64>,
+    expected_retained_entry_ids: Vec<u64>,
+    expected_mode: CompactionMode,
+    expected_focus: Option<String>,
+    cut_mismatched: AtomicBool,
 }
 
 #[async_trait]
 impl CompactionSummarizer for PrecomputedSummarizer {
     async fn summarize(
         &self,
-        _request: CompactionSummaryRequest,
+        req: CompactionSummaryRequest,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        let actual_dropped: Vec<u64> = req
+            .dropped_messages
+            .iter()
+            .map(|msg| msg.entry_id)
+            .collect();
+        let actual_retained: Vec<u64> = req
+            .retained_messages
+            .iter()
+            .map(|msg| msg.entry_id)
+            .collect();
+        if actual_dropped != self.expected_dropped_entry_ids
+            || actual_retained != self.expected_retained_entry_ids
+            || req.mode != self.expected_mode
+            || req.focus != self.expected_focus
+        {
+            self.cut_mismatched.store(true, Ordering::Release);
+            return Err(RuntimeError::InvalidArgument(
+                "speculative compaction cut diverged from verified compaction plan".to_owned(),
+            ));
+        }
         Ok(self.output.clone())
     }
+}
+
+struct VerifiedSummaryCut {
+    dropped: Vec<CanonicalMessage>,
+    retained: Vec<CanonicalMessage>,
+    target_token_budget: u64,
 }
 
 impl SessionCoordinator {
@@ -243,6 +348,24 @@ impl SessionCoordinator {
     /// Attach or clear an [`IdleCompactionGate`] on this coordinator.
     pub fn set_idle_compaction_gate(&mut self, gate: Option<IdleCompactionGate>) {
         self.idle_compaction_gate = gate;
+    }
+
+    /// Compute the current [`SpeculativeFence`] for this coordinator, covering session, branch,
+    /// revision, tip entry, live `(lease, policy, capability)` epochs, and persisted notes digest.
+    pub fn current_speculative_fence(&self) -> Result<SpeculativeFence, RuntimeError> {
+        let live = self.epochs.current();
+        let notes = self.session_notes_store().list_notes(self.session_id)?;
+        let notes_digest = content_digest_from_json(&json!(notes));
+        Ok(SpeculativeFence {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+            base_revision: self.observed_rev,
+            base_last_entry_id: self.last_entry_id,
+            lease_epoch: self.writer_lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+            notes_digest,
+        })
     }
 
     /// Run idle compaction if [`IdleCompactionGate::is_ready`] passes at `now_unix_ms`.
@@ -271,71 +394,336 @@ impl SessionCoordinator {
     }
 
     /// Launch asynchronous background speculative compaction pre-computation for the current
-    /// transcript snapshot `(observed_rev, last_entry_id)`.
+    /// verified compaction cut after enforcing lease/move fencing, `LiveEpochs`, kernel provider
+    /// admission (`NetworkConnect` / `SecretUse`), and `request.focus` redaction (`R13`/`B3`/`CS-55`).
     ///
-    /// Returns `Ok(None)` when the active transcript is empty.
-    pub fn start_speculative_compaction(
-        &self,
-        request: CompactionRequest,
+    /// Returns `Ok(None)` when the active transcript does not require summarization under the
+    /// verified compaction cut.
+    pub async fn start_speculative_compaction(
+        &mut self,
+        mut request: CompactionRequest,
     ) -> Result<Option<SpeculativeCompactionHandle>, RuntimeError> {
         if request.context_limit_tokens == 0 {
             return Err(RuntimeError::InvalidArgument(
                 "context_limit_tokens must be > 0".to_owned(),
             ));
         }
-        let history = self.active_history_messages();
-        if history.is_empty() {
-            return Ok(None);
+        if self.needs_reconciliation {
+            return Err(RuntimeError::FenceConflict(
+                "cannot start speculative compaction while session requires reconciliation"
+                    .to_owned(),
+            ));
         }
-        let split_at = history.len() / 2;
-        let (dropped, retained) = history.split_at(split_at.max(1).min(history.len()));
-        let summary_req = CompactionSummaryRequest {
-            session_id: self.session_id,
-            branch_id: self.branch_id,
-            model: self.model.clone(),
-            mode: request.mode,
-            dropped_messages: dropped.to_vec(),
-            retained_messages: retained.to_vec(),
-            focus: request.focus.clone(),
-            target_token_budget: request.context_limit_tokens.saturating_mul(2) / 5,
-            context_limit_tokens: request.context_limit_tokens,
+
+        // Enforce SQLite write-lease + MoveState::Active fencing and LiveEpochs BEFORE any I/O.
+        self.store.validate_fence(&self.storage_fence())?;
+        let live = self.epochs.current();
+        self.epochs.validate(
+            self.writer_lease_epoch,
+            live.policy_epoch,
+            live.capability_epoch,
+        )?;
+
+        // Redact focus directive before sending it to any summarizer or outbound LLM (`CS-55`).
+        request.focus = request.focus.map(|focus| self.redact_str(&focus));
+
+        let Some(cut) = self.plan_verified_summary_cut(&request).await? else {
+            return Ok(None);
         };
+
         let summarizer: Arc<dyn CompactionSummarizer> =
             match (request.mode, &self.compaction_summarizer) {
                 (CompactionMode::LocalHandoff, _) | (_, None) => Arc::new(LocalHandoffSummarizer),
                 (_, Some(configured)) => Arc::clone(configured),
             };
+
+        // Enforce kernel provider admission (NetworkConnect / SecretUse) BEFORE launching outbound
+        // LLM summarization (`R13`, `B3`).
+        if let Some((prov_id, declared_caps)) = summarizer.provider_admission_target() {
+            let effect_id = self.allocate_effect_id()?;
+            let effective_caps =
+                if declared_caps.is_empty() && prov_id == self.provider.provider_id() {
+                    self.provider_capabilities.as_slice()
+                } else {
+                    declared_caps
+                };
+            let req_digest = content_digest_from_json(&json!({
+                "kind": "speculative_compaction_summary",
+                "session_id": self.session_id.as_u64(),
+                "branch_id": self.branch_id.as_u64(),
+                "mode": request.mode.as_str(),
+                "dropped_entry_ids": cut.dropped.iter().map(|msg| msg.entry_id).collect::<Vec<_>>(),
+                "focus": request.focus,
+            }));
+            let approval = self.authorize_provider_request_for(
+                prov_id,
+                effective_caps,
+                effect_id,
+                &req_digest,
+            )?;
+            self.revalidate_provider_request(&approval)?;
+        }
+
+        let fence = self.current_speculative_fence()?;
+        let summary_req = CompactionSummaryRequest {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+            model: self.model.clone(),
+            mode: request.mode,
+            dropped_messages: cut.dropped,
+            retained_messages: cut.retained,
+            focus: request.focus.clone(),
+            target_token_budget: cut.target_token_budget,
+            context_limit_tokens: request.context_limit_tokens,
+        };
         Ok(Some(SpeculativeCompactionHandle::start(
-            self.observed_rev,
-            self.last_entry_id,
+            fence,
             request,
             summary_req,
             summarizer,
+            self.redactor.clone(),
         )))
     }
 
-    /// Adopt a previously launched [`SpeculativeCompactionHandle`] ONLY if the transcript has not
-    /// advanced since pre-computation started; returns `Ok(None)` if invalidated by new turns.
+    /// Adopt a previously launched [`SpeculativeCompactionHandle`] ONLY if the live session still
+    /// matches its full [`SpeculativeFence`], requires no reconciliation, passes `validate_fence`,
+    /// and produces the exact verified compaction cut. Returns `Ok(None)` if invalidated or stale.
     pub async fn apply_speculative_compaction(
         &mut self,
-        handle: SpeculativeCompactionHandle,
+        mut handle: SpeculativeCompactionHandle,
     ) -> Result<Option<CompactionResult>, RuntimeError> {
+        if self.needs_reconciliation {
+            handle.invalidate();
+            return Ok(None);
+        }
+        self.store.validate_fence(&self.storage_fence())?;
+        let fence_before = self.current_speculative_fence()?;
+        if !handle.is_valid_for(&fence_before) {
+            handle.invalidate();
+            return Ok(None);
+        }
+
         let request = handle.request().clone();
-        let Some(precomputed) = handle
-            .await_if_valid(self.observed_rev, self.last_entry_id)
-            .await?
+        let Some((precomputed, expected_dropped_entry_ids, expected_retained_entry_ids)) =
+            handle.await_if_valid(&fence_before).await?
         else {
             return Ok(None);
         };
+
+        // Re-verify fence after awaiting the background task in case epochs/notes/state shifted.
+        if self.needs_reconciliation {
+            return Ok(None);
+        }
+        self.store.validate_fence(&self.storage_fence())?;
+        let fence_after = self.current_speculative_fence()?;
+        if fence_after != fence_before {
+            return Ok(None);
+        }
+
         let summarizer = PrecomputedSummarizer {
             output: precomputed,
+            expected_dropped_entry_ids,
+            expected_retained_entry_ids,
+            expected_mode: request.mode,
+            expected_focus: request.focus.clone(),
+            cut_mismatched: AtomicBool::new(false),
         };
-        let result = self
+        let result = match self
             .compact_session_with_summarizer(request, &summarizer)
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(_) if summarizer.cut_mismatched.load(Ordering::Acquire) => {
+                // Verified compaction cut shifted since speculative planning: discard instead of
+                // silently adopting a mismatched summary.
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(gate) = self.idle_compaction_gate.as_mut() {
             gate.mark_compacted(self.observed_rev, now_unix_ms());
         }
         Ok(Some(result))
+    }
+
+    async fn plan_verified_summary_cut(
+        &self,
+        request: &CompactionRequest,
+    ) -> Result<Option<VerifiedSummaryCut>, RuntimeError> {
+        let source_messages = self.active_history_messages();
+        if source_messages.is_empty() {
+            return Ok(None);
+        }
+
+        let mut constraints_plan = self.compaction_constraints_plan(source_messages);
+        let constraints = self
+            .provider
+            .projection_constraints(&constraints_plan)
+            .await?;
+        constraints_plan.messages.pop();
+        let source_messages = constraints_plan.messages;
+        let group_ids = exchange_group_ids(&source_messages, &constraints);
+        let mut protected_flags =
+            compute_protected_flags(&source_messages, &group_ids, request.context_limit_tokens);
+        protect_provider_spans(
+            &source_messages,
+            &group_ids,
+            &constraints.protected_spans,
+            &mut protected_flags,
+        );
+        let staged = stage_messages(&source_messages, &group_ids, &protected_flags, &constraints)?;
+        let before_tokens = stage_cost(&staged.items, ShakeStage::Stage0None).map_err(|error| {
+            RuntimeError::Internal(format!("compaction stage0 cost error: {error:?}"))
+        })?;
+
+        let force_summarize = request.force_below_hysteresis
+            && self.compaction_policy.allow_manual_below_hysteresis
+            && matches!(
+                request.mode,
+                CompactionMode::Soft | CompactionMode::Handoff | CompactionMode::LocalHandoff
+            );
+
+        if !force_summarize && fits_hysteresis_budget(before_tokens, request.context_limit_tokens) {
+            return Ok(None);
+        }
+
+        if force_summarize {
+            let mut retained = Vec::new();
+            let mut dropped = Vec::new();
+            for (msg, item) in source_messages.iter().zip(&staged.items) {
+                if item.protected {
+                    retained.push(msg.clone());
+                } else {
+                    dropped.push(msg.clone());
+                }
+            }
+            if !dropped.is_empty() {
+                let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+                let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
+                let target_token_budget = ceiling.saturating_sub(retained_tokens).max(64);
+                return Ok(Some(VerifiedSummaryCut {
+                    dropped,
+                    retained,
+                    target_token_budget,
+                }));
+            }
+            if fits_hysteresis_budget(before_tokens, request.context_limit_tokens) {
+                return Ok(None);
+            }
+        }
+
+        let Ok((stage, _)) =
+            select_minimal_shake_stage(&staged.items, request.context_limit_tokens)
+        else {
+            return Ok(None);
+        };
+        match stage {
+            ShakeStage::Stage0None
+            | ShakeStage::Stage1PruneOldToolOutputs
+            | ShakeStage::Stage2FoldThinkingTraces => Ok(None),
+            ShakeStage::Stage3SummarizeMiddleSpan => {
+                let Some(first_msg) = staged.stage2.first() else {
+                    return Ok(None);
+                };
+                let k_branch = to_kernel_branch_id(self.branch_id);
+                let writer = KernelWriterId::new(1);
+                let lease = LeaseState {
+                    holder: writer,
+                    epoch: oms_kernel::LeaseEpoch::new(1),
+                    is_valid: true,
+                };
+                let mut arena = SessionArena::new(KernelRevision::new(0));
+                let mut prev_idx: Option<usize> = None;
+                for (msg, item) in staged.stage2.iter().zip(&staged.items) {
+                    let kind = match msg.role {
+                        MessageRole::User => EntryKind::UserTurn,
+                        MessageRole::Assistant => EntryKind::AssistantTurn,
+                        MessageRole::Tool => EntryKind::ToolExchange,
+                        MessageRole::System | MessageRole::Developer => EntryKind::Root,
+                    };
+                    let digest = digest256_from_bytes(&serde_json::to_vec(msg).unwrap_or_default());
+                    let guard = FencedWriteGuard {
+                        expected_rev: arena.revision(),
+                        writer_id: writer,
+                        expected_epoch: lease.epoch,
+                    };
+                    let pushed_idx = arena.append_fenced(
+                        prev_idx,
+                        k_branch,
+                        kind,
+                        digest,
+                        item.stage2_tokens,
+                        item.exchange_group_id,
+                        item.protected,
+                        &lease,
+                        KernelMoveState::Active,
+                        &guard,
+                    )?;
+                    prev_idx = Some(pushed_idx);
+                }
+                let tip = staged.stage2.len().saturating_sub(1);
+                let probe_msg = build_summary_canonical_message(
+                    "Handoff summary probe",
+                    first_msg.entry_id,
+                    first_msg.turn_id,
+                );
+                let summary_cost = estimate_message_tokens(&probe_msg).saturating_add(4);
+                let Ok(plan) = oms_kernel::plan_compaction(
+                    &arena,
+                    tip,
+                    arena.revision(),
+                    request.context_limit_tokens,
+                    summary_cost,
+                ) else {
+                    return Ok(None);
+                };
+                let retained_set: BTreeSet<usize> = plan.retained_indices.iter().copied().collect();
+                let dropped: Vec<CanonicalMessage> = staged
+                    .stage2
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !retained_set.contains(idx))
+                    .map(|(_, msg)| msg.clone())
+                    .collect();
+                if dropped.is_empty() {
+                    return Ok(None);
+                }
+                let retained: Vec<CanonicalMessage> = plan
+                    .retained_indices
+                    .iter()
+                    .filter_map(|&idx| staged.stage2.get(idx).cloned())
+                    .collect();
+                let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+                let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
+                let target_token_budget = ceiling.saturating_sub(retained_tokens);
+                Ok(Some(VerifiedSummaryCut {
+                    dropped,
+                    retained,
+                    target_token_budget,
+                }))
+            }
+            ShakeStage::Stage4AggressiveTailOnly => {
+                let mut retained = Vec::new();
+                let mut dropped = Vec::new();
+                for (msg, item) in staged.stage2.iter().zip(&staged.items) {
+                    if item.protected {
+                        retained.push(msg.clone());
+                    } else {
+                        dropped.push(msg.clone());
+                    }
+                }
+                if dropped.is_empty() {
+                    return Ok(None);
+                }
+                let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+                let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
+                let target_token_budget = ceiling.saturating_sub(retained_tokens);
+                Ok(Some(VerifiedSummaryCut {
+                    dropped,
+                    retained,
+                    target_token_budget,
+                }))
+            }
+        }
     }
 }

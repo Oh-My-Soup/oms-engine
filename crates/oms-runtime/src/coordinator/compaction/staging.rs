@@ -13,14 +13,14 @@ use crate::error::RuntimeError;
 
 /// The messages at the stages that shorten single messages, and what each message costs at every
 /// stage.
-pub(super) struct StagedMessages {
-    pub(super) stage1: Vec<CanonicalMessage>,
-    pub(super) stage2: Vec<CanonicalMessage>,
-    pub(super) items: Vec<ShakeSpanItem>,
+pub(in crate::coordinator) struct StagedMessages {
+    pub(in crate::coordinator) stage1: Vec<CanonicalMessage>,
+    pub(in crate::coordinator) stage2: Vec<CanonicalMessage>,
+    pub(in crate::coordinator) items: Vec<ShakeSpanItem>,
 }
 
 /// Build the messages of stages 1 and 2 and the verified [`ShakeSpanItem`]s.
-pub(super) fn stage_messages(
+pub(in crate::coordinator) fn stage_messages(
     source_messages: &[CanonicalMessage],
     group_ids: &[u64],
     protected_flags: &[bool],
@@ -83,7 +83,7 @@ pub(super) fn stage_messages(
     Ok(result)
 }
 
-pub(super) fn exchange_group_ids(
+pub(in crate::coordinator) fn exchange_group_ids(
     messages: &[CanonicalMessage],
     constraints: &ProjectionConstraints,
 ) -> Vec<u64> {
@@ -133,7 +133,7 @@ pub(super) fn exchange_group_ids(
     group_ids
 }
 
-pub(super) fn protect_provider_spans(
+pub(in crate::coordinator) fn protect_provider_spans(
     messages: &[CanonicalMessage],
     group_ids: &[u64],
     spans: &[SpanRange],
@@ -153,12 +153,12 @@ pub(super) fn protect_provider_spans(
     }
 }
 
-pub(super) fn estimate_message_tokens(msg: &CanonicalMessage) -> u64 {
+pub(in crate::coordinator) fn estimate_message_tokens(msg: &CanonicalMessage) -> u64 {
     let bytes = serde_json::to_vec(msg).map_or(0, |encoded| encoded.len() as u64);
     bytes.div_ceil(4).saturating_add(4)
 }
 
-pub(super) fn compute_protected_flags(
+pub(in crate::coordinator) fn compute_protected_flags(
     messages: &[CanonicalMessage],
     group_ids: &[u64],
     context_limit_tokens: u64,

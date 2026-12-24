@@ -34,7 +34,7 @@ use crate::{
 
 mod auto_policy;
 mod epoch;
-mod staging;
+pub(super) mod staging;
 mod summarizer;
 
 use epoch::{
@@ -817,7 +817,7 @@ impl SessionCoordinator {
         }
     }
 
-    fn compaction_constraints_plan(
+    pub(super) fn compaction_constraints_plan(
         &self,
         mut messages: Vec<CanonicalMessage>,
     ) -> ProviderRequestPlan {
@@ -853,7 +853,7 @@ impl SessionCoordinator {
     }
 }
 
-fn build_summary_canonical_message(
+pub(super) fn build_summary_canonical_message(
     summary_text: &str,
     entry_id: u64,
     turn_id: TurnId,

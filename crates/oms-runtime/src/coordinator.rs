@@ -61,7 +61,7 @@ pub use session_approvals::{
 };
 pub use session_notes::SessionNotesStore;
 pub use speculative_compaction::{
-    DEFAULT_WARM_PREFIX_IDLE_MS, IdleCompactionGate, SpeculativeCompactionHandle,
+    DEFAULT_WARM_PREFIX_IDLE_MS, IdleCompactionGate, SpeculativeCompactionHandle, SpeculativeFence,
 };
 pub use turn::TurnSummary;
 pub use turn_recovery::{

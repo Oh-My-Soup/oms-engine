@@ -18,7 +18,7 @@ use crate::{
     coordinator::{
         request_plan::{seal_plan, unsealed_digest},
         session::now_unix_ms,
-        turn::extract_text_from_blocks,
+        turn_recovery::extract_text_from_blocks,
     },
     error::RuntimeError,
 };
