@@ -24,9 +24,9 @@ use oms_contracts::{
     RetentionStatus, SessionId,
 };
 use oms_memory_local::{
-    ConsolidationInput, ConsolidationOutput, LEARNED_MD_FILENAME, LocalMemoryConsolidator,
-    LocalMemorySystem, MEMORY_MD_FILENAME, MEMORY_REDACTION_SENTINEL, MemorySecretRedactor,
-    MemorySummarizer, RolloutExtractionInput, RolloutSummaryOutput,
+    ConsolidationInput, ConsolidationOutput, LocalMemoryConsolidator, LocalMemorySystem,
+    MEMORY_REDACTION_SENTINEL, MemorySecretRedactor, MemorySummarizer, RolloutExtractionInput,
+    RolloutSummaryOutput,
 };
 use oms_sdk::{MemorySystem, SdkError};
 
@@ -123,8 +123,8 @@ async fn offline_consolidator_redacts_secrets_and_writes_confined_markdown_atomi
         assert!(report.phase2_updated);
         assert!(report.redactions_applied >= 2);
         assert_eq!(consolidator.queue_len().unwrap(), 0);
-        assert_eq!(report.memory_md_path, out_dir.join(MEMORY_MD_FILENAME));
-        assert_eq!(report.learned_md_path, out_dir.join(LEARNED_MD_FILENAME));
+        assert_eq!(report.memory_md_path, consolidator.memory_md_path(&scope));
+        assert_eq!(report.learned_md_path, consolidator.learned_md_path(&scope));
 
         let memory_md = fs::read_to_string(&report.memory_md_path).unwrap();
         let learned_md = fs::read_to_string(&report.learned_md_path).unwrap();
@@ -293,12 +293,296 @@ fn maintenance_stats_diagnose_rebuild_index_and_project_scope_move_work_end_to_e
 
 #[test]
 fn secret_redactor_scrubs_pem_blocks_aws_keys_and_registered_literals() {
-    let redactor = MemorySecretRedactor::new(vec!["internal-secret-phrase".to_owned()]);
-    let raw = "AKIAIOSFODNN7EXAMPLE and internal-secret-phrase\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\n-----END PRIVATE KEY-----\nkeep-safe-text";
+    let redactor = MemorySecretRedactor::new(vec![
+        "internal-secret-phrase".to_owned(),
+        "short".to_owned(),
+    ]);
+    // Debug must NEVER print registered raw secrets (CS-54).
+    let dbg = format!("{redactor:?}");
+    assert!(!dbg.contains("internal-secret-phrase"), "{dbg}");
+
+    // Short (<8 bytes) literal must be ignored (CS-55).
+    let (short_check, short_hits) = redactor.redact("keep short word intact");
+    assert_eq!(short_check, "keep short word intact");
+    assert_eq!(short_hits, 0);
+
+    let raw = concat!(
+        "AKIAIOSFODNN7EXAMPLE and ASIAIOSFODNN7EXAMPLE and internal-secret-phrase\n",
+        "{\"api_key\": \"json_secret_value_999\"}\n",
+        "Authorization: Bearer   \"quoted_multi_space_tok_12345\"\n",
+        "Standalone Bearer   \"standalone_quoted_bearer_999\" here\n",
+        "X-Api-Key: header_secret_987654\n",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n",
+        "MIIEvQIBADANBgkq\n",
+        "-----END FAKE-----\n",
+        "SPOOFED_TAIL_KEY_BYTES_STILL_SECRET\n",
+        "-----END RSA PRIVATE KEY-----\n",
+        "keep-safe-text"
+    );
     let (clean, count) = redactor.redact(raw);
-    assert!(count >= 3, "expected at least 3 redactions, got {count}");
-    assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"), "{clean}");
-    assert!(!clean.contains("internal-secret-phrase"), "{clean}");
-    assert!(!clean.contains("MIIEvQIBADANBgkq"), "{clean}");
+    assert!(count >= 7, "expected at least 7 redactions, got {count}");
+    for leaked in [
+        "AKIAIOSFODNN7EXAMPLE",
+        "ASIAIOSFODNN7EXAMPLE",
+        "internal-secret-phrase",
+        "json_secret_value_999",
+        "quoted_multi_space_tok_12345",
+        "standalone_quoted_bearer_999",
+        "header_secret_987654",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "MIIEvQIBADANBgkq",
+        "SPOOFED_TAIL_KEY_BYTES_STILL_SECRET",
+    ] {
+        assert!(!clean.contains(leaked), "leaked `{leaked}` in:\n{clean}");
+    }
     assert!(clean.contains("keep-safe-text"), "{clean}");
+}
+
+#[tokio::test]
+async fn consolidator_isolates_scopes_redacts_before_truncation_and_purges_deleted_session_rollouts()
+ {
+    struct InspectSummarizer;
+    #[async_trait]
+    impl MemorySummarizer for InspectSummarizer {
+        async fn extract_rollout(
+            &self,
+            input: RolloutExtractionInput,
+        ) -> Result<RolloutSummaryOutput, SdkError> {
+            assert!(
+                !input.payload_text.contains("sk-live-boundarysecret"),
+                "boundary secret leaked into Phase 1 summarizer: {}",
+                input.payload_text
+            );
+            Ok(RolloutSummaryOutput {
+                summary_text: format!("session1 rollout {}", input.rollout_key),
+            })
+        }
+
+        async fn consolidate(
+            &self,
+            input: ConsolidationInput,
+        ) -> Result<ConsolidationOutput, SdkError> {
+            for note in &input.active_notes {
+                assert!(
+                    !note.key.contains("sk-live-innotekey12345678"),
+                    "unredacted note.key leaked into Phase 2 summarizer: {}",
+                    note.key
+                );
+            }
+            let md = format!(
+                "notes={} rollouts={}",
+                input.active_notes.len(),
+                input.rollout_summaries.join(",")
+            );
+            Ok(ConsolidationOutput {
+                memory_md: md.clone(),
+                learned_md: md,
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "oms-memory-remediation-{}-{}",
+        std::process::id(),
+        2001
+    ));
+    let _clean = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let out_dir = dir.join("out");
+
+    {
+        let memory = LocalMemorySystem::open_in_memory().unwrap();
+        let proj_a = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"/repo/a"),
+            label: Some("/repo/a".to_owned()),
+        };
+        let proj_b = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"/repo/b"),
+            label: Some("/repo/b".to_owned()),
+        };
+        let session_1 = ExecutionContextScope::Session {
+            session_id: SessionId::new(1),
+            branch_id: BranchId::new(1),
+        };
+
+        // Secret straddling the 4 KiB Phase 1 boundary must be redacted BEFORE truncation.
+        let mut boundary_payload = "x".repeat(4_085);
+        boundary_payload.push_str(" sk-live-boundarysecret99999999");
+        let rec = retention_record_for(&memory, "ret-boundary-1", 1, boundary_payload.as_bytes());
+        memory
+            .retain_exchange(rec, boundary_payload.as_bytes(), &proj_a)
+            .await
+            .unwrap();
+
+        // Note key containing a secret must be redacted before Phase 2 summarizer sees it.
+        memory
+            .add_note(
+                &proj_a,
+                "key-sk-live-innotekey12345678",
+                "safe note body for project A",
+            )
+            .unwrap();
+        memory
+            .add_note(&proj_b, "proj-b-note", "distinct project B memory")
+            .unwrap();
+
+        let consolidator =
+            LocalMemoryConsolidator::new(memory.clone(), &out_dir, Arc::new(InspectSummarizer));
+        let rep_a = consolidator.consolidate_scope(&proj_a).await.unwrap();
+        let rep_b = consolidator.consolidate_scope(&proj_b).await.unwrap();
+
+        // Scopes MUST write to distinct files (no cross-scope overwrite).
+        assert_ne!(rep_a.memory_md_path, rep_b.memory_md_path);
+        assert_ne!(rep_a.learned_md_path, rep_b.learned_md_path);
+        assert!(
+            fs::read_to_string(&rep_a.memory_md_path)
+                .unwrap()
+                .contains("session1 rollout ret-boundary-1")
+        );
+
+        // Deleting Session 1 MUST purge its rollouts retained under Project A so they never
+        // resurrect on the next Project A consolidation!
+        memory.delete_scope(&session_1).await.unwrap();
+        let rep_a_after = consolidator.consolidate_scope(&proj_a).await.unwrap();
+        let md_after = fs::read_to_string(&rep_a_after.memory_md_path).unwrap();
+        assert!(
+            !md_after.contains("ret-boundary-1"),
+            "deleted session rollout resurrected into Project A MEMORY.md: {md_after}"
+        );
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn consolidator_rejects_ancestor_symlink_and_permissive_existing_directory() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = std::env::temp_dir().join(format!(
+        "oms-memory-confinement-{}-{}",
+        std::process::id(),
+        2002
+    ));
+    let _clean = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Ancestor symlink must fail closed.
+    let real_parent = dir.join("real_parent");
+    fs::create_dir_all(&real_parent).unwrap();
+    let linked_parent = dir.join("linked_parent");
+    symlink(&real_parent, &linked_parent).unwrap();
+    let nested_under_symlink = linked_parent.join("sub");
+    {
+        let memory = LocalMemorySystem::open_in_memory().unwrap();
+        let consolidator = LocalMemoryConsolidator::offline(memory, &nested_under_symlink);
+        assert!(matches!(
+            consolidator
+                .consolidate_scope(&ExecutionContextScope::UserGlobal)
+                .await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+    }
+
+    // 2. Pre-existing permissive (0o755) directory must fail closed.
+    let permissive_dir = dir.join("permissive_out");
+    fs::create_dir_all(&permissive_dir).unwrap();
+    fs::set_permissions(&permissive_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    {
+        let memory = LocalMemorySystem::open_in_memory().unwrap();
+        let consolidator = LocalMemoryConsolidator::offline(memory, &permissive_dir);
+        assert!(matches!(
+            consolidator
+                .consolidate_scope(&ExecutionContextScope::UserGlobal)
+                .await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn move_project_scope_preserves_erasures_handles_collisions_and_drains_past_256_rollouts() {
+    let dir = std::env::temp_dir().join(format!(
+        "oms-memory-livelock-mv-{}-{}",
+        std::process::id(),
+        2003
+    ));
+    let _clean = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let out_dir = dir.join("out");
+
+    {
+        let memory = LocalMemorySystem::open_in_memory().unwrap();
+        let old_scope = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"/ws/old"),
+            label: Some("/ws/old".to_owned()),
+        };
+        let new_scope = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"/ws/new"),
+            label: Some("/ws/new".to_owned()),
+        };
+        let old_sub = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"/ws/old/sub"),
+            label: Some("/ws/old/sub".to_owned()),
+        };
+        let new_sub = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"/ws/new/sub"),
+            label: Some("/ws/new/sub".to_owned()),
+        };
+
+        // Colliding target note + deleted subdirectory scope!
+        memory
+            .add_note(&old_scope, "shared-key", "old-side replacement content")
+            .unwrap();
+        memory
+            .add_note(
+                &new_scope,
+                "shared-key",
+                "original target content with unique token zebra",
+            )
+            .unwrap();
+        memory.delete_scope(&old_sub).await.unwrap();
+
+        let relocated = memory.move_project_scope("/ws/old", "/ws/new").unwrap();
+        assert_eq!(relocated, 2);
+        assert!(
+            memory.is_scope_deleted(&new_sub).unwrap(),
+            "deleted subdirectory scope must relocate"
+        );
+        // After collision move, diagnose() MUST report healthy (zero orphaned blobs, exact index parity!).
+        let diag = memory.diagnose().unwrap();
+        assert!(
+            diag.healthy,
+            "diagnose after collision move must be healthy: {diag:?}"
+        );
+
+        // Drain >256 rollouts without livelock/starvation!
+        let user_scope = ExecutionContextScope::UserGlobal;
+        for idx in 1..=270u64 {
+            let payload = format!("exchange payload number {idx}");
+            let rec =
+                retention_record_for(&memory, &format!("ret-bulk-{idx}"), idx, payload.as_bytes());
+            memory
+                .retain_exchange(rec, payload.as_bytes(), &user_scope)
+                .await
+                .unwrap();
+        }
+        let consolidator = LocalMemoryConsolidator::offline(memory.clone(), &out_dir);
+        for _ in 0..6 {
+            if consolidator.queue_len().unwrap() == 0 {
+                break;
+            }
+            let _ = consolidator.consolidate_scope(&user_scope).await.unwrap();
+        }
+        assert_eq!(
+            consolidator.queue_len().unwrap(),
+            0,
+            "consolidator must drain >256 rollouts without livelock"
+        );
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
 }

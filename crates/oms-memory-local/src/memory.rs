@@ -3,6 +3,7 @@
 
 mod database;
 mod maintenance;
+mod project_move;
 mod retention;
 
 use std::{
@@ -560,6 +561,11 @@ impl LocalMemorySystem {
             let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
             tx.execute(
                 "DELETE FROM retained_exchanges WHERE session_id = ?1 AND branch_id = ?2",
+                params![sid_i64, bid_i64],
+            )
+            .map_err(sqlite_err)?;
+            tx.execute(
+                "DELETE FROM memory_rollouts WHERE session_id = ?1 AND branch_id = ?2",
                 params![sid_i64, bid_i64],
             )
             .map_err(sqlite_err)?;

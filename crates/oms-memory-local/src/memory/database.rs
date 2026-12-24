@@ -52,16 +52,38 @@ pub(super) fn harden_sqlite_db_files(path: &Path) -> Result<(), SdkError> {
             path.display()
         ))
     })?;
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
         let sidecar_path = Path::new(&sidecar);
-        if std::fs::symlink_metadata(sidecar_path).is_ok_and(|meta| meta.is_file()) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "best effort: SQLite may remove a sidecar between the stat and the chmod"
-            )]
-            let _ = private::restrict_existing(sidecar_path);
+        match std::fs::symlink_metadata(sidecar_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "refusing symlinked SQLite sidecar `{}`",
+                    sidecar_path.display()
+                )));
+            }
+            Ok(meta) if meta.is_file() => {
+                private::restrict_existing(sidecar_path).map_err(|error| {
+                    SdkError::Internal(format!(
+                        "failed to restrict SQLite sidecar `{}`: {error}",
+                        sidecar_path.display()
+                    ))
+                })?;
+            }
+            Ok(_) => {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "SQLite sidecar `{}` is not a regular file",
+                    sidecar_path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SdkError::Internal(format!(
+                    "failed to stat SQLite sidecar `{}`: {error}",
+                    sidecar_path.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -156,11 +178,14 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
 
          -- Phase 1 rollout consolidation outputs tracked per retained exchange idempotency key.
          CREATE TABLE IF NOT EXISTS memory_rollouts (
-             rollout_key  TEXT PRIMARY KEY,
-             scope_key    TEXT NOT NULL,
-             summary_text TEXT NOT NULL,
-             created_at   INTEGER NOT NULL,
-             consolidated INTEGER NOT NULL DEFAULT 0 CHECK (consolidated IN (0, 1))
+             rollout_key       TEXT PRIMARY KEY,
+             scope_key         TEXT NOT NULL,
+             session_id        INTEGER NOT NULL DEFAULT 0,
+             branch_id         INTEGER NOT NULL DEFAULT 0,
+             source_created_at INTEGER NOT NULL DEFAULT 0,
+             summary_text      TEXT NOT NULL,
+             created_at        INTEGER NOT NULL,
+             consolidated      INTEGER NOT NULL DEFAULT 0 CHECK (consolidated IN (0, 1))
          );
          CREATE INDEX IF NOT EXISTS idx_memory_rollouts_scope
              ON memory_rollouts (scope_key, consolidated, created_at);
@@ -178,7 +203,49 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
          COMMIT;",
     )
     .map_err(sqlite_err)?;
-    add_retained_content_columns(conn)
+    add_retained_content_columns(conn)?;
+    add_memory_rollouts_session_columns(conn)
+}
+
+/// Migrate older `memory_rollouts` tables to track originating `(session_id, branch_id)` and
+/// `source_created_at` so Session scope deletions purge all rollouts regardless of retention scope.
+fn add_memory_rollouts_session_columns(conn: &Connection) -> Result<(), SdkError> {
+    let tx =
+        Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sqlite_err)?;
+    let columns: Vec<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(memory_rollouts)")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<_, _>>().map_err(sqlite_err)?
+    };
+    for (column, ddl) in [
+        (
+            "session_id",
+            "ALTER TABLE memory_rollouts ADD COLUMN session_id INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "branch_id",
+            "ALTER TABLE memory_rollouts ADD COLUMN branch_id INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "source_created_at",
+            "ALTER TABLE memory_rollouts ADD COLUMN source_created_at INTEGER NOT NULL DEFAULT 0",
+        ),
+    ] {
+        if !columns.iter().any(|existing| existing == column) {
+            tx.execute(ddl, []).map_err(sqlite_err)?;
+        }
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_rollouts_session
+             ON memory_rollouts (session_id, branch_id)",
+        [],
+    )
+    .map_err(sqlite_err)?;
+    tx.commit().map_err(sqlite_err)
 }
 
 /// Older builds recorded only which exchanges they were given, without scope and content.
