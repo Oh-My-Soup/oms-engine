@@ -6,7 +6,16 @@ mod binary_check;
 mod bundle;
 mod codegen;
 mod confined_artifact;
+mod operational;
 mod output_files;
 mod toolchain;
 
-pub use bundle::{AssembleOptions, AssembledProfileReport, assemble_profile_bundle};
+pub use bundle::{
+    AssembleOptions, AssembledProfileReport, assemble_profile_bundle,
+    assemble_profile_bundle_with_kind,
+};
+pub use operational::{
+    OPERATIONAL_MANIFEST_FILENAME, OPERATIONAL_MANIFEST_SCHEMA_VERSION, OperationalProfileReport,
+    OperationalRuntimeBuildManifest, OperationalSlotRecord, WorkspaceCargoProfileSpec,
+    assemble_operational_runtime_profile,
+};

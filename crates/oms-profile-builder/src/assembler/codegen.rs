@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::{
     error::ProfileBuildError,
     spec::{
-        ProfileSlotKind, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
+        ProfileBuildKind, ProfileSlotKind, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
         validate_rust_constructor_expr,
     },
 };
@@ -59,6 +59,7 @@ struct BakedModuleSummary<'a> {
 pub(super) fn render_cargo_toml(
     profile: &ProfileSpec,
     cargo_path_deps: &BTreeMap<String, PathBuf>,
+    build_kind: ProfileBuildKind,
 ) -> Result<String, ProfileBuildError> {
     let mut out = String::new();
     let _ = writeln!(
@@ -85,6 +86,13 @@ pub(super) fn render_cargo_toml(
         })?;
         let _ = writeln!(out, "{crate_name} = {{ path = {} }}", toml_quote(path_str)?);
     }
+    if build_kind.is_operational_runtime() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[profile.release]");
+        let _ = writeln!(out, "opt-level = 3");
+        let _ = writeln!(out, "lto = \"thin\"");
+        let _ = writeln!(out, "panic = \"abort\"");
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "[workspace]");
     let _ = writeln!(out, "resolver = \"2\"");
@@ -102,12 +110,13 @@ fn toml_quote(text: &str) -> Result<String, ProfileBuildError> {
 )]
 pub(super) fn render_main_rs(
     profile: &ProfileSpec,
+    build_kind: ProfileBuildKind,
     linked_static_crate_idents: &BTreeMap<String, String>,
     entries: &[CodegenModuleEntry],
     attestation_sha256: &str,
 ) -> Result<String, ProfileBuildError> {
-    let profile_kind_str = profile.profile_kind_str();
-    let interactive_agent_loop = profile.profile_kind().is_operational_runtime();
+    let profile_kind_str = build_kind.as_str();
+    let interactive_agent_loop = build_kind.is_operational_runtime();
     let baked_manifest = BakedProfileManifest {
         profile_schema_version: &profile.profile_schema_version,
         profile_kind: profile_kind_str,
@@ -208,6 +217,12 @@ pub(super) fn render_main_rs(
         out,
         "pub const TCB_ATTESTATION_JSON: &str = include_str!(\"../TCB_BUILD_ATTESTATION.json\");"
     );
+    if interactive_agent_loop {
+        let _ = writeln!(
+            out,
+            "pub const OPERATIONAL_RUNTIME_MANIFEST_JSON: &str = include_str!(\"../OPERATIONAL_RUNTIME_MANIFEST.json\");"
+        );
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "#[derive(Debug, Clone, Copy)]");
     let _ = writeln!(out, "pub struct StaticModuleDescriptor {{");
@@ -514,7 +529,18 @@ fn main() {
         }
         Some("--print-profile") => {
             println!("{PROFILE_MANIFEST_JSON}");
-        }
+        }"#,
+    );
+    if interactive_agent_loop {
+        out.push_str(
+            r#"
+        Some("--print-runtime-manifest") => {
+            print!("{OPERATIONAL_RUNTIME_MANIFEST_JSON}");
+        }"#,
+        );
+    }
+    out.push_str(
+        r#"
         None | Some("--help") | Some("-h") => {
             println!(
                 "OMS Linkage-Probe & Attestation Binary `{}` (profile=`{}`, profile_kind=`{}`, interactive_agent_loop={}, modules={}, attestation_sha256={})",

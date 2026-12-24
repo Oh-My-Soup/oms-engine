@@ -15,10 +15,15 @@ use super::{
         augmented_toolchain_path, cargo_registry_cache_dir, resolve_rustc, resolve_tool_binary,
     },
 };
-use crate::{attestation::TcbBuildAttestation, error::ProfileBuildError, spec::ProfileSpec};
+use crate::{
+    attestation::TcbBuildAttestation,
+    error::ProfileBuildError,
+    spec::{ProfileBuildKind, ProfileSpec},
+};
 
 pub(super) fn compile_and_verify_profile_binary(
     profile: &ProfileSpec,
+    build_kind: ProfileBuildKind,
     cargo_toml_path: &Path,
     output_dir: &Path,
     expected_attestation: &TcbBuildAttestation,
@@ -213,11 +218,11 @@ pub(super) fn compile_and_verify_profile_binary(
     if desc_json
         .get("profile_kind")
         .and_then(serde_json::Value::as_str)
-        != Some(profile.profile_kind_str())
+        != Some(build_kind.as_str())
         || desc_json
             .get("interactive_agent_loop")
             .and_then(serde_json::Value::as_bool)
-            != Some(profile.profile_kind().is_operational_runtime())
+            != Some(build_kind.is_operational_runtime())
         || desc_json
             .get("profile_name")
             .and_then(serde_json::Value::as_str)

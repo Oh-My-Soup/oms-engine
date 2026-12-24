@@ -11,6 +11,10 @@ use super::{
     binary_check::compile_and_verify_profile_binary,
     codegen::{CodegenModuleEntry, render_cargo_toml, render_main_rs},
     confined_artifact::validate_confined_artifact,
+    operational::{
+        OPERATIONAL_MANIFEST_FILENAME, OPERATIONAL_MANIFEST_SCHEMA_VERSION,
+        OperationalRuntimeBuildManifest, OperationalSlotRecord, WorkspaceCargoProfileSpec,
+    },
     output_files::{
         canonicalize_rejecting_symlink, ensure_dir_not_symlink, write_file_rejecting_symlink,
         write_readonly_artifact_rejecting_symlink,
@@ -24,7 +28,10 @@ use crate::{
     },
     error::ProfileBuildError,
     opt_in::{TcbOptInManifest, verify_static_module_against_opt_in},
-    spec::{PROFILE_SCHEMA_VERSION, ProfileSpec, ProfileTransport, RegistrationAdapterKind},
+    spec::{
+        PROFILE_SCHEMA_VERSION, ProfileBuildKind, ProfileSpec, ProfileTransport,
+        RegistrationAdapterKind,
+    },
     tcb_audit::compute_crate_tcb_digest,
 };
 
@@ -75,8 +82,32 @@ pub fn assemble_profile_bundle(
     output_dir: &Path,
     options: &AssembleOptions,
 ) -> Result<AssembledProfileReport, ProfileBuildError> {
+    assemble_profile_bundle_with_kind(
+        profile,
+        opt_in,
+        output_dir,
+        ProfileBuildKind::LinkageProbeAttestation,
+        options,
+    )
+}
+
+/// Assemble either a [`ProfileBuildKind::LinkageProbeAttestation`] or
+/// [`ProfileBuildKind::OperationalRuntime`] profile bundle into `output_dir`.
+pub fn assemble_profile_bundle_with_kind(
+    profile: &ProfileSpec,
+    opt_in: &TcbOptInManifest,
+    output_dir: &Path,
+    build_kind: ProfileBuildKind,
+    options: &AssembleOptions,
+) -> Result<AssembledProfileReport, ProfileBuildError> {
     profile.validate()?;
     opt_in.validate()?;
+
+    if build_kind.is_operational_runtime() && !profile.link_oms_runtime {
+        return Err(ProfileBuildError::InvalidProfileSpec(
+            "OperationalRuntime profile builds require `link_oms_runtime = true`".to_owned(),
+        ));
+    }
 
     // If the profile has zero TrustedStatic modules, still enforce opt-in profile_name consistency.
     let has_static_modules = profile
@@ -116,6 +147,21 @@ pub fn assemble_profile_bundle(
         let oms_runtime_sha = compute_crate_tcb_digest(&oms_runtime_dir)?;
         core_tcb_crates.insert("oms-runtime".to_owned(), oms_runtime_sha);
         cargo_path_deps.insert("oms-runtime".to_owned(), oms_runtime_dir);
+    }
+
+    if build_kind.is_operational_runtime() {
+        for crate_name in [
+            "oms-storage-sqlite",
+            "oms-memory-local",
+            "oms-security-runtime",
+            "oms-daemon",
+            "oms-model-catalog",
+        ] {
+            let crate_dir = engine_ws.join("crates").join(crate_name);
+            let crate_sha = compute_crate_tcb_digest(&crate_dir)?;
+            core_tcb_crates.insert(crate_name.to_owned(), crate_sha);
+            cargo_path_deps.insert(crate_name.to_owned(), crate_dir);
+        }
     }
 
     // 2. Query rustc version string deterministically.
@@ -239,7 +285,7 @@ pub fn assemble_profile_bundle(
         TcbBuildAttestationPayload {
             attestation_schema_version: ATTESTATION_SCHEMA_VERSION.to_owned(),
             profile_schema_version: PROFILE_SCHEMA_VERSION.to_owned(),
-            profile_kind: profile.profile_kind_str().to_owned(),
+            profile_kind: build_kind.as_str().to_owned(),
             profile_name: profile.profile_name.clone(),
             binary_name: profile.binary_name.clone(),
             rustc_version,
@@ -252,10 +298,64 @@ pub fn assemble_profile_bundle(
     )?;
     let attestation_json = attestation.to_deterministic_json_string()?;
 
+    // 4b. When building `OperationalRuntime`, build the validated workspace Cargo profile spec +
+    //     build manifest + workspace TCB digest.
+    let operational_manifest_json = if build_kind.is_operational_runtime() {
+        let mut dep_paths = BTreeMap::new();
+        for (crate_name, dep_path) in &cargo_path_deps {
+            let path_str = dep_path.to_str().ok_or_else(|| {
+                ProfileBuildError::InvalidProfileSpec(format!(
+                    "non-UTF-8 dependency path `{}`",
+                    dep_path.display()
+                ))
+            })?;
+            dep_paths.insert(crate_name.clone(), path_str.to_owned());
+        }
+        let slots: Vec<OperationalSlotRecord> = codegen_entries
+            .iter()
+            .map(|entry| OperationalSlotRecord {
+                module_id: entry.module_id.clone(),
+                slot: entry.slot_kind.as_str().to_owned(),
+                transport: entry.transport.as_str().to_owned(),
+                crate_name: entry.crate_name.clone(),
+                sha256: entry.verified_sha256.clone(),
+                bundled_rel_path: entry.bundled_rel_path.clone(),
+            })
+            .collect();
+        let mut manifest = OperationalRuntimeBuildManifest {
+            manifest_schema_version: OPERATIONAL_MANIFEST_SCHEMA_VERSION.to_owned(),
+            build_kind,
+            profile_name: profile.profile_name.clone(),
+            binary_name: profile.binary_name.clone(),
+            interactive_agent_loop: true,
+            attestation_sha256: attestation.attestation_sha256.clone(),
+            verus_kernel_tree_sha256: attestation.verus_kernel_tree_sha256.clone(),
+            workspace_tcb_digest: String::new(),
+            core_tcb_crates: attestation.core_tcb_crates.clone(),
+            cargo_profile_spec: WorkspaceCargoProfileSpec {
+                package_name: profile.binary_name.clone(),
+                binary_name: profile.binary_name.clone(),
+                edition: "2021".to_owned(),
+                rust_version: "1.100.1".to_owned(),
+                workspace_path_dependencies: dep_paths,
+                release_opt_level: "3".to_owned(),
+                release_lto: "thin".to_owned(),
+                release_panic: "abort".to_owned(),
+            },
+            slots,
+        };
+        manifest.workspace_tcb_digest = manifest.compute_workspace_tcb_digest()?;
+        manifest.verify(&attestation)?;
+        Some(manifest.to_deterministic_json_string()?)
+    } else {
+        None
+    };
+
     // 5. Render deterministic `Cargo.toml` and `src/main.rs` in memory.
-    let cargo_toml_text = render_cargo_toml(profile, &cargo_path_deps)?;
+    let cargo_toml_text = render_cargo_toml(profile, &cargo_path_deps, build_kind)?;
     let main_rs_text = render_main_rs(
         profile,
+        build_kind,
         &linked_static_crate_idents,
         &codegen_entries,
         &attestation.attestation_sha256,
@@ -271,6 +371,10 @@ pub fn assemble_profile_bundle(
     let attestation_path = output_dir.join("TCB_BUILD_ATTESTATION.json");
 
     write_file_rejecting_symlink(&attestation_path, attestation_json.as_bytes())?;
+    if let Some(manifest_json) = operational_manifest_json {
+        let manifest_path = output_dir.join(OPERATIONAL_MANIFEST_FILENAME);
+        write_file_rejecting_symlink(&manifest_path, manifest_json.as_bytes())?;
+    }
     write_file_rejecting_symlink(&cargo_toml_path, cargo_toml_text.as_bytes())?;
     write_file_rejecting_symlink(&main_rs_path, main_rs_text.as_bytes())?;
 
@@ -296,6 +400,7 @@ pub fn assemble_profile_bundle(
     let compiled_binary_path = if options.compile_binary {
         let bin_path = compile_and_verify_profile_binary(
             profile,
+            build_kind,
             &cargo_toml_path,
             output_dir,
             &attestation,

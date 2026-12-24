@@ -3,8 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use oms_profile_builder::{
-    AssembleOptions, AssembledProfileReport, ProfileSpec, TCB_OPT_IN_SCHEMA_VERSION,
-    TcbOptInManifest, assemble_profile_bundle, audit_crate_tcb,
+    AssembleOptions, AssembledProfileReport, OperationalProfileReport, ProfileSpec,
+    TCB_OPT_IN_SCHEMA_VERSION, TcbOptInManifest, assemble_operational_runtime_profile,
+    assemble_profile_bundle, audit_crate_tcb,
 };
 use serde::Serialize;
 
@@ -160,6 +161,57 @@ pub fn build_profile(request: BuildProfileRequest<'_>, json_output: bool) -> Adm
         print_build_summary(&out)?;
     }
     Ok(())
+}
+
+/// Assemble an operational runtime static profile crate (`ProfileBuildKind::OperationalRuntime`)
+/// emitting `OPERATIONAL_RUNTIME_MANIFEST.json` alongside `TCB_BUILD_ATTESTATION.json`.
+pub fn build_operational_profile(
+    request: BuildProfileRequest<'_>,
+    json_output: bool,
+) -> AdminResult<OperationalProfileReport> {
+    let profile_spec = ProfileSpec::from_toml_file(request.profile).map_err(|error| {
+        format!(
+            "invalid profile specification `{}`: {error}",
+            request.profile.display()
+        )
+    })?;
+    let opt_in_manifest = load_opt_in_manifest(request.tcb_opt_in, &profile_spec.profile_name)?;
+    let signing_key = request
+        .signing_key_file
+        .map(load_ed25519_signing_key_file)
+        .transpose()?;
+
+    let options = AssembleOptions {
+        signing_key,
+        compile_binary: request.compile,
+        release_mode: request.release,
+        cargo_target_dir: request.cargo_target_dir,
+        cargo_bin: None,
+        rustc_bin: None,
+    };
+    let report = assemble_operational_runtime_profile(
+        &profile_spec,
+        &opt_in_manifest,
+        request.output_dir,
+        &options,
+    )
+    .map_err(|error| format!("operational profile assembly failed: {error}"))?;
+    let out = BuildProfileOutput::from(report.assembled.clone());
+
+    if json_output {
+        print_json(&report.manifest)?;
+    } else {
+        print_build_summary(&out)?;
+        print_line(format_args!(
+            "  runtime_manifest   : {}",
+            report.manifest_path.display()
+        ))?;
+        print_line(format_args!(
+            "  workspace_tcb_sha  : {}",
+            report.manifest.workspace_tcb_digest
+        ))?;
+    }
+    Ok(report)
 }
 
 /// Load the TCB approvals, or approve nothing if the operator gave no file.

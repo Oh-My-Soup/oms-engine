@@ -26,7 +26,12 @@ pub mod opt_in;
 pub mod spec;
 pub mod tcb_audit;
 
-pub use assembler::{AssembleOptions, AssembledProfileReport, assemble_profile_bundle};
+pub use assembler::{
+    AssembleOptions, AssembledProfileReport, OPERATIONAL_MANIFEST_FILENAME,
+    OPERATIONAL_MANIFEST_SCHEMA_VERSION, OperationalProfileReport, OperationalRuntimeBuildManifest,
+    OperationalSlotRecord, WorkspaceCargoProfileSpec, assemble_operational_runtime_profile,
+    assemble_profile_bundle, assemble_profile_bundle_with_kind,
+};
 pub use attestation::{
     ATTESTATION_SCHEMA_VERSION, ATTESTATION_SIGNING_DOMAIN, AttestationSignature,
     BundledConfinedArtifactRecord, StaticTcbCrateRecord, TcbBuildAttestation,
@@ -38,8 +43,8 @@ pub use opt_in::{
     verify_static_module_against_opt_in,
 };
 pub use spec::{
-    MAX_PROFILE_NAME_LEN, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_SCHEMA_VERSION,
-    ProfileKind, ProfileModuleSpec, ProfileSlotKind, ProfileSpec, ProfileTransport,
-    RegistrationAdapterKind,
+    MAX_PROFILE_NAME_LEN, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_KIND_OPERATIONAL_RUNTIME,
+    PROFILE_SCHEMA_VERSION, ProfileBuildKind, ProfileKind, ProfileModuleSpec, ProfileSlotKind,
+    ProfileSpec, ProfileTransport, RegistrationAdapterKind,
 };
 pub use tcb_audit::{CrateTcbAudit, audit_crate_tcb, compute_crate_tcb_digest, sha256_hex};

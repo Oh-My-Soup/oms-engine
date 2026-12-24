@@ -18,16 +18,18 @@ pub const PROFILE_SCHEMA_VERSION: &str = "0.1.0";
 /// Honest profile kind identifier emitted for linkage-probe & TCB attestation profile binaries.
 pub const PROFILE_KIND_LINKAGE_PROBE_ATTESTATION: &str = "linkage_probe_attestation";
 
+/// Profile kind identifier emitted for operational interactive runtime profile builds.
+pub const PROFILE_KIND_OPERATIONAL_RUNTIME: &str = "operational_runtime";
+
 /// Maximum byte length for `profile_name` and `binary_name`.
 pub const MAX_PROFILE_NAME_LEN: usize = 128;
 
 /// Classification of the executable artifact emitted for a [`ProfileSpec`].
 ///
-/// `oms-profile-builder` currently produces [`ProfileKind::LinkageProbeAttestation`] binaries:
-/// they verify static Rust crate linkage under `#![forbid(unsafe_code)]`, embed signed
-/// `TCB_BUILD_ATTESTATION.json`, and expose a structured `RuntimeModuleInventory`
-/// (`--describe`, `--list-modules`, `--print-profile`, `--print-attestation`), without
-/// claiming to host a full interactive operational agent loop.
+/// Supports both [`ProfileKind::LinkageProbeAttestation`] (verifying static Rust crate linkage
+/// and serving embedded signed `TCB_BUILD_ATTESTATION.json`) and
+/// [`ProfileKind::OperationalRuntime`] (generating a validated workspace Cargo profile spec,
+/// `OPERATIONAL_RUNTIME_MANIFEST.json`, and full workspace TCB digest).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -36,16 +38,21 @@ pub enum ProfileKind {
     /// Linkage-probe and signed TCB attestation binary with declared runtime module inventory.
     #[default]
     LinkageProbeAttestation,
-    /// Reserved classification for future interactive operational runtime profile builds.
+    /// Operational interactive runtime profile build with workspace Cargo profile spec and
+    /// validated runtime build manifest.
     OperationalRuntime,
 }
+
+/// Alias matching the Wave 2.0 `ProfileBuildKind` terminology while remaining 100% compatible
+/// with [`ProfileKind`].
+pub type ProfileBuildKind = ProfileKind;
 
 impl ProfileKind {
     /// Canonical `snake_case` profile kind label embedded in manifests, attestations, and CLI output.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LinkageProbeAttestation => PROFILE_KIND_LINKAGE_PROBE_ATTESTATION,
-            Self::OperationalRuntime => "operational_runtime",
+            Self::OperationalRuntime => PROFILE_KIND_OPERATIONAL_RUNTIME,
         }
     }
 
