@@ -460,4 +460,36 @@ crate-type = ["proc-macro"]
         assert!(audit.is_proc_macro);
         assert!(audit.forbids_unsafe);
     }
+
+    #[test]
+    fn raw_lifetime_string_desync_cannot_hide_unsafe_or_path_escape() {
+        for payload in [
+            r##"#![forbid(unsafe_code)]
+const _: &str = stringify!('r#r#"a");
+#[path = "../../outside.rs"]
+mod outside;
+pub fn hidden() { unsafe {} } // "#);
+"##,
+            r#"#![forbid(unsafe_code)]
+const _: &str = stringify!('r#r"\"");
+pub fn hidden() { unsafe {} } // ");
+"#,
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let root = tmp.path().join("desync-crate");
+            fs::create_dir_all(root.join("src")).expect("mkdir src");
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"desync-crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .expect("write Cargo.toml");
+            fs::write(root.join("src/lib.rs"), payload).expect("write lib.rs");
+
+            let outcome = audit_crate_tcb(&root);
+            assert!(
+                outcome.is_err(),
+                "ambiguous raw-lifetime payload must fail closed, got {outcome:?}"
+            );
+        }
+    }
 }

@@ -111,6 +111,11 @@ fn next_token(rest: &str) -> Result<(Token<'_>, &str), &'static str> {
             if let Some(end) = skip_char_literal(tail) {
                 return Ok(with_suffix(Token::Opaque, end));
             }
+            if word.is_empty() {
+                if let Some(after_raw) = tail.strip_prefix("r#") {
+                    return raw_lifetime_token(after_raw);
+                }
+            }
             let lifetime = word_prefix(tail);
             let end = tail.get(lifetime.len()..).unwrap_or_default();
             if word == "b" || lifetime.is_empty() || end.starts_with('\'') {
@@ -127,6 +132,41 @@ fn next_token(rest: &str) -> Result<(Token<'_>, &str), &'static str> {
             after,
         )),
     }
+}
+
+/// Read a raw lifetime `'r#<ident>` (Edition 2021+), rejecting malformed forms and any form whose
+/// token or string boundaries differ on older Rust editions (`'r` `#` `<ident>`).
+fn raw_lifetime_token(after_raw: &str) -> Result<(Token<'_>, &str), &'static str> {
+    let name = word_prefix(after_raw);
+    if name.is_empty() || starts_with_digit(name) {
+        return Err("malformed raw lifetime");
+    }
+    let end = after_raw.get(name.len()..).unwrap_or_default();
+    if end.starts_with('\'') {
+        return Err("malformed character literal");
+    }
+    // Before edition 2021 `'r#name` splits as `'r`, `#`, `name`, so a string prefix (`r"`, `r#"`,
+    // `br"`, `cr"`, `b'`, `b"`, `c"`) or an audit-significant keyword would change boundaries or
+    // meaning across editions.
+    if (matches!(name, "r" | "br" | "cr" | "b" | "c") && end.starts_with(['"', '#', '\'']))
+        || matches!(
+            name,
+            "unsafe"
+                | "allow"
+                | "expect"
+                | "forbid"
+                | "include"
+                | "path"
+                | "cfg_attr"
+                | "mod"
+                | "macro_rules"
+                | "use"
+                | "as"
+        )
+    {
+        return Err("raw lifetime that older editions read differently");
+    }
+    Ok((Token::Opaque, end))
 }
 
 /// Read a raw identifier, or a raw string whose `prefix` is `r`, `br` or `cr`.
@@ -383,9 +423,42 @@ mod tests {
             r#"cr"\""#,
             "#!/* c */[forbid(unsafe_code)]",
             "---\n\"\n---\n",
+            "'r#",
+            "'r#\"",
+            "'r##",
+            "'r#1",
+            "b'r#type",
+            "'r#type'x'",
+            r#"m!('r#r"\""); unsafe {} // ""#,
+            r##"m!('r#r#"a"); unsafe {} // "#"##,
+            r#"m!('r#br"\""); unsafe {} // ""#,
+            r#"m!('r#cr"\""); unsafe {} // ""#,
+            r#"m!('r#b"a"); unsafe {}"#,
+            r#"m!('r#c"a"); unsafe {}"#,
+            "m!('r#b'a'); unsafe {}",
+            "m!('r#unsafe);",
         ] {
             assert!(tokenize(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn raw_lifetimes_preserve_following_tokens_and_directives() {
+        let source = r#"
+#![forbid(unsafe_code)]
+#[path = "sub.rs"]
+pub fn with_raw_lifetime<'r#type, 'r#async>(input: &'r#type str) -> &'r#type str {
+    let _ = unsafe { input };
+    input
+}
+"#;
+        let tokens = tokenize(source).expect("tokenize valid raw lifetimes");
+        assert!(contains_crate_forbid_unsafe(&tokens));
+        assert!(contains_unsafe_keyword_token(&tokens));
+        let directives =
+            crate::tcb_audit::source_directives::extract_include_and_path_directives(&tokens)
+                .expect("extract directives after raw lifetimes");
+        assert_eq!(directives, vec!["sub.rs"]);
     }
 
     #[test]
