@@ -1934,3 +1934,87 @@ async fn replaying_aborted_move_never_rewinds_epoch_or_resurrects_invalidated_le
     };
     assert!(source.update_title(&revoked_fence, "revoked").is_err());
 }
+
+#[tokio::test]
+async fn cross_session_blob_scope_writes_do_not_brick_committed_move_and_ctx_scope_purges() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(920);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+
+    let seeded = seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+    let artifact_bytes = source
+        .load_blob_scoped(&seeded.artifact_blob_ref, &session_blob_scope(sid))
+        .unwrap();
+    let artifact_digest = ContentDigest::sha256_of(&artifact_bytes);
+
+    // 1. Prepare and abort tx_1 when a blob is stored under the session's `ctx_scope`:
+    //    abort must purge `scope:session:<id>:branch:<bid>` so it never leaks on dest.
+    let ctx_scope = oms_storage_sqlite::context_blob_scope(&ExecutionContextScope::Session {
+        session_id: sid,
+        branch_id: bid,
+    });
+    let ctx_only_bytes = b"session context-scoped blob payload";
+    let ctx_only_digest = ContentDigest::sha256_of(ctx_only_bytes);
+    let ctx_only_ref = source
+        .store_blob_scoped(&ctx_scope, &ctx_only_digest, ctx_only_bytes)
+        .unwrap();
+
+    let tx_abort = MoveTxId::new(9201);
+    let prep_abort =
+        prepare_source_move_out(&source, tx_abort, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep_abort).unwrap();
+    prepare_dest_move_in(&dest, tx_abort, &prep_abort.bundle).unwrap();
+
+    // While frozen / staged, external writes into this session's scopes must fail closed.
+    let rogue_bytes = b"rogue write during move";
+    let rogue_digest = ContentDigest::sha256_of(rogue_bytes);
+    assert!(matches!(
+        source.store_blob_scoped(&session_blob_scope(sid), &rogue_digest, rogue_bytes),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        dest.store_blob_scoped(&session_blob_scope(sid), &rogue_digest, rogue_bytes),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        dest.store_blob_scoped(&ctx_scope, &rogue_digest, rogue_bytes),
+        Err(SdkError::FenceConflict(_))
+    ));
+
+    abort_two_phase_move(&coordinator, &source, &dest, tx_abort, writer_src).unwrap();
+    assert!(
+        dest.load_blob_scoped(&ctx_only_ref, &ctx_scope).is_err(),
+        "abort must purge session-owned ctx_scope blob_scopes rows on dest"
+    );
+
+    // 2. Prepare and durably Commit tx_2, then have an unrelated session on dest write
+    //    identical bytes under `"unscoped"` and a shared context scope before commit_dest_move_in.
+    let tx_commit = MoveTxId::new(9202);
+    let prep =
+        prepare_source_move_out(&source, tx_commit, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep).unwrap();
+    prepare_dest_move_in(&dest, tx_commit, &prep.bundle).unwrap();
+    coordinator
+        .record_commit_decision(&source, &dest, tx_commit, sid, writer_dst)
+        .unwrap();
+
+    // Unrelated session on dest stores identical bytes via SessionStore::store_blob ("unscoped")
+    // and under UserGlobal context scope!
+    dest.store_blob(&artifact_digest, &artifact_bytes)
+        .await
+        .unwrap();
+    let global_scope = oms_storage_sqlite::context_blob_scope(&ExecutionContextScope::UserGlobal);
+    dest.store_blob_scoped(&global_scope, &artifact_digest, &artifact_bytes)
+        .unwrap();
+
+    // Post-commit roll-forward MUST succeed without DigestMismatch!
+    commit_dest_move_in(&coordinator, &dest, tx_commit, sid, writer_dst)
+        .expect("cross-session blob_scopes additions must not brick committed move");
+    finalize_source_moved_out(&coordinator, &source, &dest, tx_commit, sid).unwrap();
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+}

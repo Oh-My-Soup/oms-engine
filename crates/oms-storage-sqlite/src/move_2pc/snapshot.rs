@@ -547,14 +547,20 @@ pub(super) fn purge_session_child_rows_and_blobs_tx(
 ) -> Result<(), SdkError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let sess_scope = session_blob_scope(session_id);
+    let sess_branch_scope_pattern = format!("scope:session:{}:branch:%", session_id.as_u64());
 
     let mut scoped_refs: Vec<String> = Vec::new();
     {
         let mut stmt = tx
-            .prepare("SELECT blob_ref FROM blob_scopes WHERE session_scope = ?1")
+            .prepare(
+                "SELECT DISTINCT blob_ref FROM blob_scopes
+                 WHERE session_scope = ?1 OR session_scope LIKE ?2",
+            )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![sess_scope], |row| row.get::<_, String>(0))
+            .query_map(params![sess_scope, sess_branch_scope_pattern], |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(sqlite_err)?;
         for row in rows {
             scoped_refs.push(row.map_err(sqlite_err)?);
@@ -588,8 +594,8 @@ pub(super) fn purge_session_child_rows_and_blobs_tx(
     .map_err(sqlite_err)?;
 
     tx.execute(
-        "DELETE FROM blob_scopes WHERE session_scope = ?1",
-        params![sess_scope],
+        "DELETE FROM blob_scopes WHERE session_scope = ?1 OR session_scope LIKE ?2",
+        params![sess_scope, sess_branch_scope_pattern],
     )
     .map_err(sqlite_err)?;
 

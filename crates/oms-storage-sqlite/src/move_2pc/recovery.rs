@@ -322,7 +322,9 @@ mod tests {
                     record.provider_effect_id = None;
                 }
             }
-            prepared.bundle.id_counters = None;
+            if version < SnapshotVersion::V3 {
+                prepared.bundle.id_counters = None;
+            }
             let old_digest = prepared.bundle.compute_digest(version).unwrap();
             let old_hex = hex::encode(old_digest.as_bytes());
             prepared.bundle.snapshot_digest_bytes = *old_digest.as_bytes();

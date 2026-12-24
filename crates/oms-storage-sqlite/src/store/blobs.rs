@@ -1,11 +1,11 @@
 //! Content-addressed blobs and the scopes that may read them.
 
-use oms_contracts::{BlobRef, ContentDigest};
+use oms_contracts::{BlobRef, ContentDigest, SessionId};
 use oms_sdk::SdkError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::SqliteSessionStore;
-use crate::schema::{now_unix_ms, sqlite_err, u64_to_i64, verify_digest_and_blob_ref};
+use crate::schema::{MoveState, now_unix_ms, sqlite_err, u64_to_i64, verify_digest_and_blob_ref};
 
 mod collection;
 
@@ -34,6 +34,27 @@ impl SqliteSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+
+        if let Some(session_id) = session_id_from_blob_scope(session_scope) {
+            let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+            let move_state_opt: Option<String> = tx
+                .query_row(
+                    "SELECT move_state FROM sessions WHERE session_id = ?1",
+                    params![session_id_i64],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if let Some(move_state_str) = move_state_opt {
+                let move_state = MoveState::from_db_str(&move_state_str)?;
+                if !move_state.permits_mutation() {
+                    return Err(SdkError::FenceConflict(format!(
+                        "cannot store blob in scope `{session_scope}` while session {session_id} move_state is {}",
+                        move_state.as_str()
+                    )));
+                }
+            }
+        }
 
         persist_verified_blob_tx(&tx, &blob_ref, session_scope, bytes, &sha256_hex)?;
 
@@ -181,4 +202,27 @@ pub(super) fn load_blob_scoped_conn(
     }
 
     Ok(bytes)
+}
+
+/// Parse the owning [`SessionId`] from a session-scoped blob scope (`"session:<id>"` or
+/// `"scope:session:<id>:branch:<bid>"`).
+fn session_id_from_blob_scope(scope: &str) -> Option<SessionId> {
+    if let Some(id_str) = scope.strip_prefix("session:") {
+        return id_str
+            .parse::<u64>()
+            .ok()
+            .filter(|&id| id >= 1)
+            .map(SessionId::new);
+    }
+    if let Some(rest) = scope.strip_prefix("scope:session:") {
+        let (id_str, branch_part) = rest.split_once(":branch:")?;
+        if !branch_part.is_empty() && branch_part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return id_str
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| id >= 1)
+                .map(SessionId::new);
+        }
+    }
+    None
 }
