@@ -127,7 +127,9 @@ impl SessionCoordinator {
         run.middleware.clear();
         for injection_id in &run.middleware_ids {
             if let Some(receipt) = self.store.load_injection_receipt(injection_id)? {
-                run.middleware.push(receipt);
+                if receipt.delivery_state == DeliveryState::CanonicallyAdopted {
+                    run.middleware.push(receipt);
+                }
             }
         }
         Ok(())
@@ -143,13 +145,17 @@ impl SessionCoordinator {
     ) -> Result<(), RuntimeError> {
         let previous = std::mem::take(&mut run.undelivered);
         for (mut receipt, _old_record) in previous {
+            let old_id = receipt.injection_id.clone();
             let was_middleware = self.is_middleware_receipt(&receipt);
-            let bytes = self
-                .store
-                .load_receipt_content(&receipt.injection_id, self.session_id)?;
+            let bytes = self.store.load_receipt_content(&old_id, self.session_id)?;
             receipt.delivery_state = DeliveryState::Frozen;
             receipt.delivered_at_unix_ms = None;
-            let staged_id = if was_middleware {
+            if was_middleware {
+                // Remove the failed attempt's `DeliveryUnknown` receipt ID from active run
+                // tracking while retaining it in `historical_middleware_injection_ids` and SQLite
+                // audit history so later tool-loop steps never reload or duplicate failed rows.
+                run.middleware_ids.retain(|existing| existing != &old_id);
+                run.middleware.retain(|item| item.injection_id != old_id);
                 let id = self.stage_frozen_receipt(
                     receipt,
                     &bytes,
@@ -159,10 +165,10 @@ impl SessionCoordinator {
                 )?;
                 self.historical_middleware_injection_ids.insert(id.clone());
                 if !run.middleware_ids.contains(&id) {
-                    run.middleware_ids.push(id.clone());
+                    run.middleware_ids.push(id);
                 }
-                id
             } else {
+                run.injection_ids.remove(&old_id);
                 let id = self.stage_frozen_receipt(
                     receipt,
                     &bytes,
@@ -170,10 +176,8 @@ impl SessionCoordinator {
                     &mut run.undelivered,
                     &mut run.replayed,
                 )?;
-                run.injection_ids.insert(id.clone());
-                id
-            };
-            let _ = staged_id;
+                run.injection_ids.insert(id);
+            }
         }
         Ok(())
     }

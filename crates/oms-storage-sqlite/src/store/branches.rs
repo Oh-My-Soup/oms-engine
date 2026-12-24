@@ -366,7 +366,8 @@ fn next_branch_id_tx(
                  COALESCE((SELECT MAX(branch_id) FROM canonical_transcript WHERE session_id = ?1), 0),
                  COALESCE((SELECT MAX(branch_id) FROM execution_journal WHERE session_id = ?1), 0),
                  COALESCE((SELECT MAX(branch_id) FROM injection_receipts WHERE session_id = ?1), 0),
-                 COALESCE((SELECT MAX(branch_id) FROM branch_metadata WHERE session_id = ?1), 0)
+                 COALESCE((SELECT MAX(branch_id) FROM branch_metadata WHERE session_id = ?1), 0),
+                 COALESCE((SELECT MAX(branch_id) FROM context_reset_boundaries WHERE session_id = ?1), 0)
              )",
             params![session_id_i64],
             |row| row.get(0),

@@ -1,12 +1,12 @@
 //! Session lifecycle deletion, pinning, UUID helpers, durable in-place context-reset
 //! boundaries (`/clear`), and entry bookmark labels (`[P0-09]`).
 
-use oms_contracts::{BranchId, CanonicalMessage, SessionId};
+use oms_contracts::{BranchId, CanonicalMessage, JournalEntry, SessionId, StorageFence};
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use super::SqliteSessionStore;
+use super::{SqliteSessionStore, journal::insert_journal_entry_tx, lease::check_and_bump_fence_tx};
 use crate::schema::{
     MoveState, deterministic_session_uuid, i64_to_u64, now_unix_ms, session_blob_scope, sqlite_err,
     u64_to_i64, validate_session_uuid,
@@ -242,45 +242,26 @@ impl SqliteSessionStore {
     }
 
     /// Insert a durable in-place context-reset boundary (`/clear`) after the current tip entry of
-    /// `(session_id, branch_id)` without deleting or mutating any prior canonical transcript or
-    /// execution journal audit rows.
+    /// `(fence.session_id, fence.branch_id)` under atomic fenced CAS without deleting or mutating
+    /// any prior canonical transcript or execution journal audit rows.
     ///
-    /// Also invalidates any persisted ephemeral provider continuation (`continuation_json = NULL`).
+    /// Also invalidates any persisted ephemeral provider continuation (`continuation_json = NULL`)
+    /// and returns `(boundary, new_revision)`.
     pub fn insert_reset_boundary(
         &self,
-        session_id: &SessionId,
-        branch_id: &BranchId,
+        fence: &StorageFence,
         reason: &str,
-    ) -> Result<ResetBoundary, SdkError> {
+    ) -> Result<(ResetBoundary, u64), SdkError> {
         let validated_reason = validate_bounded_text("reset reason", reason)?;
-        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
 
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let move_state_opt: Option<String> = tx
-            .query_row(
-                "SELECT move_state FROM sessions WHERE session_id = ?1",
-                params![sid_i64],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
-        let Some(move_state_str) = move_state_opt else {
-            return Err(SdkError::NotFound(format!(
-                "session {session_id} not found"
-            )));
-        };
-        let move_state = MoveState::from_db_str(&move_state_str)?;
-        if !move_state.permits_mutation() {
-            return Err(SdkError::FenceConflict(format!(
-                "cannot insert reset boundary for session {session_id}: move_state is {}",
-                move_state.as_str()
-            )));
-        }
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
 
         let after_entry_i64: i64 = tx
             .query_row(
@@ -315,14 +296,17 @@ impl SqliteSessionStore {
         .map_err(sqlite_err)?;
 
         tx.commit().map_err(sqlite_err)?;
-        Ok(ResetBoundary {
-            seq: i64_to_u64(seq_i64, "seq")?,
-            session_id: *session_id,
-            branch_id: *branch_id,
-            after_entry_id: i64_to_u64(after_entry_i64, "after_entry_id")?,
-            reason: validated_reason,
-            created_at_unix_ms: created_at,
-        })
+        Ok((
+            ResetBoundary {
+                seq: i64_to_u64(seq_i64, "seq")?,
+                session_id: fence.session_id,
+                branch_id: fence.branch_id,
+                after_entry_id: i64_to_u64(after_entry_i64, "after_entry_id")?,
+                reason: validated_reason,
+                created_at_unix_ms: created_at,
+            },
+            new_rev,
+        ))
     }
 
     /// Load all durable context-reset boundaries recorded on `(session_id, branch_id)` in order.
@@ -413,28 +397,64 @@ impl SqliteSessionStore {
         Ok(messages)
     }
 
-    /// Attach or replace a bookmark label on `(session_id, branch_id, entry_id)`.
+    /// Attach or replace a bookmark label on `(fence.session_id, fence.branch_id, entry_id)`
+    /// under atomic fenced CAS, returning `(entry_label, new_revision)`.
     pub fn set_entry_label(
         &self,
-        session_id: &SessionId,
-        branch_id: &BranchId,
+        fence: &StorageFence,
         entry_id: u64,
         label: &str,
-    ) -> Result<EntryLabel, SdkError> {
+    ) -> Result<(EntryLabel, u64), SdkError> {
+        self.set_entry_label_inner(fence, entry_id, label, None)
+    }
+
+    /// Atomically attach or replace a bookmark label on `(fence.session_id, fence.branch_id,
+    /// entry_id)` AND append `journal_entry` under a single fenced CAS transaction, returning
+    /// `(entry_label, new_revision)`.
+    pub fn set_entry_label_with_journal(
+        &self,
+        fence: &StorageFence,
+        entry_id: u64,
+        label: &str,
+        journal_entry: JournalEntry,
+    ) -> Result<(EntryLabel, u64), SdkError> {
+        if journal_entry.session_id != fence.session_id
+            || journal_entry.branch_id != fence.branch_id
+        {
+            return Err(SdkError::InvalidArgument(format!(
+                "journal entry ({}, {}) does not match storage fence ({}, {})",
+                journal_entry.session_id,
+                journal_entry.branch_id,
+                fence.session_id,
+                fence.branch_id
+            )));
+        }
+        self.set_entry_label_inner(fence, entry_id, label, Some(journal_entry))
+    }
+
+    fn set_entry_label_inner(
+        &self,
+        fence: &StorageFence,
+        entry_id: u64,
+        label: &str,
+        journal_entry: Option<JournalEntry>,
+    ) -> Result<(EntryLabel, u64), SdkError> {
         if entry_id == 0 {
             return Err(SdkError::InvalidArgument(
                 "entry_id must be >= 1".to_owned(),
             ));
         }
         let validated_label = validate_bounded_text("entry label", label)?;
-        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
         let entry_i64 = u64_to_i64(entry_id, "entry_id")?;
 
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
 
         let exists: Option<i64> = tx
             .query_row(
@@ -447,7 +467,8 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
         if exists.is_none() {
             return Err(SdkError::NotFound(format!(
-                "entry {entry_id} not found on branch {branch_id} of session {session_id}"
+                "entry {entry_id} not found on branch {} of session {}",
+                fence.branch_id, fence.session_id
             )));
         }
 
@@ -467,14 +488,21 @@ impl SqliteSessionStore {
         )
         .map_err(sqlite_err)?;
 
+        if let Some(entry) = journal_entry {
+            insert_journal_entry_tx(&tx, entry)?;
+        }
+
         tx.commit().map_err(sqlite_err)?;
-        Ok(EntryLabel {
-            session_id: *session_id,
-            branch_id: *branch_id,
-            entry_id,
-            label: validated_label,
-            updated_at_unix_ms: updated_at,
-        })
+        Ok((
+            EntryLabel {
+                session_id: fence.session_id,
+                branch_id: fence.branch_id,
+                entry_id,
+                label: validated_label,
+                updated_at_unix_ms: updated_at,
+            },
+            new_rev,
+        ))
     }
 
     /// List all entry bookmark labels on `(session_id, branch_id)` ordered by `entry_id ASC`.
@@ -518,26 +546,26 @@ impl SqliteSessionStore {
         Ok(labels)
     }
 
-    /// Remove any bookmark label on `(session_id, branch_id, entry_id)`. Returns `true` if a
-    /// label was present and deleted.
+    /// Remove any bookmark label on `(fence.session_id, fence.branch_id, entry_id)` under atomic
+    /// fenced CAS. Returns `(existed, new_revision)`.
     pub fn clear_entry_label(
         &self,
-        session_id: &SessionId,
-        branch_id: &BranchId,
+        fence: &StorageFence,
         entry_id: u64,
-    ) -> Result<bool, SdkError> {
+    ) -> Result<(bool, u64), SdkError> {
         if entry_id == 0 {
             return Err(SdkError::InvalidArgument(
                 "entry_id must be >= 1".to_owned(),
             ));
         }
-        let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-        let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+        let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
         let entry_i64 = u64_to_i64(entry_id, "entry_id")?;
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
         let deleted = tx
             .execute(
                 "DELETE FROM entry_labels
@@ -546,7 +574,7 @@ impl SqliteSessionStore {
             )
             .map_err(sqlite_err)?;
         tx.commit().map_err(sqlite_err)?;
-        Ok(deleted > 0)
+        Ok((deleted > 0, new_rev))
     }
 }
 

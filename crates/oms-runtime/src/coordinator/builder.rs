@@ -112,6 +112,14 @@ impl SessionCoordinatorConfig {
     }
 }
 
+/// Deferred configuration for [`SessionCoordinatorBuilder::with_provider_compaction_summarizer`]
+/// materialized inside `into_coordinator` so call order relative to `.with_redactor(...)`,
+/// `.with_epochs(...)`, and `.with_provider_capabilities(...)` never drops security controls.
+struct DeferredProviderSummarizer {
+    provider: Option<Arc<dyn Provider>>,
+    model_override: Option<String>,
+}
+
 /// Fluent builder for constructing or recovering a [`SessionCoordinator`].
 pub struct SessionCoordinatorBuilder {
     pub(super) config: SessionCoordinatorConfig,
@@ -133,6 +141,7 @@ pub struct SessionCoordinatorBuilder {
     host_caps: Option<Arc<dyn HostCapProxy>>,
     compaction_policy: CompactionPolicyConfig,
     compaction_summarizer: Option<Arc<dyn CompactionSummarizer>>,
+    provider_compaction_summarizer: Option<DeferredProviderSummarizer>,
     handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
     retry_fallback_chain: RetryFallbackChain,
     crash_hook: Option<CrashFaultPoint>,
@@ -166,6 +175,7 @@ impl SessionCoordinatorBuilder {
             host_caps: None,
             compaction_policy: CompactionPolicyConfig::default(),
             compaction_summarizer: None,
+            provider_compaction_summarizer: None,
             handoff_compaction_hook: None,
             retry_fallback_chain: RetryFallbackChain::default(),
             crash_hook: None,
@@ -281,26 +291,24 @@ impl SessionCoordinatorBuilder {
     /// [`crate::LocalHandoffSummarizer`]).
     pub fn with_compaction_summarizer(mut self, summarizer: Arc<dyn CompactionSummarizer>) -> Self {
         self.compaction_summarizer = Some(summarizer);
+        self.provider_compaction_summarizer = None;
         self
     }
 
     /// Convenience helper wiring a [`ProviderCompactionSummarizer`] backed by `provider` (or the
-    /// session's primary provider) with automatic secret redaction when a redactor is attached.
+    /// session's primary provider) with automatic secret redaction, live epoch fencing, and
+    /// provider capability propagation resolved at coordinator build time regardless of builder
+    /// method ordering.
     pub fn with_provider_compaction_summarizer(
         mut self,
         provider: Option<Arc<dyn Provider>>,
         model_override: Option<String>,
     ) -> Self {
-        let target = provider.unwrap_or_else(|| Arc::clone(&self.provider));
-        let mut summarizer =
-            ProviderCompactionSummarizer::new(target, self.config.authorization_domain.clone());
-        if let Some(model) = model_override {
-            summarizer = summarizer.with_model_override(model);
-        }
-        if let Some(redactor) = self.redactor.clone() {
-            summarizer = summarizer.with_redactor(redactor);
-        }
-        self.compaction_summarizer = Some(Arc::new(summarizer));
+        self.compaction_summarizer = None;
+        self.provider_compaction_summarizer = Some(DeferredProviderSummarizer {
+            provider,
+            model_override,
+        });
         self
     }
 
@@ -385,6 +393,28 @@ impl SessionCoordinatorBuilder {
         let host_caps = self.host_caps.unwrap_or_else(|| {
             Arc::new(ConfinedFsCapBroker::new(self.epochs.clone())) as Arc<dyn HostCapProxy>
         });
+        let compaction_summarizer = match self.provider_compaction_summarizer {
+            Some(spec) => {
+                let uses_primary = spec.provider.is_none();
+                let target = spec.provider.unwrap_or_else(|| Arc::clone(&self.provider));
+                let mut summarizer = ProviderCompactionSummarizer::new(
+                    target,
+                    self.config.authorization_domain.clone(),
+                )
+                .with_epoch_fence(self.epochs.clone(), header.lease_epoch);
+                if uses_primary && !self.provider_capabilities.is_empty() {
+                    summarizer = summarizer.with_capabilities(self.provider_capabilities.clone());
+                }
+                if let Some(model) = spec.model_override {
+                    summarizer = summarizer.with_model_override(model);
+                }
+                if let Some(redactor) = self.redactor.clone() {
+                    summarizer = summarizer.with_redactor(redactor);
+                }
+                Some(Arc::new(summarizer) as Arc<dyn CompactionSummarizer>)
+            }
+            None => self.compaction_summarizer,
+        };
 
         SessionCoordinator {
             engine_id: self.config.engine_id,
@@ -417,7 +447,7 @@ impl SessionCoordinatorBuilder {
             tools: self.tools,
             host_caps,
             compaction_policy: self.compaction_policy,
-            compaction_summarizer: self.compaction_summarizer,
+            compaction_summarizer,
             handoff_compaction_hook: self.handoff_compaction_hook,
             retry_fallback_chain: self.retry_fallback_chain,
             context_reset_after_entry_id: 0,

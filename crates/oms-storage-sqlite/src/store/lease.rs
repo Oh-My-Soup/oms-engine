@@ -287,6 +287,17 @@ impl SqliteSessionStore {
 
         row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))
     }
+
+    /// Validate that `fence` currently holds a live active write lease at the expected revision
+    /// without mutating storage or advancing the revision (used for pre-I/O fencing before
+    /// non-journaled auxiliary provider calls such as compaction summarization).
+    pub fn validate_fence(&self, fence: &StorageFence) -> Result<(), SdkError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sqlite_err)?;
+        validate_fence_readonly_tx(&tx, fence)
+    }
 }
 
 /// Atomic Fenced CAS inside an active `BEGIN IMMEDIATE` transaction (RFC-0001 §4.4 Slot 4).

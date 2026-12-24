@@ -280,24 +280,25 @@ async fn pin_reset_boundary_and_entry_labels_preserve_audit_history() {
     assert!(listed[0].pinned);
     assert!(!listed[1].pinned);
 
-    // Entry bookmark labels: set, update, list, clear.
-    let lbl = store
-        .set_entry_label(&sid_a, &MAIN_BRANCH, 2, "good-state")
-        .unwrap();
+    // Entry bookmark labels: set, update, list, clear (all fenced under StorageFence CAS).
+    let fence = current_fence(&store, sid_a, MAIN_BRANCH).await;
+    let (lbl, _) = store.set_entry_label(&fence, 2, "good-state").unwrap();
     assert_eq!(lbl.label, "good-state");
+    let fence = current_fence(&store, sid_a, MAIN_BRANCH).await;
     store
-        .set_entry_label(&sid_a, &MAIN_BRANCH, 2, "verified-checkpoint")
+        .set_entry_label(&fence, 2, "verified-checkpoint")
         .unwrap();
     let labels = store.list_entry_labels(&sid_a, &MAIN_BRANCH).unwrap();
     assert_eq!(labels.len(), 1);
     assert_eq!(labels[0].label, "verified-checkpoint");
-    assert!(store.clear_entry_label(&sid_a, &MAIN_BRANCH, 2).unwrap());
-    assert!(!store.clear_entry_label(&sid_a, &MAIN_BRANCH, 2).unwrap());
+    let fence = current_fence(&store, sid_a, MAIN_BRANCH).await;
+    assert!(store.clear_entry_label(&fence, 2).unwrap().0);
+    let fence = current_fence(&store, sid_a, MAIN_BRANCH).await;
+    assert!(!store.clear_entry_label(&fence, 2).unwrap().0);
 
     // Durable context-reset boundary (`/clear`) preserves full audit transcript while slicing active view!
-    let boundary = store
-        .insert_reset_boundary(&sid_a, &MAIN_BRANCH, "user /clear")
-        .unwrap();
+    let fence = current_fence(&store, sid_a, MAIN_BRANCH).await;
+    let (boundary, _) = store.insert_reset_boundary(&fence, "user /clear").unwrap();
     assert_eq!(boundary.after_entry_id, 2);
     assert_eq!(boundary.reason, "user /clear");
 
@@ -560,4 +561,167 @@ async fn forward_schema_migration_upgrades_legacy_db_with_zero_data_loss() {
         store.resolve_session_ref(&uuid).unwrap().session_id,
         SessionId::new(7)
     );
+}
+
+#[tokio::test]
+async fn reset_boundary_and_entry_label_mutations_enforce_lease_fencing() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = create_test_session(&store, 20);
+    append_text_entry(&store, sid, MAIN_BRANCH, 1, MessageRole::User, "hello").await;
+
+    let stale_fence = current_fence(&store, sid, MAIN_BRANCH).await;
+    // Take over lease as a new writer at epoch 2.
+    store
+        .replace_lease(sid, EngineId::new(22), LeaseEpoch::new(2))
+        .unwrap();
+
+    // Stale writer MUST fail with StaleEpoch on reset boundary and entry label mutations.
+    assert!(matches!(
+        store.insert_reset_boundary(&stale_fence, "stale clear"),
+        Err(SdkError::StaleEpoch(_))
+    ));
+    assert_eq!(
+        store
+            .load_reset_boundaries(&sid, &MAIN_BRANCH)
+            .unwrap()
+            .len(),
+        0
+    );
+
+    assert!(matches!(
+        store.set_entry_label(&stale_fence, 1, "stale-label"),
+        Err(SdkError::StaleEpoch(_))
+    ));
+    assert_eq!(
+        store.list_entry_labels(&sid, &MAIN_BRANCH).unwrap().len(),
+        0
+    );
+
+    assert!(matches!(
+        store.clear_entry_label(&stale_fence, 1),
+        Err(SdkError::StaleEpoch(_))
+    ));
+
+    // Active writer with fresh lease succeeds and advances revision.
+    let live_fence = current_fence(&store, sid, MAIN_BRANCH).await;
+    let (label, rev_after_label) = store
+        .set_entry_label(&live_fence, 1, "active-label")
+        .unwrap();
+    assert_eq!(label.label, "active-label");
+    assert_eq!(rev_after_label, live_fence.expected_rev + 1);
+
+    let live_fence = current_fence(&store, sid, MAIN_BRANCH).await;
+    let (boundary, rev_after_clear) = store
+        .insert_reset_boundary(&live_fence, "active clear")
+        .unwrap();
+    assert_eq!(boundary.after_entry_id, 1);
+    assert_eq!(rev_after_clear, live_fence.expected_rev + 1);
+}
+
+#[tokio::test]
+async fn branch_and_fork_copy_reset_boundaries_up_to_cutoff() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = create_test_session(&store, 30);
+    append_text_entry(&store, sid, MAIN_BRANCH, 1, MessageRole::User, "pre-clear").await;
+    append_text_entry(
+        &store,
+        sid,
+        MAIN_BRANCH,
+        2,
+        MessageRole::Assistant,
+        "pre-clear reply",
+    )
+    .await;
+
+    let fence = current_fence(&store, sid, MAIN_BRANCH).await;
+    store.insert_reset_boundary(&fence, "first clear").unwrap();
+
+    append_text_entry(&store, sid, MAIN_BRANCH, 3, MessageRole::User, "post-clear").await;
+    append_text_entry(
+        &store,
+        sid,
+        MAIN_BRANCH,
+        4,
+        MessageRole::Assistant,
+        "post-clear reply",
+    )
+    .await;
+
+    // 1. Branch from entry 4 (past boundary at 2) preserves boundary at 2.
+    let fence = current_fence(&store, sid, MAIN_BRANCH).await;
+    let (branch_past, _) = store.branch_from_entry(&fence, 4, Some("past")).unwrap();
+    let active_past = store
+        .load_active_transcript_since_reset(&sid, &branch_past)
+        .unwrap();
+    assert_eq!(active_past.len(), 2);
+    assert_eq!(active_past[0].entry_id, 3);
+    assert_eq!(active_past[1].entry_id, 4);
+
+    // 2. Branch from entry 1 (before boundary at 2) omits boundary at 2.
+    let fence = current_fence(&store, sid, MAIN_BRANCH).await;
+    let (branch_before, _) = store.branch_from_entry(&fence, 1, Some("before")).unwrap();
+    assert_eq!(
+        store
+            .load_reset_boundaries(&sid, &branch_before)
+            .unwrap()
+            .len(),
+        0
+    );
+    let active_before = store
+        .load_active_transcript_since_reset(&sid, &branch_before)
+        .unwrap();
+    assert_eq!(active_before.len(), 1);
+    assert_eq!(active_before[0].entry_id, 1);
+
+    // 3. Full session fork preserves reset boundaries too.
+    let forked_sid = SessionId::new(31);
+    store
+        .fork_session(sid, MAIN_BRANCH, forked_sid, Some("forked"))
+        .unwrap();
+    let active_forked = store
+        .load_active_transcript_since_reset(&forked_sid, &MAIN_BRANCH)
+        .unwrap();
+    assert_eq!(active_forked.len(), 2);
+    assert_eq!(active_forked[0].entry_id, 3);
+}
+
+#[tokio::test]
+async fn resolve_session_ref_prioritizes_exact_numeric_id_over_short_uuid_prefixes() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid_one = create_test_session(&store, 1);
+    let sid_two = create_test_session(&store, 2);
+    let sid_three = create_test_session(&store, 3);
+
+    // Deliberately assign UUIDs starting with `1` and `0001` to OTHER sessions so a naive
+    // Tier-3 1-char UUID prefix matcher would either hijack or fail Ambiguous on `"1"`.
+    store
+        .set_session_uuid(&sid_one, "deadbeef-0000-4000-8000-000000000001")
+        .unwrap();
+    store
+        .set_session_uuid(&sid_two, "1111aaaa-0000-4000-8000-000000000002")
+        .unwrap();
+    store
+        .set_session_uuid(&sid_three, "0001bbbb-0000-4000-8000-000000000003")
+        .unwrap();
+
+    // Exact numeric ID `"1"` MUST resolve to `sid_one` (NOT `sid_two` and NOT `Ambiguous`).
+    assert_eq!(store.resolve_session_ref("1").unwrap().session_id, sid_one);
+    assert_eq!(store.resolve_session_ref("2").unwrap().session_id, sid_two);
+
+    // A 4-char UUID prefix with a leading zero (`"0001"`) resolves to `sid_three` via UUID prefix!
+    assert_eq!(
+        store.resolve_session_ref("0001").unwrap().session_id,
+        sid_three
+    );
+    // A 4-char UUID prefix (`"1111"`) resolves to `sid_two` when no `SessionId(1111)` exists.
+    assert_eq!(
+        store.resolve_session_ref("1111").unwrap().session_id,
+        sid_two
+    );
+
+    // A 1-char query `"d"` does not accidentally match `"deadbeef-..."`.
+    assert!(matches!(
+        store.resolve_session_ref("d"),
+        Err(SessionRefError::NotFound { .. })
+    ));
 }

@@ -29,9 +29,10 @@ use super::{
 };
 use crate::{
     error::RuntimeError,
-    kernel_bridge::{digest256_from_bytes, to_kernel_branch_id},
+    kernel_bridge::{content_digest_from_json, digest256_from_bytes, to_kernel_branch_id},
 };
 
+mod auto_policy;
 mod epoch;
 mod staging;
 mod summarizer;
@@ -125,7 +126,7 @@ impl SessionCoordinator {
     /// Execute compaction using an explicit caller-supplied [`CompactionSummarizer`].
     pub async fn compact_session_with_summarizer(
         &mut self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         summarizer: &dyn CompactionSummarizer,
     ) -> Result<CompactionResult, RuntimeError> {
         let context_limit_tokens = request.context_limit_tokens;
@@ -135,6 +136,7 @@ impl SessionCoordinator {
             ));
         }
         self.reconcile_interrupted_run().await?;
+        request.focus = request.focus.map(|focus| self.redact_str(&focus));
 
         let source_messages: Vec<CanonicalMessage> = self.active_history_messages();
         let messages_before = source_messages.len();
@@ -229,125 +231,8 @@ impl SessionCoordinator {
         .await
     }
 
-    /// Returns `true` if automatic compaction should trigger for `context_window_tokens` under
-    /// [`Self::compaction_policy`].
-    pub fn should_auto_compact(&self, context_window_tokens: u64) -> bool {
-        self.compaction_policy
-            .should_trigger(self.estimated_history_tokens(), context_window_tokens)
-    }
-
-    /// Run automatic compaction when [`Self::should_auto_compact`] triggers for
-    /// `context_window_tokens`, returning `Ok(None)` when below threshold or disabled.
-    pub async fn maybe_auto_compact(
-        &mut self,
-        context_window_tokens: u64,
-    ) -> Result<Option<CompactionResult>, RuntimeError> {
-        if !self.should_auto_compact(context_window_tokens) {
-            return Ok(None);
-        }
-        let target_limit = context_window_tokens
-            .saturating_sub(self.compaction_policy.reserve_tokens)
-            .max(1);
-        let result = self
-            .compact_session_with_options(CompactionRequest {
-                context_limit_tokens: target_limit,
-                mode: self.compaction_policy.default_mode,
-                focus: None,
-                force_below_hysteresis: false,
-            })
-            .await?;
-        Ok(Some(result))
-    }
-
-    /// Context-overflow recovery helper invoked when a provider reports context-length exceeded
-    /// (`[P0-08]`).
-    ///
-    /// Computes an effective target budget strictly tighter than the current estimated history
-    /// size when local heuristics underestimate provider tokenization, ensuring history shrinks
-    /// while preserving verified `oms-compaction-kernel` invariants.
-    pub async fn compact_on_overflow(
-        &mut self,
-        context_limit_tokens: u64,
-        focus: Option<&str>,
-    ) -> Result<CompactionResult, RuntimeError> {
-        if context_limit_tokens == 0 {
-            return Err(RuntimeError::InvalidArgument(
-                "context_limit_tokens must be > 0".to_owned(),
-            ));
-        }
-        let current_tokens = self.estimated_history_tokens();
-        let tightened_limit =
-            if current_tokens > 0 && fits_hysteresis_budget(current_tokens, context_limit_tokens) {
-                // Local estimator underestimated provider tokenization; tighten budget to 75% of
-                // current estimated tokens so compaction drops unprotected history cleanly.
-                current_tokens.saturating_mul(3).div_ceil(4).max(1)
-            } else {
-                context_limit_tokens
-            };
-
-        let mut req = CompactionRequest {
-            context_limit_tokens: tightened_limit,
-            mode: self.compaction_policy.default_mode,
-            focus: focus.map(str::to_owned),
-            force_below_hysteresis: true,
-        };
-        // Even if manual below-hysteresis is disabled, overflow recovery must be able to shrink.
-        let prev_allow = self.compaction_policy.allow_manual_below_hysteresis;
-        self.compaction_policy.allow_manual_below_hysteresis = true;
-        let outcome = self.compact_session_with_options(req.clone()).await;
-        if outcome.is_err() && tightened_limit < context_limit_tokens {
-            // Retry against full `context_limit_tokens` if tightened target was infeasible for protected spans.
-            req.context_limit_tokens = context_limit_tokens;
-            let retry_outcome = self.compact_session_with_options(req).await;
-            self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
-            return retry_outcome;
-        }
-        self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
-        outcome
-    }
-
-    /// Borrow the active [`CompactionPolicyConfig`].
-    pub const fn compaction_policy(&self) -> &CompactionPolicyConfig {
-        &self.compaction_policy
-    }
-
-    /// Update the active [`CompactionPolicyConfig`] after validating its bounds.
-    pub fn set_compaction_policy(
-        &mut self,
-        policy: CompactionPolicyConfig,
-    ) -> Result<(), RuntimeError> {
-        policy.validate()?;
-        self.compaction_policy = policy;
-        Ok(())
-    }
-
-    /// Estimated size of the history that the next request sends, as compaction measures it. The
-    /// system instructions and the tool descriptions are not part of it.
-    pub fn estimated_history_tokens(&self) -> u64 {
-        self.active_history_messages()
-            .iter()
-            .map(estimate_message_tokens)
-            .fold(0, u64::saturating_add)
-    }
-
-    /// Active canonical or compacted messages strictly after any in-place reset boundary.
-    pub(super) fn active_history_messages(&self) -> Vec<CanonicalMessage> {
-        let base = self
-            .active_compacted_transcript
-            .as_deref()
-            .unwrap_or(&self.transcript);
-        if self.context_reset_after_entry_id == 0 {
-            base.to_vec()
-        } else {
-            base.iter()
-                .filter(|msg| msg.entry_id > self.context_reset_after_entry_id)
-                .cloned()
-                .collect()
-        }
-    }
-
     async fn compact_to_budget(
-        &self,
+        &mut self,
         source_messages: &[CanonicalMessage],
         staged: &StagedMessages,
         request: &CompactionRequest,
@@ -419,7 +304,7 @@ impl SessionCoordinator {
     /// Manual below-hysteresis summarization/handoff over unprotected older messages while
     /// preserving all protected spans and atomic exchange groups.
     async fn build_forced_handoff_or_summary(
-        &self,
+        &mut self,
         source_messages: &[CanonicalMessage],
         staged: &StagedMessages,
         request: &CompactionRequest,
@@ -505,7 +390,7 @@ impl SessionCoordinator {
     }
 
     async fn build_stage3_middle_span_projection(
-        &self,
+        &mut self,
         messages: &[CanonicalMessage],
         shake_items: &[ShakeSpanItem],
         request: &CompactionRequest,
@@ -639,7 +524,7 @@ impl SessionCoordinator {
     }
 
     async fn build_stage4_tail_only_projection(
-        &self,
+        &mut self,
         messages: &[CanonicalMessage],
         shake_items: &[ShakeSpanItem],
         request: &CompactionRequest,
@@ -691,7 +576,7 @@ impl SessionCoordinator {
     }
 
     async fn invoke_summarizer_and_hook(
-        &self,
+        &mut self,
         dropped: &[CanonicalMessage],
         retained: &[CanonicalMessage],
         request: &CompactionRequest,
@@ -699,6 +584,41 @@ impl SessionCoordinator {
         target_token_budget: u64,
         summarizer: &dyn CompactionSummarizer,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        // Enforce write-lease fencing and kernel provider admission BEFORE issuing any
+        // summarizer or outbound LLM call (`R13`, Scenario 10).
+        self.store.validate_fence(&self.storage_fence())?;
+        if let Some((prov_id, declared_caps)) = summarizer.provider_admission_target() {
+            let effect_id = self.allocate_effect_id()?;
+            let effective_caps =
+                if declared_caps.is_empty() && prov_id == self.provider.provider_id() {
+                    self.provider_capabilities.as_slice()
+                } else {
+                    declared_caps
+                };
+            let req_digest = content_digest_from_json(&json!({
+                "kind": "compaction_summary",
+                "session_id": self.session_id.as_u64(),
+                "branch_id": self.branch_id.as_u64(),
+                "mode": request.mode.as_str(),
+                "dropped_entry_ids": dropped.iter().map(|msg| msg.entry_id).collect::<Vec<_>>(),
+                "focus": request.focus,
+            }));
+            let approval = self.authorize_provider_request_for(
+                prov_id,
+                effective_caps,
+                effect_id,
+                &req_digest,
+            )?;
+            self.revalidate_provider_request(&approval)?;
+        } else {
+            let live = self.epochs.current();
+            self.epochs.validate(
+                self.writer_lease_epoch,
+                live.policy_epoch,
+                live.capability_epoch,
+            )?;
+        }
+
         let summary_req = CompactionSummaryRequest {
             session_id: self.session_id,
             branch_id: self.branch_id,

@@ -39,13 +39,17 @@ pub enum SessionRefError {
     Storage(String),
 }
 
+/// Minimum character length for a hex/hyphen UUID prefix query so short strings never match
+/// unrelated sessions by accident.
+const MIN_UUID_PREFIX_LEN: usize = 4;
+
 impl SqliteSessionStore {
     /// Resolve a user-supplied session reference string fail-closed using strict specificity tiers:
     ///
     /// 1. Exact canonical UUID match (case-insensitive)
     /// 2. Explicit `session:<id>` typed reference
-    /// 3. Unique UUID prefix match (case-insensitive, failing closed on ambiguity)
-    /// 4. Exact numeric session ID (`<u64>`)
+    /// 3. Exact canonical numeric session ID (`<u64>`, without leading zeros)
+    /// 4. Unique UUID prefix match (`>= 4` hex/hyphen characters, case-insensitive, failing closed on ambiguity)
     /// 5. Unique title prefix match (case-insensitive, failing closed on ambiguity)
     /// 6. Unique title substring match (case-insensitive, failing closed on ambiguity)
     pub fn resolve_session_ref(&self, query: &str) -> Result<SessionRefCandidate, SessionRefError> {
@@ -80,7 +84,20 @@ impl SqliteSessionStore {
             });
         }
 
-        // Tier 3: UUID prefix match (only when query consists of hex digits / hyphens).
+        // Tier 3: Exact canonical numeric SessionId (no leading zeros so hex prefixes like `0001`
+        // fall through to UUID prefix matching instead of shadowing `SessionId(1)`).
+        if !lower.starts_with('0') {
+            if let Ok(numeric_id) = lower.parse::<u64>() {
+                if let Some(found) = candidates
+                    .iter()
+                    .find(|cand| cand.session_id.as_u64() == numeric_id)
+                {
+                    return Ok(found.clone());
+                }
+            }
+        }
+
+        // Tier 4: Unique UUID prefix match (>= 4 hex digits / hyphens).
         if is_uuid_prefix_shape(&lower) {
             let uuid_matches: Vec<SessionRefCandidate> = candidates
                 .iter()
@@ -100,16 +117,6 @@ impl SqliteSessionStore {
                     });
                 }
                 _ => {}
-            }
-        }
-
-        // Tier 4: Exact numeric SessionId.
-        if let Ok(numeric_id) = lower.parse::<u64>() {
-            if let Some(found) = candidates
-                .iter()
-                .find(|cand| cand.session_id.as_u64() == numeric_id)
-            {
-                return Ok(found.clone());
             }
         }
 
@@ -212,8 +219,9 @@ impl SqliteSessionStore {
 }
 
 fn is_uuid_prefix_shape(query: &str) -> bool {
-    !query.is_empty()
+    query.len() >= MIN_UUID_PREFIX_LEN
         && query.len() <= 36
+        && query.as_bytes().first().is_some_and(u8::is_ascii_hexdigit)
         && query
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')

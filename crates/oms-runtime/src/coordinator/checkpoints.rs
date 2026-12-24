@@ -65,23 +65,14 @@ impl SessionCoordinator {
         entry_id: u64,
     ) -> Result<CheckpointRecord, RuntimeError> {
         self.reconcile_interrupted_run().await?;
-        let validated = validate_checkpoint_name(name)?;
+        let redacted_name = self.redact_str(name);
+        let validated = validate_checkpoint_name(&redacted_name)?;
         if !self.transcript.iter().any(|msg| msg.entry_id == entry_id) {
             return Err(RuntimeError::Sdk(SdkError::NotFound(format!(
                 "transcript entry {entry_id} not found on branch {}",
                 self.branch_id.as_u64()
             ))));
         }
-
-        let label_text = format!("{CHECKPOINT_LABEL_PREFIX}{validated}");
-        let session_id = self.session_id;
-        let branch_id = self.branch_id;
-        let store = self.store.clone();
-        let entry_label = tokio::task::spawn_blocking(move || {
-            store.set_entry_label(&session_id, &branch_id, entry_id, &label_text)
-        })
-        .await
-        .map_err(|err| RuntimeError::Internal(format!("checkpoint label task failed: {err}")))??;
 
         let turn_id = self
             .transcript
@@ -99,10 +90,30 @@ impl SessionCoordinator {
                 "entry_id": entry_id,
             }),
         )?;
-        self.observed_rev = self
-            .store
-            .append_journal_entry(&self.storage_fence(), journal_entry)
-            .await?;
+
+        let label_text = format!("{CHECKPOINT_LABEL_PREFIX}{validated}");
+        let session_id = self.session_id;
+        let branch_id = self.branch_id;
+        let fence = self.storage_fence();
+        let store = self.store.clone();
+        self.needs_reconciliation = true;
+        let (entry_label, new_rev) = match tokio::task::spawn_blocking(move || {
+            store.set_entry_label_with_journal(&fence, entry_id, &label_text, journal_entry)
+        })
+        .await
+        .map_err(|err| RuntimeError::Internal(format!("checkpoint label task failed: {err}")))
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(sdk_err)) => {
+                if !matches!(sdk_err, SdkError::Internal(_)) {
+                    self.needs_reconciliation = false;
+                }
+                return Err(RuntimeError::from(sdk_err));
+            }
+            Err(err) => return Err(err),
+        };
+        self.observed_rev = new_rev;
+        self.needs_reconciliation = false;
 
         Ok(CheckpointRecord {
             name: validated,
@@ -143,7 +154,8 @@ impl SessionCoordinator {
     /// Rewind cleanly to a previously named checkpoint by creating and activating a new rewind
     /// branch from the checkpoint's `entry_id` — preserving original canonical history intact.
     pub async fn rewind_to_checkpoint(&mut self, name: &str) -> Result<RewindResult, RuntimeError> {
-        let validated = validate_checkpoint_name(name)?;
+        let redacted_name = self.redact_str(name);
+        let validated = validate_checkpoint_name(&redacted_name)?;
         let checkpoints = self.list_checkpoints().await?;
         let target = checkpoints
             .into_iter()
@@ -171,7 +183,7 @@ impl SessionCoordinator {
     ) -> Result<RewindResult, RuntimeError> {
         self.reconcile_interrupted_run().await?;
         let previous_branch_id = self.branch_id;
-        let trigger = reason.unwrap_or("rewind").to_owned();
+        let trigger = reason.map_or_else(|| "rewind".to_owned(), |raw| self.redact_str(raw));
 
         let store = self.store.clone();
         let fence = self.storage_fence();
@@ -238,8 +250,11 @@ impl SessionCoordinator {
             .load_replay_attachments(self.session_id, new_branch_id)?;
         self.continuation = None;
         self.active_compacted_transcript = None;
-        self.context_reset_after_entry_id = 0;
-        self.restore_compaction_epoch(&journal, 0);
+        self.context_reset_after_entry_id = self
+            .store
+            .latest_reset_boundary(&self.session_id, &new_branch_id)?
+            .map_or(0, |boundary| boundary.after_entry_id);
+        self.restore_compaction_epoch(&journal, self.context_reset_after_entry_id);
 
         let mut cfg = self.planner.config().clone();
         cfg.cache_epoch = cfg
@@ -270,15 +285,27 @@ impl SessionCoordinator {
     /// destroying prior canonical audit rows, clearing the active provider context window.
     pub async fn clear_context(&mut self, reason: &str) -> Result<ResetBoundary, RuntimeError> {
         self.reconcile_interrupted_run().await?;
-        let session_id = self.session_id;
-        let branch_id = self.branch_id;
-        let reason_owned = reason.to_owned();
+        let redacted_reason = self.redact_str(reason);
+        let fence = self.storage_fence();
         let store = self.store.clone();
-        let boundary = tokio::task::spawn_blocking(move || {
-            store.insert_reset_boundary(&session_id, &branch_id, &reason_owned)
+        self.needs_reconciliation = true;
+        let (boundary, new_rev) = match tokio::task::spawn_blocking(move || {
+            store.insert_reset_boundary(&fence, &redacted_reason)
         })
         .await
-        .map_err(|err| RuntimeError::Internal(format!("clear_context task failed: {err}")))??;
+        .map_err(|err| RuntimeError::Internal(format!("clear_context task failed: {err}")))
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(sdk_err)) => {
+                if !matches!(sdk_err, SdkError::Internal(_)) {
+                    self.needs_reconciliation = false;
+                }
+                return Err(RuntimeError::from(sdk_err));
+            }
+            Err(err) => return Err(err),
+        };
+        self.observed_rev = new_rev;
+        self.needs_reconciliation = false;
 
         self.context_reset_after_entry_id = boundary.after_entry_id;
         self.active_compacted_transcript = None;

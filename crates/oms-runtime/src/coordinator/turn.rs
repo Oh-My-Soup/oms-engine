@@ -225,7 +225,10 @@ impl SessionCoordinator {
                         .compaction_policy
                         .should_trigger(observed_tokens, window)
                     {
-                        if let Err(compaction_err) = self.maybe_auto_compact(window).await {
+                        if let Err(compaction_err) = self
+                            .maybe_auto_compact_with_observed_tokens(window, observed_tokens)
+                            .await
+                        {
                             publish_event(
                                 &self.event_tx,
                                 EngineEvent::Warning {

@@ -5,12 +5,12 @@ use std::{collections::BTreeSet, fmt::Write, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CompactionMode, ContentBlock,
-    MessageRole, ProviderEvent, ProviderRequestPlan, RunId, SessionId, TokenUsage, ToolOutcome,
-    TurnId,
+    AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec, CompactionMode,
+    ContentBlock, LeaseEpoch, MessageRole, ProviderEvent, ProviderRequestPlan, RunId, SessionId,
+    TokenUsage, ToolOutcome, TurnId,
 };
 use oms_sdk::{Provider, SdkError};
-use oms_security_runtime::StreamingLiteralRedactor;
+use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -70,6 +70,13 @@ pub trait CompactionSummarizer: Send + Sync {
         &self,
         req: CompactionSummaryRequest,
     ) -> Result<CompactionSummaryOutput, RuntimeError>;
+
+    /// Optional provider identity and declared capabilities used by [`crate::SessionCoordinator`]
+    /// to enforce kernel provider admission (`authorize_provider_request_for` /
+    /// `revalidate_provider_request`) before issuing an outbound LLM summarization call (`R13`).
+    fn provider_admission_target(&self) -> Option<(&str, &[CapabilitySpec])> {
+        None
+    }
 }
 
 /// Context delivered to [`HandoffCompactionHook::before_commit_compaction`] before a compaction
@@ -203,6 +210,45 @@ impl CompactionPolicyConfig {
         }
         current_tokens >= self.effective_trigger_tokens(context_window_tokens)
     }
+
+    /// Compute the effective compaction budget `(primary_limit, fallback_break_even_limit)` for
+    /// an automatic trigger against `context_window_tokens` when active history estimates
+    /// `estimated_tokens` and provider-observed context is `observed_tokens`.
+    ///
+    /// Guarantees that `fits_hysteresis_budget(estimated_tokens, primary_limit)` is strictly
+    /// `false` so low `threshold_ratio` values (`< 0.80 * (1 - reserve / window)`) and post-turn
+    /// triggers where `estimated < trigger <= observed_tokens` genuinely compact instead of
+    /// returning a Stage 0 no-op.
+    pub(super) fn auto_compaction_target_limits(
+        &self,
+        context_window_tokens: u64,
+        estimated_tokens: u64,
+        observed_tokens: u64,
+    ) -> (u64, Option<u64>) {
+        let trigger = self.effective_trigger_tokens(context_window_tokens);
+        let reserve_limit = context_window_tokens
+            .saturating_sub(self.reserve_tokens)
+            .max(1);
+        // `5 * trigger > 4 * trigger_limit` ensures `fits_hysteresis_budget(trigger, limit)` is false.
+        let trigger_limit = (trigger.saturating_mul(5).saturating_sub(1) / 4).max(1);
+        let base_limit = reserve_limit.min(trigger_limit);
+
+        if oms_compaction_kernel::fits_hysteresis_budget(estimated_tokens, base_limit) {
+            let effective_observed = observed_tokens.max(estimated_tokens).max(1);
+            let scaled = u128::from(estimated_tokens)
+                .saturating_mul(u128::from(base_limit))
+                .checked_div(u128::from(effective_observed))
+                .and_then(|val| u64::try_from(val).ok())
+                .unwrap_or(estimated_tokens);
+            let break_even_limit =
+                (estimated_tokens.saturating_mul(5).saturating_sub(1) / 4).max(1);
+            let primary = scaled.min(break_even_limit).max(1);
+            let fallback = (primary < break_even_limit).then_some(break_even_limit);
+            (primary, fallback)
+        } else {
+            (base_limit, None)
+        }
+    }
 }
 
 /// Request options for manual or policy-driven compaction via
@@ -276,6 +322,8 @@ pub struct ProviderCompactionSummarizer {
     provider: Arc<dyn Provider>,
     model_override: Option<String>,
     authorization_domain: AuthorizationDomain,
+    capabilities: Vec<CapabilitySpec>,
+    epoch_fence: Option<(LiveEpochFence, LeaseEpoch)>,
     redactor: Option<StreamingLiteralRedactor>,
 }
 
@@ -285,6 +333,7 @@ impl std::fmt::Debug for ProviderCompactionSummarizer {
             .field("provider_id", &self.provider.provider_id())
             .field("model_override", &self.model_override)
             .field("authorization_domain", &self.authorization_domain)
+            .field("has_epoch_fence", &self.epoch_fence.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -296,6 +345,8 @@ impl ProviderCompactionSummarizer {
             provider,
             model_override: None,
             authorization_domain,
+            capabilities: Vec::new(),
+            epoch_fence: None,
             redactor: None,
         }
     }
@@ -304,6 +355,24 @@ impl ProviderCompactionSummarizer {
     /// or `@smol` model).
     pub fn with_model_override(mut self, model: impl Into<String>) -> Self {
         self.model_override = Some(model.into());
+        self
+    }
+
+    /// Declare provider capabilities (`NetworkConnect` / `SecretUse`) evaluated by kernel
+    /// admission before issuing outbound summarization requests (`R13`).
+    pub fn with_capabilities(mut self, capabilities: Vec<CapabilitySpec>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Attach a [`LiveEpochFence`] and expected writer [`LeaseEpoch`] validated immediately
+    /// before invoking `provider.stream_turn` (`R13`, Scenario 10).
+    pub fn with_epoch_fence(
+        mut self,
+        epochs: LiveEpochFence,
+        expected_lease_epoch: LeaseEpoch,
+    ) -> Self {
+        self.epoch_fence = Some((epochs, expected_lease_epoch));
         self
     }
 
@@ -326,6 +395,10 @@ impl ProviderCompactionSummarizer {
 
 #[async_trait]
 impl CompactionSummarizer for ProviderCompactionSummarizer {
+    fn provider_admission_target(&self) -> Option<(&str, &[CapabilitySpec])> {
+        Some((self.provider.provider_id(), &self.capabilities))
+    }
+
     async fn summarize(
         &self,
         req: CompactionSummaryRequest,
@@ -335,6 +408,14 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
                 "compaction summarizer requires at least one dropped message".to_owned(),
             ));
         }
+
+        let granted_epochs = if let Some((epochs, expected_lease)) = &self.epoch_fence {
+            let live = epochs.current();
+            epochs.validate(*expected_lease, live.policy_epoch, live.capability_epoch)?;
+            Some((*expected_lease, live.policy_epoch, live.capability_epoch))
+        } else {
+            None
+        };
 
         let prompt_text = self.redact_text(&build_provider_summary_prompt(&req));
         let model = self
@@ -396,6 +477,13 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
         };
         let _plan_json = seal_plan(&mut plan)?;
 
+        // Revalidate live epochs immediately before outbound provider network I/O (`R13`).
+        if let (Some((epochs, _)), Some((lease, policy, capability))) =
+            (&self.epoch_fence, granted_epochs)
+        {
+            epochs.validate(lease, policy, capability)?;
+        }
+
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(64);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let turn_result = self.provider.stream_turn(plan, tx).await?;
@@ -418,11 +506,12 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
             .iter()
             .map(|msg| msg.entry_id)
             .collect();
+        let redacted_focus = req.focus.as_deref().map(|focus| self.redact_text(focus));
         let structured_artifact = (req.mode == CompactionMode::Handoff).then(|| {
             json!({
                 "kind": "provider_handoff_v1",
                 "mode": req.mode.as_str(),
-                "focus": req.focus,
+                "focus": redacted_focus,
                 "dropped_entry_ids": dropped_entries,
                 "summary_markdown": redacted_summary,
             })
