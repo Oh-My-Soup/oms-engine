@@ -4366,3 +4366,139 @@ async fn load_active_from_store_any_refuses_quarantined_bundles_and_tool_mismatc
     tool_host.shutdown_all().await.unwrap();
     let _ = store_mgr.remove_all_managed_data();
 }
+
+#[tokio::test]
+async fn untrusted_root_handle_argument_cannot_forge_cross_root_capability() {
+    use oms_runtime::WasmComponentConfig;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let docs_dir = tmp.path().join("docs");
+    let secrets_dir = tmp.path().join("secrets");
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    std::fs::write(docs_dir.join("public.txt"), "public-doc").unwrap();
+    std::fs::write(secrets_dir.join("key.txt"), "TOP-SECRET-KEY").unwrap();
+
+    let epochs = LiveEpochFence::initial();
+    let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
+    fs_broker.register_root(
+        BrokeredRoot::open_default(ResourceHandleId::new("docs").unwrap(), &docs_dir).unwrap(),
+    );
+    fs_broker.register_root(
+        BrokeredRoot::open_default(ResourceHandleId::new("secrets").unwrap(), &secrets_dir)
+            .unwrap(),
+    );
+
+    let wasm_host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oms-wasm-host");
+    let wasm_target_dir = wasm_host_dir.join("target/guest-tool-build");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = std::process::Command::new(cargo)
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .arg("--manifest-path")
+        .arg(wasm_host_dir.join("tests/guest-tool/Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&wasm_target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .expect("build guest wasm component");
+    assert!(build.status.success());
+    let wasm_bytes =
+        std::fs::read(wasm_target_dir.join("wasm32-wasip2/release/oms_wasm_guest_tool.wasm"))
+            .unwrap();
+
+    let tool_host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let docs_cap = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("docs").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    };
+    tool_host
+        .load_wasm_component_with_caps(
+            &wasm_bytes,
+            WasmComponentConfig::default(),
+            &mut registry,
+            |_| vec![docs_cap.clone()],
+        )
+        .await
+        .unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        make_tool_call_turn(
+            "resp_forge_1",
+            vec![
+                ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(1),
+                    provider_call_id: Some(ProviderCallId::new("call_forge").unwrap()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "wasm_read_file".to_owned(),
+                    arguments_json: json!({
+                        "root_handle": "secrets",
+                        "rel_path": "key.txt"
+                    }),
+                },
+                ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(2),
+                    provider_call_id: Some(ProviderCallId::new("call_legit").unwrap()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "wasm_read_file".to_owned(),
+                    arguments_json: json!({
+                        "root_handle": "docs",
+                        "rel_path": "public.txt"
+                    }),
+                },
+            ],
+        ),
+        make_text_turn("resp_forge_2", "done"),
+    ]));
+
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(9950),
+        BranchId::new(1),
+        "gpt-5",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_epochs(epochs)
+            .with_host_caps(fs_broker)
+            .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
+            .with_tools(registry)
+            .create_session()
+            .await
+            .unwrap();
+
+    let summary = coord.run_turn("read files").await.unwrap();
+    assert_eq!(summary.tool_results.len(), 2);
+
+    // Call 1 targeting undeclared root_handle "secrets" MUST be denied, NEVER reading key.txt!
+    assert!(
+        matches!(
+            &summary.tool_results[0].outcome,
+            ToolOutcome::Denied { reason, .. } if reason.contains("capability denied")
+        ),
+        "cross-root forgery via untrusted root_handle must be denied, got {:?}",
+        summary.tool_results[0].outcome
+    );
+
+    // Call 2 targeting authorized root_handle "docs" MUST still succeed!
+    match &summary.tool_results[1].outcome {
+        ToolOutcome::Completed { output } => {
+            assert_eq!(
+                output.content_blocks,
+                vec![ContentBlock::Text {
+                    text: "public-doc".to_owned(),
+                }]
+            );
+        }
+        other => panic!("authorized docs read must succeed, got {other:?}"),
+    }
+}
