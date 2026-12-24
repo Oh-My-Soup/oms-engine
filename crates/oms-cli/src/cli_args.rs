@@ -387,7 +387,7 @@ pub(crate) struct TuiArgs {
     /// Optional OpenAI-compatible base URL or full endpoint override.
     #[arg(long)]
     pub(crate) endpoint: Option<String>,
-    /// Optional OpenAI wire dialect override (`responses` or `chat-completions`).
+    /// Optional OpenAI wire dialect override (`responses`, `codex-responses`, or `chat-completions`).
     #[expect(clippy::doc_markdown, reason = "clap prints this comment as help text")]
     #[arg(long)]
     pub(crate) api: Option<String>,
@@ -432,7 +432,7 @@ pub(crate) struct RunArgs {
     /// Model identifier or catalog selector (`provider/model:effort` when `--oms-catalog` is set; defaults to `gpt-5-codex` otherwise).
     #[arg(long)]
     pub(crate) model: Option<String>,
-    /// OpenAI API wire dialect (`auto` [default], `responses`, or `chat-completions`).
+    /// OpenAI API wire dialect (`auto` [default], `responses`, `codex-responses`, or `chat-completions`).
     #[expect(
         clippy::doc_markdown,
         rustdoc::broken_intra_doc_links,

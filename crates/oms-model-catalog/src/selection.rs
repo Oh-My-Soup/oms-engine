@@ -2,7 +2,9 @@
 
 use std::str::FromStr;
 
-use oms_provider_openai::{ChatCompletionsCompat, MaxTokensField, OpenAiApiKind, OpenAiError};
+use oms_provider_openai::{
+    ChatCompletionsCompat, MaxTokensField, OpenAiApiKind, OpenAiError, is_official_codex_endpoint,
+};
 use serde_json::{Map, Value};
 
 const KNOWN_THINKING_EFFORTS: &[&str] = &[
@@ -176,18 +178,19 @@ pub(crate) fn parse_api_kind(
         Some("openai-completions" | "openai-chat-completions" | "chat-completions") => {
             Ok(OpenAiApiKind::ChatCompletions)
         }
-        Some("openai-responses" | "openai-codex-responses" | "responses") => {
-            Ok(OpenAiApiKind::Responses)
-        }
+        Some("openai-responses" | "responses") => Ok(OpenAiApiKind::Responses),
+        Some("openai-codex-responses" | "codex-responses") => Ok(OpenAiApiKind::CodexResponses),
         Some(other) => Err(OpenAiError::InvalidConfig(format!(
-            "unsupported OpenAI catalog `api` value `{other}`; expected `openai-completions` or `openai-responses`"
+            "unsupported OpenAI catalog `api` value `{other}`; expected `openai-completions`, `openai-responses`, or `openai-codex-responses`"
         ))),
         None => {
-            if base_url
-                .trim()
-                .trim_end_matches('/')
-                .ends_with("/responses")
+            let trimmed = base_url.trim().trim_end_matches('/');
+            if trimmed.ends_with("/codex/responses")
+                || trimmed.ends_with("/codex")
+                || is_official_codex_endpoint(trimmed)
             {
+                Ok(OpenAiApiKind::CodexResponses)
+            } else if trimmed.ends_with("/responses") {
                 Ok(OpenAiApiKind::Responses)
             } else {
                 Ok(OpenAiApiKind::ChatCompletions)
@@ -241,4 +244,49 @@ pub(crate) fn apply_compat_overlay(
     }
 
     Ok(compat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_api_kind_maps_explicit_and_inferred_codex_responses() {
+        assert_eq!(
+            parse_api_kind(Some("openai-codex-responses"), "https://example.com").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(Some("codex-responses"), "https://example.com").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(Some("openai-responses"), "https://example.com").unwrap(),
+            OpenAiApiKind::Responses
+        );
+        assert_eq!(
+            parse_api_kind(None, "https://chatgpt.com/backend-api").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(None, "https://chatgpt.com/backend-api/codex/responses").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(None, "http://127.0.0.1:8080/codex/responses").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(None, "https://api.openai.com/v1/responses").unwrap(),
+            OpenAiApiKind::Responses
+        );
+        assert_eq!(
+            parse_api_kind(None, "https://api.openai.com/v1").unwrap(),
+            OpenAiApiKind::ChatCompletions
+        );
+        let err = parse_api_kind(Some("unknown-dialect"), "https://example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("openai-codex-responses"), "{err}");
+    }
 }

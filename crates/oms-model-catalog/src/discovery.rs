@@ -8,7 +8,8 @@ use std::{
 
 use oms_platform_user::home_dir;
 use oms_provider_openai::{
-    ChatCompletionsCompat, OpenAiApiKind, OpenAiError, resolve_chat_completions_endpoint,
+    ChatCompletionsCompat, DEFAULT_CODEX_BASE_URL, OpenAiApiKind, OpenAiError,
+    resolve_chat_completions_endpoint, resolve_codex_responses_endpoint,
     resolve_responses_endpoint,
 };
 use oms_security_runtime::LiveEpochFence;
@@ -393,6 +394,7 @@ where
     let endpoint_url = match api_kind {
         OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(base_url),
         OpenAiApiKind::Responses => resolve_responses_endpoint(base_url),
+        OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(base_url),
     };
 
     let mut compat = ChatCompletionsCompat::default();
@@ -446,10 +448,9 @@ where
         _ => None,
     };
 
-    let base_url = env_lookup("OPENAI_BASE_URL")
+    let explicit_base_url = env_lookup("OPENAI_BASE_URL")
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_ENV_OPENAI_BASE_URL.to_owned());
+        .filter(|value| !value.is_empty());
 
     let raw_spec = resolve_target_selector(config_doc.as_ref(), role_or_spec_override, env_lookup)
         .unwrap_or_else(|| DEFAULT_ENV_MODEL_SPEC.to_owned());
@@ -462,11 +463,25 @@ where
     };
 
     let (model_id, thinking_effort) = split_model_and_effort(model_and_effort, None);
-    let explicit_api = env_lookup("OMS_OPENAI_API");
-    let api_kind = parse_api_kind(explicit_api.as_deref(), &base_url)?;
+    let explicit_api = env_lookup("OMS_OPENAI_API")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let api_kind = parse_api_kind(
+        explicit_api.as_deref(),
+        explicit_base_url
+            .as_deref()
+            .unwrap_or(DEFAULT_ENV_OPENAI_BASE_URL),
+    )?;
+    let base_url = explicit_base_url.unwrap_or_else(|| match api_kind {
+        OpenAiApiKind::CodexResponses => DEFAULT_CODEX_BASE_URL.to_owned(),
+        OpenAiApiKind::ChatCompletions | OpenAiApiKind::Responses => {
+            DEFAULT_ENV_OPENAI_BASE_URL.to_owned()
+        }
+    });
     let endpoint_url = match api_kind {
         OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&base_url),
         OpenAiApiKind::Responses => resolve_responses_endpoint(&base_url),
+        OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(&base_url),
     };
 
     let is_official_openai = base_url.contains("api.openai.com");

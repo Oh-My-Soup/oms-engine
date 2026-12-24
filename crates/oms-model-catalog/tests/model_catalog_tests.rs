@@ -30,7 +30,8 @@ use oms_model_catalog::{
 };
 use oms_provider_openai::{
     MaxTokensField, OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
-    PROVIDER_MODULE_ID, encode_chat_completions_request, encode_responses_request,
+    PROVIDER_MODULE_ID, encode_chat_completions_request, encode_codex_responses_request,
+    encode_responses_request,
 };
 use oms_sdk::{HttpCredentialBroker as _, SdkError};
 use oms_security_runtime::{
@@ -811,4 +812,123 @@ fn catalog_reasoning_effort_opt_out_and_responses_effort() {
     assert_eq!(resp_cfg.reasoning_effort.as_deref(), Some("high"));
     let resp_encoded = encode_responses_request(&resp_cfg, &plan, 1_700_100_050_000).unwrap();
     assert_eq!(resp_encoded.body["reasoning"], json!({ "effort": "high" }));
+}
+
+#[tokio::test]
+async fn codex_responses_catalog_profile_resolves_endpoint_and_streams_brokered_turn() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let captured_headers = Arc::new(Mutex::new(BTreeMap::new()));
+    let captured_headers_srv = Arc::clone(&captured_headers);
+
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let headers = read_request_headers(&mut socket).await;
+        *captured_headers_srv.lock().unwrap() = headers;
+
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex_cat\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Codex ok\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_codex_cat\",\"status\":\"completed\",\"store\":false,\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
+        );
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+        );
+        socket.write_all(http.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
+    });
+
+    let codex_token = "eyJ.codex-catalog-secret-token-0123456789.sig";
+    let models_yml = format!(
+        concat!(
+            "providers:\n",
+            "  openai-codex:\n",
+            "    baseUrl: http://{addr}/backend-api\n",
+            "    api: openai-codex-responses\n",
+            "    apiKey: \"{token}\"\n",
+            "    models:\n",
+            "      - id: gpt-5.4\n",
+            "        name: GPT-5.4 Codex\n",
+            "        reasoning: true\n",
+        ),
+        addr = addr,
+        token = codex_token
+    );
+    let loaded = load_live_model_from_yaml_strs(
+        Some("modelRoles:\n  default: openai-codex/gpt-5.4:xhigh\n"),
+        &models_yml,
+        None,
+        None,
+    )
+    .expect("load openai-codex-responses catalog");
+
+    assert_eq!(loaded.profile.api_kind, OpenAiApiKind::CodexResponses);
+    assert_eq!(
+        loaded.profile.endpoint_url,
+        format!("http://{addr}/backend-api/codex/responses")
+    );
+    assert!(!format!("{loaded:?}").contains(codex_token));
+
+    let codex_cfg = loaded.profile.to_codex_responses_config().unwrap();
+    assert_eq!(codex_cfg.endpoint_url, loaded.profile.endpoint_url);
+    assert_eq!(codex_cfg.reasoning_effort.as_deref(), Some("xhigh"));
+    let plan = mk_user_plan("gpt-5.4", "Ping Codex");
+    let encoded = encode_codex_responses_request(&codex_cfg, &plan, 1_700_100_050_000).unwrap();
+    assert_eq!(encoded.body["store"], json!(false));
+    assert_eq!(encoded.body["reasoning"]["effort"], json!("xhigh"));
+
+    let provider = loaded.build_provider().expect("build Codex provider");
+    assert_eq!(provider.api_kind(), OpenAiApiKind::CodexResponses);
+    assert_eq!(provider.endpoint_url(), loaded.profile.endpoint_url);
+
+    let (tx, rx) = mpsc::channel(16);
+    let result = provider
+        .stream_turn_typed(plan, tx)
+        .await
+        .expect("brokered Codex streaming turn succeeds");
+    let _events = drain_events(rx).await;
+    server_task.await.unwrap();
+
+    let headers = captured_headers.lock().unwrap().clone();
+    assert_eq!(
+        headers.get("authorization").map(String::as_str),
+        Some(format!("Bearer {codex_token}").as_str())
+    );
+    assert_eq!(headers.get("originator").map(String::as_str), Some("oms"));
+    assert_eq!(
+        headers.get("x-codex-routing-hint").map(String::as_str),
+        Some("model=gpt-5.4")
+    );
+    assert_eq!(result.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Codex ok".to_owned()
+        }]
+    );
+
+    // Env fallback with `OMS_OPENAI_API=codex-responses` defaults to the official Codex endpoint.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let env_loaded =
+        load_live_model_from_agent_dir_with_env(empty_dir.path(), None, None, |var| match var {
+            "OPENAI_API_KEY" => Some("eyJ.env-codex-token-9876543210.sig".to_owned()),
+            "OMS_OPENAI_API" => Some("codex-responses".to_owned()),
+            "OMS_MODEL" => Some("openai-codex/gpt-5.4:medium".to_owned()),
+            _ => None,
+        })
+        .expect("env fallback for codex-responses");
+    assert_eq!(env_loaded.profile.api_kind, OpenAiApiKind::CodexResponses);
+    assert_eq!(
+        env_loaded.profile.endpoint_url,
+        "https://chatgpt.com/backend-api/codex/responses"
+    );
+
+    // Empty endpoint_url must fail closed when constructing `CodexResponsesConfig`.
+    let mut bad_profile = env_loaded.profile;
+    bad_profile.endpoint_url.clear();
+    assert!(bad_profile.to_codex_responses_config().is_err());
 }

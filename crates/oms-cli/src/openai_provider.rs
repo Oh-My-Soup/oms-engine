@@ -5,8 +5,9 @@ use std::sync::Arc;
 use oms_contracts::{CapabilitySpec, NetworkProtocol, RedirectPolicy, SecretHandleId, SessionId};
 use oms_model_catalog::LoadedLiveModelProfile;
 use oms_provider_openai::{
-    AnyOpenAiProvider, OpenAiApiKind, OpenAiChatCompletionsProvider, OpenAiResponsesProvider,
-    ThinkingCallback, resolve_chat_completions_endpoint, resolve_responses_endpoint,
+    AnyOpenAiProvider, CodexResponsesProvider, OpenAiApiKind, OpenAiChatCompletionsProvider,
+    OpenAiResponsesProvider, ThinkingCallback, resolve_chat_completions_endpoint,
+    resolve_codex_responses_endpoint, resolve_responses_endpoint,
 };
 use oms_runtime::{SqliteContributionResolver, SqliteReplayPayloadStore};
 use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker, Provider};
@@ -19,14 +20,13 @@ use crate::CliResult;
 pub(crate) fn parse_cli_api_flag(raw: &str) -> CliResult<Option<OpenAiApiKind>> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => Ok(None),
-        "responses" | "openai-responses" | "openai-codex-responses" => {
-            Ok(Some(OpenAiApiKind::Responses))
-        }
+        "responses" | "openai-responses" => Ok(Some(OpenAiApiKind::Responses)),
+        "codex-responses" | "openai-codex-responses" => Ok(Some(OpenAiApiKind::CodexResponses)),
         "chat-completions" | "openai-completions" | "openai-chat-completions" => {
             Ok(Some(OpenAiApiKind::ChatCompletions))
         }
         other => Err(format!(
-            "unsupported --api `{other}` (expected `auto`, `responses`, or `chat-completions`)"
+            "unsupported --api `{other}` (expected `auto`, `responses`, `codex-responses`, or `chat-completions`)"
         )),
     }
 }
@@ -53,6 +53,7 @@ pub(crate) fn apply_catalog_overrides(
         let trimmed = loaded.profile.endpoint_url.trim().trim_end_matches('/');
         trimmed
             .strip_suffix("/chat/completions")
+            .or_else(|| trimmed.strip_suffix("/codex/responses"))
             .or_else(|| trimmed.strip_suffix("/responses"))
             .unwrap_or(trimmed)
             .to_owned()
@@ -61,6 +62,7 @@ pub(crate) fn apply_catalog_overrides(
     let resolved_url = match loaded.profile.api_kind {
         OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&base_candidate),
         OpenAiApiKind::Responses => resolve_responses_endpoint(&base_candidate),
+        OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(&base_candidate),
     };
 
     if resolved_url != loaded.profile.endpoint_url {
@@ -149,6 +151,19 @@ pub(crate) fn build_any_openai_provider_from_loaded(
                 .with_replay_store(replay_store);
             AnyOpenAiProvider::Responses(responses_provider)
         }
+        OpenAiApiKind::CodexResponses => {
+            let mut cfg = loaded
+                .profile
+                .to_codex_responses_config()
+                .map_err(|error| format!("invalid Codex Responses catalog config: {error}"))?;
+            cfg.instructions_override = instructions_override;
+            let codex_provider = CodexResponsesProvider::new(cfg, broker)
+                .map_err(|error| format!("failed to construct CodexResponsesProvider: {error}"))?
+                .with_epoch_provider(epoch_provider)
+                .with_contribution_resolver(contrib_resolver)
+                .with_replay_store(replay_store);
+            AnyOpenAiProvider::CodexResponses(codex_provider)
+        }
     };
     Ok(any_provider.into_arc_provider())
 }
@@ -187,5 +202,70 @@ mod tests {
             CapabilitySpec::SecretUse { secret_handle, .. }
                 if *secret_handle == loaded.profile.secret_handle
         )));
+    }
+
+    #[test]
+    fn parse_cli_api_flag_and_catalog_overrides_handle_codex_responses() {
+        assert_eq!(parse_cli_api_flag("auto").unwrap(), None);
+        assert_eq!(
+            parse_cli_api_flag("responses").unwrap(),
+            Some(OpenAiApiKind::Responses)
+        );
+        assert_eq!(
+            parse_cli_api_flag("openai-responses").unwrap(),
+            Some(OpenAiApiKind::Responses)
+        );
+        assert_eq!(
+            parse_cli_api_flag("codex-responses").unwrap(),
+            Some(OpenAiApiKind::CodexResponses)
+        );
+        assert_eq!(
+            parse_cli_api_flag("openai-codex-responses").unwrap(),
+            Some(OpenAiApiKind::CodexResponses)
+        );
+        let invalid = parse_cli_api_flag("bogus").unwrap_err();
+        assert!(invalid.contains("codex-responses"), "{invalid}");
+
+        let mut loaded = load_live_model_from_yaml_strs(
+            Some("modelRoles:\n  default: codex/gpt-5.4:high\n"),
+            "providers:\n  codex:\n    baseUrl: \"https://chatgpt.com/backend-api\"\n    api: openai-codex-responses\n    apiKey: \"oauth-codex-token-0123456789\"\n    models:\n      - id: gpt-5.4\n        reasoning: true\n",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::CodexResponses);
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+
+        apply_catalog_overrides(
+            &mut loaded,
+            Some("https://proxy.example.com/backend-api"),
+            Some(OpenAiApiKind::CodexResponses),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://proxy.example.com/backend-api/codex/responses"
+        );
+
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let provider = build_any_openai_provider_from_loaded(
+            &loaded,
+            loaded.epochs.clone(),
+            store,
+            SessionId::initial(),
+            None,
+            Some("Be concise.".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(provider.provider_id(), "oms/provider-openai");
+
+        apply_catalog_overrides(&mut loaded, None, Some(OpenAiApiKind::Responses)).unwrap();
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://proxy.example.com/backend-api/v1/responses"
+        );
     }
 }
