@@ -16,7 +16,9 @@ use oms_security_runtime::LiveEpochFence;
 use serde_json::{Map, Value};
 
 use crate::{
+    compat_presets::find_openai_compat_preset,
     credentials::{ResolvedProfileMetadata, register_brokered_profile, resolve_provider_api_key},
+    multi_api::merge_model_override_json,
     profile::LoadedLiveModelProfile,
     selection::{
         apply_compat_overlay, infer_default_thinking_effort, parse_api_kind,
@@ -234,7 +236,7 @@ impl ModelCatalog {
         Self::parse(config_yaml.as_deref(), &models_yaml).map(Some)
     }
 
-    fn parse(config_yaml: Option<&str>, models_yaml: &str) -> Result<Self, OpenAiError> {
+    pub(crate) fn parse(config_yaml: Option<&str>, models_yaml: &str) -> Result<Self, OpenAiError> {
         let config = match config_yaml {
             Some(raw) if !raw.trim().is_empty() => Some(parse_yaml_to_json(raw)?),
             _ => None,
@@ -252,6 +254,10 @@ impl ModelCatalog {
             ));
         }
         Ok(Self { config, providers })
+    }
+
+    pub(crate) fn providers_map(&self) -> &Map<String, Value> {
+        &self.providers
     }
 
     /// Whether `models.yml` has a provider with this ID.
@@ -349,6 +355,9 @@ fn load_selected_model<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let merged_model = merge_model_override_json(model_val, provider_val, &model_id);
+    let model_val = &merged_model;
+
     let display_name = model_val
         .get("name")
         .and_then(Value::as_str)
@@ -372,11 +381,13 @@ where
         None => infer_default_thinking_effort(model_val),
     };
 
+    let preset = find_openai_compat_preset(provider_id);
     let base_url = provider_val
         .get("baseUrl")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .or_else(|| preset.as_ref().map(|entry| entry.base_url))
         .ok_or_else(|| {
             OpenAiError::InvalidConfig(format!(
                 "provider `{provider_id}` in models.yml is missing a non-empty `baseUrl`"
@@ -397,7 +408,9 @@ where
         OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(base_url),
     };
 
-    let mut compat = ChatCompletionsCompat::default();
+    let mut compat = preset
+        .as_ref()
+        .map_or_else(ChatCompletionsCompat::default, |entry| entry.compat.clone());
     if let Some(p_compat) = provider_val.get("compat") {
         compat = apply_compat_overlay(compat, p_compat)?;
     }
