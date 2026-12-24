@@ -380,6 +380,7 @@ impl WasmComponentHost {
             return Err(WasmHostError::Cancelled);
         }
 
+        let mut cancel = ctx.cancel.clone();
         let mut store = self.build_store(ctx, self.inner.config.max_host_calls)?;
         let timeout = self.inner.config.max_execution_duration;
         let req = bindings::exports::oms::plugin::tool::ToolRequest {
@@ -442,7 +443,15 @@ impl WasmComponentHost {
             }
         };
 
-        tokio::time::timeout(timeout, exec_fut)
+        let raced = async {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(WasmHostError::Cancelled),
+                res = exec_fut => res,
+            }
+        };
+
+        tokio::time::timeout(timeout, raced)
             .await
             .map_err(|_| WasmHostError::ExecutionTimedOut { timeout })?
     }

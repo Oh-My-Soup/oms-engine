@@ -1119,3 +1119,68 @@ fn a_tool_with_a_blank_name_is_refused() {
         );
     }
 }
+
+struct BlockingHostCapProxy {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl HostCapProxy for BlockingHostCapProxy {
+    async fn fs_read(&self, _req: HostFsReadRequest) -> Result<HostFsReadResponse, SdkError> {
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+
+    async fn fs_list(&self, _req: HostFsListRequest) -> Result<HostFsListResponse, SdkError> {
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn invoke_cancels_while_suspended_in_async_host_call() {
+    let config = WasmComponentConfig::default()
+        .with_max_execution_duration(Duration::from_millis(600))
+        .with_epoch_tick_interval(Duration::from_millis(10));
+    let host = shared_host_with_config(config);
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let proxy = Arc::new(BlockingHostCapProxy {
+        entered: Arc::clone(&entered),
+    });
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let cancel_task = tokio::spawn(async move {
+        entered.notified().await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let started = Instant::now();
+    let err = host
+        .invoke(
+            "wasm_read_file",
+            serde_json::json!({
+                "root_handle": "workspace-root",
+                "rel_path": "hello.txt"
+            })
+            .to_string(),
+            WasmInvocationContext::new(
+                proxy,
+                LeaseEpoch::initial(),
+                PolicyEpoch::initial(),
+                CapabilityEpoch::initial(),
+            )
+            .with_cancel(cancel_signal)
+            .with_granted_capabilities(workspace_fs_read_grant()),
+        )
+        .await
+        .expect_err("cancelled async host call must fail with Cancelled");
+    let _ = cancel_task.await;
+
+    assert_eq!(err, WasmHostError::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "cancellation should abort promptly instead of waiting for timeout, took {:?}",
+        started.elapsed()
+    );
+}
