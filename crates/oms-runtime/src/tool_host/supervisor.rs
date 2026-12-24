@@ -9,8 +9,8 @@ use std::{
 
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::{
-    ArtifactDigest, AuthorizationDomain, CapabilitySpec, ExecutionContextScope, ModuleIdentity,
-    ModuleInstanceId, ModuleTransport, PolicyEpoch, ResourceHandleId, TrustClass,
+    ArtifactDigest, AuthorizationDomain, CapabilitySpec, ExecutionContextScope, ModuleId,
+    ModuleIdentity, ModuleInstanceId, ModuleTransport, PolicyEpoch, ResourceHandleId, TrustClass,
 };
 use oms_sdk::{HostCapProxy, Tool};
 use oms_security_runtime::ConfinedFsCapBroker;
@@ -501,7 +501,7 @@ impl ToolHost {
                 let runtime_tool_ids: Vec<String> =
                     tools.iter().map(|tool| tool.descriptor().tool_id).collect();
                 verify_runtime_wasm_tools(
-                    report.identity.module_id.as_str(),
+                    &report.identity.module_id,
                     report
                         .discovered_tools
                         .iter()
@@ -550,7 +550,7 @@ impl ToolHost {
 /// Verify that runtime WebAssembly tool IDs contain no duplicates and exactly match the
 /// verified install-time tool set.
 fn verify_runtime_wasm_tools<'a>(
-    module_id: &str,
+    module_id: &ModuleId,
     expected: impl IntoIterator<Item = &'a str>,
     runtime: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), StoreError> {
@@ -558,7 +558,7 @@ fn verify_runtime_wasm_tools<'a>(
     for tool_id in expected {
         if !expected_tool_ids.insert(tool_id) {
             return Err(StoreError::TamperDetected {
-                module_id: module_id.to_owned(),
+                module_id: module_id.as_str().to_owned(),
                 reason: format!(
                     "verified install-time WebAssembly component tools contain duplicate tool_id '{tool_id}'"
                 ),
@@ -569,7 +569,7 @@ fn verify_runtime_wasm_tools<'a>(
     for tool_id in runtime {
         if !runtime_tool_ids.insert(tool_id) {
             return Err(StoreError::TamperDetected {
-                module_id: module_id.to_owned(),
+                module_id: module_id.as_str().to_owned(),
                 reason: format!(
                     "runtime WebAssembly component reported duplicate tool_id '{tool_id}'"
                 ),
@@ -578,7 +578,7 @@ fn verify_runtime_wasm_tools<'a>(
     }
     if runtime_tool_ids != expected_tool_ids {
         return Err(StoreError::TamperDetected {
-            module_id: module_id.to_owned(),
+            module_id: module_id.as_str().to_owned(),
             reason: format!(
                 "runtime WebAssembly component tools {runtime_tool_ids:?} disagree with verified install-time tools {expected_tool_ids:?}"
             ),
@@ -705,27 +705,49 @@ mod tests {
 
     #[test]
     fn runtime_wasm_tool_verification_rejects_duplicate_tool_ids() {
-        verify_runtime_wasm_tools("demo/comp", ["alpha", "beta"], ["beta", "alpha"])
+        let module_id = ModuleId::new("demo/comp").expect("valid test module id");
+
+        verify_runtime_wasm_tools(&module_id, ["alpha", "beta"], ["beta", "alpha"])
             .expect("matching unique runtime tool sets must pass");
 
-        let dup_runtime = verify_runtime_wasm_tools("demo/comp", ["foo"], ["foo", "foo"])
+        let dup_runtime = verify_runtime_wasm_tools(&module_id, ["foo"], ["foo", "foo"])
             .expect_err("duplicate runtime tool IDs must fail closed");
         assert!(
-            matches!(dup_runtime, StoreError::TamperDetected { ref reason, .. } if reason.contains("duplicate tool_id 'foo'")),
+            matches!(
+                dup_runtime,
+                StoreError::TamperDetected {
+                    module_id: ref reported_module_id,
+                    ref reason,
+                } if reported_module_id == module_id.as_str()
+                    && reason.contains("duplicate tool_id 'foo'")
+            ),
             "expected TamperDetected for duplicate runtime tool ID, got {dup_runtime:?}"
         );
 
-        let dup_expected = verify_runtime_wasm_tools("demo/comp", ["foo", "foo"], ["foo"])
+        let dup_expected = verify_runtime_wasm_tools(&module_id, ["foo", "foo"], ["foo"])
             .expect_err("duplicate install-time tool IDs must fail closed");
         assert!(
-            matches!(dup_expected, StoreError::TamperDetected { ref reason, .. } if reason.contains("duplicate tool_id 'foo'")),
+            matches!(
+                dup_expected,
+                StoreError::TamperDetected {
+                    module_id: ref reported_module_id,
+                    ref reason,
+                } if reported_module_id == module_id.as_str()
+                    && reason.contains("duplicate tool_id 'foo'")
+            ),
             "expected TamperDetected for duplicate install-time tool ID, got {dup_expected:?}"
         );
 
-        let mismatch = verify_runtime_wasm_tools("demo/comp", ["foo"], ["bar"])
+        let mismatch = verify_runtime_wasm_tools(&module_id, ["foo"], ["bar"])
             .expect_err("mismatched runtime tool IDs must fail closed");
         assert!(
-            matches!(mismatch, StoreError::TamperDetected { .. }),
+            matches!(
+                mismatch,
+                StoreError::TamperDetected {
+                    module_id: ref reported_module_id,
+                    ..
+                } if reported_module_id == module_id.as_str()
+            ),
             "expected TamperDetected for mismatched tools, got {mismatch:?}"
         );
     }
