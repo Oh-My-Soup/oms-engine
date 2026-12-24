@@ -382,6 +382,19 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
         CREATE INDEX IF NOT EXISTS idx_prompt_history_created
             ON prompt_history (created_at DESC, id DESC);
 
+        -- 15. Compaction-surviving typed session notes (`SessionNote`).
+        CREATE TABLE IF NOT EXISTS session_notes (
+            session_id    INTEGER NOT NULL,
+            note_id       TEXT NOT NULL,
+            body          TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+            pinned        INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+            PRIMARY KEY (session_id, note_id),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_notes_order
+            ON session_notes (session_id, pinned DESC, created_at_ms ASC, note_id ASC);
+
         COMMIT;",
     )
     .map_err(sqlite_err)?;
