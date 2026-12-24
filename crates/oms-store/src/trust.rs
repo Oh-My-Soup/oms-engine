@@ -15,11 +15,11 @@ pub use native_target::manifest_for_publishing;
 pub(crate) use package::collect_manifest_capabilities;
 pub use package::{PackagedModuleArtifact, current_target_triple, package_module_tar_gz};
 pub use publish::{sign_local_store, write_packaged_artifact_to_store};
-pub(crate) use signed_index::newest_target_for;
 pub use signed_index::{
     STORE_INDEX_FILENAME, STORE_INDEX_SCHEMA_VERSION, STORE_INDEX_SIG_FILENAME, SignedTargetEntry,
     StoreIndex,
 };
+pub(crate) use signed_index::{find_pinned_target, newest_target_for};
 pub use signing::StoreKeypair;
 pub(crate) use signing::{decode_verifying_key, verify_ed25519_signature};
 pub use store_source::{StoreConfig, StoreKind, TrustedStoreRoot, VerifiedStoreIndex};

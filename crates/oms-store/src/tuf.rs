@@ -15,6 +15,7 @@ mod state_store;
 
 pub use bootstrap::TufBootstrapRoot;
 pub use catalog::VerifiedTufCatalog;
+pub(crate) use catalog::VerifiedTufTargetArtifact;
 pub use client::TufRemoteClient;
 pub(crate) use kernel_checks::{
     artifact_digest_to_kernel, sha256_bytes_to_kernel_digest, validate_archive_with_kernel,
