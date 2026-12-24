@@ -3,10 +3,10 @@
 
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
-use oms_platform_user::home_dir;
+use oms_platform_user::{canonicalize, home_dir, shell_path};
 use oms_sdk::SdkError;
 
 use super::{DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES};
@@ -111,13 +111,16 @@ pub(super) fn validate_root_directory(
     dir: &Path,
     policy: &RootRegistrationPolicy,
 ) -> Result<PathBuf, SdkError> {
-    let meta = fs::symlink_metadata(dir).map_err(|err| {
+    // Strip trailing slashes and `.` segments so Unix `symlink_metadata` inspects the symlink
+    // entry itself rather than traversing through it (`/tmp/link/` or `/tmp/link/.`).
+    let inspect_path: PathBuf = dir.components().collect();
+    let meta = fs::symlink_metadata(&inspect_path).map_err(|err| {
         SdkError::CapabilityDenied(format!(
             "cannot inspect root directory `{}`: {err}",
             dir.display()
         ))
     })?;
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || fs::read_link(&inspect_path).is_ok() {
         return Err(SdkError::CapabilityDenied(format!(
             "refusing symlinked root directory `{}`",
             dir.display()
@@ -130,7 +133,7 @@ pub(super) fn validate_root_directory(
         )));
     }
 
-    let dir_canon = fs::canonicalize(dir).map_err(|err| {
+    let dir_canon = canonicalize(&inspect_path).map_err(|err| {
         SdkError::CapabilityDenied(format!(
             "cannot canonicalize root directory `{}`: {err}",
             dir.display()
@@ -138,7 +141,7 @@ pub(super) fn validate_root_directory(
     })?;
 
     if let Some(home) = &policy.protected_home_dir {
-        let home_canon = fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+        let home_canon = canonicalize_existing_or_ancestor(home);
         if home_canon.starts_with(&dir_canon) {
             return Err(SdkError::CapabilityDenied(format!(
                 "refusing root `{}` because it is or contains protected home directory `{}`",
@@ -157,7 +160,7 @@ pub(super) fn validate_root_directory(
     }
 
     for protected in &policy.protected_data_dirs {
-        let protected_canon = fs::canonicalize(protected).unwrap_or_else(|_| protected.clone());
+        let protected_canon = canonicalize_existing_or_ancestor(protected);
         if protected_canon.starts_with(&dir_canon) || dir_canon.starts_with(&protected_canon) {
             return Err(SdkError::CapabilityDenied(format!(
                 "refusing root `{}` because it overlaps protected data directory `{}`",
@@ -168,4 +171,59 @@ pub(super) fn validate_root_directory(
     }
 
     Ok(dir_canon)
+}
+
+/// Canonicalize `path` with [`oms_platform_user::canonicalize`] (resolving symlinks and stripping
+/// Windows `\\?\` verbatim prefixes), or when `path` does not yet exist on disk, canonicalize its
+/// longest existing ancestor and replay the remaining non-existent components with `.` and `..`
+/// normalized.
+fn canonicalize_existing_or_ancestor(path: &Path) -> PathBuf {
+    if let Ok(canon) = canonicalize(path) {
+        return canon;
+    }
+
+    let absolute = if path.is_absolute() {
+        shell_path(path)
+    } else if let Ok(cwd) = std::env::current_dir() {
+        shell_path(&cwd.join(path))
+    } else {
+        shell_path(path)
+    };
+
+    if let Ok(canon) = canonicalize(&absolute) {
+        return canon;
+    }
+
+    let mut remaining: Vec<Component<'_>> = absolute.components().collect();
+    let mut missing_suffix: Vec<Component<'_>> = Vec::new();
+    while let Some(tail) = remaining.pop() {
+        missing_suffix.push(tail);
+        if remaining.is_empty() {
+            break;
+        }
+        let candidate: PathBuf = remaining.iter().collect();
+        if let Ok(canon) = canonicalize(&candidate) {
+            return replay_components(canon, missing_suffix.into_iter().rev());
+        }
+    }
+
+    replay_components(PathBuf::new(), absolute.components())
+}
+
+fn replay_components<'path>(
+    mut base: PathBuf,
+    components: impl IntoIterator<Item = Component<'path>>,
+) -> PathBuf {
+    for comp in components {
+        match comp {
+            Component::Prefix(prefix) => base.push(prefix.as_os_str()),
+            Component::RootDir => base.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                base.pop();
+            }
+            Component::Normal(part) => base.push(part),
+        }
+    }
+    shell_path(&base)
 }

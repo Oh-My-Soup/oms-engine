@@ -263,3 +263,184 @@ fn extra_root_registration_blocks_home_oms_state_data_dir_and_symlinks() {
         .unwrap();
     assert!(broker.has_root(&ResourceHandleId::new("lib").unwrap()));
 }
+
+#[tokio::test]
+async fn fs_grep_strictly_enforces_root_max_read_bytes_and_default_grep_cap() {
+    let base = tempfile::tempdir().unwrap();
+    let workspace = base.path().join("ws");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("small.txt"), "needle inside small file\n").unwrap();
+    fs::write(
+        workspace.join("oversized.txt"),
+        format!("{}needle inside large file\n", "a".repeat(256)),
+    )
+    .unwrap();
+
+    let epochs = LiveEpochFence::initial();
+    let broker = ConfinedFsCapBroker::new(epochs.clone());
+    let small_limit_policy = RootRegistrationPolicy::without_home_protection(
+        RootRegistrationPolicy::with_system_home_protection(),
+    )
+    .with_read_list_limits(64, 64);
+    let handle = broker
+        .register_workspace_root(&workspace, &small_limit_policy)
+        .unwrap();
+    let live = epochs.current();
+
+    // Even when the caller requests `max_file_bytes: Some(1 MiB)` (or omits it), `fs_grep` MUST
+    // clamp to `root.max_read_bytes` (64 bytes) and never scan the 280-byte file!
+    for req_cap in [None, Some(1024 * 1024)] {
+        let resp = broker
+            .fs_grep(HostFsGrepRequest {
+                root_handle: handle.clone(),
+                relative_path: RelativeResourcePath::root(),
+                pattern: "needle".to_owned(),
+                regex: false,
+                case_insensitive: false,
+                path_glob: None,
+                max_matches: 16,
+                max_file_bytes: req_cap,
+                lease_epoch: live.lease_epoch,
+                policy_epoch: live.policy_epoch,
+                capability_epoch: live.capability_epoch,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.files_scanned, 1);
+        assert_eq!(resp.matches.len(), 1);
+        assert_eq!(resp.matches[0].relative_path.as_str(), "small.txt");
+    }
+
+    // Conversely, when `root.max_read_bytes > DEFAULT_GREP_MAX_FILE_BYTES`, `fs_grep` MUST still
+    // clamp to `DEFAULT_GREP_MAX_FILE_BYTES` (1 MiB) so callers cannot scan huge files across 5,000 entries!
+    let huge_dir = base.path().join("huge-ws");
+    fs::create_dir_all(&huge_dir).unwrap();
+    let mut big_payload = vec![b'x'; oms_security_runtime::DEFAULT_GREP_MAX_FILE_BYTES + 128];
+    big_payload.extend_from_slice(b"needle\n");
+    fs::write(huge_dir.join("big.txt"), &big_payload).unwrap();
+    let huge_policy = RootRegistrationPolicy::with_system_home_protection()
+        .without_home_protection()
+        .with_read_list_limits(4 * 1024 * 1024, 64);
+    let huge_handle = ResourceHandleId::new("huge").unwrap();
+    broker
+        .register_extra_root(huge_handle.clone(), &huge_dir, &huge_policy)
+        .unwrap();
+    let huge_resp = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle: huge_handle,
+            relative_path: RelativeResourcePath::root(),
+            pattern: "needle".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: None,
+            max_matches: 16,
+            max_file_bytes: Some(4 * 1024 * 1024),
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(huge_resp.files_scanned, 0);
+    assert_eq!(huge_resp.matches.len(), 0);
+}
+
+#[test]
+fn root_validation_rejects_trailing_slash_symlinks_uncreated_protected_dirs_and_keeps_batches_atomic()
+ {
+    let base = tempfile::tempdir().unwrap();
+    let fake_home = base.path().join("home");
+    let safe_dir = fake_home.join("safe-project");
+    fs::create_dir_all(&safe_dir).unwrap();
+
+    let broker = ConfinedFsCapBroker::new(LiveEpochFence::initial());
+
+    #[cfg(unix)]
+    {
+        let link_path = base.path().join("symlink-root");
+        std::os::unix::fs::symlink(&safe_dir, &link_path).unwrap();
+        let policy = RootRegistrationPolicy::with_system_home_protection()
+            .with_protected_home_dir(&fake_home);
+
+        // Trailing slash, repeated slashes, and trailing `/.` MUST NOT bypass symlink rejection!
+        let variants = [
+            std::path::PathBuf::from(format!("{}/", link_path.display())),
+            std::path::PathBuf::from(format!("{}///", link_path.display())),
+            link_path.join("."),
+            std::path::PathBuf::from(format!("{}/./", link_path.display())),
+        ];
+        for (idx, candidate) in variants.iter().enumerate() {
+            let err = broker
+                .register_extra_root(
+                    ResourceHandleId::new(format!("bad-link-variant-{idx}")).unwrap(),
+                    candidate,
+                    &policy,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "variant `{}` must be rejected as a symlink root",
+                candidate.display()
+            );
+        }
+
+        // Uncreated `--data-dir` under a symlinked ancestor MUST still block registering the real
+        // ancestor directory (`canonicalize_existing_or_ancestor` resolves the existing prefix)!
+        let real_container = fake_home.join("real-container");
+        fs::create_dir_all(&real_container).unwrap();
+        let alias_container = base.path().join("alias-container");
+        std::os::unix::fs::symlink(&real_container, &alias_container).unwrap();
+        let uncreated_data_dir = alias_container.join("future-oms-data");
+        assert!(!uncreated_data_dir.exists());
+
+        let uncreated_policy = RootRegistrationPolicy::with_system_home_protection()
+            .with_protected_home_dir(&fake_home)
+            .with_protected_data_dir(&uncreated_data_dir);
+        let err = broker
+            .register_extra_root(
+                ResourceHandleId::new("overlaps-uncreated").unwrap(),
+                &real_container,
+                &uncreated_policy,
+            )
+            .unwrap_err();
+        assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    }
+
+    // Concurrent `register_extra_dirs` batches allocate disjoint handles atomically and never
+    // leave partial batches registered when MAX_EXTRA_ROOTS would be exceeded.
+    let policy =
+        RootRegistrationPolicy::with_system_home_protection().with_protected_home_dir(&fake_home);
+    let mut dirs = Vec::new();
+    for idx in 0..4 {
+        let dir = fake_home.join(format!("extra-dir-{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        dirs.push(dir);
+    }
+
+    let broker_a = broker.clone();
+    let broker_b = broker.clone();
+    let dirs_a = dirs[..2].to_vec();
+    let dirs_b = dirs[2..].to_vec();
+    let policy_a = policy.clone();
+    let policy_b = policy.clone();
+
+    let handle_a =
+        std::thread::spawn(move || broker_a.register_extra_dirs(&dirs_a, &policy_a).unwrap());
+    let handle_b =
+        std::thread::spawn(move || broker_b.register_extra_dirs(&dirs_b, &policy_b).unwrap());
+    let assigned_a = handle_a.join().unwrap();
+    let assigned_b = handle_b.join().unwrap();
+    assert_eq!(assigned_a.len(), 2);
+    assert_eq!(assigned_b.len(), 2);
+    assert_eq!(broker.list_roots().len(), 4);
+
+    // A batch that exceeds `MAX_EXTRA_ROOTS` must fail atomically with zero new roots inserted.
+    let overflow_dirs: Vec<std::path::PathBuf> = (0..oms_security_runtime::MAX_EXTRA_ROOTS)
+        .map(|_| safe_dir.clone())
+        .collect();
+    let overflow_err = broker
+        .register_extra_dirs(&overflow_dirs, &policy)
+        .unwrap_err();
+    assert!(matches!(overflow_err, SdkError::CapabilityDenied(_)));
+    assert_eq!(broker.list_roots().len(), 4);
+}

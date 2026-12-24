@@ -282,9 +282,7 @@ impl ConfinedFsCapBroker {
             return Ok(Vec::new());
         }
 
-        // Pre-validate and open every directory before acquiring the write lock so failure is atomic.
-        let mut staged: Vec<BrokeredRoot> = Vec::with_capacity(dirs.len());
-        let mut next_index: usize = 1;
+        // Fast-path capacity check before performing filesystem validation/open calls.
         {
             let guard = self.roots.read().unwrap_or_else(PoisonError::into_inner);
             let existing_extra_count = guard
@@ -297,51 +295,62 @@ impl ConfinedFsCapBroker {
                     dirs.len()
                 )));
             }
-            for dir in dirs {
-                let handle = loop {
-                    let candidate = ResourceHandleId::new(format!("extra-{next_index}"))?;
-                    next_index = next_index.saturating_add(1);
-                    if !guard.contains_key(&candidate) {
-                        break candidate;
-                    }
-                };
-                let canonical = validate_root_directory(dir, policy)?;
-                let mut root = BrokeredRoot::open(
-                    handle,
-                    &canonical,
-                    policy.max_read_bytes,
-                    policy.max_list_entries,
-                )?;
-                if policy.allow_write {
-                    root = root.with_write_enabled(policy.max_write_bytes);
-                }
-                staged.push(root);
-            }
         }
 
+        // Pre-validate and open every directory before acquiring the write lock so failure is atomic.
+        let mut opened: Vec<ConfinedRoot> = Vec::with_capacity(dirs.len());
+        for dir in dirs {
+            let canonical = validate_root_directory(dir, policy)?;
+            let confined_root = ConfinedRoot::open(&canonical).map_err(map_fs_safe_error)?;
+            opened.push(confined_root);
+        }
+
+        // Acquire the write lock once, validate total capacity, and allocate all non-colliding
+        // handles BEFORE inserting any root so batch registration is strictly atomic under
+        // concurrent callers.
         let mut guard = self.roots.write().unwrap_or_else(PoisonError::into_inner);
         let existing_extra_count = guard
             .keys()
             .filter(|existing| existing.as_str() != DEFAULT_WORKSPACE_HANDLE)
             .count();
-        if existing_extra_count.saturating_add(staged.len()) > MAX_EXTRA_ROOTS {
+        if existing_extra_count.saturating_add(opened.len()) > MAX_EXTRA_ROOTS {
             return Err(SdkError::CapabilityDenied(format!(
                 "adding {} extra roots would exceed limit {MAX_EXTRA_ROOTS}",
-                staged.len()
+                opened.len()
             )));
         }
-        let mut assigned = Vec::with_capacity(staged.len());
-        for root in staged {
-            let handle = root.handle.clone();
-            if guard.contains_key(&handle) {
-                return Err(SdkError::InvalidArgument(format!(
-                    "concurrent registration collided on handle '{handle}'"
-                )));
-            }
-            guard.insert(handle.clone(), Arc::new(root));
-            assigned.push(handle);
+
+        let mut next_index: usize = 1;
+        let mut handles: Vec<ResourceHandleId> = Vec::with_capacity(opened.len());
+        for _ in 0..opened.len() {
+            let handle = loop {
+                let candidate = ResourceHandleId::new(format!("extra-{next_index}"))?;
+                next_index = next_index.saturating_add(1);
+                if !guard.contains_key(&candidate) && !handles.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            handles.push(handle);
         }
-        Ok(assigned)
+
+        let allow_write = policy.allow_write && policy.max_write_bytes > 0;
+        let max_write_bytes = if allow_write {
+            policy.max_write_bytes
+        } else {
+            0
+        };
+        for (handle, confined_root) in handles.iter().cloned().zip(opened) {
+            let root = BrokeredRoot {
+                handle: handle.clone(),
+                confined_root,
+                max_read_bytes: policy.max_read_bytes,
+                max_list_entries: policy.max_list_entries,
+                allow_write,
+                max_write_bytes,
+            };
+            guard.insert(handle, Arc::new(root));
+        }
+        Ok(handles)
     }
 
     /// Revoke a previously registered [`ResourceHandleId`]. Returns `true` if the handle existed.

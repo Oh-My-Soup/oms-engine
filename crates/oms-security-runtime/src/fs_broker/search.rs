@@ -166,9 +166,11 @@ pub(super) fn grep_under_root(
 
     let max_file_bytes = req
         .max_file_bytes
-        .and_then(|val| usize::try_from(val).ok())
-        .unwrap_or(DEFAULT_GREP_MAX_FILE_BYTES)
-        .min(root.max_read_bytes.max(DEFAULT_GREP_MAX_FILE_BYTES));
+        .map_or(DEFAULT_GREP_MAX_FILE_BYTES, |val| {
+            usize::try_from(val).unwrap_or(usize::MAX)
+        })
+        .min(root.max_read_bytes)
+        .min(DEFAULT_GREP_MAX_FILE_BYTES);
 
     let matcher = GrepMatcher::compile(&req.pattern, req.regex, req.case_insensitive)?;
 
