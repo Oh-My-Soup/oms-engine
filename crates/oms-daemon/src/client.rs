@@ -9,8 +9,10 @@ use tokio::time::timeout;
 
 use crate::{
     auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput},
+    coordination::{MutexLeaseRecord, TranscriptIndexEntry},
     error::DaemonError,
     leases::{LeaseHolder, MoveState, SessionLeaseRecord},
+    proc_supervisor::{ProcUnitSnapshot, ProcUnitSpec},
     protocol::{
         DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
         write_ipc_frame,
@@ -405,6 +407,230 @@ impl DaemonClient {
             DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
             other => Err(DaemonError::MalformedFrame(format!(
                 "unexpected response to AuthRequestRefresh: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn list_leases(&mut self) -> Result<Vec<SessionLeaseRecord>, DaemonError> {
+        match self.call(&DaemonRequest::LeaseList).await? {
+            DaemonResponse::LeasesListed { records } => Ok(records),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to LeaseList: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn start_unit(
+        &mut self,
+        spec: ProcUnitSpec,
+    ) -> Result<ProcUnitSnapshot, DaemonError> {
+        match self.call(&DaemonRequest::ProcStart { spec }).await? {
+            DaemonResponse::ProcUnitStatus(snapshot) => Ok(snapshot),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to ProcStart: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn list_units(&mut self) -> Result<Vec<ProcUnitSnapshot>, DaemonError> {
+        match self.call(&DaemonRequest::ProcList).await? {
+            DaemonResponse::ProcUnitsListed { units } => Ok(units),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to ProcList: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn inspect_unit(
+        &mut self,
+        unit_id: impl Into<String>,
+    ) -> Result<Option<ProcUnitSnapshot>, DaemonError> {
+        match self
+            .call(&DaemonRequest::ProcInspect {
+                unit_id: unit_id.into(),
+            })
+            .await?
+        {
+            DaemonResponse::ProcUnitInspected { unit } => Ok(unit),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to ProcInspect: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn unit_logs(
+        &mut self,
+        unit_id: impl Into<String>,
+        max_lines: usize,
+        grep: Option<String>,
+    ) -> Result<Vec<String>, DaemonError> {
+        match self
+            .call(&DaemonRequest::ProcLogs {
+                unit_id: unit_id.into(),
+                max_lines,
+                grep,
+            })
+            .await?
+        {
+            DaemonResponse::ProcUnitLogs { lines, .. } => Ok(lines),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to ProcLogs: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn stop_unit(
+        &mut self,
+        unit_id: impl Into<String>,
+    ) -> Result<ProcUnitSnapshot, DaemonError> {
+        match self
+            .call(&DaemonRequest::ProcStop {
+                unit_id: unit_id.into(),
+            })
+            .await?
+        {
+            DaemonResponse::ProcUnitStatus(snapshot) => Ok(snapshot),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to ProcStop: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn acquire_mutex(
+        &mut self,
+        name: impl Into<String>,
+        holder_id: impl Into<String>,
+        ttl_ms: u64,
+    ) -> Result<MutexLeaseRecord, DaemonError> {
+        match self
+            .call(&DaemonRequest::MutexAcquire {
+                name: name.into(),
+                holder_id: holder_id.into(),
+                ttl_ms,
+            })
+            .await?
+        {
+            DaemonResponse::MutexGranted(record) => Ok(record),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to MutexAcquire: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn renew_mutex(
+        &mut self,
+        name: impl Into<String>,
+        holder_id: impl Into<String>,
+        lease_epoch: LeaseEpoch,
+        ttl_ms: u64,
+    ) -> Result<MutexLeaseRecord, DaemonError> {
+        match self
+            .call(&DaemonRequest::MutexRenew {
+                name: name.into(),
+                holder_id: holder_id.into(),
+                lease_epoch,
+                ttl_ms,
+            })
+            .await?
+        {
+            DaemonResponse::MutexGranted(record) => Ok(record),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to MutexRenew: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn release_mutex(
+        &mut self,
+        name: impl Into<String>,
+        holder_id: impl Into<String>,
+        lease_epoch: LeaseEpoch,
+    ) -> Result<(), DaemonError> {
+        match self
+            .call(&DaemonRequest::MutexRelease {
+                name: name.into(),
+                holder_id: holder_id.into(),
+                lease_epoch,
+            })
+            .await?
+        {
+            DaemonResponse::MutexReleased { .. } => Ok(()),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to MutexRelease: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn inspect_mutex(
+        &mut self,
+        name: impl Into<String>,
+    ) -> Result<Option<MutexLeaseRecord>, DaemonError> {
+        match self
+            .call(&DaemonRequest::MutexInspect { name: name.into() })
+            .await?
+        {
+            DaemonResponse::MutexInspected { record } => Ok(record),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to MutexInspect: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn upsert_transcript(
+        &mut self,
+        entry: TranscriptIndexEntry,
+    ) -> Result<SessionId, DaemonError> {
+        match self
+            .call(&DaemonRequest::TranscriptUpsert { entry })
+            .await?
+        {
+            DaemonResponse::TranscriptUpdated { session_id } => Ok(session_id),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to TranscriptUpsert: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn list_transcripts(
+        &mut self,
+        workspace_root: Option<String>,
+        limit: usize,
+    ) -> Result<Vec<TranscriptIndexEntry>, DaemonError> {
+        match self
+            .call(&DaemonRequest::TranscriptList {
+                workspace_root,
+                limit,
+            })
+            .await?
+        {
+            DaemonResponse::TranscriptsListed { entries } => Ok(entries),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to TranscriptList: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn remove_transcript(&mut self, session_id: SessionId) -> Result<bool, DaemonError> {
+        match self
+            .call(&DaemonRequest::TranscriptRemove { session_id })
+            .await?
+        {
+            DaemonResponse::TranscriptRemoved { removed, .. } => Ok(removed),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to TranscriptRemove: {other:?}"
             ))),
         }
     }

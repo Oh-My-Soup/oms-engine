@@ -13,8 +13,10 @@ use tokio::{
 
 use crate::{
     auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput},
+    coordination::{MutexLeaseRecord, TranscriptIndexEntry},
     error::{DaemonError, DaemonErrorCode},
     leases::{LeaseHolder, MoveState, SessionLeaseRecord},
+    proc_supervisor::{ProcUnitSnapshot, ProcUnitSpec},
     slots::{SlotGrant, SlotLaneSnapshot},
 };
 
@@ -94,6 +96,53 @@ pub enum DaemonRequest {
     AuthRequestRefresh {
         credential_id: String,
     },
+    LeaseList,
+    ProcStart {
+        spec: ProcUnitSpec,
+    },
+    ProcList,
+    ProcInspect {
+        unit_id: String,
+    },
+    ProcLogs {
+        unit_id: String,
+        max_lines: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grep: Option<String>,
+    },
+    ProcStop {
+        unit_id: String,
+    },
+    MutexAcquire {
+        name: String,
+        holder_id: String,
+        ttl_ms: u64,
+    },
+    MutexRenew {
+        name: String,
+        holder_id: String,
+        lease_epoch: LeaseEpoch,
+        ttl_ms: u64,
+    },
+    MutexRelease {
+        name: String,
+        holder_id: String,
+        lease_epoch: LeaseEpoch,
+    },
+    MutexInspect {
+        name: String,
+    },
+    TranscriptUpsert {
+        entry: TranscriptIndexEntry,
+    },
+    TranscriptList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_root: Option<String>,
+        limit: usize,
+    },
+    TranscriptRemove {
+        session_id: SessionId,
+    },
 }
 
 /// Outbound RPC response returned by [`crate::server::DaemonServer`].
@@ -129,6 +178,37 @@ pub enum DaemonResponse {
     },
     AuthSnapshot(AuthSnapshotResponse),
     AuthRefreshed(RedactedCredentialEntry),
+    LeasesListed {
+        records: Vec<SessionLeaseRecord>,
+    },
+    ProcUnitStatus(ProcUnitSnapshot),
+    ProcUnitsListed {
+        units: Vec<ProcUnitSnapshot>,
+    },
+    ProcUnitInspected {
+        unit: Option<ProcUnitSnapshot>,
+    },
+    ProcUnitLogs {
+        unit_id: String,
+        lines: Vec<String>,
+    },
+    MutexGranted(MutexLeaseRecord),
+    MutexReleased {
+        name: String,
+    },
+    MutexInspected {
+        record: Option<MutexLeaseRecord>,
+    },
+    TranscriptUpdated {
+        session_id: SessionId,
+    },
+    TranscriptsListed {
+        entries: Vec<TranscriptIndexEntry>,
+    },
+    TranscriptRemoved {
+        session_id: SessionId,
+        removed: bool,
+    },
     Error {
         code: DaemonErrorCode,
         message: String,

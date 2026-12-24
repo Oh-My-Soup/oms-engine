@@ -18,25 +18,32 @@ use tokio::{
 };
 
 use crate::{
-    auth_broker::{AuthBrokerService, UnavailableRefresher},
+    auth_broker::{AuthBrokerService, CredentialRefresher, UnavailableRefresher},
+    coordination::{MutexRegistry, TranscriptBroker},
     error::DaemonError,
     leases::SessionLeaseService,
+    lifecycle::IdleExitController,
+    proc_supervisor::ProcUnitSupervisor,
     protocol::{
         DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
         write_ipc_frame,
     },
     slots::{ProviderSlotBroker, wait_until_true},
+    state_store::DaemonStateStore,
 };
 
 /// Wait after a failed accept. Without free file descriptors every attempt fails at once.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Shared bundle of all three coordination services hosted by [`DaemonServer`].
+/// Shared bundle of all coordination services hosted by [`DaemonServer`].
 #[derive(Clone)]
 pub struct DaemonServices {
     pub leases: Arc<SessionLeaseService>,
     pub slots: Arc<ProviderSlotBroker>,
     pub auth_broker: Arc<AuthBrokerService>,
+    pub proc_units: Arc<ProcUnitSupervisor>,
+    pub mutexes: Arc<MutexRegistry>,
+    pub transcripts: Arc<TranscriptBroker>,
 }
 
 impl Default for DaemonServices {
@@ -51,6 +58,9 @@ impl DaemonServices {
             leases: Arc::new(SessionLeaseService::new()),
             slots: Arc::new(ProviderSlotBroker::new()),
             auth_broker: Arc::new(AuthBrokerService::default()),
+            proc_units: Arc::new(ProcUnitSupervisor::new()),
+            mutexes: Arc::new(MutexRegistry::new()),
+            transcripts: Arc::new(TranscriptBroker::new()),
         }
     }
 
@@ -59,13 +69,56 @@ impl DaemonServices {
     /// Lease epochs start at the current time in milliseconds. They are therefore higher than those
     /// of an earlier daemon, unless the clock was set back in between.
     pub fn for_user() -> Self {
+        Self::for_user_with_refresher(Arc::new(UnavailableRefresher))
+    }
+
+    /// Services of a per-user daemon wired with a pluggable [`CredentialRefresher`].
+    pub fn for_user_with_refresher(refresher: Arc<dyn CredentialRefresher>) -> Self {
         Self {
             leases: Arc::new(SessionLeaseService::with_first_epoch(LeaseEpoch::new(
                 now_unix_ms().max(1),
             ))),
             slots: Arc::new(ProviderSlotBroker::new()),
-            auth_broker: Arc::new(AuthBrokerService::new(Arc::new(UnavailableRefresher))),
+            auth_broker: Arc::new(AuthBrokerService::new(refresher)),
+            proc_units: Arc::new(ProcUnitSupervisor::new()),
+            mutexes: Arc::new(MutexRegistry::new()),
+            transcripts: Arc::new(TranscriptBroker::new()),
         }
+    }
+
+    /// Persistent per-user daemon services backed by a private `0600` [`DaemonStateStore`]
+    /// (so session leases, epochs, and transcript metadata survive daemon restarts) and a
+    /// pluggable [`CredentialRefresher`].
+    pub fn for_user_persistent(
+        state_store: Arc<DaemonStateStore>,
+        refresher: Arc<dyn CredentialRefresher>,
+    ) -> Result<Self, DaemonError> {
+        let min_first_epoch = LeaseEpoch::new(now_unix_ms().max(1));
+        let leases = Arc::new(SessionLeaseService::with_state_store(
+            Arc::clone(&state_store),
+            min_first_epoch,
+        )?);
+        let transcripts = Arc::new(TranscriptBroker::with_state_store(state_store)?);
+        Ok(Self {
+            leases,
+            slots: Arc::new(ProviderSlotBroker::new()),
+            auth_broker: Arc::new(AuthBrokerService::new(refresher)),
+            proc_units: Arc::new(ProcUnitSupervisor::new()),
+            mutexes: Arc::new(MutexRegistry::new()),
+            transcripts,
+        })
+    }
+
+    /// Replace the configured [`AuthBrokerService`] refresher in this service bundle.
+    pub fn with_refresher(mut self, refresher: Arc<dyn CredentialRefresher>) -> Self {
+        self.auth_broker = Arc::new(AuthBrokerService::new(refresher));
+        self
+    }
+
+    /// Attach a custom [`ProcUnitSupervisor`] (for example with a dedicated rotating log root).
+    pub fn with_proc_supervisor(mut self, supervisor: Arc<ProcUnitSupervisor>) -> Self {
+        self.proc_units = supervisor;
+        self
     }
 }
 
@@ -131,12 +184,32 @@ impl DaemonServer {
     ///
     /// A failed accept is reported on stderr and retried, so the daemon accepts clients again
     /// once, for example, file descriptors are free.
-    pub fn spawn(mut self) -> DaemonServerHandle {
+    pub fn spawn(self) -> DaemonServerHandle {
+        self.spawn_with_idle_timeout(None)
+    }
+
+    /// Spawn the accept loop with an optional idle auto-exit timeout (`IdleExitController`).
+    ///
+    /// When `idle_timeout` is `Some(duration)`, the daemon stops accepting and shuts down cleanly
+    /// once zero IPC clients, zero live supervised `proc` units, and zero frozen 2PC session leases
+    /// remain for `duration`.
+    pub fn spawn_with_idle_timeout(mut self, idle_timeout: Option<Duration>) -> DaemonServerHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let socket_path = self.socket_path.clone();
         let services = self.services.clone();
         let next_conn_id = Arc::new(AtomicU64::new(1));
         let clock = SteadyClock::start();
+        let idle_controller =
+            idle_timeout.map(|duration| Arc::new(IdleExitController::new(duration)));
+
+        let idle_watchdog = idle_controller.as_ref().map(|controller| {
+            let proc_units = Arc::clone(&services.proc_units);
+            controller.spawn_watchdog(
+                Arc::clone(&services.leases),
+                Arc::new(move || proc_units.live_unit_count()),
+                shutdown_tx.clone(),
+            )
+        });
 
         let accept_task = tokio::spawn(async move {
             let mut accept_failing = false;
@@ -151,7 +224,9 @@ impl DaemonServer {
                                 let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                                 let svc = self.services.clone();
                                 let conn_shutdown = shutdown_rx.clone();
+                                let conn_idle = idle_controller.clone();
                                 tokio::spawn(async move {
+                                    let _idle_guard = conn_idle.map(ConnectionIdleGuard::open);
                                     handle_connection(stream, conn_id, svc, conn_shutdown, clock).await;
                                 });
                             }
@@ -173,6 +248,10 @@ impl DaemonServer {
                     }
                 }
             }
+            if let Some(watchdog) = idle_watchdog {
+                watchdog.abort();
+            }
+            self.services.proc_units.stop_all().await;
         });
 
         DaemonServerHandle {
@@ -181,6 +260,24 @@ impl DaemonServer {
             shutdown_tx,
             accept_task,
         }
+    }
+}
+
+/// RAII connection tracker for [`IdleExitController`].
+struct ConnectionIdleGuard {
+    controller: Arc<IdleExitController>,
+}
+
+impl ConnectionIdleGuard {
+    fn open(controller: Arc<IdleExitController>) -> Self {
+        controller.on_connection_open();
+        Self { controller }
+    }
+}
+
+impl Drop for ConnectionIdleGuard {
+    fn drop(&mut self) {
+        self.controller.on_connection_close();
     }
 }
 
@@ -500,6 +597,80 @@ async fn dispatch_request(
             .request_refresh(&credential_id, now_unix_ms())
             .await
             .map(DaemonResponse::AuthRefreshed),
+        DaemonRequest::LeaseList => Ok(DaemonResponse::LeasesListed {
+            records: services.leases.list_leases(),
+        }),
+        DaemonRequest::ProcStart { spec } => services
+            .proc_units
+            .start_unit(spec)
+            .map(DaemonResponse::ProcUnitStatus),
+        DaemonRequest::ProcList => Ok(DaemonResponse::ProcUnitsListed {
+            units: services.proc_units.list_units(),
+        }),
+        DaemonRequest::ProcInspect { unit_id } => Ok(DaemonResponse::ProcUnitInspected {
+            unit: services.proc_units.inspect_unit(&unit_id),
+        }),
+        DaemonRequest::ProcLogs {
+            unit_id,
+            max_lines,
+            grep,
+        } => services
+            .proc_units
+            .unit_logs(&unit_id, max_lines, grep.as_deref())
+            .map(|lines| DaemonResponse::ProcUnitLogs { unit_id, lines }),
+        DaemonRequest::ProcStop { unit_id } => services
+            .proc_units
+            .stop_unit(&unit_id)
+            .await
+            .map(DaemonResponse::ProcUnitStatus),
+        DaemonRequest::MutexAcquire {
+            name,
+            holder_id,
+            ttl_ms,
+        } => services
+            .mutexes
+            .acquire(&name, &holder_id, ttl_ms, now)
+            .map(DaemonResponse::MutexGranted),
+        DaemonRequest::MutexRenew {
+            name,
+            holder_id,
+            lease_epoch,
+            ttl_ms,
+        } => services
+            .mutexes
+            .renew(&name, &holder_id, lease_epoch, ttl_ms, now)
+            .map(DaemonResponse::MutexGranted),
+        DaemonRequest::MutexRelease {
+            name,
+            holder_id,
+            lease_epoch,
+        } => services
+            .mutexes
+            .release(&name, &holder_id, lease_epoch, now)
+            .map(|()| DaemonResponse::MutexReleased { name }),
+        DaemonRequest::MutexInspect { name } => Ok(DaemonResponse::MutexInspected {
+            record: services.mutexes.inspect(&name),
+        }),
+        DaemonRequest::TranscriptUpsert { entry } => {
+            let session_id = entry.session_id;
+            services
+                .transcripts
+                .upsert(entry)
+                .map(|()| DaemonResponse::TranscriptUpdated { session_id })
+        }
+        DaemonRequest::TranscriptList {
+            workspace_root,
+            limit,
+        } => Ok(DaemonResponse::TranscriptsListed {
+            entries: services.transcripts.list(workspace_root.as_deref(), limit),
+        }),
+        DaemonRequest::TranscriptRemove { session_id } => services
+            .transcripts
+            .remove(session_id)
+            .map(|removed| DaemonResponse::TranscriptRemoved {
+                session_id,
+                removed,
+            }),
     };
 
     match res {

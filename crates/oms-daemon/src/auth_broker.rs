@@ -279,14 +279,114 @@ impl std::fmt::Debug for RefreshedTokenResult {
     }
 }
 
+/// Input passed to [`CredentialRefresher::refresh`] strictly inside `oms-daemon`.
+///
+/// Implements a custom redacted [`std::fmt::Debug`] so secret refresh tokens/keys never leak.
+#[derive(Clone)]
+pub struct RefreshRequest {
+    pub credential: StoredCredential,
+    pub now_unix_ms: u64,
+}
+
+impl std::fmt::Debug for RefreshRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RefreshRequest")
+            .field("credential", &self.credential)
+            .field("now_unix_ms", &self.now_unix_ms)
+            .finish()
+    }
+}
+
+/// Outcome returned by [`CredentialRefresher::refresh`] inside `oms-daemon`.
+#[derive(Clone)]
+pub enum RefreshOutcome {
+    /// Server-side OAuth/DPoP refresh succeeded with a new access token (and optional rotated
+    /// refresh token stored strictly inside the daemon).
+    Refreshed(RefreshedTokenResult),
+    /// Upstream identity provider returned a transient rate-limit/cooldown; place account on
+    /// cooldown for `retry_after_ms` and surface [`DaemonError::RefreshFailed`].
+    Cooldown { retry_after_ms: u64, reason: String },
+    /// Refresh material was revoked or expired permanently; caller must sign in again.
+    ReauthRequired { reason: String },
+}
+
+impl std::fmt::Debug for RefreshOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refreshed(tokens) => formatter.debug_tuple("Refreshed").field(tokens).finish(),
+            Self::Cooldown {
+                retry_after_ms,
+                reason,
+            } => formatter
+                .debug_struct("Cooldown")
+                .field("retry_after_ms", retry_after_ms)
+                .field("reason", reason)
+                .finish(),
+            Self::ReauthRequired { reason } => formatter
+                .debug_struct("ReauthRequired")
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
 /// Pluggable server-side OAuth/DPoP credential refresher executed exclusively inside `oms-daemon`.
 #[async_trait]
 pub trait CredentialRefresher: Send + Sync {
-    async fn refresh(
-        &self,
-        cred: &StoredCredential,
-        now_unix_ms: u64,
-    ) -> Result<RefreshedTokenResult, DaemonError>;
+    async fn refresh(&self, req: RefreshRequest) -> Result<RefreshOutcome, DaemonError>;
+}
+
+/// Routes credential refreshes to provider-specific [`CredentialRefresher`] implementations,
+/// falling back to a default refresher (defaulting to [`UnavailableRefresher`]).
+pub struct ProviderRefresherRouter {
+    providers: BTreeMap<String, Arc<dyn CredentialRefresher>>,
+    fallback: Arc<dyn CredentialRefresher>,
+}
+
+impl Default for ProviderRefresherRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProviderRefresherRouter {
+    /// Create a router whose fallback refuses unconfigured providers fail-closed.
+    pub fn new() -> Self {
+        Self {
+            providers: BTreeMap::new(),
+            fallback: Arc::new(UnavailableRefresher),
+        }
+    }
+
+    /// Override the fallback refresher used when no provider-specific handler is registered.
+    pub fn with_fallback(mut self, fallback: Arc<dyn CredentialRefresher>) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    /// Register a [`CredentialRefresher`] for `provider` (matched case-insensitively).
+    pub fn register_provider(
+        mut self,
+        provider: impl Into<String>,
+        refresher: Arc<dyn CredentialRefresher>,
+    ) -> Self {
+        self.providers
+            .insert(provider.into().trim().to_ascii_lowercase(), refresher);
+        self
+    }
+}
+
+#[async_trait]
+impl CredentialRefresher for ProviderRefresherRouter {
+    async fn refresh(&self, req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
+        let key = req.credential.provider.trim().to_ascii_lowercase();
+        let target = self
+            .providers
+            .get(&key)
+            .map_or(&self.fallback, |configured| configured);
+        target.refresh(req).await
+    }
 }
 
 /// Deterministic in-process refresher for tests. It asks no identity provider, so the access tokens
@@ -295,11 +395,8 @@ pub struct DefaultInProcessRefresher;
 
 #[async_trait]
 impl CredentialRefresher for DefaultInProcessRefresher {
-    async fn refresh(
-        &self,
-        cred: &StoredCredential,
-        now_unix_ms: u64,
-    ) -> Result<RefreshedTokenResult, DaemonError> {
+    async fn refresh(&self, req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
+        let cred = &req.credential;
         if cred.refresh_token.is_none()
             && cred.client_secret.is_none()
             && cred.dpop_private_key.is_none()
@@ -310,11 +407,11 @@ impl CredentialRefresher for DefaultInProcessRefresher {
             )));
         }
         let next_gen = cred.refresh_count.saturating_add(1);
-        Ok(RefreshedTokenResult {
+        Ok(RefreshOutcome::Refreshed(RefreshedTokenResult {
             new_access_token: format!("acc_{}_rev{}", cred.credential_id, next_gen),
-            new_expires_at_unix_ms: Some(now_unix_ms.saturating_add(3_600_000)),
+            new_expires_at_unix_ms: Some(req.now_unix_ms.saturating_add(3_600_000)),
             rotated_refresh_token: None,
-        })
+        }))
     }
 }
 
@@ -324,14 +421,10 @@ pub struct UnavailableRefresher;
 
 #[async_trait]
 impl CredentialRefresher for UnavailableRefresher {
-    async fn refresh(
-        &self,
-        cred: &StoredCredential,
-        _now_unix_ms: u64,
-    ) -> Result<RefreshedTokenResult, DaemonError> {
+    async fn refresh(&self, req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
         Err(DaemonError::RefreshFailed(format!(
             "this daemon cannot refresh credential `{}`; sign in again",
-            cred.credential_id
+            req.credential.credential_id
         )))
     }
 }
@@ -519,7 +612,44 @@ impl AuthBrokerService {
             .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
 
         let etag = next_etag(guard.etag)?;
-        let refreshed = self.refresher.refresh(&cred_snapshot, now_unix_ms).await?;
+        let outcome = self
+            .refresher
+            .refresh(RefreshRequest {
+                credential: cred_snapshot,
+                now_unix_ms,
+            })
+            .await?;
+
+        let refreshed = match outcome {
+            RefreshOutcome::Refreshed(tokens) => tokens,
+            RefreshOutcome::Cooldown {
+                retry_after_ms,
+                reason,
+            } => {
+                if let Some(blocked_until) = now_unix_ms.checked_add(retry_after_ms) {
+                    if let Some(cred) = guard.credentials.get_mut(credential_id) {
+                        cred.blocked_until_unix_ms = Some(blocked_until);
+                        cred.block_reason = Some(reason.clone());
+                    }
+                    guard.cooldowns.insert(
+                        credential_id.to_owned(),
+                        Cooldown {
+                            started: Instant::now(),
+                            length_ms: retry_after_ms,
+                        },
+                    );
+                    guard.etag = etag;
+                }
+                return Err(DaemonError::RefreshFailed(format!(
+                    "credential `{credential_id}` refresh rate-limited for {retry_after_ms}ms: {reason}"
+                )));
+            }
+            RefreshOutcome::ReauthRequired { reason } => {
+                return Err(DaemonError::RefreshFailed(format!(
+                    "credential `{credential_id}` requires re-authentication: {reason}"
+                )));
+            }
+        };
 
         let cred = guard
             .credentials

@@ -17,20 +17,41 @@
 
 pub mod auth_broker;
 pub mod client;
+pub mod coordination;
 pub mod error;
 pub mod leases;
+pub mod lifecycle;
+pub mod proc_supervisor;
 pub mod protocol;
 pub mod server;
 pub mod slots;
+pub mod state_store;
 
 pub use auth_broker::{
     AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DefaultInProcessRefresher,
-    RedactedAuthSnapshot, RedactedCredentialEntry, RefreshedTokenResult, StoredCredential,
-    StoredCredentialInput, UnavailableRefresher, redact_for_wire,
+    ProviderRefresherRouter, RedactedAuthSnapshot, RedactedCredentialEntry, RefreshOutcome,
+    RefreshRequest, RefreshedTokenResult, StoredCredential, StoredCredentialInput,
+    UnavailableRefresher, redact_for_wire,
 };
 pub use client::DaemonClient;
+pub use coordination::{
+    MAX_ACTIVE_MUTEXES, MAX_MUTEX_NAME_LEN, MAX_TRANSCRIPT_LIST_LIMIT, MutexLeaseRecord,
+    MutexRegistry, TranscriptBroker, TranscriptIndexEntry,
+};
 pub use error::{DaemonError, DaemonErrorCode};
 pub use leases::{LeaseHolder, MoveState, SessionLeaseRecord, SessionLeaseService};
+pub use lifecycle::{
+    DAEMON_DIR_ENV, DEFAULT_AUTO_SPAWN_TIMEOUT, DaemonAutoSpawnBuilder, DaemonAutoSpawnConfig,
+    DaemonLockFile, DaemonLockInfo, IdleExitController, default_daemon_dir,
+    default_daemon_lock_path, default_daemon_socket_path, default_daemon_state_db_path,
+};
+pub use proc_supervisor::{
+    MAX_IN_MEMORY_LOG_BYTES, MAX_IN_MEMORY_LOG_LINES, MAX_LOG_QUERY_LINES, MAX_RESTART_BACKOFF_MS,
+    MAX_SINGLE_LOG_LINE_BYTES, MAX_SUPERVISED_UNITS, MAX_UNIT_ID_LEN, MAX_UNIT_LOG_BYTES,
+    ProcUnitSnapshot, ProcUnitSpec, ProcUnitStatus, ProcUnitSupervisor, ReadinessProbe,
+    RotatingLogBuffer, UnitRestartPolicy,
+};
 pub use protocol::{DaemonRequest, DaemonResponse, MAX_IPC_FRAME, read_ipc_frame, write_ipc_frame};
 pub use server::{DaemonServer, DaemonServerHandle, DaemonServices};
 pub use slots::{ProviderSlotBroker, SlotGrant, SlotLaneSnapshot, format_lane_key};
+pub use state_store::DaemonStateStore;
