@@ -45,11 +45,11 @@ pub use import::{
     import_legacy_marketplace_plugin, import_legacy_marketplace_plugin_tar_gz,
     import_legacy_marketplace_plugin_with_options, package_quarantined_plugin_to_store,
 };
-pub(crate) use quarantine::QUARANTINE_BUNDLE_ENTRYPOINT;
 pub use quarantine::{
     LegacyPluginFormat, QuarantinedAssetFile, QuarantinedBundleDocument,
     QuarantinedMarketplacePackage, QuarantinedMcpServer, QuarantinedMcpTransport,
 };
+pub(crate) use quarantine::{QUARANTINE_BUNDLE_ENTRYPOINT, QUARANTINE_BUNDLE_FEATURE};
 pub use registry::{
     MarketplaceRegistryPluginEntry, ParsedMarketplaceRegistry, parse_marketplace_registry_index,
 };

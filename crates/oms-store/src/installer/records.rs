@@ -1,6 +1,9 @@
 //! Receipts, activation pointers and reports of installed modules.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use oms_contracts::{
     CapabilitySpec, ContentDigest, ExecutionContextScope, ModuleIdentity, ModuleManifest,
@@ -10,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     grants::{GrantCheck, HostGrantRecord},
+    marketplace::QUARANTINE_BUNDLE_ENTRYPOINT,
     trust::SignedTargetEntry,
 };
 
@@ -24,6 +28,10 @@ pub(super) struct GenerationReceipt {
     /// keyed by normalized relative path.
     pub file_hashes: BTreeMap<String, ContentDigest>,
     pub discovered_tools: Vec<ToolDescriptor>,
+    /// `true` iff this generation is a declarative quarantined legacy marketplace bundle rather
+    /// than an executable native binary or WebAssembly component.
+    #[serde(default)]
+    pub is_quarantined_bundle: bool,
     pub published_at_unix_secs: u64,
 }
 
@@ -77,6 +85,16 @@ pub struct VerifyReport {
     pub lockfile_verified: bool,
     pub grant_check: GrantCheck,
     pub discovered_tools: Vec<ToolDescriptor>,
+}
+
+impl VerifyReport {
+    /// Returns `true` if this verified module's entrypoint is a quarantined legacy marketplace
+    /// bundle rather than an executable binary or WebAssembly component.
+    pub fn is_quarantined_bundle(&self) -> bool {
+        self.entrypoint_path
+            .strip_prefix(&self.generation_dir)
+            .is_ok_and(|rel| rel == Path::new(QUARANTINE_BUNDLE_ENTRYPOINT))
+    }
 }
 
 /// Summary entry for one active module in [`ProfileSummary`].

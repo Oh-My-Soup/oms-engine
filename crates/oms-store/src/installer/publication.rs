@@ -181,11 +181,15 @@ impl StoreManager {
         drop(confined_stage);
 
         // ── Step 7: Confined zero-capability handshake smoke-test (ConfinedNative), or compile the component and list its tools ──
-        let discovered_tools = if target.trust_class == TrustClass::ConfinedNative {
-            run_confined_handshake_smoke_test(&staged_entrypoint_path, &target).await?
-        } else {
-            discover_component_tools(&staged_entrypoint_path, &target).await?
-        };
+        let (discovered_tools, is_quarantined_bundle) =
+            if target.trust_class == TrustClass::ConfinedNative {
+                (
+                    run_confined_handshake_smoke_test(&staged_entrypoint_path, &target).await?,
+                    false,
+                )
+            } else {
+                discover_component_tools(&staged_entrypoint_path, &target, &manifest).await?
+            };
         let allowed_capabilities = match &grant_check {
             GrantCheck::Authorized { grant } => &grant.capabilities,
             GrantCheck::CrossContextGrantDenied { .. } | GrantCheck::Denied { .. } => {
@@ -201,6 +205,7 @@ impl StoreManager {
             manifest,
             file_hashes,
             discovered_tools: discovered_tools.clone(),
+            is_quarantined_bundle,
             published_at_unix_secs: now_unix_secs(),
         };
 

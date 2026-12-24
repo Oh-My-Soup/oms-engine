@@ -19,8 +19,8 @@ use super::{
     plugin_manifest::load_normalized_legacy_manifest,
     privilege_scan::inspect_embedded_oms_toml_for_escalation,
     quarantine::{
-        LegacyPluginFormat, QUARANTINE_BUNDLE_ENTRYPOINT, QuarantinedBundleDocument,
-        QuarantinedMarketplacePackage,
+        LegacyPluginFormat, QUARANTINE_BUNDLE_ENTRYPOINT, QUARANTINE_BUNDLE_FEATURE,
+        QuarantinedBundleDocument, QuarantinedMarketplacePackage,
     },
     registry::{
         MarketplaceRegistryPluginEntry, parse_marketplace_registry_bytes, select_registry_entry,
@@ -377,7 +377,7 @@ fn import_single_plugin_from_confined_subdir(
             })?,
             protocol_range: None,
             capabilities: required_capabilities.clone(),
-            negotiated_features: vec!["quarantined-legacy-marketplace".to_owned()],
+            negotiated_features: vec![QUARANTINE_BUNDLE_FEATURE.to_owned()],
         }],
         verification_claim: None,
     };

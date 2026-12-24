@@ -1,7 +1,7 @@
 //! Verifies, starts and stops confined tools.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::Arc,
@@ -425,6 +425,7 @@ impl ToolHost {
         registry: &mut ToolRegistry,
     ) -> Result<LoadedStoreModule, RuntimeError> {
         let report = store.verify_installed_at_epoch(module_id, context, policy_epoch)?;
+        let is_quarantined_bundle = report.is_quarantined_bundle();
         let record = authorized_grant(report.grant_check, &report.identity)?;
         registry.watch_grants(store.grant_store().clone());
 
@@ -449,6 +450,15 @@ impl ToolHost {
                 Ok(LoadedStoreModule::ConfinedNative(handle))
             }
             (TrustClass::ConfinedComponent, ModuleTransport::WasmComponent) => {
+                if is_quarantined_bundle || store.is_quarantined_bundle(&report.identity)? {
+                    return Err(RuntimeError::Store(StoreError::UnsupportedTrustClass {
+                        trust_class: report.trust_class,
+                        reason: format!(
+                            "module '{}' is a quarantined marketplace data bundle and cannot be loaded as an executable WebAssembly component",
+                            report.identity.module_id
+                        ),
+                    }));
+                }
                 let wasm_bytes = std::fs::read(&report.entrypoint_path).map_err(|err| {
                     RuntimeError::WasmHost(WasmHostError::Io(format!(
                         "failed to read verified wasm component '{}': {err}",
@@ -464,6 +474,23 @@ impl ToolHost {
                 let tools = host
                     .load_tools_with_caps(|_| grant.capabilities().to_vec())
                     .await?;
+                let expected_tool_ids: BTreeSet<&str> = report
+                    .discovered_tools
+                    .iter()
+                    .map(|tool| tool.tool_id.as_str())
+                    .collect();
+                let runtime_tool_ids: BTreeSet<String> =
+                    tools.iter().map(|tool| tool.descriptor().tool_id).collect();
+                let runtime_refs: BTreeSet<&str> =
+                    runtime_tool_ids.iter().map(String::as_str).collect();
+                if runtime_refs != expected_tool_ids {
+                    return Err(RuntimeError::Store(StoreError::TamperDetected {
+                        module_id: report.identity.module_id.as_str().to_owned(),
+                        reason: format!(
+                            "runtime WebAssembly component tools {runtime_refs:?} disagree with verified install-time tools {expected_tool_ids:?}"
+                        ),
+                    }));
+                }
                 let registered: Vec<Arc<WasmComponentTool>> =
                     tools.into_iter().map(Arc::new).collect();
                 registry.register_wasm_batch(
