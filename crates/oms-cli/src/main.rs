@@ -117,7 +117,15 @@ async fn dispatch(cli: Cli) -> CliResult<()> {
         },
         Some(Commands::Session { command }) => dispatch_session(&command, json_output),
         Some(Commands::Daemon { command }) => match command {
-            DaemonCommands::Serve(args) => daemon_commands::serve(&args.socket, json_output).await,
+            DaemonCommands::Serve(args) => {
+                daemon_commands::serve_with_options(
+                    &args.socket,
+                    args.state_db.as_deref(),
+                    args.idle_timeout_ms,
+                    json_output,
+                )
+                .await
+            }
             DaemonCommands::Ping(args) => daemon_commands::ping(&args.socket, json_output).await,
         },
         Some(Commands::Build(args)) => dispatch_build(args, json_output),

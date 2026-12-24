@@ -1,5 +1,5 @@
-//! Integration tests covering durable lease persistence, pluggable OAuth refresh routing,
-//! single-instance advisory lockfiles, detached auto-spawn builder, idle exit controller,
+//! Integration tests covering durable lease and mutex persistence, pluggable OAuth refresh
+//! routing, single-instance advisory lockfiles, detached auto-spawn builder, idle exit controller,
 //! supervised `proc` units, cross-session named mutexes, and transcript metadata indexing.
 
 #![forbid(unsafe_code)]
@@ -13,22 +13,25 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
-use oms_contracts::{EngineId, LeaseEpoch, SessionId};
+use oms_contracts::{ContentDigest, EngineId, LeaseEpoch, SessionId};
 use oms_daemon::{
     AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DaemonAutoSpawnBuilder,
     DaemonClient, DaemonError, DaemonLockFile, DaemonServer, DaemonServices, DaemonStateStore,
-    IdleExitController, LeaseHolder, MoveState, MutexRegistry, ProcUnitSpec, ProcUnitStatus,
+    IdleExitController, LeaseHolder, MAX_ACTIVE_MUTEXES, MAX_STORED_CREDENTIALS,
+    MAX_TRANSCRIPT_TITLE_BYTES, MoveState, MutexRegistry, ProcUnitSpec, ProcUnitStatus,
     ProcUnitSupervisor, ProviderRefresherRouter, ReadinessProbe, RefreshOutcome, RefreshRequest,
     RefreshedTokenResult, RotatingLogBuffer, StoredCredentialInput, TranscriptBroker,
-    TranscriptIndexEntry, UnitRestartPolicy, default_daemon_socket_path,
+    TranscriptIndexEntry, UnitRestartPolicy, daemon_socket_path_in, resolve_daemon_dir,
 };
 use serde_json::json;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Notify};
 
 fn sample_holder(engine: u64, pid: u32) -> LeaseHolder {
     LeaseHolder {
@@ -46,6 +49,28 @@ struct StubOAuthRefresher {
 impl CredentialRefresher for StubOAuthRefresher {
     async fn refresh(&self, _req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
         Ok(self.outcome.clone())
+    }
+}
+
+struct BlockingOrFailingRefresher {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    error_message: Option<String>,
+}
+
+#[async_trait]
+impl CredentialRefresher for BlockingOrFailingRefresher {
+    async fn refresh(&self, _req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        if let Some(msg) = &self.error_message {
+            return Err(DaemonError::RefreshFailed(msg.clone()));
+        }
+        Ok(RefreshOutcome::Refreshed(RefreshedTokenResult {
+            new_access_token: "fresh-token".to_owned(),
+            new_expires_at_unix_ms: Some(9_000_000),
+            rotated_refresh_token: None,
+        }))
     }
 }
 
@@ -120,11 +145,9 @@ async fn durable_leases_and_frozen_state_survive_daemon_restart() {
             Some("tx-persist-1")
         );
 
-        // Self-upgrade must still be blocked by the persisted frozen session!
         let upgrade_err = client.begin_self_upgrade().await.unwrap_err();
         assert!(matches!(upgrade_err, DaemonError::UpgradeBlocked(_)));
 
-        // New sessions receive strictly higher epochs than persisted high-water epoch.
         let brand_new = client
             .claim_lease(SessionId::new(33), sample_holder(3, 1003), 60_000)
             .await
@@ -148,7 +171,7 @@ async fn pluggable_provider_refresher_router_refreshes_rotates_and_applies_coold
     let anthropic_cooldown = Arc::new(StubOAuthRefresher {
         outcome: RefreshOutcome::Cooldown {
             retry_after_ms: 45_000,
-            reason: "upstream 429 retry-after".to_owned(),
+            reason: "upstream 429 retry-after with claude-rt-secret-value".to_owned(),
         },
     });
     let router = Arc::new(
@@ -179,7 +202,7 @@ async fn pluggable_provider_refresher_router_refreshes_rotates_and_applies_coold
             account_label: None,
             access_token: Some("claude-old".to_owned()),
             expires_at_unix_ms: None,
-            refresh_token: Some("claude-rt".to_owned()),
+            refresh_token: Some("claude-rt-secret-value".to_owned()),
             client_secret: None,
             dpop_private_key: None,
             metadata: json!({}),
@@ -193,7 +216,7 @@ async fn pluggable_provider_refresher_router_refreshes_rotates_and_applies_coold
             account_label: None,
             access_token: Some("unchanged".to_owned()),
             expires_at_unix_ms: None,
-            refresh_token: Some("rt".to_owned()),
+            refresh_token: Some("rt-unconfigured".to_owned()),
             client_secret: None,
             dpop_private_key: None,
             metadata: json!({}),
@@ -201,7 +224,6 @@ async fn pluggable_provider_refresher_router_refreshes_rotates_and_applies_coold
         .await
         .unwrap();
 
-    // Routed OpenAI refresh updates access token and keeps rotated refresh token strictly server-side.
     let refreshed = broker.request_refresh("acct-openai", 5_000).await.unwrap();
     assert_eq!(
         refreshed.access_token.as_deref(),
@@ -211,12 +233,15 @@ async fn pluggable_provider_refresher_router_refreshes_rotates_and_applies_coold
     let serialized = serde_json::to_string(&refreshed).unwrap();
     assert!(!serialized.contains("rotated-secret-rt-999"));
 
-    // Routed Anthropic cooldown marks the account blocked for 45s.
     let cooldown_err = broker
         .request_refresh("acct-anthropic", 10_000)
         .await
         .unwrap_err();
     assert!(matches!(cooldown_err, DaemonError::RefreshFailed(_)));
+    assert!(
+        !cooldown_err.to_string().contains("claude-rt-secret-value"),
+        "refresh cooldown error must redact stored secret material"
+    );
     let AuthSnapshotResponse::Snapshot(snap) = broker.snapshot(None, 12_000).await else {
         panic!("expected full snapshot");
     };
@@ -227,8 +252,15 @@ async fn pluggable_provider_refresher_router_refreshes_rotates_and_applies_coold
         .unwrap();
     assert!(claude.is_blocked);
     assert_eq!(claude.blocked_until_unix_ms, Some(55_000));
+    assert!(
+        !claude
+            .block_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("claude-rt-secret-value"),
+        "stored block_reason must redact secret material"
+    );
 
-    // Unconfigured provider falls back fail-closed to UnavailableRefresher.
     let fallback_err = broker
         .request_refresh("acct-unknown", 10_000)
         .await
@@ -236,8 +268,122 @@ async fn pluggable_provider_refresher_router_refreshes_rotates_and_applies_coold
     assert!(matches!(fallback_err, DaemonError::RefreshFailed(_)));
 }
 
+#[tokio::test]
+async fn auth_broker_does_not_stall_snapshot_during_refresh_and_enforces_overflow_and_bounds() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let refresher = Arc::new(BlockingOrFailingRefresher {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        error_message: Some("upstream rejected refresh_token=super-secret-rt-token-99".to_owned()),
+    });
+    let broker = Arc::new(AuthBrokerService::new(refresher));
+    broker
+        .upsert_credential(StoredCredentialInput {
+            credential_id: "acct-slow".to_owned(),
+            provider: "openai".to_owned(),
+            account_label: None,
+            access_token: Some("acc-old".to_owned()),
+            expires_at_unix_ms: None,
+            refresh_token: Some("super-secret-rt-token-99".to_owned()),
+            client_secret: None,
+            dpop_private_key: None,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let refresh_broker = Arc::clone(&broker);
+    let refresh_task =
+        tokio::spawn(async move { refresh_broker.request_refresh("acct-slow", 10_000).await });
+    started.notified().await;
+
+    // While `request_refresh` is blocked in network I/O, `snapshot` must return immediately.
+    let snap = tokio::time::timeout(Duration::from_secs(1), broker.snapshot(None, 10_000))
+        .await
+        .expect("snapshot must not stall behind an in-flight network refresh");
+    assert!(matches!(snap, AuthSnapshotResponse::Snapshot(_)));
+
+    release.notify_one();
+    let refresh_err = refresh_task.await.unwrap().unwrap_err();
+    assert!(
+        !refresh_err.to_string().contains("super-secret-rt-token-99"),
+        "error from refresher must scrub secrets before IPC"
+    );
+
+    // Overflowing retry_after_ms must clamp and still enforce cooldown rather than skipping it.
+    let overflow_broker = AuthBrokerService::new(Arc::new(StubOAuthRefresher {
+        outcome: RefreshOutcome::Cooldown {
+            retry_after_ms: u64::MAX,
+            reason: "rate limit".to_owned(),
+        },
+    }));
+    overflow_broker
+        .upsert_credential(StoredCredentialInput {
+            credential_id: "acct-ovf".to_owned(),
+            provider: "openai".to_owned(),
+            account_label: None,
+            access_token: None,
+            expires_at_unix_ms: None,
+            refresh_token: Some("rt-ovf".to_owned()),
+            client_secret: None,
+            dpop_private_key: None,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+    let _err = overflow_broker
+        .request_refresh("acct-ovf", 10_000)
+        .await
+        .unwrap_err();
+    let AuthSnapshotResponse::Snapshot(ovf_snap) = overflow_broker.snapshot(None, 10_001).await
+    else {
+        panic!("expected snapshot");
+    };
+    assert!(
+        ovf_snap.credentials[0].is_blocked,
+        "huge retry_after_ms must still enforce cooldown"
+    );
+
+    // Stored credential count is strictly bounded by MAX_STORED_CREDENTIALS.
+    let bounded_broker = AuthBrokerService::default();
+    for idx in 0..MAX_STORED_CREDENTIALS {
+        bounded_broker
+            .upsert_credential(StoredCredentialInput {
+                credential_id: format!("cred-{idx}"),
+                provider: "openai".to_owned(),
+                account_label: None,
+                access_token: None,
+                expires_at_unix_ms: None,
+                refresh_token: None,
+                client_secret: None,
+                dpop_private_key: None,
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+    }
+    let overflow_insert = bounded_broker
+        .upsert_credential(StoredCredentialInput {
+            credential_id: "cred-overflow".to_owned(),
+            provider: "openai".to_owned(),
+            account_label: None,
+            access_token: None,
+            expires_at_unix_ms: None,
+            refresh_token: None,
+            client_secret: None,
+            dpop_private_key: None,
+            metadata: json!({}),
+        })
+        .await;
+    assert!(matches!(
+        overflow_insert,
+        Err(DaemonError::InvalidArgument(_))
+    ));
+}
+
 #[test]
-fn advisory_lockfile_enforces_single_instance_and_releases_on_drop() {
+fn advisory_lockfile_enforces_single_instance_releases_on_drop_and_refuses_dirs_and_symlinks() {
     let tmp = tempfile::tempdir().unwrap();
     let lock_path = tmp.path().join("daemon.lock");
 
@@ -254,75 +400,134 @@ fn advisory_lockfile_enforces_single_instance_and_releases_on_drop() {
 
     let reacquired = DaemonLockFile::acquire(&lock_path).unwrap();
     assert_eq!(reacquired.path(), lock_path.as_path());
+    drop(reacquired);
+
+    // Directories (non-regular files) must be refused.
+    let dir_path = tmp.path().join("lock-as-dir");
+    std::fs::create_dir(&dir_path).unwrap();
+    assert!(DaemonLockFile::acquire(&dir_path).is_err());
+
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("real-target");
+        std::fs::write(&target, b"real").unwrap();
+        let link = tmp.path().join("symlink.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(DaemonLockFile::acquire(&link).is_err());
+    }
 }
 
 #[test]
-fn default_socket_path_and_auto_spawn_builder_format_detached_args() {
-    let default_sock = default_daemon_socket_path().unwrap();
-    assert!(!default_sock.as_os_str().is_empty());
+fn daemon_path_resolution_and_auto_spawn_builder_format_detached_args_losslessly() {
+    let custom_dir = resolve_daemon_dir(
+        Some("/custom/daemon/dir"),
+        Some(Path::new("/data")),
+        Some(Path::new("/home/u")),
+    )
+    .unwrap();
+    assert_eq!(custom_dir, PathBuf::from("/custom/daemon/dir"));
+
+    let data_dir =
+        resolve_daemon_dir(None, Some(Path::new("/data")), Some(Path::new("/home/u"))).unwrap();
+    assert_eq!(data_dir, PathBuf::from("/data/oms/daemon"));
+    let sock = daemon_socket_path_in(&data_dir);
+    assert!(sock.starts_with(&data_dir));
 
     let builder = DaemonAutoSpawnBuilder::new("/usr/local/bin/oms", "/tmp/oms-test/daemon.sock")
         .with_args(["daemon", "serve"])
         .with_state_db_path("/tmp/oms-test/daemon.sqlite")
         .with_idle_timeout(Duration::from_secs(300));
     let rendered = builder.rendered_args();
-    assert_eq!(
-        rendered,
-        vec![
-            "daemon",
-            "serve",
-            "--socket",
-            "/tmp/oms-test/daemon.sock",
-            "--state-db",
-            "/tmp/oms-test/daemon.sqlite",
-            "--idle-timeout-ms",
-            "300000",
-        ]
-    );
+    let expected: Vec<OsString> = [
+        "daemon",
+        "serve",
+        "--socket",
+        "/tmp/oms-test/daemon.sock",
+        "--state-db",
+        "/tmp/oms-test/daemon.sqlite",
+        "--idle-timeout-ms",
+        "300000",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    assert_eq!(rendered, expected);
     assert!(builder.build_command().is_ok());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = PathBuf::from(OsString::from_vec(b"/tmp/oms-\xff/daemon.sock".to_vec()));
+        let non_utf8_builder = DaemonAutoSpawnBuilder::new("/usr/local/bin/oms", &non_utf8);
+        let non_utf8_args = non_utf8_builder.rendered_args();
+        assert_eq!(non_utf8_args[1], non_utf8.as_os_str());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_exit_controller_respects_connections_units_mutexes_and_frozen_sessions() {
+    let controller = IdleExitController::new(Duration::from_millis(40));
+    controller.on_connection_open();
+    tokio::time::advance(Duration::from_millis(60)).await;
+    assert!(!controller.should_exit(0, false, 0));
+
+    // Closing resets last_activity atomically with decrement so elapsed is 0ms, never premature.
+    controller.on_connection_close();
+    assert!(!controller.should_exit(0, false, 0));
+
+    tokio::time::advance(Duration::from_millis(60)).await;
+    assert!(!controller.should_exit(1, false, 0));
+    assert!(!controller.should_exit(0, true, 0));
+    assert!(!controller.should_exit(0, false, 1));
+    assert!(controller.should_exit(0, false, 0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn idle_exit_controller_shuts_down_server_after_idle_window_only_when_unfrozen() {
-    let controller = IdleExitController::new(Duration::from_millis(40));
-    controller.on_connection_open();
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(!controller.should_exit(0, false));
-    controller.on_connection_close();
-    assert!(!controller.should_exit(0, false));
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(!controller.should_exit(1, false));
-    assert!(!controller.should_exit(0, true));
-    assert!(controller.should_exit(0, false));
-
+async fn idle_exit_watchdog_waits_for_active_mutex_and_closes_cleanly_once_released() {
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("idle-daemon.sock");
     let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
         .unwrap()
-        .spawn_with_idle_timeout(Some(Duration::from_millis(80)));
+        .spawn_with_idle_timeout(Some(Duration::from_millis(60)));
 
-    // Ping keeps it alive briefly, then disconnect and let the 80ms idle watchdog shut down
-    // the server without reconnecting and resetting the idle timer.
     let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
-    let _pid = client.ping().await.unwrap();
+    let mutex = client
+        .acquire_mutex("job:active", "worker-1", 60_000)
+        .await
+        .unwrap();
     drop(client);
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait briefly beyond idle_timeout: active mutex must keep daemon alive!
+    let closed_early = tokio::time::timeout(Duration::from_millis(140), handle.wait_closed()).await;
     assert!(
-        DaemonClient::connect(handle.socket_path()).await.is_err(),
-        "idle daemon should shut down automatically once idle timeout elapses"
+        closed_early.is_err(),
+        "daemon must not idle-exit while a named mutex is held"
     );
+
+    let mut client2 = DaemonClient::connect(handle.socket_path()).await.unwrap();
+    client2
+        .release_mutex("job:active", "worker-1", mutex.lease_epoch)
+        .await
+        .unwrap();
+    drop(client2);
+
+    tokio::time::timeout(Duration::from_secs(5), handle.wait_closed())
+        .await
+        .expect("idle daemon should shut down automatically once all locks and clients drain");
+    assert!(DaemonClient::connect(handle.socket_path()).await.is_err());
     handle.shutdown().await;
 }
 
 #[test]
-fn rotating_log_buffer_enforces_bounded_disk_budget_and_grep_filtering() {
+fn rotating_log_buffer_enforces_budget_preserves_reopen_offset_and_refuses_symlinks() {
     let tmp = tempfile::tempdir().unwrap();
     let log_dir = tmp.path().join("unit-logs");
     let mut buffer = RotatingLogBuffer::new(Some(log_dir.clone()), 512).unwrap();
 
     for idx in 0..40 {
-        buffer.push_line(&format!("line-{idx:02} status=ok payload=0123456789abcdef"));
+        buffer
+            .try_push_line(&format!("line-{idx:02} status=ok payload=0123456789abcdef"))
+            .unwrap();
     }
 
     let current_size = std::fs::metadata(log_dir.join("output.log")).map_or(0, |meta| meta.len());
@@ -337,11 +542,45 @@ fn rotating_log_buffer_enforces_bounded_disk_budget_and_grep_filtering() {
         "rotating disk logs must stay within bounded byte budget ({current_size} + {prev_size})"
     );
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(log_dir.join("output.log"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "rotated output.log must remain mode 0600");
+    }
+
+    // Reopening must seek to EOF and account for existing bytes instead of overwriting offset 0.
+    let prior_len = usize::try_from(current_size).unwrap();
+    let mut reopened = RotatingLogBuffer::new(Some(log_dir.clone()), 512).unwrap();
+    assert_eq!(reopened.current_file_bytes(), prior_len);
+    reopened.try_push_line("reopened-append").unwrap();
+    let disk_after = std::fs::read_to_string(log_dir.join("output.log")).unwrap();
+    assert!(disk_after.contains("reopened-append"));
+
     let grep = regex::Regex::new("line-3[5-9]").unwrap();
     let filtered = buffer.tail_lines(10, Some(&grep));
     assert_eq!(filtered.len(), 5);
     assert!(filtered.first().unwrap().contains("line-35"));
     assert!(filtered.last().unwrap().contains("line-39"));
+
+    #[cfg(unix)]
+    {
+        let sym_dir = tmp.path().join("symlink-rotation");
+        let mut sym_buf = RotatingLogBuffer::new(Some(sym_dir.clone()), 64).unwrap();
+        let outside = tmp.path().join("outside-target");
+        std::fs::write(&outside, b"do-not-overwrite").unwrap();
+        std::os::unix::fs::symlink(&outside, sym_dir.join("output.previous.log")).unwrap();
+        let err = sym_buf.try_push_line("this-line-exceeds-half-budget-to-trigger-rotation-now");
+        assert!(
+            err.is_err(),
+            "rotation must refuse symlinked output.previous.log"
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"do-not-overwrite");
+    }
 }
 
 #[test]
@@ -359,9 +598,43 @@ fn restart_policy_computes_bounded_exponential_backoff() {
     assert_eq!(on_failure.backoff_delay_ms(4, Some(1)), None);
 }
 
+#[test]
+fn proc_unit_spec_rejects_non_loopback_ssrf_hosts_and_accepts_ipv6_loopback() {
+    let mut spec = ProcUnitSpec {
+        unit_id: "probe-check".to_owned(),
+        scope_label: None,
+        program: "/bin/true".to_owned(),
+        args: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        log_dir: None,
+        readiness: ReadinessProbe::TcpPort {
+            host: "169.254.169.254".to_owned(),
+            port: 80,
+            timeout_ms: 1_000,
+        },
+        restart_policy: UnitRestartPolicy::Never,
+    };
+    assert!(spec.validate().is_err());
+
+    spec.readiness = ReadinessProbe::TcpPort {
+        host: "example.com".to_owned(),
+        port: 443,
+        timeout_ms: 1_000,
+    };
+    assert!(spec.validate().is_err());
+
+    spec.readiness = ReadinessProbe::TcpPort {
+        host: "::1".to_owned(),
+        port: 8080,
+        timeout_ms: 1_000,
+    };
+    assert!(spec.validate().is_ok());
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn proc_unit_supervisor_tracks_log_regex_and_tcp_readiness_over_ipc() {
+async fn proc_unit_supervisor_tracks_probes_isolates_env_kills_grandchildren_and_times_out() {
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("proc-daemon.sock");
     let log_root = tmp.path().join("unit-logs");
@@ -370,6 +643,22 @@ async fn proc_unit_supervisor_tracks_log_regex_and_tcp_readiness_over_ipc() {
     let handle = DaemonServer::bind(&sock_path, services).unwrap().spawn();
     let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
 
+    // IPC ProcStart must reject custom spec.log_dir overrides without creating the directory.
+    let rogue_dir = tmp.path().join("rogue-log-dir");
+    let rogue_spec = ProcUnitSpec {
+        unit_id: "rogue".to_owned(),
+        scope_label: None,
+        program: "/bin/true".to_owned(),
+        args: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        log_dir: Some(rogue_dir.clone()),
+        readiness: ReadinessProbe::None,
+        restart_policy: UnitRestartPolicy::Never,
+    };
+    assert!(client.start_unit(rogue_spec).await.is_err());
+    assert!(!rogue_dir.exists());
+
     // Bind a local TCP listener to satisfy the TCP readiness probe deterministically.
     let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_port = tcp_listener.local_addr().unwrap().port();
@@ -377,16 +666,20 @@ async fn proc_unit_supervisor_tracks_log_regex_and_tcp_readiness_over_ipc() {
         let _conn = tcp_listener.accept().await;
     });
 
+    // Spawn a unit that also spawns a background grandchild holding stdout open, emits raw
+    // non-UTF-8 bytes before READY, and prints an explicit custom env variable only.
+    let mut env = BTreeMap::new();
+    env.insert("EXPLICIT_UNIT_VAR".to_owned(), "visible-value".to_owned());
     let spec = ProcUnitSpec {
         unit_id: "web-dev".to_owned(),
         scope_label: Some("project:demo".to_owned()),
         program: "/bin/sh".to_owned(),
         args: vec![
             "-c".to_owned(),
-            "echo 'booting service'; echo 'READY listening'; sleep 30".to_owned(),
+            "printf '\\377\\376binary\\n'; echo \"EXPLICIT=$EXPLICIT_UNIT_VAR HOME_PRESENT=${HOME:+yes}\"; echo 'READY listening'; (sleep 60) & wait".to_owned(),
         ],
         cwd: None,
-        env: BTreeMap::new(),
+        env,
         log_dir: None,
         readiness: ReadinessProbe::Both {
             host: "127.0.0.1".to_owned(),
@@ -413,20 +706,70 @@ async fn proc_unit_supervisor_tracks_log_regex_and_tcp_readiness_over_ipc() {
     }
     assert!(
         ready_snapshot.ready,
-        "unit should become ready once log regex and TCP probe both match: {ready_snapshot:?}"
+        "unit should become ready even after non-UTF-8 output: {ready_snapshot:?}"
     );
     assert_eq!(ready_snapshot.status, ProcUnitStatus::Ready);
 
-    let units = client.list_units().await.unwrap();
-    assert_eq!(units.len(), 1);
-    let logs = client
+    let all_logs = client.unit_logs("web-dev", 50, None).await.unwrap();
+    assert!(
+        all_logs
+            .iter()
+            .any(|line| line.contains("EXPLICIT=visible-value HOME_PRESENT=")
+                && !line.contains("HOME_PRESENT=yes")),
+        "clean env must pass explicit vars and omit daemon ambient HOME: {all_logs:?}"
+    );
+
+    let ready_logs = client
         .unit_logs("web-dev", 50, Some("READY".to_owned()))
         .await
         .unwrap();
-    assert_eq!(logs, vec!["READY listening".to_owned()]);
+    assert_eq!(ready_logs, vec!["READY listening".to_owned()]);
 
-    let stopped = client.stop_unit("web-dev").await.unwrap();
+    // stop_unit must kill the entire process group (including grandchild holding stdout open)
+    // promptly and clear ready=false.
+    let stopped = tokio::time::timeout(Duration::from_secs(5), client.stop_unit("web-dev"))
+        .await
+        .expect("stop_unit must not hang on grandchildren holding stdio pipes")
+        .unwrap();
     assert_eq!(stopped.status, ProcUnitStatus::Stopped);
+    assert!(!stopped.ready);
+
+    // LogRegex readiness timeout must transition out of Starting to Failed (never hang forever).
+    let timeout_spec = ProcUnitSpec {
+        unit_id: "slow-start".to_owned(),
+        scope_label: None,
+        program: "/bin/sh".to_owned(),
+        args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+        cwd: None,
+        env: BTreeMap::new(),
+        log_dir: None,
+        readiness: ReadinessProbe::LogRegex {
+            pattern: "NEVER_EMITTED".to_owned(),
+            timeout_ms: 120,
+        },
+        restart_policy: UnitRestartPolicy::Never,
+    };
+    let _ = client.start_unit(timeout_spec).await.unwrap();
+    let timeout_deadline = Instant::now() + Duration::from_secs(5);
+    let mut final_timeout_snap = None;
+    while Instant::now() < timeout_deadline {
+        if let Some(snap) = client.inspect_unit("slow-start").await.unwrap() {
+            if snap.status == ProcUnitStatus::Failed {
+                final_timeout_snap = Some(snap);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let failed = final_timeout_snap.expect("LogRegex readiness timeout must mark unit Failed");
+    assert!(!failed.ready);
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("timed out")
+    );
 
     accept_task.abort();
     drop(client);
@@ -434,12 +777,12 @@ async fn proc_unit_supervisor_tracks_log_regex_and_tcp_readiness_over_ipc() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn mutex_registry_and_transcript_broker_coordinate_across_ipc_and_restart() {
+async fn mutex_registry_and_transcript_broker_coordinate_across_ipc_eviction_and_restart() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("coord.sqlite");
     let sock_path = tmp.path().join("coord.sock");
 
-    // Unit-level TTL expiry and monotonic epoch checks on MutexRegistry.
+    // Unit-level TTL expiry, monotonic epoch across eviction, and no regression to 1.
     let registry = MutexRegistry::new();
     let lock1 = registry
         .acquire("build:workspace", "sess-1", 500, 1_000)
@@ -447,7 +790,6 @@ async fn mutex_registry_and_transcript_broker_coordinate_across_ipc_and_restart(
     assert_eq!(lock1.lease_epoch, LeaseEpoch::initial());
     let conflict = registry.acquire("build:workspace", "sess-2", 500, 1_200);
     assert!(matches!(conflict, Err(DaemonError::MutexConflict(_))));
-    // After expiry, sess-2 acquires with strictly incremented epoch.
     let lock2 = registry
         .acquire("build:workspace", "sess-2", 500, 1_600)
         .unwrap();
@@ -457,15 +799,32 @@ async fn mutex_registry_and_transcript_broker_coordinate_across_ipc_and_restart(
         .unwrap();
     assert_eq!(registry.list_active(1_750).len(), 0);
 
-    // TranscriptBroker persistence across daemon restarts + workspace relocation.
+    // Fill to MAX_ACTIVE_MUTEXES with expired records, trigger eviction, and verify re-acquiring
+    // `build:workspace` strictly increases epoch instead of regressing to 1.
+    for idx in 1..MAX_ACTIVE_MUTEXES {
+        let _ = registry
+            .acquire(&format!("tmp:{idx}"), "holder", 10, 1_700)
+            .unwrap();
+    }
+    let post_eviction = registry
+        .acquire("build:workspace", "sess-3", 500, 2_000)
+        .unwrap();
+    assert!(
+        post_eviction.lease_epoch.as_u64() > lock2.lease_epoch.as_u64(),
+        "eviction must never regress mutex lease_epoch"
+    );
+
+    // TranscriptBroker persistence, field bounds, IPC workspace relocation, and durable mutexes.
+    let digest = ContentDigest::from_hex("a".repeat(64)).unwrap();
     let entry = TranscriptIndexEntry {
         session_id: SessionId::new(42),
         workspace_root: "/workspaces/old-project".to_owned(),
         title: Some("Refactor storage".to_owned()),
         message_count: 14,
         updated_at_unix_ms: 1_735_000_000_000,
-        digest_hex: "a".repeat(64),
+        digest: digest.clone(),
     };
+    let held_mutex_epoch;
     {
         let store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
         let services =
@@ -474,16 +833,24 @@ async fn mutex_registry_and_transcript_broker_coordinate_across_ipc_and_restart(
         let handle = DaemonServer::bind(&sock_path, services).unwrap().spawn();
         let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
 
-        let _lock = client
-            .acquire_mutex("repo:sync", "engine-1", 30_000)
+        let lock = client
+            .acquire_mutex("repo:sync", "engine-1", 60_000)
             .await
             .unwrap();
+        held_mutex_epoch = lock.lease_epoch;
         let inspected = client.inspect_mutex("repo:sync").await.unwrap().unwrap();
         assert_eq!(inspected.holder_id.as_deref(), Some("engine-1"));
-        client
-            .release_mutex("repo:sync", "engine-1", inspected.lease_epoch)
-            .await
-            .unwrap();
+
+        // Oversized title must be rejected (CS-37).
+        let oversized = TranscriptIndexEntry {
+            session_id: SessionId::new(99),
+            workspace_root: "/workspaces/ok".to_owned(),
+            title: Some("x".repeat(MAX_TRANSCRIPT_TITLE_BYTES + 1)),
+            message_count: 1,
+            updated_at_unix_ms: 1_735_000_000_000,
+            digest: digest.clone(),
+        };
+        assert!(client.upsert_transcript(oversized).await.is_err());
 
         let updated_id = client.upsert_transcript(entry.clone()).await.unwrap();
         assert_eq!(updated_id, SessionId::new(42));
@@ -493,22 +860,78 @@ async fn mutex_registry_and_transcript_broker_coordinate_across_ipc_and_restart(
             .unwrap();
         assert_eq!(listed, vec![entry.clone()]);
 
+        // Relocate workspace atomically over IPC.
+        let moved = client
+            .relocate_transcript_workspace("/workspaces/old-project", "/workspaces/new-project")
+            .await
+            .unwrap();
+        assert_eq!(moved, 1);
+
         drop(client);
         handle.shutdown().await;
     }
 
-    // Reopen state store and verify TranscriptBroker hydrated and can relocate workspace paths.
+    // Reopen state store and verify both durable mutex and relocated transcript survived restart.
     {
         let store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
+        let restored_mutexes = MutexRegistry::with_state_store(Arc::clone(&store)).unwrap();
+        let restored_lock = restored_mutexes.inspect("repo:sync").unwrap();
+        assert_eq!(restored_lock.holder_id.as_deref(), Some("engine-1"));
+        assert_eq!(restored_lock.lease_epoch, held_mutex_epoch);
+
         let broker = TranscriptBroker::with_state_store(store).unwrap();
-        assert_eq!(broker.get(SessionId::new(42)), Some(entry));
-        let moved = broker
-            .relocate_workspace("/workspaces/old-project", "/workspaces/new-project")
-            .unwrap();
-        assert_eq!(moved, 1);
         assert_eq!(
             broker.get(SessionId::new(42)).unwrap().workspace_root,
             "/workspaces/new-project"
+        );
+    }
+}
+
+#[test]
+fn state_store_fails_closed_on_corrupt_high_water_epoch_and_wal_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("corrupt.sqlite");
+    let store = DaemonStateStore::open(&db_path).unwrap();
+    drop(store);
+
+    // Corrupt high_water_lease_epoch directly in SQLite; save_lease must fail closed (CS-34).
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute(
+                "INSERT INTO daemon_meta (key, value) VALUES ('high_water_lease_epoch', 'not-a-number')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [],
+            )
+            .unwrap();
+    }
+    let reopened = DaemonStateStore::open(&db_path).unwrap();
+    let err = reopened.save_lease(&oms_daemon::SessionLeaseRecord {
+        lease_key: "session:1".to_owned(),
+        session_id: SessionId::new(1),
+        holder: Some(sample_holder(1, 1234)),
+        lease_epoch: LeaseEpoch::initial(),
+        expires_at_unix_ms: 99_999,
+        move_state: MoveState::Active,
+        freeze_tx_id: None,
+    });
+    assert!(
+        matches!(err, Err(DaemonError::StorageError(_))),
+        "corrupt high_water_lease_epoch must fail closed instead of resetting to 0"
+    );
+    drop(reopened);
+
+    #[cfg(unix)]
+    {
+        let sym_db = tmp.path().join("wal-symlink.sqlite");
+        let outside = tmp.path().join("outside.wal");
+        std::fs::write(&outside, b"outside").unwrap();
+        let mut wal_name = sym_db.as_os_str().to_os_string();
+        wal_name.push("-wal");
+        std::os::unix::fs::symlink(&outside, PathBuf::from(wal_name)).unwrap();
+        assert!(
+            DaemonStateStore::open(&sym_db).is_err(),
+            "DaemonStateStore::open must refuse symlinked -wal sidecar"
         );
     }
 }

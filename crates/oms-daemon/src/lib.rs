@@ -28,22 +28,25 @@ pub mod slots;
 pub mod state_store;
 
 pub use auth_broker::{
-    AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DefaultInProcessRefresher,
-    ProviderRefresherRouter, RedactedAuthSnapshot, RedactedCredentialEntry, RefreshOutcome,
-    RefreshRequest, RefreshedTokenResult, StoredCredential, StoredCredentialInput,
-    UnavailableRefresher, redact_for_wire,
+    AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DEFAULT_REFRESH_TIMEOUT,
+    DefaultInProcessRefresher, MAX_COOLDOWN_MS, MAX_STORED_CREDENTIALS, ProviderRefresherRouter,
+    RedactedAuthSnapshot, RedactedCredentialEntry, RefreshOutcome, RefreshRequest,
+    RefreshedTokenResult, StoredCredential, StoredCredentialInput, UnavailableRefresher,
+    redact_for_wire,
 };
 pub use client::DaemonClient;
 pub use coordination::{
-    MAX_ACTIVE_MUTEXES, MAX_MUTEX_NAME_LEN, MAX_TRANSCRIPT_LIST_LIMIT, MutexLeaseRecord,
+    MAX_ACTIVE_MUTEXES, MAX_MUTEX_NAME_LEN, MAX_TRANSCRIPT_ENTRIES, MAX_TRANSCRIPT_LIST_LIMIT,
+    MAX_TRANSCRIPT_TITLE_BYTES, MAX_TRANSCRIPT_WORKSPACE_ROOT_BYTES, MutexLeaseRecord,
     MutexRegistry, TranscriptBroker, TranscriptIndexEntry,
 };
 pub use error::{DaemonError, DaemonErrorCode};
 pub use leases::{LeaseHolder, MoveState, SessionLeaseRecord, SessionLeaseService};
 pub use lifecycle::{
     DAEMON_DIR_ENV, DEFAULT_AUTO_SPAWN_TIMEOUT, DaemonAutoSpawnBuilder, DaemonAutoSpawnConfig,
-    DaemonLockFile, DaemonLockInfo, IdleExitController, default_daemon_dir,
+    DaemonLockFile, DaemonLockInfo, IdleExitController, daemon_socket_path_in, default_daemon_dir,
     default_daemon_lock_path, default_daemon_socket_path, default_daemon_state_db_path,
+    resolve_daemon_dir,
 };
 pub use proc_supervisor::{
     MAX_IN_MEMORY_LOG_BYTES, MAX_IN_MEMORY_LOG_LINES, MAX_LOG_QUERY_LINES, MAX_RESTART_BACKOFF_MS,

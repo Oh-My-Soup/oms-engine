@@ -1,4 +1,4 @@
-//! Supervised `proc` unit inspection and control commands (`oms ps`, `[P1-01]`).
+//! Supervised `proc` unit inspection and control commands (`oms ps`).
 
 use std::path::Path;
 

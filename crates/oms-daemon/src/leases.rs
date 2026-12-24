@@ -67,7 +67,7 @@ pub struct SessionLeaseRecord {
 
 impl SessionLeaseRecord {
     /// Returns `true` if a holder currently holds an unexpired lease at `now_unix_ms`.
-    fn is_held_and_valid(&self, now_unix_ms: u64) -> bool {
+    pub fn is_held_and_valid(&self, now_unix_ms: u64) -> bool {
         self.holder.is_some() && now_unix_ms < self.expires_at_unix_ms
     }
 

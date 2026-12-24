@@ -2,14 +2,21 @@
 //!
 //! Security boundary (`R1`, RFC-0001 §3.2):
 //! - Secret refresh credentials (`refresh_token`, `client_secret`, `dpop_private_key`)
-//!   are held strictly inside the daemon process and NEVER leave over IPC!
+//!   are held strictly inside the daemon process and NEVER leave over IPC.
 //! - Every snapshot response passes through [`redact_for_wire`] AND uses the structurally
 //!   secret-free [`RedactedCredentialEntry`] DTO so zero secret refresh bytes can ever
 //!   appear in serialized wire payloads.
+//! - Every refresh error, cooldown reason, and re-auth reason is scrubbed against both stored
+//!   secret literals and generic credential patterns before being stored or returned (`CS-55`).
 
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
@@ -20,6 +27,24 @@ use crate::{error::DaemonError, server::whole_millis};
 /// corrected. Without this, small differences would make a new version on every read.
 const CLOCK_TOLERANCE_MS: u64 = 1_000;
 
+/// Hard upper bound on credentials stored in-daemon (`CS-37`).
+pub const MAX_STORED_CREDENTIALS: usize = 256;
+
+/// Hard upper bound on credential cooldown durations (7 days, preventing overflow bypass).
+pub const MAX_COOLDOWN_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// Default hard deadline for a single upstream [`CredentialRefresher::refresh`] call (`CS-37`).
+pub const DEFAULT_REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum byte length of sanitized cooldown/error reasons stored or returned over IPC (`CS-37`).
+const MAX_AUTH_REASON_BYTES: usize = 256;
+
+/// Maximum byte length of a `credential_id` or `provider` identifier (`CS-37`).
+const MAX_CREDENTIAL_KEY_BYTES: usize = 128;
+
+/// Minimum length of a stored secret literal scrubbed verbatim from error/cooldown strings.
+const MIN_EXACT_LITERAL_SCRUB_LEN: usize = 4;
+
 /// Canonical sensitive field names strictly stripped by [`redact_for_wire`].
 const FORBIDDEN_WIRE_KEYS: &[&str] = &[
     "refresh_token",
@@ -29,6 +54,19 @@ const FORBIDDEN_WIRE_KEYS: &[&str] = &[
     "dpop_private_key",
     "dpopprivatekey",
 ];
+
+static GENERIC_SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    let patterns = [
+        r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9\-._~+/=]{6,}",
+        r#"(?i)(?:"?(?:refresh_token|refreshtoken|access_token|accesstoken|client_secret|clientsecret|dpop_private_key|dpopprivatekey|api_key|apikey|authorization|password|secret|token)"?\s*[:=]\s*"?)([^\s"',;}{]+)"#,
+        r"\b(?:sk-[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b",
+    ];
+    patterns
+        .into_iter()
+        .filter_map(|pat| Regex::new(pat).ok())
+        .collect()
+});
 
 fn is_forbidden_wire_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
@@ -54,6 +92,77 @@ pub fn redact_for_wire(raw: &Value) -> Value {
             Value::Object(clean)
         }
     }
+}
+
+fn collect_forbidden_json_strings<'a>(
+    value: &'a Value,
+    inside_forbidden: bool,
+    out: &mut Vec<&'a str>,
+) {
+    match value {
+        Value::String(text) if inside_forbidden && text.len() >= MIN_EXACT_LITERAL_SCRUB_LEN => {
+            out.push(text.as_str());
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_forbidden_json_strings(item, inside_forbidden, out);
+            }
+        }
+        Value::Object(map) => {
+            for (key, val) in map {
+                collect_forbidden_json_strings(
+                    val,
+                    inside_forbidden || is_forbidden_wire_key(key),
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_auth_reason(raw: &str, cred: &StoredCredential) -> String {
+    let mut scrubbed = raw.to_owned();
+
+    // 1. Scrub exact known secret literals belonging to this credential (longest first).
+    let mut literals: Vec<&str> = Vec::new();
+    for field in [
+        cred.refresh_token.as_deref(),
+        cred.client_secret.as_deref(),
+        cred.dpop_private_key.as_deref(),
+        cred.access_token.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if field.len() >= MIN_EXACT_LITERAL_SCRUB_LEN {
+            literals.push(field);
+        }
+    }
+    collect_forbidden_json_strings(&cred.metadata, false, &mut literals);
+    literals.sort_by_key(|literal| std::cmp::Reverse(literal.len()));
+    for literal in literals {
+        if scrubbed.contains(literal) {
+            scrubbed = scrubbed.replace(literal, "[REDACTED]");
+        }
+    }
+
+    // 2. Scrub generic secret/token patterns so upstream error echoes cannot leak secrets.
+    for regex in GENERIC_SECRET_PATTERNS.iter() {
+        scrubbed = regex.replace_all(&scrubbed, "[REDACTED]").into_owned();
+    }
+
+    // 3. Collapse control characters and bound length (CS-37).
+    let normalized: String = scrubbed
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = normalized.trim();
+    if trimmed.len() <= MAX_AUTH_REASON_BYTES {
+        return trimmed.to_owned();
+    }
+    let cut = trimmed.floor_char_boundary(MAX_AUTH_REASON_BYTES);
+    trimmed.get(..cut).unwrap_or_default().to_owned()
 }
 
 /// Input payload used to register/update a credential inside the daemon's local credential store.
@@ -164,9 +273,9 @@ impl StoredCredential {
     /// Guarantees `refresh_token`, `client_secret`, and `dpop_private_key` are NEVER present
     /// in the returned entry or its `metadata` JSON.
     fn to_redacted_entry(&self, now_unix_ms: u64) -> RedactedCredentialEntry {
-        let is_blocked = self
-            .blocked_until_unix_ms
-            .is_some_and(|until| now_unix_ms < until);
+        let is_blocked = self.blocked_until_unix_ms.is_some_and(|until| {
+            now_unix_ms < until || (until == u64::MAX && now_unix_ms == u64::MAX)
+        });
         let has_refresh_credential = self.refresh_token.is_some()
             || self.client_secret.is_some()
             || self.dpop_private_key.is_some();
@@ -315,17 +424,14 @@ impl std::fmt::Debug for RefreshOutcome {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refreshed(tokens) => formatter.debug_tuple("Refreshed").field(tokens).finish(),
-            Self::Cooldown {
-                retry_after_ms,
-                reason,
-            } => formatter
+            Self::Cooldown { retry_after_ms, .. } => formatter
                 .debug_struct("Cooldown")
                 .field("retry_after_ms", retry_after_ms)
-                .field("reason", reason)
+                .field("reason", &"<REDACTED>")
                 .finish(),
-            Self::ReauthRequired { reason } => formatter
+            Self::ReauthRequired { .. } => formatter
                 .debug_struct("ReauthRequired")
-                .field("reason", reason)
+                .field("reason", &"<REDACTED>")
                 .finish(),
         }
     }
@@ -480,7 +586,10 @@ fn next_etag(etag: u64) -> Result<u64, DaemonError> {
 /// Centralized ETag-versioned auth broker hosting secret refresh material exclusively server-side.
 pub struct AuthBrokerService {
     inner: Mutex<BrokerInner>,
+    /// Per-credential single-flight locks so network refreshes never stall unrelated auth RPCs.
+    refresh_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     refresher: Arc<dyn CredentialRefresher>,
+    refresh_timeout: Duration,
 }
 
 impl Default for AuthBrokerService {
@@ -497,8 +606,16 @@ impl AuthBrokerService {
                 credentials: BTreeMap::new(),
                 cooldowns: BTreeMap::new(),
             }),
+            refresh_locks: Mutex::new(BTreeMap::new()),
             refresher,
+            refresh_timeout: DEFAULT_REFRESH_TIMEOUT,
         }
+    }
+
+    /// Override the maximum time a single [`CredentialRefresher::refresh`] network call may take.
+    pub const fn with_refresh_timeout(mut self, timeout: Duration) -> Self {
+        self.refresh_timeout = timeout;
+        self
     }
 
     /// Insert or replace a credential in the daemon's internal store, incrementing `etag`.
@@ -506,13 +623,24 @@ impl AuthBrokerService {
         &self,
         input: StoredCredentialInput,
     ) -> Result<u64, DaemonError> {
-        if input.credential_id.is_empty() || input.provider.is_empty() {
-            return Err(DaemonError::InvalidArgument(
-                "credential_id and provider must be non-empty".to_owned(),
-            ));
+        if input.credential_id.is_empty()
+            || input.provider.is_empty()
+            || input.credential_id.len() > MAX_CREDENTIAL_KEY_BYTES
+            || input.provider.len() > MAX_CREDENTIAL_KEY_BYTES
+        {
+            return Err(DaemonError::InvalidArgument(format!(
+                "credential_id and provider must be 1..={MAX_CREDENTIAL_KEY_BYTES} bytes"
+            )));
         }
 
         let mut guard = self.inner.lock().await;
+        if !guard.credentials.contains_key(&input.credential_id)
+            && guard.credentials.len() >= MAX_STORED_CREDENTIALS
+        {
+            return Err(DaemonError::InvalidArgument(format!(
+                "stored credential limit ({MAX_STORED_CREDENTIALS}) reached"
+            )));
+        }
         let etag = next_etag(guard.etag)?;
         let existing_refresh_count = guard
             .credentials
@@ -577,14 +705,16 @@ impl AuthBrokerService {
         let blocked_until = now_unix_ms.checked_add(cooldown_ms).ok_or_else(|| {
             DaemonError::InvalidArgument(format!("cooldown_ms {cooldown_ms} is too large"))
         })?;
+        let raw_reason = reason.into();
         let mut guard = self.inner.lock().await;
         let etag = next_etag(guard.etag)?;
         let cred = guard
             .credentials
             .get_mut(credential_id)
             .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
+        let clean_reason = sanitize_auth_reason(&raw_reason, cred);
         cred.blocked_until_unix_ms = Some(blocked_until);
-        cred.block_reason = Some(reason.into());
+        cred.block_reason = Some(clean_reason);
         guard.cooldowns.insert(
             credential_id.to_owned(),
             Cooldown {
@@ -596,29 +726,73 @@ impl AuthBrokerService {
         Ok(etag)
     }
 
+    async fn per_credential_lock(&self, credential_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.refresh_locks.lock().await;
+        Arc::clone(
+            locks
+                .entry(credential_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     /// Perform a server-side credential refresh inside the daemon using the stored secret
     /// refresh material, returning ONLY the strictly redacted [`RedactedCredentialEntry`].
+    ///
+    /// Uses a per-credential single-flight lock and releases the global broker mutex during the
+    /// bounded network refresh `.await` so unrelated auth RPCs are never stalled.
     pub async fn request_refresh(
         &self,
         credential_id: &str,
         now_unix_ms: u64,
     ) -> Result<RedactedCredentialEntry, DaemonError> {
-        // Hold broker mutex across single-flight refresh to prevent concurrent refresh stampede.
-        let mut guard = self.inner.lock().await;
-        let cred_snapshot = guard
-            .credentials
-            .get(credential_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
+        // Verify credential exists before allocating a per-credential lock entry (CS-37).
+        {
+            let guard = self.inner.lock().await;
+            if !guard.credentials.contains_key(credential_id) {
+                return Err(DaemonError::CredentialNotFound(credential_id.to_owned()));
+            }
+        }
 
-        let etag = next_etag(guard.etag)?;
-        let outcome = self
-            .refresher
-            .refresh(RefreshRequest {
-                credential: cred_snapshot,
+        let flight_lock = self.per_credential_lock(credential_id).await;
+        let _flight_guard = flight_lock.lock().await;
+
+        // Snapshot credential under a brief lock, then drop `self.inner` before awaiting I/O.
+        let cred_snapshot = {
+            let guard = self.inner.lock().await;
+            let _check_etag = next_etag(guard.etag)?;
+            guard
+                .credentials
+                .get(credential_id)
+                .cloned()
+                .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?
+        };
+
+        let refresh_result = tokio::time::timeout(
+            self.refresh_timeout,
+            self.refresher.refresh(RefreshRequest {
+                credential: cred_snapshot.clone(),
                 now_unix_ms,
-            })
-            .await?;
+            }),
+        )
+        .await;
+
+        let outcome = match refresh_result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                let sanitized = sanitize_auth_reason(&error.to_string(), &cred_snapshot);
+                return Err(DaemonError::RefreshFailed(sanitized));
+            }
+            Err(_elapsed) => {
+                return Err(DaemonError::RefreshFailed(format!(
+                    "credential `{credential_id}` refresh timed out after {}ms",
+                    self.refresh_timeout.as_millis()
+                )));
+            }
+        };
+
+        // Re-acquire global lock briefly to commit the refresh outcome or cooldown.
+        let mut guard = self.inner.lock().await;
+        let etag = next_etag(guard.etag)?;
 
         let refreshed = match outcome {
             RefreshOutcome::Refreshed(tokens) => tokens,
@@ -626,27 +800,29 @@ impl AuthBrokerService {
                 retry_after_ms,
                 reason,
             } => {
-                if let Some(blocked_until) = now_unix_ms.checked_add(retry_after_ms) {
-                    if let Some(cred) = guard.credentials.get_mut(credential_id) {
-                        cred.blocked_until_unix_ms = Some(blocked_until);
-                        cred.block_reason = Some(reason.clone());
-                    }
-                    guard.cooldowns.insert(
-                        credential_id.to_owned(),
-                        Cooldown {
-                            started: Instant::now(),
-                            length_ms: retry_after_ms,
-                        },
-                    );
-                    guard.etag = etag;
+                let clean_reason = sanitize_auth_reason(&reason, &cred_snapshot);
+                let effective_retry_ms = retry_after_ms.clamp(1, MAX_COOLDOWN_MS);
+                let blocked_until = now_unix_ms.saturating_add(effective_retry_ms);
+                if let Some(cred) = guard.credentials.get_mut(credential_id) {
+                    cred.blocked_until_unix_ms = Some(blocked_until);
+                    cred.block_reason = Some(clean_reason.clone());
                 }
+                guard.cooldowns.insert(
+                    credential_id.to_owned(),
+                    Cooldown {
+                        started: Instant::now(),
+                        length_ms: effective_retry_ms,
+                    },
+                );
+                guard.etag = etag;
                 return Err(DaemonError::RefreshFailed(format!(
-                    "credential `{credential_id}` refresh rate-limited for {retry_after_ms}ms: {reason}"
+                    "credential `{credential_id}` refresh rate-limited for {effective_retry_ms}ms: {clean_reason}"
                 )));
             }
             RefreshOutcome::ReauthRequired { reason } => {
+                let clean_reason = sanitize_auth_reason(&reason, &cred_snapshot);
                 return Err(DaemonError::RefreshFailed(format!(
-                    "credential `{credential_id}` requires re-authentication: {reason}"
+                    "credential `{credential_id}` requires re-authentication: {clean_reason}"
                 )));
             }
         };

@@ -1,12 +1,12 @@
 //! In-daemon cross-session named mutex registry (`MutexRegistry`) and workspace transcript
-//! metadata index (`TranscriptBroker`) (`[P1-01]`).
+//! metadata index (`TranscriptBroker`).
 
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use oms_contracts::{LeaseEpoch, SessionId};
+use oms_contracts::{ContentDigest, LeaseEpoch, SessionId};
 use serde::{Deserialize, Serialize};
 
 use crate::{error::DaemonError, state_store::DaemonStateStore};
@@ -16,6 +16,15 @@ pub const MAX_MUTEX_NAME_LEN: usize = 128;
 
 /// Hard maximum number of concurrent named mutex records tracked in-daemon (`CS-37`).
 pub const MAX_ACTIVE_MUTEXES: usize = 4_096;
+
+/// Hard maximum number of entries tracked in [`TranscriptBroker`] (`CS-37`).
+pub const MAX_TRANSCRIPT_ENTRIES: usize = 10_000;
+
+/// Hard maximum byte length of a transcript `workspace_root` (`CS-37`).
+pub const MAX_TRANSCRIPT_WORKSPACE_ROOT_BYTES: usize = 4_096;
+
+/// Hard maximum byte length of a transcript `title` (`CS-37`).
+pub const MAX_TRANSCRIPT_TITLE_BYTES: usize = 512;
 
 /// Hard maximum number of entries returned by a single transcript listing call (`CS-37`).
 pub const MAX_TRANSCRIPT_LIST_LIMIT: usize = 1_000;
@@ -38,9 +47,16 @@ impl MutexLeaseRecord {
     }
 }
 
-/// Safe in-daemon named cross-session lock registry with TTL expiry and monotonic lease epochs.
+struct MutexRegistryInner {
+    records: BTreeMap<String, MutexLeaseRecord>,
+    high_water_epoch: u64,
+}
+
+/// Safe in-daemon named cross-session lock registry with TTL expiry, durable persistence, and
+/// strictly monotonic lease epochs (never regressing across eviction or restart).
 pub struct MutexRegistry {
-    records: Mutex<BTreeMap<String, MutexLeaseRecord>>,
+    inner: Mutex<MutexRegistryInner>,
+    state_store: Option<Arc<DaemonStateStore>>,
 }
 
 impl Default for MutexRegistry {
@@ -50,21 +66,46 @@ impl Default for MutexRegistry {
 }
 
 impl MutexRegistry {
-    /// Construct an empty [`MutexRegistry`].
+    /// Construct an ephemeral in-memory [`MutexRegistry`].
     pub fn new() -> Self {
         Self {
-            records: Mutex::new(BTreeMap::new()),
+            inner: Mutex::new(MutexRegistryInner {
+                records: BTreeMap::new(),
+                high_water_epoch: 0,
+            }),
+            state_store: None,
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, MutexLeaseRecord>> {
-        self.records.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Construct a durable [`MutexRegistry`] backed by `state_store`, hydrating all persisted
+    /// mutex records and the monotonic high-water epoch.
+    pub fn with_state_store(state_store: Arc<DaemonStateStore>) -> Result<Self, DaemonError> {
+        let loaded = state_store.load_all_mutexes()?;
+        let persisted_hw = state_store.load_high_water_mutex_epoch()?;
+        let mut records = BTreeMap::new();
+        let mut high_water_epoch = persisted_hw.map_or(0, LeaseEpoch::as_u64);
+        for record in loaded {
+            high_water_epoch = high_water_epoch.max(record.lease_epoch.as_u64());
+            records.insert(record.name.clone(), record);
+        }
+        Ok(Self {
+            inner: Mutex::new(MutexRegistryInner {
+                records,
+                high_water_epoch,
+            }),
+            state_store: Some(state_store),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, MutexRegistryInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Acquire a named cross-session mutex for `holder_id` with duration `ttl_ms`.
     ///
     /// Re-acquiring by the same live `holder_id` renews the lease in place; attempting to acquire
     /// a mutex currently held by another unexpired holder fails with [`DaemonError::MutexConflict`].
+    /// Epochs strictly advance via `high_water_epoch` and never regress even after eviction.
     pub fn acquire(
         &self,
         name: &str,
@@ -84,48 +125,88 @@ impl MutexRegistry {
         })?;
 
         let mut guard = self.lock();
-        if let Some(existing) = guard.get_mut(name) {
-            if existing.is_held_and_valid(now_unix_ms) {
+        if let Some(existing) = guard.records.get(name) {
+            let updated = if existing.is_held_and_valid(now_unix_ms) {
                 if existing.holder_id.as_deref() == Some(holder_id) {
-                    existing.expires_at_unix_ms = expires_at;
-                    return Ok(existing.clone());
+                    let mut next = existing.clone();
+                    next.expires_at_unix_ms = expires_at;
+                    next
+                } else {
+                    return Err(DaemonError::MutexConflict(format!(
+                        "mutex `{name}` is held by {:?} (epoch {}) until {}",
+                        existing.holder_id,
+                        existing.lease_epoch.as_u64(),
+                        existing.expires_at_unix_ms
+                    )));
                 }
-                return Err(DaemonError::MutexConflict(format!(
-                    "mutex `{name}` is held by {:?} (epoch {}) until {}",
-                    existing.holder_id,
-                    existing.lease_epoch.as_u64(),
-                    existing.expires_at_unix_ms
-                )));
+            } else {
+                let base_epoch = guard.high_water_epoch.max(existing.lease_epoch.as_u64());
+                let next_epoch = LeaseEpoch::new(base_epoch)
+                    .checked_next()
+                    .map_err(|error| DaemonError::InvalidArgument(error.to_string()))?;
+                let mut next = existing.clone();
+                next.holder_id = Some(holder_id.to_owned());
+                next.lease_epoch = next_epoch;
+                next.acquired_at_unix_ms = now_unix_ms;
+                next.expires_at_unix_ms = expires_at;
+                next
+            };
+
+            let next_hw = guard.high_water_epoch.max(updated.lease_epoch.as_u64());
+            if let Some(store) = &self.state_store {
+                store.save_mutex(&updated, next_hw)?;
             }
-            let next_epoch = existing
-                .lease_epoch
-                .checked_next()
-                .map_err(|error| DaemonError::InvalidArgument(error.to_string()))?;
-            existing.holder_id = Some(holder_id.to_owned());
-            existing.lease_epoch = next_epoch;
-            existing.acquired_at_unix_ms = now_unix_ms;
-            existing.expires_at_unix_ms = expires_at;
-            return Ok(existing.clone());
+            guard.high_water_epoch = next_hw;
+            guard.records.insert(name.to_owned(), updated.clone());
+            return Ok(updated);
         }
 
-        // Reclaim expired unreferenced entries before enforcing the hard bound.
-        if guard.len() >= MAX_ACTIVE_MUTEXES {
-            guard.retain(|_, record| record.is_held_and_valid(now_unix_ms));
-            if guard.len() >= MAX_ACTIVE_MUTEXES {
+        // Reclaim expired unreferenced entries while strictly preserving `high_water_epoch`.
+        if guard.records.len() >= MAX_ACTIVE_MUTEXES {
+            let mut expired_names = Vec::new();
+            let mut max_evicted = guard.high_water_epoch;
+            for (entry_name, record) in &guard.records {
+                if !record.is_held_and_valid(now_unix_ms) {
+                    expired_names.push(entry_name.clone());
+                    max_evicted = max_evicted.max(record.lease_epoch.as_u64());
+                }
+            }
+            if !expired_names.is_empty() {
+                if let Some(store) = &self.state_store {
+                    store.evict_expired_mutexes(&expired_names, max_evicted)?;
+                }
+                guard.high_water_epoch = max_evicted;
+                for expired in &expired_names {
+                    guard.records.remove(expired);
+                }
+            }
+            if guard.records.len() >= MAX_ACTIVE_MUTEXES {
                 return Err(DaemonError::InvalidArgument(format!(
                     "active mutex limit ({MAX_ACTIVE_MUTEXES}) reached"
                 )));
             }
         }
 
+        let next_epoch = if guard.high_water_epoch == 0 {
+            LeaseEpoch::initial()
+        } else {
+            LeaseEpoch::new(guard.high_water_epoch)
+                .checked_next()
+                .map_err(|error| DaemonError::InvalidArgument(error.to_string()))?
+        };
         let record = MutexLeaseRecord {
             name: name.to_owned(),
             holder_id: Some(holder_id.to_owned()),
-            lease_epoch: LeaseEpoch::initial(),
+            lease_epoch: next_epoch,
             acquired_at_unix_ms: now_unix_ms,
             expires_at_unix_ms: expires_at,
         };
-        guard.insert(name.to_owned(), record.clone());
+        let next_hw = guard.high_water_epoch.max(next_epoch.as_u64());
+        if let Some(store) = &self.state_store {
+            store.save_mutex(&record, next_hw)?;
+        }
+        guard.high_water_epoch = next_hw;
+        guard.records.insert(name.to_owned(), record.clone());
         Ok(record)
     }
 
@@ -150,19 +231,27 @@ impl MutexRegistry {
         })?;
 
         let mut guard = self.lock();
-        let record = guard
-            .get_mut(name)
+        let existing = guard
+            .records
+            .get(name)
             .ok_or_else(|| DaemonError::MutexNotFound(name.to_owned()))?;
-        if !record.is_held_and_valid(now_unix_ms)
-            || record.holder_id.as_deref() != Some(holder_id)
-            || record.lease_epoch != lease_epoch
+        if !existing.is_held_and_valid(now_unix_ms)
+            || existing.holder_id.as_deref() != Some(holder_id)
+            || existing.lease_epoch != lease_epoch
         {
             return Err(DaemonError::StaleLeaseEpoch(format!(
                 "mutex `{name}` holder/epoch mismatch or expired"
             )));
         }
-        record.expires_at_unix_ms = expires_at;
-        Ok(record.clone())
+        let mut updated = existing.clone();
+        updated.expires_at_unix_ms = expires_at;
+        let hw = guard.high_water_epoch.max(updated.lease_epoch.as_u64());
+        if let Some(store) = &self.state_store {
+            store.save_mutex(&updated, hw)?;
+        }
+        guard.high_water_epoch = hw;
+        guard.records.insert(name.to_owned(), updated.clone());
+        Ok(updated)
     }
 
     /// Release an active mutex lease matching `(holder_id, lease_epoch)`.
@@ -176,30 +265,48 @@ impl MutexRegistry {
         validate_mutex_name(name)?;
         validate_holder_id(holder_id)?;
         let mut guard = self.lock();
-        let record = guard
-            .get_mut(name)
+        let existing = guard
+            .records
+            .get(name)
             .ok_or_else(|| DaemonError::MutexNotFound(name.to_owned()))?;
-        if !record.is_held_and_valid(now_unix_ms)
-            || record.holder_id.as_deref() != Some(holder_id)
-            || record.lease_epoch != lease_epoch
+        if !existing.is_held_and_valid(now_unix_ms)
+            || existing.holder_id.as_deref() != Some(holder_id)
+            || existing.lease_epoch != lease_epoch
         {
             return Err(DaemonError::StaleLeaseEpoch(format!(
                 "mutex `{name}` release rejected: holder/epoch mismatch or already expired"
             )));
         }
-        record.holder_id = None;
-        record.expires_at_unix_ms = now_unix_ms;
+        let mut updated = existing.clone();
+        updated.holder_id = None;
+        updated.expires_at_unix_ms = now_unix_ms;
+        let hw = guard.high_water_epoch.max(updated.lease_epoch.as_u64());
+        if let Some(store) = &self.state_store {
+            store.save_mutex(&updated, hw)?;
+        }
+        guard.high_water_epoch = hw;
+        guard.records.insert(name.to_owned(), updated);
         Ok(())
     }
 
     /// Inspect a named mutex record if known.
     pub fn inspect(&self, name: &str) -> Option<MutexLeaseRecord> {
-        self.lock().get(name).cloned()
+        self.lock().records.get(name).cloned()
+    }
+
+    /// Count currently held unexpired mutex leases at `now_unix_ms`.
+    pub fn active_count(&self, now_unix_ms: u64) -> usize {
+        self.lock()
+            .records
+            .values()
+            .filter(|record| record.is_held_and_valid(now_unix_ms))
+            .count()
     }
 
     /// List all currently held unexpired mutex records at `now_unix_ms`.
     pub fn list_active(&self, now_unix_ms: u64) -> Vec<MutexLeaseRecord> {
         self.lock()
+            .records
             .values()
             .filter(|record| record.is_held_and_valid(now_unix_ms))
             .cloned()
@@ -237,6 +344,42 @@ fn validate_holder_id(holder_id: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
+fn validate_workspace_root(root: &str, field: &str) -> Result<(), DaemonError> {
+    if root.trim().is_empty() || root.len() > MAX_TRANSCRIPT_WORKSPACE_ROOT_BYTES {
+        return Err(DaemonError::InvalidArgument(format!(
+            "{field} must be 1..={MAX_TRANSCRIPT_WORKSPACE_ROOT_BYTES} non-blank bytes"
+        )));
+    }
+    if root.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+        return Err(DaemonError::InvalidArgument(format!(
+            "{field} must not contain ASCII control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_transcript_entry(entry: &TranscriptIndexEntry) -> Result<(), DaemonError> {
+    if entry.session_id.as_u64() == 0 {
+        return Err(DaemonError::InvalidArgument(
+            "transcript session_id must be >= 1".to_owned(),
+        ));
+    }
+    validate_workspace_root(&entry.workspace_root, "transcript workspace_root")?;
+    if let Some(title) = &entry.title {
+        if title.len() > MAX_TRANSCRIPT_TITLE_BYTES {
+            return Err(DaemonError::InvalidArgument(format!(
+                "transcript title exceeds {MAX_TRANSCRIPT_TITLE_BYTES} bytes"
+            )));
+        }
+        if title.bytes().any(|byte| byte < 0x20 || byte == 0x7F) {
+            return Err(DaemonError::InvalidArgument(
+                "transcript title must not contain ASCII control characters".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Compact metadata record indexed per session by [`TranscriptBroker`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptIndexEntry {
@@ -246,7 +389,7 @@ pub struct TranscriptIndexEntry {
     pub title: Option<String>,
     pub message_count: u64,
     pub updated_at_unix_ms: u64,
-    pub digest_hex: String,
+    pub digest: ContentDigest,
 }
 
 /// Daemon-hosted cross-session transcript metadata index (optionally persisted via
@@ -274,8 +417,17 @@ impl TranscriptBroker {
     /// Construct a durable [`TranscriptBroker`] backed by `state_store`, hydrating existing rows.
     pub fn with_state_store(state_store: Arc<DaemonStateStore>) -> Result<Self, DaemonError> {
         let loaded = state_store.load_all_transcripts()?;
+        if loaded.len() > MAX_TRANSCRIPT_ENTRIES {
+            return Err(DaemonError::StorageError(format!(
+                "persisted transcript_index row count ({}) exceeds MAX_TRANSCRIPT_ENTRIES ({MAX_TRANSCRIPT_ENTRIES})",
+                loaded.len()
+            )));
+        }
         let mut entries = BTreeMap::new();
         for entry in loaded {
+            validate_transcript_entry(&entry).map_err(|error| {
+                DaemonError::StorageError(format!("corrupt persisted transcript entry: {error}"))
+            })?;
             entries.insert(entry.session_id, entry);
         }
         Ok(Self {
@@ -289,31 +441,21 @@ impl TranscriptBroker {
     }
 
     /// Insert or update a session's metadata entry in the transcript index.
+    ///
+    /// Serializes memory and SQLite writes under `self.lock()` so concurrent updates cannot
+    /// diverge between disk and memory.
     pub fn upsert(&self, entry: TranscriptIndexEntry) -> Result<(), DaemonError> {
-        if entry.session_id.as_u64() == 0 {
-            return Err(DaemonError::InvalidArgument(
-                "transcript session_id must be >= 1".to_owned(),
-            ));
-        }
-        if entry.workspace_root.trim().is_empty() {
-            return Err(DaemonError::InvalidArgument(
-                "transcript workspace_root must not be empty".to_owned(),
-            ));
-        }
-        if entry.digest_hex.len() != 64
-            || !entry
-                .digest_hex
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(DaemonError::InvalidArgument(
-                "transcript digest_hex must be 64 lowercase hex characters".to_owned(),
-            ));
+        validate_transcript_entry(&entry)?;
+        let mut guard = self.lock();
+        if !guard.contains_key(&entry.session_id) && guard.len() >= MAX_TRANSCRIPT_ENTRIES {
+            return Err(DaemonError::InvalidArgument(format!(
+                "transcript index limit ({MAX_TRANSCRIPT_ENTRIES}) reached"
+            )));
         }
         if let Some(store) = &self.state_store {
             store.upsert_transcript_entry(&entry)?;
         }
-        self.lock().insert(entry.session_id, entry);
+        guard.insert(entry.session_id, entry);
         Ok(())
     }
 
@@ -322,12 +464,13 @@ impl TranscriptBroker {
         self.lock().get(&session_id).cloned()
     }
 
-    /// Remove a session from the metadata index.
+    /// Remove a session from the metadata index atomically with SQLite.
     pub fn remove(&self, session_id: SessionId) -> Result<bool, DaemonError> {
+        let mut guard = self.lock();
         if let Some(store) = &self.state_store {
             let _removed = store.remove_transcript_entry(session_id)?;
         }
-        Ok(self.lock().remove(&session_id).is_some())
+        Ok(guard.remove(&session_id).is_some())
     }
 
     /// List indexed sessions (optionally filtered to `workspace_root`), ordered newest-first,
@@ -350,34 +493,39 @@ impl TranscriptBroker {
         items
     }
 
-    /// Relocate indexed `workspace_root` prefixes from `old_root` to `new_root`.
+    /// Atomically relocate indexed `workspace_root` prefixes from `old_root` to `new_root`
+    /// across both SQLite (in a single transaction) and in-memory state.
     pub fn relocate_workspace(&self, old_root: &str, new_root: &str) -> Result<usize, DaemonError> {
-        if old_root.trim().is_empty() || new_root.trim().is_empty() {
-            return Err(DaemonError::InvalidArgument(
-                "workspace roots must not be empty".to_owned(),
-            ));
-        }
+        validate_workspace_root(old_root, "old_root")?;
+        validate_workspace_root(new_root, "new_root")?;
+
+        let mut guard = self.lock();
         let mut updated_entries = Vec::new();
-        {
-            let mut guard = self.lock();
-            for entry in guard.values_mut() {
-                if entry.workspace_root == old_root {
-                    new_root.clone_into(&mut entry.workspace_root);
-                    updated_entries.push(entry.clone());
-                } else if let Some(suffix) = entry
+        for entry in guard.values() {
+            let relocated = if entry.workspace_root == old_root {
+                Some(new_root.to_owned())
+            } else {
+                entry
                     .workspace_root
                     .strip_prefix(old_root)
                     .filter(|rest| rest.starts_with('/') || rest.starts_with('\\'))
-                {
-                    entry.workspace_root = format!("{new_root}{suffix}");
-                    updated_entries.push(entry.clone());
-                }
+                    .map(|suffix| format!("{new_root}{suffix}"))
+            };
+            if let Some(new_workspace) = relocated {
+                validate_workspace_root(&new_workspace, "relocated workspace_root")?;
+                let mut next = entry.clone();
+                next.workspace_root = new_workspace;
+                updated_entries.push(next);
             }
         }
+
         if let Some(store) = &self.state_store {
-            for entry in &updated_entries {
-                store.upsert_transcript_entry(entry)?;
+            if !updated_entries.is_empty() {
+                store.relocate_transcript_workspaces(&updated_entries)?;
             }
+        }
+        for updated in &updated_entries {
+            guard.insert(updated.session_id, updated.clone());
         }
         Ok(updated_entries.len())
     }

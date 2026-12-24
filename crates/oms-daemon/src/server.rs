@@ -14,7 +14,7 @@ use oms_contracts::LeaseEpoch;
 use oms_platform_ipc::{LocalListener, LocalStream};
 use tokio::{
     sync::{mpsc, watch},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 
 use crate::{
@@ -87,8 +87,8 @@ impl DaemonServices {
     }
 
     /// Persistent per-user daemon services backed by a private `0600` [`DaemonStateStore`]
-    /// (so session leases, epochs, and transcript metadata survive daemon restarts) and a
-    /// pluggable [`CredentialRefresher`].
+    /// (so session leases, named mutexes, epochs, and transcript metadata survive daemon restarts)
+    /// and a pluggable [`CredentialRefresher`].
     pub fn for_user_persistent(
         state_store: Arc<DaemonStateStore>,
         refresher: Arc<dyn CredentialRefresher>,
@@ -98,13 +98,14 @@ impl DaemonServices {
             Arc::clone(&state_store),
             min_first_epoch,
         )?);
+        let mutexes = Arc::new(MutexRegistry::with_state_store(Arc::clone(&state_store))?);
         let transcripts = Arc::new(TranscriptBroker::with_state_store(state_store)?);
         Ok(Self {
             leases,
             slots: Arc::new(ProviderSlotBroker::new()),
             auth_broker: Arc::new(AuthBrokerService::new(refresher)),
             proc_units: Arc::new(ProcUnitSupervisor::new()),
-            mutexes: Arc::new(MutexRegistry::new()),
+            mutexes,
             transcripts,
         })
     }
@@ -127,6 +128,7 @@ pub struct DaemonServerHandle {
     socket_path: PathBuf,
     services: DaemonServices,
     shutdown_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
     accept_task: JoinHandle<()>,
 }
 
@@ -141,7 +143,14 @@ impl DaemonServerHandle {
         &self.services
     }
 
-    /// Gracefully stop the server. The listener removes its socket file when the accept loop ends.
+    /// Wait until the daemon server has finished shutting down (for example due to idle exit).
+    pub async fn wait_closed(&self) {
+        let mut rx = self.closed_rx.clone();
+        wait_until_true(&mut rx).await;
+    }
+
+    /// Gracefully stop the server and wait for all active connection tasks and supervised units
+    /// to finish so no SQLite or socket handles remain open.
     #[expect(
         clippy::let_underscore_must_use,
         reason = "the accept loop may already have ended"
@@ -191,10 +200,11 @@ impl DaemonServer {
     /// Spawn the accept loop with an optional idle auto-exit timeout (`IdleExitController`).
     ///
     /// When `idle_timeout` is `Some(duration)`, the daemon stops accepting and shuts down cleanly
-    /// once zero IPC clients, zero live supervised `proc` units, and zero frozen 2PC session leases
-    /// remain for `duration`.
+    /// once zero IPC clients, zero live supervised `proc` units, zero active named mutexes, and
+    /// zero frozen 2PC session leases remain for `duration`.
     pub fn spawn_with_idle_timeout(mut self, idle_timeout: Option<Duration>) -> DaemonServerHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (closed_tx, closed_rx) = watch::channel(false);
         let socket_path = self.socket_path.clone();
         let services = self.services.clone();
         let next_conn_id = Arc::new(AtomicU64::new(1));
@@ -204,19 +214,23 @@ impl DaemonServer {
 
         let idle_watchdog = idle_controller.as_ref().map(|controller| {
             let proc_units = Arc::clone(&services.proc_units);
+            let mutexes = Arc::clone(&services.mutexes);
             controller.spawn_watchdog(
                 Arc::clone(&services.leases),
                 Arc::new(move || proc_units.live_unit_count()),
+                Arc::new(move || mutexes.active_count(clock.now_unix_ms())),
                 shutdown_tx.clone(),
             )
         });
 
         let accept_task = tokio::spawn(async move {
             let mut accept_failing = false;
+            let mut conn_tasks: JoinSet<()> = JoinSet::new();
             loop {
                 tokio::select! {
                     biased;
                     () = wait_until_true(&mut shutdown_rx) => break,
+                    Some(_joined) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
                     accepted = self.listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
@@ -224,9 +238,11 @@ impl DaemonServer {
                                 let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                                 let svc = self.services.clone();
                                 let conn_shutdown = shutdown_rx.clone();
-                                let conn_idle = idle_controller.clone();
-                                tokio::spawn(async move {
-                                    let _idle_guard = conn_idle.map(ConnectionIdleGuard::open);
+                                // Enter idle guard synchronously BEFORE spawning so an accepted
+                                // client cannot race against the idle watchdog.
+                                let idle_guard = idle_controller.clone().map(ConnectionIdleGuard::open);
+                                conn_tasks.spawn(async move {
+                                    let _idle_guard = idle_guard;
                                     handle_connection(stream, conn_id, svc, conn_shutdown, clock).await;
                                 });
                             }
@@ -248,16 +264,28 @@ impl DaemonServer {
                     }
                 }
             }
+            drop(self.listener);
             if let Some(watchdog) = idle_watchdog {
                 watchdog.abort();
+                let _joined = watchdog.await;
             }
+            // Wait for every active connection task to exit cleanly (releasing any SQLite handles
+            // before shutdown returns, preventing Windows sharing violations).
+            let drain_deadline = Duration::from_secs(2);
+            let _drained = tokio::time::timeout(drain_deadline, async {
+                while conn_tasks.join_next().await.is_some() {}
+            })
+            .await;
+            conn_tasks.shutdown().await;
             self.services.proc_units.stop_all().await;
+            let _sent = closed_tx.send(true);
         });
 
         DaemonServerHandle {
             socket_path,
             services,
             shutdown_tx,
+            closed_rx,
             accept_task,
         }
     }
@@ -602,7 +630,7 @@ async fn dispatch_request(
         }),
         DaemonRequest::ProcStart { spec } => services
             .proc_units
-            .start_unit(spec)
+            .start_unit_ipc(spec)
             .map(DaemonResponse::ProcUnitStatus),
         DaemonRequest::ProcList => Ok(DaemonResponse::ProcUnitsListed {
             units: services.proc_units.list_units(),
@@ -671,6 +699,10 @@ async fn dispatch_request(
                 session_id,
                 removed,
             }),
+        DaemonRequest::TranscriptRelocateWorkspace { old_root, new_root } => services
+            .transcripts
+            .relocate_workspace(&old_root, &new_root)
+            .map(|updated_count| DaemonResponse::TranscriptWorkspaceRelocated { updated_count }),
     };
 
     match res {

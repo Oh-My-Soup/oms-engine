@@ -1,23 +1,25 @@
 //! Daemon filesystem paths, single-instance advisory lockfile, detached auto-spawn builder,
-//! and idle auto-exit timeout controller (`[P1-01]`).
+//! and idle auto-exit timeout controller.
 
 use std::{
+    ffi::OsString,
     fs::{File, TryLockError},
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use oms_confinement::ProcessTree;
 use oms_platform_user::{data_home, home_dir, private};
 use serde::{Deserialize, Serialize};
-use tokio::{process::Command, sync::watch, task::JoinHandle};
+use tokio::{process::Command, sync::watch, task::JoinHandle, time::Instant};
 
-use crate::{client::DaemonClient, error::DaemonError, leases::SessionLeaseService};
+use crate::{
+    client::DaemonClient, error::DaemonError, leases::SessionLeaseService,
+    proc_supervisor::log_buffer::open_private_regular_file,
+};
 
 /// Environment variable overriding the per-user daemon runtime directory.
 pub const DAEMON_DIR_ENV: &str = "OMS_DAEMON_DIR";
@@ -32,41 +34,58 @@ const AUTO_SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Default check interval used by [`IdleExitController::spawn_watchdog`].
 const DEFAULT_IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Resolve the default per-user runtime directory for `oms-daemon`.
-///
-/// Honors `OMS_DAEMON_DIR` when non-empty; otherwise uses `<data_home>/oms/daemon` (or
-/// `<home_dir>/.oms/run/daemon` if `data_home` is unavailable).
-pub fn default_daemon_dir() -> Result<PathBuf, DaemonError> {
-    if let Ok(custom) = std::env::var(DAEMON_DIR_ENV) {
+/// Pure path resolver for the per-user daemon runtime directory (suitable for deterministic
+/// env-independent tests, `CS-51`).
+pub fn resolve_daemon_dir(
+    env_override: Option<&str>,
+    data_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<PathBuf, DaemonError> {
+    if let Some(custom) = env_override {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return Ok(PathBuf::from(trimmed));
         }
     }
-    if let Some(data_dir) = data_home() {
-        return Ok(data_dir.join("oms").join("daemon"));
+    if let Some(dir) = data_dir {
+        return Ok(dir.join("oms").join("daemon"));
     }
-    if let Some(home) = home_dir() {
-        return Ok(home.join(".oms").join("run").join("daemon"));
+    if let Some(home_path) = home {
+        return Ok(home_path.join(".oms").join("run").join("daemon"));
     }
     Err(DaemonError::Io(
         "could not determine per-user daemon directory (set OMS_DAEMON_DIR)".to_owned(),
     ))
 }
 
+/// Resolve the per-user IPC socket / named-pipe path within a specific daemon runtime directory.
+pub fn daemon_socket_path_in(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        dir.join("daemon.sock")
+    }
+    #[cfg(not(unix))]
+    {
+        dir.join("daemon")
+    }
+}
+
+/// Resolve the default per-user runtime directory for `oms-daemon`.
+///
+/// Honors `OMS_DAEMON_DIR` when non-empty; otherwise uses `<data_home>/oms/daemon` (or
+/// `<home_dir>/.oms/run/daemon` if `data_home` is unavailable).
+pub fn default_daemon_dir() -> Result<PathBuf, DaemonError> {
+    let env_override = std::env::var(DAEMON_DIR_ENV).ok();
+    let data = data_home();
+    let home = home_dir();
+    resolve_daemon_dir(env_override.as_deref(), data.as_deref(), home.as_deref())
+}
+
 /// Resolve the default per-user IPC socket / named-pipe path for `oms-daemon`.
 ///
 /// Returns `<daemon_dir>/daemon.sock` on Unix and `<daemon_dir>/daemon` on Windows.
 pub fn default_daemon_socket_path() -> Result<PathBuf, DaemonError> {
-    let dir = default_daemon_dir()?;
-    #[cfg(unix)]
-    {
-        Ok(dir.join("daemon.sock"))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(dir.join("daemon"))
-    }
+    Ok(daemon_socket_path_in(&default_daemon_dir()?))
 }
 
 /// Resolve the default private (`0600`) SQLite state database path (`<daemon_dir>/daemon.sqlite`).
@@ -88,8 +107,8 @@ pub struct DaemonLockInfo {
 
 /// Single-instance advisory lockfile guard ensuring only one daemon owns a given runtime directory.
 ///
-/// Uses OS advisory locking (`std::fs::File::try_lock`) on a private (`0600`) non-symlink file,
-/// releasing automatically when dropped or when the process exits.
+/// Uses OS advisory locking (`std::fs::File::try_lock`) on a private (`0600`) regular non-symlink
+/// file opened without following links, releasing automatically when dropped or on process exit.
 #[derive(Debug)]
 pub struct DaemonLockFile {
     path: PathBuf,
@@ -101,7 +120,7 @@ impl DaemonLockFile {
     /// Attempt to acquire an exclusive non-blocking advisory lock at `path`.
     ///
     /// Fails closed with [`DaemonError::AlreadyRunning`] if another live process holds the lock,
-    /// and refuses symlinks.
+    /// and refuses symlinks and non-regular files without TOCTOU.
     pub fn acquire(path: impl AsRef<Path>) -> Result<Self, DaemonError> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -112,27 +131,16 @@ impl DaemonLockFile {
                         parent.display()
                     ))
                 })?;
+                private::check_owner_only(parent).map_err(|error| {
+                    DaemonError::Io(format!(
+                        "untrusted daemon lock directory `{}`: {error}",
+                        parent.display()
+                    ))
+                })?;
             }
         }
-        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(DaemonError::Io(format!(
-                "refusing to open symlinked daemon lockfile `{}`",
-                path.display()
-            )));
-        }
 
-        let mut file = private::open_or_create_file(path).map_err(|error| {
-            DaemonError::Io(format!(
-                "failed to open daemon lockfile `{}`: {error}",
-                path.display()
-            ))
-        })?;
-        private::restrict_existing(path).map_err(|error| {
-            DaemonError::Io(format!(
-                "failed to enforce 0600 permissions on daemon lockfile `{}`: {error}",
-                path.display()
-            ))
-        })?;
+        let mut file = open_private_regular_file(path)?;
 
         match file.try_lock() {
             Ok(()) => {}
@@ -256,23 +264,25 @@ impl DaemonAutoSpawnBuilder {
         &self.config
     }
 
-    /// Render the detached command-line arguments without spawning a process.
-    pub fn rendered_args(&self) -> Vec<String> {
-        let mut args = self.config.extra_args.clone();
-        args.push("--socket".to_owned());
-        args.push(self.config.socket_path.to_string_lossy().into_owned());
+    /// Render the detached command-line arguments losslessly as [`OsString`]s (preserving
+    /// non-UTF-8 filesystem paths on Unix and Windows).
+    pub fn rendered_args(&self) -> Vec<OsString> {
+        let mut args: Vec<OsString> = self.config.extra_args.iter().map(OsString::from).collect();
+        args.push(OsString::from("--socket"));
+        args.push(self.config.socket_path.as_os_str().to_os_string());
         if let Some(state_db) = &self.config.state_db_path {
-            args.push("--state-db".to_owned());
-            args.push(state_db.to_string_lossy().into_owned());
+            args.push(OsString::from("--state-db"));
+            args.push(state_db.as_os_str().to_os_string());
         }
         if let Some(idle) = self.config.idle_timeout {
-            args.push("--idle-timeout-ms".to_owned());
-            args.push(idle.as_millis().to_string());
+            args.push(OsString::from("--idle-timeout-ms"));
+            args.push(OsString::from(idle.as_millis().to_string()));
         }
         args
     }
 
-    /// Build a detached [`tokio::process::Command`] with null stdio and `kill_on_drop(false)`.
+    /// Build a detached [`tokio::process::Command`] with null stdio, `kill_on_drop(false)`,
+    /// and OS-native process-group/background detachment flags.
     pub fn build_command(&self) -> Result<Command, DaemonError> {
         if self.config.executable.as_os_str().is_empty() {
             return Err(DaemonError::InvalidArgument(
@@ -284,17 +294,37 @@ impl DaemonAutoSpawnBuilder {
                 "daemon auto-spawn socket path must not be empty".to_owned(),
             ));
         }
+        if let Some(idle) = self.config.idle_timeout {
+            if idle.is_zero() {
+                return Err(DaemonError::InvalidArgument(
+                    "daemon auto-spawn idle_timeout must be > 0".to_owned(),
+                ));
+            }
+        }
         let mut cmd = Command::new(&self.config.executable);
         cmd.args(self.rendered_args());
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::null());
         cmd.stderr(Stdio::null());
         cmd.kill_on_drop(false);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
         Ok(cmd)
     }
 
-    /// Connect to an already-running daemon on `socket_path`, or spawn one detached and wait
-    /// until it answers `Ping` (bounded by `startup_timeout`).
+    /// Connect to an already-running daemon on `socket_path`, or spawn one detached via
+    /// [`ProcessTree`] and wait until it answers `Ping` (bounded by `startup_timeout`).
+    ///
+    /// Polls `try_wait()` so an early-exiting child fails immediately (after checking whether a
+    /// concurrent daemon won the socket), and detaches the process tree only once healthy.
     pub async fn ensure_running(&self) -> Result<DaemonClient, DaemonError> {
         if let Ok(mut client) = DaemonClient::connect(&self.config.socket_path).await {
             if client.ping().await.is_ok() {
@@ -303,7 +333,7 @@ impl DaemonAutoSpawnBuilder {
         }
 
         let mut cmd = self.build_command()?;
-        let _child = cmd.spawn().map_err(|error| {
+        let mut tree = ProcessTree::spawn(&mut cmd).map_err(|error| {
             DaemonError::Io(format!(
                 "failed to auto-spawn daemon `{}`: {error}",
                 self.config.executable.display()
@@ -316,12 +346,34 @@ impl DaemonAutoSpawnBuilder {
         while Instant::now() < deadline {
             if let Ok(mut client) = DaemonClient::connect(&self.config.socket_path).await {
                 if client.ping().await.is_ok() {
+                    tree.detach().map_err(|error| {
+                        DaemonError::Io(format!("failed to detach auto-spawned daemon: {error}"))
+                    })?;
                     return Ok(client);
                 }
             }
+
+            if let Some(exit_status) = tree.try_wait().map_err(|error| {
+                DaemonError::Io(format!(
+                    "failed to poll auto-spawned daemon status: {error}"
+                ))
+            })? {
+                // Another concurrent spawner may have won the lock race; try connecting once more.
+                if let Ok(mut client) = DaemonClient::connect(&self.config.socket_path).await {
+                    if client.ping().await.is_ok() {
+                        return Ok(client);
+                    }
+                }
+                return Err(DaemonError::Io(format!(
+                    "auto-spawned daemon `{}` exited early with status {exit_status}",
+                    self.config.executable.display()
+                )));
+            }
+
             tokio::time::sleep(AUTO_SPAWN_POLL_INTERVAL).await;
         }
 
+        let _killed = tree.kill().await;
         Err(DaemonError::Io(format!(
             "auto-spawned daemon did not answer Ping on `{}` within {}ms",
             self.config.socket_path.display(),
@@ -330,13 +382,18 @@ impl DaemonAutoSpawnBuilder {
     }
 }
 
-/// Idle auto-exit controller tracking active IPC connections, supervised unit liveness, and
-/// frozen 2PC session leases so the daemon exits cleanly once completely idle.
+#[derive(Debug)]
+struct IdleState {
+    active_connections: usize,
+    last_activity: Instant,
+}
+
+/// Idle auto-exit controller tracking active IPC connections, supervised unit liveness, active
+/// named mutexes, and frozen 2PC session leases so the daemon exits cleanly once completely idle.
 #[derive(Debug)]
 pub struct IdleExitController {
     idle_timeout: Duration,
-    active_connections: AtomicUsize,
-    last_activity: Mutex<Instant>,
+    state: Mutex<IdleState>,
 }
 
 impl IdleExitController {
@@ -344,8 +401,10 @@ impl IdleExitController {
     pub fn new(idle_timeout: Duration) -> Self {
         Self {
             idle_timeout,
-            active_connections: AtomicUsize::new(0),
-            last_activity: Mutex::new(Instant::now()),
+            state: Mutex::new(IdleState {
+                active_connections: 0,
+                last_activity: Instant::now(),
+            }),
         }
     }
 
@@ -354,58 +413,64 @@ impl IdleExitController {
         self.idle_timeout
     }
 
-    /// Record a new active IPC client connection.
+    /// Record a new active IPC client connection atomically with activity timestamp update.
     pub fn on_connection_open(&self) {
-        self.active_connections.fetch_add(1, Ordering::AcqRel);
-        self.record_activity();
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.active_connections = guard.active_connections.saturating_add(1);
+        guard.last_activity = Instant::now();
     }
 
-    /// Record the closure of an IPC client connection.
+    /// Record the closure of an IPC client connection, refreshing `last_activity` atomically
+    /// with the decrement so the watchdog can never observe a 0ms premature idle timeout.
     pub fn on_connection_close(&self) {
-        let _prev =
-            self.active_connections
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    Some(count.saturating_sub(1))
-                });
-        self.record_activity();
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.last_activity = Instant::now();
+        guard.active_connections = guard.active_connections.saturating_sub(1);
     }
 
     /// Refresh the last-activity timestamp to `Instant::now()`.
     pub fn record_activity(&self) {
-        let mut guard = self
-            .last_activity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *guard = Instant::now();
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.last_activity = Instant::now();
     }
 
     /// Current number of active IPC connections.
     pub fn active_connections(&self) -> usize {
-        self.active_connections.load(Ordering::Acquire)
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_connections
     }
 
     /// Evaluate whether the daemon has been completely idle for at least `idle_timeout`.
     ///
-    /// Never triggers while connections are open, live supervised units are running, or any
-    /// session lease is frozen under 2PC move (`MoveState::Frozen`).
-    pub fn should_exit(&self, live_units: usize, has_frozen_sessions: bool) -> bool {
-        if self.active_connections() > 0 || live_units > 0 || has_frozen_sessions {
+    /// Never triggers while connections are open, live supervised units are running, any named
+    /// mutex is held, or any session lease is frozen under 2PC move (`MoveState::Frozen`).
+    pub fn should_exit(
+        &self,
+        live_units: usize,
+        has_frozen_sessions: bool,
+        active_mutexes: usize,
+    ) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.active_connections > 0
+            || live_units > 0
+            || has_frozen_sessions
+            || active_mutexes > 0
+        {
             return false;
         }
-        let elapsed = self
-            .last_activity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .elapsed();
-        elapsed >= self.idle_timeout
+        guard.last_activity.elapsed() >= self.idle_timeout
     }
 
     /// Spawn a background watchdog that triggers `shutdown_tx.send(true)` once idle timeout
-    /// elapses with zero active connections, zero live supervised units, and zero frozen leases.
+    /// elapses with zero active connections, zero live supervised units, zero active named
+    /// mutexes, and zero frozen session leases.
     pub fn spawn_watchdog(
         self: &Arc<Self>,
         leases: Arc<SessionLeaseService>,
         live_units_fn: Arc<dyn Fn() -> usize + Send + Sync>,
+        active_mutexes_fn: Arc<dyn Fn() -> usize + Send + Sync>,
         shutdown_tx: watch::Sender<bool>,
     ) -> JoinHandle<()> {
         let controller = Arc::clone(self);
@@ -429,7 +494,8 @@ impl IdleExitController {
                     () = tokio::time::sleep(check_interval) => {
                         let live_units = live_units_fn();
                         let has_frozen = leases.has_frozen_sessions();
-                        if controller.should_exit(live_units, has_frozen) {
+                        let active_mutexes = active_mutexes_fn();
+                        if controller.should_exit(live_units, has_frozen, active_mutexes) {
                             let _sent = shutdown_tx.send(true);
                             break;
                         }

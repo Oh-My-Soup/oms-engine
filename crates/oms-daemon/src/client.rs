@@ -634,4 +634,24 @@ impl DaemonClient {
             ))),
         }
     }
+
+    pub async fn relocate_transcript_workspace(
+        &mut self,
+        old_root: impl Into<String>,
+        new_root: impl Into<String>,
+    ) -> Result<usize, DaemonError> {
+        match self
+            .call(&DaemonRequest::TranscriptRelocateWorkspace {
+                old_root: old_root.into(),
+                new_root: new_root.into(),
+            })
+            .await?
+        {
+            DaemonResponse::TranscriptWorkspaceRelocated { updated_count } => Ok(updated_count),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to TranscriptRelocateWorkspace: {other:?}"
+            ))),
+        }
+    }
 }

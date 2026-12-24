@@ -325,6 +325,13 @@ pub(crate) struct DaemonServeArgs {
     /// Path to the per-user Unix domain socket (`0o600`).
     #[arg(long)]
     pub(crate) socket: PathBuf,
+    /// Optional private (`0600`) SQLite WAL state database path for durable leases and mutexes.
+    #[arg(long)]
+    pub(crate) state_db: Option<PathBuf>,
+    /// Optional idle auto-exit timeout in milliseconds once all clients, units, mutexes, and
+    /// frozen sessions drain.
+    #[arg(long)]
+    pub(crate) idle_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]

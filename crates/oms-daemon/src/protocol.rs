@@ -143,6 +143,10 @@ pub enum DaemonRequest {
     TranscriptRemove {
         session_id: SessionId,
     },
+    TranscriptRelocateWorkspace {
+        old_root: String,
+        new_root: String,
+    },
 }
 
 /// Outbound RPC response returned by [`crate::server::DaemonServer`].
@@ -208,6 +212,9 @@ pub enum DaemonResponse {
     TranscriptRemoved {
         session_id: SessionId,
         removed: bool,
+    },
+    TranscriptWorkspaceRelocated {
+        updated_count: usize,
     },
     Error {
         code: DaemonErrorCode,
