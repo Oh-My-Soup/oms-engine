@@ -9,16 +9,14 @@ use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::{
-    coordinator::{
-        TwoPhaseMoveCoordinator, load_coordinator_tx_with_reserved_conn,
-        record_abort_in_coordinator,
-    },
+    coordinator::TwoPhaseMoveCoordinator,
+    coordinator_schema::{load_coordinator_tx_with_reserved_conn, record_abort_in_coordinator},
     error::SessionMoveError,
     kernel_view::{build_committed_machine_view, build_pending_p1_machine, ensure_machine_inv},
     node_state::{
-        NodeMoveMetaWrite, NodeRole, RecordedTxOutcome, find_node_meta_by_active_tx,
-        inspect_node_session_state, load_node_move_meta_conn, record_node_tx_outcome_tx,
-        upsert_node_move_meta_tx,
+        NodeMoveMetaWrite, NodeRole, RecordedTxOutcome, bind_node_meta_coordinator_if_missing_tx,
+        coordinator_ids_compatible, find_node_meta_by_active_tx, inspect_node_session_state,
+        load_node_move_meta_conn, record_node_tx_outcome_tx, upsert_node_move_meta_tx,
     },
     snapshot::purge_session_child_rows_and_blobs_tx,
 };
@@ -50,6 +48,7 @@ pub fn abort_two_phase_move(
         )));
     }
 
+    let coordinator_id = coordinator.coordinator_id();
     let coord_pair = {
         let conn = coordinator.lock_conn()?;
         load_coordinator_tx_with_reserved_conn(&conn, tx_id.as_u64())?
@@ -69,7 +68,9 @@ pub fn abort_two_phase_move(
                 rec.expected_revision,
                 rec.snapshot_digest,
             )
-        } else if let Some((sid, meta)) = find_node_meta_by_active_tx(source, tx_id.as_u64())? {
+        } else if let Some((sid, meta)) =
+            find_node_meta_by_active_tx(source, tx_id.as_u64(), coordinator_id)?
+        {
             let peer = meta
                 .peer_node_id
                 .ok_or(SessionMoveError::Kernel(MoveKernelError::TxMismatch))?;
@@ -80,7 +81,9 @@ pub fn abort_two_phase_move(
                 meta.snapshot_revision,
                 meta.snapshot_digest,
             )
-        } else if let Some((sid, meta)) = find_node_meta_by_active_tx(dest, tx_id.as_u64())? {
+        } else if let Some((sid, meta)) =
+            find_node_meta_by_active_tx(dest, tx_id.as_u64(), coordinator_id)?
+        {
             let peer = meta
                 .peer_node_id
                 .ok_or(SessionMoveError::Kernel(MoveKernelError::TxMismatch))?;
@@ -102,7 +105,9 @@ pub fn abort_two_phase_move(
     let source_frozen_by_tx = src_obs.move_state == MoveState::PreparingMove
         && src_obs.move_tx_id == Some(tx_id.as_u64())
         && src_obs.move_meta.as_ref().is_some_and(|meta| {
-            meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64())
+            meta.role == NodeRole::Source
+                && meta.active_tx_id == Some(tx_id.as_u64())
+                && coordinator_ids_compatible(meta.coordinator_id.as_deref(), Some(coordinator_id))
         });
     // The source can be frozen after the abort was recorded: recovery ran while the move was
     // between two of its steps, or the ID of an aborted move was used again. The recorded epoch is
@@ -118,7 +123,12 @@ pub fn abort_two_phase_move(
             observed.move_state == MoveState::PreparedInbound
                 && observed.move_tx_id == Some(tx_id.as_u64())
                 && observed.move_meta.as_ref().is_some_and(|meta| {
-                    meta.role == NodeRole::Destination && meta.active_tx_id == Some(tx_id.as_u64())
+                    meta.role == NodeRole::Destination
+                        && meta.active_tx_id == Some(tx_id.as_u64())
+                        && coordinator_ids_compatible(
+                            meta.coordinator_id.as_deref(),
+                            Some(coordinator_id),
+                        )
                 })
         });
 
@@ -179,10 +189,13 @@ pub fn abort_two_phase_move(
     // Also refuse if destination is already `Active` under `tx_id`!
     if let Some(dst) = &dst_obs {
         if dst.move_state == MoveState::Active
-            && dst
-                .move_meta
-                .as_ref()
-                .is_some_and(|meta| meta.active_tx_id == Some(tx_id.as_u64()))
+            && dst.move_meta.as_ref().is_some_and(|meta| {
+                meta.active_tx_id == Some(tx_id.as_u64())
+                    && coordinator_ids_compatible(
+                        meta.coordinator_id.as_deref(),
+                        Some(coordinator_id),
+                    )
+            })
         {
             return Err(SessionMoveError::CommitAlreadyDecided {
                 tx_id: tx_id.as_u64(),
@@ -205,10 +218,13 @@ pub fn abort_two_phase_move(
                 observed.move_state == MoveState::PreparedInbound
                     && (observed.move_tx_id.is_none()
                         || observed.move_tx_id == Some(tx_id.as_u64()))
-                    && observed
-                        .move_meta
-                        .as_ref()
-                        .is_some_and(|meta| meta.active_tx_id == Some(tx_id.as_u64()))
+                    && observed.move_meta.as_ref().is_some_and(|meta| {
+                        meta.active_tx_id == Some(tx_id.as_u64())
+                            && coordinator_ids_compatible(
+                                meta.coordinator_id.as_deref(),
+                                Some(coordinator_id),
+                            )
+                    })
             });
 
             let mut machine = if src_obs.move_state == MoveState::PreparingMove {
@@ -323,12 +339,13 @@ pub fn abort_two_phase_move(
     };
 
     // Step 2: Clean staged inbound payload rows on `dest` and mark `AbortedInbound` (`lease_valid = 0`).
-    clean_and_mark_dest_aborted_inbound(dest, session_id, tx_id)?;
+    clean_and_mark_dest_aborted_inbound(dest, session_id, coordinator_id, tx_id)?;
 
     // Step 3: Restore `source` to `Active` with `lease_valid = 1` and bumped `lease_epoch`!
     let restored_header = restore_source_after_abort(
         source,
         session_id,
+        coordinator_id,
         tx_id,
         effective_writer,
         target_restored_epoch,
@@ -396,6 +413,7 @@ fn load_session_header_sync(
 fn clean_and_mark_dest_aborted_inbound(
     dest: &SqliteSessionStore,
     session_id: SessionId,
+    coordinator_id: &str,
     tx_id: MoveTxId,
 ) -> Result<(), SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
@@ -426,7 +444,9 @@ fn clean_and_mark_dest_aborted_inbound(
     let meta = load_node_move_meta_conn(&tx, session_id_i64)?;
 
     let owned_by_tx = meta.as_ref().is_some_and(|node_meta| {
-        node_meta.role == NodeRole::Destination && node_meta.active_tx_id == Some(tx_id.as_u64())
+        node_meta.role == NodeRole::Destination
+            && node_meta.active_tx_id == Some(tx_id.as_u64())
+            && coordinator_ids_compatible(node_meta.coordinator_id.as_deref(), Some(coordinator_id))
     }) && (obs_move_tx_id.is_none() || obs_move_tx_id == Some(tx_id.as_u64()));
 
     if owned_by_tx {
@@ -453,7 +473,14 @@ fn clean_and_mark_dest_aborted_inbound(
             if changed != 1 {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
             }
-            record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Aborted)?;
+            bind_node_meta_coordinator_if_missing_tx(&tx, session_id_i64, coordinator_id)?;
+            record_node_tx_outcome_tx(
+                &tx,
+                session_id,
+                coordinator_id,
+                tx_id,
+                RecordedTxOutcome::Aborted,
+            )?;
         }
     }
 
@@ -464,6 +491,7 @@ fn clean_and_mark_dest_aborted_inbound(
 fn restore_source_after_abort(
     source: &SqliteSessionStore,
     session_id: SessionId,
+    coordinator_id: &str,
     tx_id: MoveTxId,
     restored_writer: EngineId,
     restored_epoch: u64,
@@ -517,7 +545,12 @@ fn restore_source_after_abort(
         MoveState::PreparingMove => {
             // Both rows must name this transaction, so that a newer prepared move is never undone.
             let meta_matches = meta_opt.as_ref().is_some_and(|meta| {
-                meta.role == NodeRole::Source && meta.active_tx_id == Some(tx_id.as_u64())
+                meta.role == NodeRole::Source
+                    && meta.active_tx_id == Some(tx_id.as_u64())
+                    && coordinator_ids_compatible(
+                        meta.coordinator_id.as_deref(),
+                        Some(coordinator_id),
+                    )
             });
             if obs_move_tx_id != Some(tx_id.as_u64()) || !meta_matches {
                 return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
@@ -574,10 +607,17 @@ fn restore_source_after_abort(
                         snapshot_revision: meta.snapshot_revision,
                         snapshot_digest_hex: &meta.snapshot_digest_hex,
                         blob_scope_grants: None,
+                        coordinator_id: None,
                     },
                 )?;
             }
-            record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Aborted)?;
+            record_node_tx_outcome_tx(
+                &tx,
+                session_id,
+                coordinator_id,
+                tx_id,
+                RecordedTxOutcome::Aborted,
+            )?;
 
             tx.commit().map_err(sqlite_err)?;
             Ok(header)
@@ -597,7 +637,13 @@ fn restore_source_after_abort(
             // and `obs_epoch >= restored_epoch`.
             if obs_epoch >= restored_epoch {
                 if let Some(meta) = meta_opt {
-                    if meta.active_tx_id == Some(tx_id.as_u64()) {
+                    if meta.role == NodeRole::Source
+                        && meta.active_tx_id == Some(tx_id.as_u64())
+                        && coordinator_ids_compatible(
+                            meta.coordinator_id.as_deref(),
+                            Some(coordinator_id),
+                        )
+                    {
                         upsert_node_move_meta_tx(
                             &tx,
                             &NodeMoveMetaWrite {
@@ -609,6 +655,7 @@ fn restore_source_after_abort(
                                 snapshot_revision: meta.snapshot_revision,
                                 snapshot_digest_hex: &meta.snapshot_digest_hex,
                                 blob_scope_grants: None,
+                                coordinator_id: None,
                             },
                         )?;
                     }
@@ -618,7 +665,14 @@ fn restore_source_after_abort(
             }
 
             if let Some(ref meta) = meta_opt {
-                if meta.active_tx_id.is_some() && meta.active_tx_id != Some(tx_id.as_u64()) {
+                if meta.role == NodeRole::Source
+                    && meta.active_tx_id.is_some()
+                    && (meta.active_tx_id != Some(tx_id.as_u64())
+                        || !coordinator_ids_compatible(
+                            meta.coordinator_id.as_deref(),
+                            Some(coordinator_id),
+                        ))
+                {
                     return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
                 }
             }
@@ -670,10 +724,17 @@ fn restore_source_after_abort(
                         snapshot_revision: meta.snapshot_revision,
                         snapshot_digest_hex: &meta.snapshot_digest_hex,
                         blob_scope_grants: None,
+                        coordinator_id: None,
                     },
                 )?;
             }
-            record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Aborted)?;
+            record_node_tx_outcome_tx(
+                &tx,
+                session_id,
+                coordinator_id,
+                tx_id,
+                RecordedTxOutcome::Aborted,
+            )?;
 
             tx.commit().map_err(sqlite_err)?;
             Ok(header)

@@ -2603,3 +2603,327 @@ async fn ambient_destination_and_source_blob_scopes_are_excluded_during_move_rec
         );
     }
 }
+
+#[tokio::test]
+async fn fresh_coordinator_database_moves_session_back_at_tx_one_without_freezing_source() {
+    let cluster = Temp2pcCluster::new("multi_coordinator_roundtrip");
+    let coord2_path = cluster.dir.join("coordinator2.sqlite");
+    let node_a = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let node_b = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coord1 = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    let sid = SessionId::new(960);
+    let other_sid = SessionId::new(969);
+    let bid = BranchId::new(1);
+    let writer_a = EngineId::new(11);
+    let writer_b = EngineId::new(22);
+
+    seed_rich_session(&node_a, sid, bid, writer_a, LeaseEpoch::new(1)).await;
+
+    // Advance coordinator 1's transaction counter so the session move A -> B uses tx_id = 5.
+    for expected in 1..=4 {
+        let reserved = coord1
+            .reserve_next_move_tx(other_sid, NodeId::new(1), NodeId::new(2))
+            .unwrap();
+        assert_eq!(reserved, MoveTxId::new(expected));
+    }
+    let tx_5 = coord1
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    assert_eq!(tx_5, MoveTxId::new(5));
+
+    let hop1 = execute_two_phase_session_move(
+        &coord1,
+        &node_a,
+        &node_b,
+        tx_5,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_b,
+    )
+    .expect("initial move A -> B with coordinator 1 at tx 5 must succeed");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+
+    // Advance state on node_b before moving back with a brand-new coordinator database.
+    let dest_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_b,
+        expected_rev: hop1.committed_revision,
+        expected_lease_epoch: hop1.dest_active_epoch,
+    };
+    node_b
+        .update_title(&dest_fence, "updated on node B")
+        .unwrap();
+
+    // Open a fresh coordinator database (starts at tx_id = 1) and move B -> A immediately.
+    let coord2 = TwoPhaseMoveCoordinator::open(&coord2_path).unwrap();
+    let coord2_tx_1 = coord2
+        .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(1))
+        .unwrap();
+    assert_eq!(coord2_tx_1, MoveTxId::new(1));
+
+    let hop2 = execute_two_phase_session_move(
+        &coord2,
+        &node_b,
+        &node_a,
+        coord2_tx_1,
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        writer_a,
+    )
+    .expect("first move B -> A with fresh coordinator 2 at tx 1 must succeed");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::MovedOut);
+
+    let return_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_a,
+        expected_rev: hop2.committed_revision,
+        expected_lease_epoch: hop2.dest_active_epoch,
+    };
+    node_a
+        .update_title(&return_fence, "returned to node A")
+        .unwrap();
+
+    // Reopen coordinator 1 from disk: its persistent coordinator_id still rejects stale tx <= 5
+    // without freezing node_a, while allocating tx 6 moves A -> B cleanly.
+    drop(coord1);
+    let coord1_reopened = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+    for stale_tx in [MoveTxId::new(3), MoveTxId::new(5)] {
+        let err = execute_two_phase_session_move(
+            &coord1_reopened,
+            &node_a,
+            &node_b,
+            stale_tx,
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            writer_b,
+        )
+        .expect_err("reopened coordinator 1 must still reject its own superseded tx_id");
+        assert!(
+            matches!(err, SessionMoveError::CommitAlreadyDecided { .. }),
+            "expected CommitAlreadyDecided, got {err:?}"
+        );
+        assert_eq!(
+            node_a.move_state(sid).unwrap(),
+            MoveState::Active,
+            "rejecting stale tx must leave source Active"
+        );
+    }
+
+    let coord1_tx_6 = coord1_reopened
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    assert_eq!(coord1_tx_6, MoveTxId::new(6));
+    execute_two_phase_session_move(
+        &coord1_reopened,
+        &node_a,
+        &node_b,
+        coord1_tx_6,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_b,
+    )
+    .expect("reopened coordinator 1 move A -> B at tx 6 must succeed");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+
+    // Coordinator 2 still rejects replaying its own completed tx_id = 1.
+    let replay_err = execute_two_phase_session_move(
+        &coord2,
+        &node_b,
+        &node_a,
+        coord2_tx_1,
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        writer_a,
+    )
+    .expect_err("coordinator 2 must reject replaying its own tx 1");
+    assert!(
+        matches!(replay_err, SessionMoveError::CommitAlreadyDecided { .. }),
+        "expected CommitAlreadyDecided, got {replay_err:?}"
+    );
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+}
+
+#[tokio::test]
+async fn aborted_tx_on_first_coordinator_does_not_block_tx_one_on_fresh_coordinator() {
+    let node_a = SqliteSessionStore::open_in_memory().unwrap();
+    let node_b = SqliteSessionStore::open_in_memory().unwrap();
+    let coord1 = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let coord2 = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+
+    let sid = SessionId::new(961);
+    let bid = BranchId::new(1);
+    let writer_a = EngineId::new(11);
+    let writer_b = EngineId::new(22);
+
+    seed_rich_session(&node_a, sid, bid, writer_a, LeaseEpoch::new(1)).await;
+
+    // Coordinator 1 prepares both participants at tx 1 and then aborts.
+    let tx_1 = coord1
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    assert_eq!(tx_1, MoveTxId::new(1));
+    let prep = prepare_source_move_out(&node_a, tx_1, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coord1.register_pending_move(&prep).unwrap();
+    prepare_dest_move_in(&node_b, tx_1, &prep.bundle).unwrap();
+    abort_two_phase_move(&coord1, &node_a, &node_b, tx_1, writer_a).unwrap();
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::AbortedInbound);
+
+    // Coordinator 1 still rejects retrying its aborted tx 1.
+    let retry_err = execute_two_phase_session_move(
+        &coord1,
+        &node_a,
+        &node_b,
+        tx_1,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_b,
+    )
+    .expect_err("coordinator 1 must reject retrying aborted tx 1");
+    assert!(
+        matches!(retry_err, SessionMoveError::AbortAlreadyDecided { .. }),
+        "expected AbortAlreadyDecided, got {retry_err:?}"
+    );
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+
+    // Fresh coordinator 2 starts at tx 1 and succeeds cleanly without leaving node_a frozen.
+    let coord2_tx_1 = coord2
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    assert_eq!(coord2_tx_1, MoveTxId::new(1));
+    execute_two_phase_session_move(
+        &coord2,
+        &node_a,
+        &node_b,
+        coord2_tx_1,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_b,
+    )
+    .expect("fresh coordinator 2 must succeed at tx 1 despite coordinator 1's aborted tx 1");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+}
+
+#[tokio::test]
+async fn legacy_tx_history_without_coordinator_id_migrates_and_preserves_replay_fence() {
+    let cluster = Temp2pcCluster::new("legacy_tx_history_migration");
+    let sid = SessionId::new(962);
+    let bid = BranchId::new(1);
+    let writer_a = EngineId::new(11);
+    let writer_b = EngineId::new(22);
+
+    // Seed a session on node_a and move it to node_b at tx 5, then downgrade node_a's tables to
+    // the legacy schema without `coordinator_id` columns.
+    {
+        let node_a = SqliteSessionStore::open(&cluster.source_path).unwrap();
+        let node_b = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+        let coord1 = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+        seed_rich_session(&node_a, sid, bid, writer_a, LeaseEpoch::new(1)).await;
+        execute_two_phase_session_move(
+            &coord1,
+            &node_a,
+            &node_b,
+            MoveTxId::new(5),
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            writer_b,
+        )
+        .unwrap();
+    }
+
+    {
+        let raw = rusqlite::Connection::open(&cluster.source_path).unwrap();
+        raw.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE session_move_tx_history_legacy (
+                 session_id      INTEGER NOT NULL CHECK (session_id >= 1),
+                 tx_id           INTEGER NOT NULL CHECK (tx_id >= 1),
+                 outcome         TEXT NOT NULL CHECK (outcome IN ('Committed', 'Aborted', 'MovedOut')),
+                 recorded_at     INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, tx_id)
+             );
+             INSERT INTO session_move_tx_history_legacy (session_id, tx_id, outcome, recorded_at)
+                 SELECT session_id, tx_id, outcome, recorded_at FROM session_move_tx_history;
+             DROP TABLE session_move_tx_history;
+             ALTER TABLE session_move_tx_history_legacy RENAME TO session_move_tx_history;
+
+             CREATE TABLE session_move_node_state_legacy (
+                 session_id          INTEGER PRIMARY KEY,
+                 local_node_id       INTEGER NOT NULL CHECK (local_node_id >= 1),
+                 role                TEXT NOT NULL CHECK (role IN ('Source', 'Destination')),
+                 active_tx_id        INTEGER CHECK (active_tx_id IS NULL OR active_tx_id >= 1),
+                 peer_node_id        INTEGER CHECK (peer_node_id IS NULL OR peer_node_id >= 1),
+                 snapshot_revision   INTEGER NOT NULL CHECK (snapshot_revision >= 0),
+                 snapshot_digest_hex TEXT NOT NULL CHECK (length(snapshot_digest_hex) = 64),
+                 updated_at          INTEGER NOT NULL,
+                 blob_scopes_json    TEXT
+             );
+             INSERT INTO session_move_node_state_legacy
+                 SELECT session_id, local_node_id, role, active_tx_id, peer_node_id,
+                        snapshot_revision, snapshot_digest_hex, updated_at, blob_scopes_json
+                 FROM session_move_node_state;
+             DROP TABLE session_move_node_state;
+             ALTER TABLE session_move_node_state_legacy RENAME TO session_move_node_state;
+             COMMIT;",
+        )
+        .unwrap();
+    }
+
+    // Reopen migrated node_a + node_b: a stale tx_id <= 5 is blocked conservatively by the
+    // migrated legacy row (coordinator_id = ''), while tx_id = 6 succeeds cleanly.
+    let node_a = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let node_b = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coord = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    let prep_stale = prepare_source_move_out(
+        &node_b,
+        MoveTxId::new(3),
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+    )
+    .unwrap();
+    let stale_err = prepare_dest_move_in(&node_a, MoveTxId::new(3), &prep_stale.bundle)
+        .expect_err("legacy history row must continue to reject tx_id <= 5");
+    assert!(
+        matches!(
+            stale_err,
+            SessionMoveError::CommitAlreadyDecided { tx_id: 3 }
+        ),
+        "expected CommitAlreadyDecided(3), got {stale_err:?}"
+    );
+    abort_two_phase_move(&coord, &node_b, &node_a, MoveTxId::new(3), writer_b).unwrap();
+
+    let tx_6 = coord
+        .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(1))
+        .unwrap();
+    assert_eq!(tx_6, MoveTxId::new(6));
+    execute_two_phase_session_move(
+        &coord,
+        &node_b,
+        &node_a,
+        tx_6,
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        writer_a,
+    )
+    .expect("higher tx_id = 6 after legacy migration must succeed");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::MovedOut);
+}

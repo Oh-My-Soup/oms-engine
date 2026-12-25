@@ -20,7 +20,8 @@ use super::{
     error::SessionMoveError,
     kernel_view::{build_pending_p1_machine, ensure_lease_epoch, ensure_machine_inv},
     node_state::{
-        NodeMoveMetaWrite, NodeRole, check_tx_not_completed_or_superseded_conn,
+        NodeMoveMetaWrite, NodeRole, bind_node_meta_coordinator_if_missing_tx,
+        check_tx_not_completed_or_superseded_conn, coordinator_ids_compatible,
         load_node_move_meta_conn, upsert_node_move_meta_tx,
     },
     snapshot::{
@@ -92,6 +93,7 @@ pub fn prepare_source_move_out(
         source_node_id,
         dest_node_id,
         None,
+        None,
     )
 }
 
@@ -106,6 +108,7 @@ pub(super) fn freeze_source(
     source_node_id: NodeId,
     dest_node_id: NodeId,
     expected_epoch: Option<u64>,
+    coordinator_id: Option<&str>,
 ) -> Result<PreparedSourceMove, SessionMoveError> {
     if source_node_id.as_u64() == 0 || dest_node_id.as_u64() == 0 {
         return Err(SessionMoveError::InvalidBundle(
@@ -180,8 +183,12 @@ pub(super) fn freeze_source(
             || meta.active_tx_id != Some(tx_id.as_u64())
             || meta.peer_node_id != Some(dest_node_id.as_u64())
             || (obs_move_tx_id.is_some() && obs_move_tx_id != Some(tx_id.as_u64()))
+            || !coordinator_ids_compatible(meta.coordinator_id.as_deref(), coordinator_id)
         {
             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+        }
+        if let Some(cid) = coordinator_id {
+            bind_node_meta_coordinator_if_missing_tx(&tx, session_id_i64, cid)?;
         }
 
         let mut machine = build_pending_p1_machine(
@@ -246,7 +253,9 @@ pub(super) fn freeze_source(
 
     if move_state == MoveState::MovedOut {
         if let Some(meta) = &existing_meta {
-            if meta.active_tx_id == Some(tx_id.as_u64()) {
+            if coordinator_ids_compatible(meta.coordinator_id.as_deref(), coordinator_id)
+                && meta.active_tx_id == Some(tx_id.as_u64())
+            {
                 return Err(SessionMoveError::CommitAlreadyDecided {
                     tx_id: tx_id.as_u64(),
                 });
@@ -384,6 +393,7 @@ pub(super) fn freeze_source(
             snapshot_revision: observed_rev,
             snapshot_digest_hex: &bundle.snapshot_digest_hex,
             blob_scope_grants: Some(&blob_scope_grants),
+            coordinator_id,
         },
     )?;
 
@@ -411,7 +421,7 @@ pub(super) fn prepare_dest_move_in_checked(
     bundle: &SessionMoveBundle,
 ) -> Result<PreparedDestMove, SessionMoveError> {
     coordinator.validate_tx_for_dest_prepare(tx_id, bundle.header.session_id)?;
-    prepare_dest_move_in(dest, tx_id, bundle)
+    prepare_dest_move_in_inner(dest, tx_id, bundle, Some(coordinator.coordinator_id()))
 }
 
 /// Phase 1b (`Prepare Destination`): inside `BEGIN IMMEDIATE` on `dest`, verify & persist every
@@ -425,6 +435,15 @@ pub fn prepare_dest_move_in(
     dest: &SqliteSessionStore,
     tx_id: MoveTxId,
     bundle: &SessionMoveBundle,
+) -> Result<PreparedDestMove, SessionMoveError> {
+    prepare_dest_move_in_inner(dest, tx_id, bundle, None)
+}
+
+fn prepare_dest_move_in_inner(
+    dest: &SqliteSessionStore,
+    tx_id: MoveTxId,
+    bundle: &SessionMoveBundle,
+    coordinator_id: Option<&str>,
 ) -> Result<PreparedDestMove, SessionMoveError> {
     if tx_id.as_u64() == 0 || bundle.tx_id != tx_id.as_u64() {
         return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
@@ -471,7 +490,7 @@ pub fn prepare_dest_move_in(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
 
-    check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id)?;
+    check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id, coordinator_id)?;
 
     let existing_session: Option<(i64, i64, i64, String)> = tx
         .query_row(
@@ -501,8 +520,12 @@ pub fn prepare_dest_move_in(
                     || meta.local_node_id != dest_node_id.as_u64()
                     || meta.active_tx_id != Some(tx_id.as_u64())
                     || meta.peer_node_id != Some(source_node_id.as_u64())
+                    || !coordinator_ids_compatible(meta.coordinator_id.as_deref(), coordinator_id)
                 {
                     return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+                }
+                if let Some(cid) = coordinator_id {
+                    bind_node_meta_coordinator_if_missing_tx(&tx, session_id_i64, cid)?;
                 }
 
                 // Recompute both currently staged SQLite digest AND incoming retry bundle digest!
@@ -610,7 +633,9 @@ pub fn prepare_dest_move_in(
             }
             MoveState::AbortedInbound => {
                 if let Some(meta) = &existing_meta {
-                    if meta.active_tx_id == Some(tx_id.as_u64()) {
+                    if coordinator_ids_compatible(meta.coordinator_id.as_deref(), coordinator_id)
+                        && meta.active_tx_id == Some(tx_id.as_u64())
+                    {
                         return Err(SessionMoveError::AbortAlreadyDecided {
                             tx_id: tx_id.as_u64(),
                         });
@@ -621,9 +646,10 @@ pub fn prepare_dest_move_in(
             }
             MoveState::MovedOut => {
                 if let Some(meta) = &existing_meta {
-                    if meta
-                        .active_tx_id
-                        .is_some_and(|moved_tx| tx_id.as_u64() <= moved_tx)
+                    if coordinator_ids_compatible(meta.coordinator_id.as_deref(), coordinator_id)
+                        && meta
+                            .active_tx_id
+                            .is_some_and(|moved_tx| tx_id.as_u64() <= moved_tx)
                     {
                         return Err(SessionMoveError::CommitAlreadyDecided {
                             tx_id: tx_id.as_u64(),
@@ -636,6 +662,10 @@ pub fn prepare_dest_move_in(
             MoveState::Active => {
                 if let Some(meta) = &existing_meta {
                     if meta.role == NodeRole::Destination
+                        && coordinator_ids_compatible(
+                            meta.coordinator_id.as_deref(),
+                            coordinator_id,
+                        )
                         && meta.active_tx_id == Some(tx_id.as_u64())
                     {
                         return Err(SessionMoveError::CommitAlreadyDecided {
@@ -791,6 +821,7 @@ pub fn prepare_dest_move_in(
             snapshot_revision: staged_rev,
             snapshot_digest_hex: &staged_digest_hex,
             blob_scope_grants: Some(&bundle_grants),
+            coordinator_id,
         },
     )?;
 
