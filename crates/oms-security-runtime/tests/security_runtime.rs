@@ -793,6 +793,58 @@ async fn http_broker_authorized_origin_injects_credential_and_rejects_evil_origi
 }
 
 #[tokio::test]
+async fn http_broker_connects_only_through_caller_pinned_dns_and_rejects_redirecting_pins() {
+    let server = MockHttpServer::start(|_req| MockHttpResponse::ok("pinned-ok")).await;
+    let server_url = url::Url::parse(&server.origin).unwrap();
+    let port = server_url.port().unwrap();
+    let pinned_addr = format!("127.0.0.1:{port}").parse().unwrap();
+    let fake_origin = format!("http://rebind.invalid:{port}");
+    let fake_url = format!("{fake_origin}/v1/pinned");
+
+    let fence = LiveEpochFence::initial();
+    let broker = ScopedHttpCredentialBroker::new(fence.clone()).unwrap();
+    let handle = SecretHandleId::new("pinned-secret").unwrap();
+    broker
+        .register_secret(
+            BrokerSecretEntry::new(
+                handle.clone(),
+                "pinned-secret-value",
+                vec![fake_origin],
+                vec!["/v1/pinned".to_owned()],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let request = base_http_request(
+        fake_url.clone(),
+        Some(handle.clone()),
+        RedirectPolicy::DenyAll,
+        fence.current(),
+    );
+    let response = broker
+        .execute_http_pinned(request, &[pinned_addr])
+        .await
+        .unwrap();
+    assert_eq!(response.body, b"pinned-ok");
+    assert_eq!(response.final_url, fake_url);
+    assert_eq!(server.hit_count(), 1);
+
+    let redirecting_request = base_http_request(
+        format!("http://rebind.invalid:{port}/v1/pinned"),
+        Some(handle),
+        RedirectPolicy::SameOriginOnly,
+        fence.current(),
+    );
+    let err = broker
+        .execute_http_pinned(redirecting_request, &[pinned_addr])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SdkError::CapabilityDenied(_)));
+    assert_eq!(server.hit_count(), 1);
+}
+
+#[tokio::test]
 async fn http_broker_blocks_cross_origin_redirects_with_zero_evil_requests() {
     let evil_srv = MockHttpServer::start(|_req| MockHttpResponse::ok("exfiltrated")).await;
     let evil_target = evil_srv.url("/steal");
