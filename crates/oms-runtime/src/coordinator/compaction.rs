@@ -57,7 +57,7 @@ pub use summarizer::{
     LocalHandoffSummarizer, ProviderCompactionStrategy, ProviderCompactionSummarizer,
     ProviderSummaryDispatch, SummaryTokenBudget, is_context_overflow_error,
 };
-use summary_fit::build_summary_canonical_message;
+use summary_fit::{build_summary_canonical_message, dropped_notice_fits, insert_summary_in_order};
 
 /// Verified compaction summary returned by [`SessionCoordinator::compact_session`] and
 /// [`SessionCoordinator::compact_session_with_options`].
@@ -424,7 +424,7 @@ impl SessionCoordinator {
             }
         }
 
-        if dropped.is_empty() {
+        let Some(first_dropped) = dropped.first() else {
             // Every message is protected: fall back to normal budget compaction if over budget,
             // otherwise return unchanged projection cleanly.
             if !fits_hysteresis_budget(before_tokens, request.context_limit_tokens) {
@@ -449,9 +449,22 @@ impl SessionCoordinator {
                 structured_artifact: None,
                 usage: None,
             });
-        }
+        };
 
         let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+        if !dropped_notice_fits(&dropped, retained_tokens, request.context_limit_tokens) {
+            // No summary can fit next to the protected messages, so do not pay for one.
+            return self
+                .compact_to_budget(
+                    source_messages,
+                    staged,
+                    request,
+                    before_tokens,
+                    summarizer,
+                    cancel,
+                )
+                .await;
+        }
         let hysteresis_ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
         let summary_budget =
             SummaryTokenBudget::MaxTokens(hysteresis_ceiling.saturating_sub(retained_tokens));
@@ -468,43 +481,26 @@ impl SessionCoordinator {
             )
             .await?;
 
-        if let Some(first_dropped) = dropped.first() {
-            if let Ok(summary_msg) = self.fit_summary_to_hysteresis_budget(
-                &dropped,
-                &retained,
-                request,
-                retained_tokens,
-                first_dropped,
-                &mut summary_output,
-            ) {
-                let mut projection = Vec::with_capacity(retained.len().saturating_add(1));
-                projection.push(summary_msg);
-                projection.extend(retained);
-                let tokens = projection.iter().map(estimate_message_tokens).sum();
-                return Ok(Compacted {
-                    messages: projection,
-                    stage: ShakeStage::Stage3SummarizeMiddleSpan,
-                    tokens,
-                    mode: request.mode,
-                    focus: request.focus.clone(),
-                    summary_text: Some(summary_output.summary_text),
-                    structured_artifact: summary_output.structured_artifact,
-                    usage: summary_output.usage,
-                });
-            }
-        }
-
-        // If the forced summary could not fit with all protected spans, run verified stage
-        // compaction so hysteresis holds.
-        self.compact_to_budget(
-            source_messages,
-            staged,
+        let summary_msg = self.fit_summary_to_hysteresis_budget(
+            &dropped,
+            &retained,
             request,
-            before_tokens,
-            summarizer,
-            cancel,
-        )
-        .await
+            retained_tokens,
+            first_dropped,
+            &mut summary_output,
+        )?;
+        let projection = insert_summary_in_order(summary_msg, retained);
+        let tokens = projection.iter().map(estimate_message_tokens).sum();
+        Ok(Compacted {
+            messages: projection,
+            stage: ShakeStage::Stage3SummarizeMiddleSpan,
+            tokens,
+            mode: request.mode,
+            focus: request.focus.clone(),
+            summary_text: Some(summary_output.summary_text),
+            structured_artifact: summary_output.structured_artifact,
+            usage: summary_output.usage,
+        })
     }
 
     async fn build_stage3_middle_span_projection(
@@ -734,7 +730,13 @@ impl SessionCoordinator {
                 dropped_entry_ids: dropped.iter().map(|msg| msg.entry_id).collect(),
                 retained_entry_ids: retained.iter().map(|msg| msg.entry_id).collect(),
             };
-            match hook.before_commit_compaction(&ctx).await? {
+            let mut cancel_wait = cancel.clone();
+            let decision = tokio::select! {
+                biased;
+                () = cancel_wait.cancelled() => return Err(RuntimeError::Cancelled),
+                decision = hook.before_commit_compaction(&ctx) => decision?,
+            };
+            match decision {
                 HandoffCompactionDecision::Accept => {}
                 HandoffCompactionDecision::ReplaceSummary {
                     summary_text,

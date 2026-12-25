@@ -9,7 +9,7 @@
     reason = "test code"
 )]
 
-use std::fs;
+use std::{fs, path::Path};
 
 use oms_contracts::{RelativeResourcePath, ResourceHandleId};
 use oms_sdk::{
@@ -436,6 +436,52 @@ fn root_validation_rejects_trailing_slash_symlinks_uncreated_protected_dirs_and_
         .unwrap_err();
     assert!(matches!(overflow_err, SdkError::CapabilityDenied(_)));
     assert_eq!(broker.list_roots().len(), 4);
+}
+
+/// Creates `link` to a directory, which may be missing. Returns `false` on Wine, which has no links.
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).unwrap();
+    true
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) -> bool {
+    if Path::new(r"C:\windows\system32\winecfg.exe").exists() {
+        return false;
+    }
+    // A junction needs no privilege, unlike a symlink.
+    let made = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/j"])
+        .args([link, target])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    true
+}
+
+#[test]
+fn a_dangling_oms_link_protects_its_target_before_that_exists() {
+    let base = tempfile::tempdir().unwrap();
+    let home = base.path().join("home");
+    let dotfiles = home.join("dotfiles");
+    let project = home.join("project");
+    fs::create_dir_all(&dotfiles).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    if !link_dir(&dotfiles.join("oms"), &home.join(".oms")) {
+        return;
+    }
+
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&home);
+    let broker = ConfinedFsCapBroker::new(LiveEpochFence::initial());
+    let refused = broker
+        .register_extra_dirs(&[dotfiles], &policy)
+        .unwrap_err();
+    assert!(
+        matches!(refused, SdkError::CapabilityDenied(_)),
+        "{refused:?}"
+    );
+    broker.register_extra_dirs(&[project], &policy).unwrap();
 }
 
 #[tokio::test]

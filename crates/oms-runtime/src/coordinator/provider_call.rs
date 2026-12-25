@@ -431,17 +431,9 @@ impl SessionCoordinator {
         let stored_plan = self.stored_request_plan(&plan, plan_json)?;
 
         let provider = spec.provider;
-        let effective_caps = if spec.capabilities.is_empty()
-            && provider.provider_id() == self.provider.provider_id()
-        {
-            self.provider_capabilities.as_slice()
-        } else {
-            spec.capabilities.as_slice()
-        };
-
         let approval = self.authorize_provider_request_for(
             provider.provider_id(),
-            effective_caps,
+            spec.capabilities.as_slice(),
             effect_id,
             &plan.plan_digest,
         )?;

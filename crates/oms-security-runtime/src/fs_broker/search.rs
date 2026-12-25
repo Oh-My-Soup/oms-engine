@@ -51,16 +51,14 @@ const fn problem_skips_entries(reason: WalkProblemReason) -> bool {
     }
 }
 
+/// Entries that a walk may have skipped. The reasons of omitted problems are unknown, so all of them
+/// count. A number that is too high is better than hiding that a search is incomplete.
 fn count_skipped_walk_problems(problems: &[WalkProblem], omitted_problems: usize) -> u64 {
     let skipped = problems
         .iter()
         .filter(|problem| problem_skips_entries(problem.reason))
         .count();
-    let total = if skipped > 0 {
-        skipped.saturating_add(omitted_problems)
-    } else {
-        0
-    };
+    let total = skipped.saturating_add(omitted_problems);
     u64::try_from(total).unwrap_or(u64::MAX)
 }
 
@@ -493,4 +491,22 @@ fn slice_line_around_match(
     let slice = line.get(start..end).unwrap_or_default().to_owned();
     let line_truncated = start > 0 || end < line.len();
     (slice, match_col.saturating_sub(start), line_truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_walk_problems_count_even_if_the_kept_ones_skipped_nothing() {
+        let warning = WalkProblem {
+            rel_path: ".gitignore".to_owned(),
+            reason: WalkProblemReason::GitignoreInvalidRule,
+        };
+        assert_eq!(
+            count_skipped_walk_problems(std::slice::from_ref(&warning), 0),
+            0
+        );
+        assert_eq!(count_skipped_walk_problems(&[warning], 3), 3);
+    }
 }

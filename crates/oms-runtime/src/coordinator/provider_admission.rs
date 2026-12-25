@@ -41,6 +41,9 @@ pub(super) struct ProviderApproval {
 impl SessionCoordinator {
     /// Evaluate what `provider_id` + `capabilities` need through the kernel and bind the approval
     /// to the plan (used for primary, fallback, and auxiliary provider targets).
+    ///
+    /// If the session declares capabilities for its provider, every other target must declare its
+    /// own. The `admin` layer could not check a target without them.
     pub(super) fn authorize_provider_request_for(
         &self,
         provider_id: &str,
@@ -48,6 +51,11 @@ impl SessionCoordinator {
         effect_id: EffectId,
         plan_digest: &ContentDigest,
     ) -> Result<ProviderApproval, RuntimeError> {
+        if capabilities.is_empty() && !self.provider_capabilities.is_empty() {
+            return Err(RuntimeError::CapabilityDenied(format!(
+                "provider `{provider_id}` declares no capabilities, but this session restricts its provider; declare them with `with_capabilities`"
+            )));
+        }
         let layers = AuthorityLayers {
             admin: self.authority_layers.admin,
             module: CapabilitySet {

@@ -23,14 +23,15 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, ArtifactDigest, BranchId, CapabilitySpec, CompactionMode, ConnectionEpoch,
-    ContentBlock, ContentDigest, Continuation, DeliveryState, EngineEvent, EngineId,
-    ExecutionContextScope, ExecutionOwner, LeaseEpoch, LogicalCallId, MiddlewareProposal, ModuleId,
+    ApprovalSeverity, ArtifactDigest, BranchId, CanonicalMessage, CapabilitySpec, CompactionMode,
+    ConnectionEpoch, ContentBlock, ContentDigest, Continuation, DeliveryState,
+    EffectLifecycleState, EngineEvent, EngineId, ExecutionContextScope, ExecutionOwner,
+    JournalEntry, LeaseEpoch, LogicalCallId, MessageRole, MiddlewareProposal, ModuleId,
     ModuleIdentity, ModuleTransport, MountMode, NetworkProtocol, ProjectionConstraints,
     PromptContribution, PromptRegion, ProviderCallId, ProviderEvent, ProviderFinishReason,
     ProviderRequestPlan, ProviderTurnResult, PublisherId, RedirectPolicy, SchedulingClass,
-    SessionId, SpeculationClass, StoreTrustRootId, TargetTriple, TokenUsage, ToolCallSpec,
-    ToolDescriptor, ToolInvocation, ToolOutput, TrustClass,
+    SessionId, SpeculationClass, StorageFence, StoreTrustRootId, TargetTriple, TokenUsage,
+    ToolCallSpec, ToolDescriptor, ToolInvocation, ToolOutput, TrustClass, TurnId,
 };
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_provider_support::RetryPolicy;
@@ -612,6 +613,238 @@ async fn fenced_out_writer_and_denied_admin_policy_cannot_issue_provider_compact
         .expect_err("denied NetworkConnect must block outbound summarizer call");
     assert!(matches!(err_c, RuntimeError::CapabilityDenied(_)));
     assert_eq!(sum_c.seen_plans().len(), 0);
+}
+
+fn network_needs(origin: &str) -> Vec<CapabilitySpec> {
+    vec![CapabilitySpec::NetworkConnect {
+        origin: origin.to_owned(),
+        protocol: NetworkProtocol::Https,
+        redirect_policy: RedirectPolicy::DenyAll,
+    }]
+}
+
+#[tokio::test]
+async fn a_fallback_without_capabilities_is_denied_if_the_session_declares_its_own() {
+    let primary = ScriptedProvider::new("declared-primary");
+    let fallback = ScriptedProvider::new("undeclared-fallback");
+    primary.push_error_pre_delta(SdkError::TimedOut("slow".to_owned()));
+    primary.push_error_pre_delta(SdkError::TimedOut("slow".to_owned()));
+    fallback.push_text("fallback answer");
+    let target = FallbackTarget::new("fallback-model", Arc::clone(&fallback) as Arc<dyn Provider>);
+
+    let mut coord = SessionCoordinator::builder(
+        config_for(1, 120),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        Arc::clone(&primary) as Arc<dyn Provider>,
+    )
+    .with_provider_capabilities(network_needs("https://primary.example.test"))
+    .with_retry_fallback_chain(
+        RetryFallbackChain::default()
+            .with_fallback(target.clone())
+            .unwrap(),
+    )
+    .create_session()
+    .await
+    .unwrap();
+
+    let denied = coord.run_turn("one").await.unwrap_err();
+    assert!(
+        matches!(&denied, RuntimeError::CapabilityDenied(reason) if reason.contains("undeclared-fallback")),
+        "{denied:?}"
+    );
+    assert_eq!(fallback.seen_plans().len(), 0);
+
+    let declared = target.with_capabilities(network_needs("https://fallback.example.test"));
+    coord.set_retry_fallback_chain(
+        RetryFallbackChain::default()
+            .with_fallback(declared)
+            .unwrap(),
+    );
+    let answered = coord.run_turn("two").await.unwrap();
+    assert_eq!(answered.final_text, "fallback answer");
+}
+
+/// The provider ID says nothing about the origin, so a summarizer with the ID of the session's
+/// provider must not get the capabilities of that provider.
+#[tokio::test]
+async fn a_summarizer_does_not_inherit_capabilities_by_its_provider_id() {
+    let main = ScriptedProvider::new("same-id");
+    let other = ScriptedProvider::new("same-id");
+    main.push_text("one");
+    main.push_text("two");
+    other.push_text("must not be called");
+    let mut coord = SessionCoordinator::builder(
+        config_for(1, 121),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        Arc::clone(&main) as Arc<dyn Provider>,
+    )
+    .with_provider_capabilities(network_needs("https://primary.example.test"))
+    .with_provider_compaction_strategy(Arc::new(ProviderCompactionSummarizer::new(
+        Arc::clone(&other) as Arc<dyn Provider>,
+    )))
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("alpha").await.unwrap();
+    coord.run_turn("beta").await.unwrap();
+
+    let denied = coord
+        .compact_session_with_options(CompactionRequest::handoff(50_000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(denied, RuntimeError::CapabilityDenied(_)),
+        "{denied:?}"
+    );
+    assert_eq!(other.seen_plans().len(), 0);
+}
+
+#[tokio::test]
+async fn a_retry_does_not_start_if_the_failed_call_could_not_be_recorded() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new("unrecorded-failure");
+    provider.push_action(|_plan, tx| {
+        // SQLite has no room for this time, so the record of the failure is refused.
+        tx.try_send(ProviderEvent::RequestAcknowledged {
+            response_id: None,
+            acknowledged_at_unix_ms: u64::MAX,
+        })
+        .unwrap();
+        Err(SdkError::ProviderRejected {
+            status: 503,
+            retryable: true,
+            retry_after: None,
+            context_overflow: false,
+            message: "service unavailable".to_owned(),
+        })
+    });
+    provider.push_text("answer");
+
+    let mut coord = SessionCoordinator::builder(
+        config_for(1, 122),
+        store.clone(),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .with_middleware(Arc::new(StaticPromptMiddleware {
+        store: store.clone(),
+        session_id: SessionId::new(122),
+        text: "GUIDANCE".to_owned(),
+    }))
+    .with_retry_fallback_chain(RetryFallbackChain::new(
+        RetryPolicy::default()
+            .with_max_attempts(2)
+            .with_base_delay(Duration::ZERO),
+    ))
+    .create_session()
+    .await
+    .unwrap();
+
+    let unrecorded = coord.run_turn("one").await.unwrap_err();
+    assert!(
+        !matches!(
+            unrecorded,
+            RuntimeError::Sdk(SdkError::ProviderRejected { .. })
+        ),
+        "{unrecorded:?}"
+    );
+    assert_eq!(provider.seen_plans().len(), 1);
+
+    // The next run closes the open call before it sends anything.
+    assert_eq!(coord.run_turn("two").await.unwrap().final_text, "answer");
+    let open = store.load_pending_dispatches(SessionId::new(122)).unwrap();
+    assert_eq!(open.len(), 0, "{open:?}");
+}
+
+/// Append a message the way an import does, without a run.
+async fn append_message(
+    store: &SqliteSessionStore,
+    session_id: SessionId,
+    entry_id: u64,
+    role: MessageRole,
+) {
+    let header = store.load_header(session_id).await.unwrap().unwrap();
+    let fence = StorageFence {
+        session_id,
+        branch_id: BranchId::initial(),
+        writer_id: header.lease_holder,
+        expected_rev: header.revision,
+        expected_lease_epoch: header.lease_epoch,
+    };
+    let message = CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(1),
+        role,
+        content: vec![ContentBlock::Text {
+            text: format!("message {entry_id}"),
+        }],
+        created_at_unix_ms: 1_000 + entry_id,
+        injection_receipts: Vec::new(),
+    };
+    let payload_json = json!({ "kind": "test_entry", "entry_id": entry_id });
+    let journal_entry = JournalEntry {
+        journal_seq: 0,
+        session_id,
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::new(1),
+        effect_id: None,
+        logical_call_id: None,
+        state: EffectLifecycleState::Recorded,
+        payload_digest: ContentDigest::sha256_of(payload_json.to_string().as_bytes()),
+        payload_json,
+        recorded_at_unix_ms: 1_000 + entry_id,
+    };
+    store
+        .commit_exchange_atomic(&fence, message, journal_entry, Vec::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_compaction_summary_stands_where_the_messages_it_replaces_stood() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new("summary-order");
+    let session_id = SessionId::new(123);
+    let builder = || {
+        SessionCoordinator::builder(
+            config_for(1, 123),
+            store.clone(),
+            Arc::clone(&provider) as Arc<dyn Provider>,
+        )
+    };
+    drop(builder().create_session().await.unwrap());
+    for (entry_id, role) in [
+        (1, MessageRole::System),
+        (2, MessageRole::User),
+        (3, MessageRole::Assistant),
+        (4, MessageRole::System),
+        (5, MessageRole::User),
+        (6, MessageRole::Assistant),
+    ] {
+        append_message(&store, session_id, entry_id, role).await;
+    }
+
+    let (mut coord, _) = builder().recover_session(false).await.unwrap();
+    coord
+        .compact_session_with_options(CompactionRequest::local_handoff(50_000))
+        .await
+        .unwrap();
+
+    let projection: Vec<(u64, MessageRole)> = coord
+        .active_compacted_transcript()
+        .unwrap()
+        .iter()
+        .map(|message| (message.entry_id, message.role))
+        .collect();
+    assert_eq!(
+        projection,
+        [
+            (1, MessageRole::System),
+            (2, MessageRole::Developer),
+            (4, MessageRole::System),
+            (6, MessageRole::Assistant),
+        ]
+    );
 }
 
 #[tokio::test]

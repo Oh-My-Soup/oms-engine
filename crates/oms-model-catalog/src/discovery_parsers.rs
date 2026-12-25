@@ -123,12 +123,11 @@ pub fn parse_openai_models_response(
             }) {
                 model.capabilities.reasoning = true;
             }
-            if supported_params
+            // The list is complete, so a model that does not name `tools` cannot call them, even
+            // though the defaults and the bundled catalog assume that it can.
+            model.capabilities.tool_use = supported_params
                 .iter()
-                .any(|param| param.as_str() == Some("tools"))
-            {
-                model.capabilities.tool_use = true;
-            }
+                .any(|param| param.as_str() == Some("tools"));
         }
         if let Some(pricing_obj) = item.get("pricing").and_then(Value::as_object) {
             if let Some(parsed_pricing) = parse_openrouter_pricing(pricing_obj) {
