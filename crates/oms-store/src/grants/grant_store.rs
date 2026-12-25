@@ -547,18 +547,29 @@ mod tests {
                 let other = HostGrantStore::open(&db_path).unwrap();
                 let start = &start;
                 scope.spawn(move || {
-                    start.wait();
+                    let mut first_error = None;
                     for number in 0..GRANTS {
-                        other
-                            .grant(
-                                &identity(&format!("module-{writer}-{number}")),
-                                &ExecutionContextScope::UserGlobal,
-                                Vec::new(),
-                                PolicyEpoch::initial(),
-                                None,
-                            )
-                            .unwrap();
+                        // Start every round together so all writers contend on each round and no
+                        // writer can loop ahead and starve the others behind SQLite's polling busy
+                        // handler on slow disks.
+                        start.wait();
+                        if first_error.is_some() {
+                            continue;
+                        }
+                        if let Err(error) = other.grant(
+                            &identity(&format!("module-{writer}-{number}")),
+                            &ExecutionContextScope::UserGlobal,
+                            Vec::new(),
+                            PolicyEpoch::initial(),
+                            None,
+                        ) {
+                            first_error = Some(error);
+                        }
                     }
+                    assert!(
+                        first_error.is_none(),
+                        "writer {writer} failed: {first_error:?}"
+                    );
                 });
             }
         });
