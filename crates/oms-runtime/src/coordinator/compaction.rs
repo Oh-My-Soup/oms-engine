@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use super::{
     events::publish_event,
     session::{SessionCoordinator, now_unix_ms},
+    turn::accumulate_usage,
 };
 use crate::{
     error::RuntimeError,
@@ -155,6 +156,21 @@ impl SessionCoordinator {
     /// Cooperative-cancellable variant of [`Self::compact_session_with_options`].
     pub async fn compact_session_with_options_cancellable(
         &mut self,
+        mut request: CompactionRequest,
+        cancel: CancelSignal,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.apply_manual_policy(&mut request);
+        self.compact_with_configured_summarizer(request, cancel)
+            .await
+    }
+
+    /// A caller can only force a compaction below the hysteresis budget if the policy allows it.
+    fn apply_manual_policy(&self, request: &mut CompactionRequest) {
+        request.force_below_hysteresis &= self.compaction_policy.allow_manual_below_hysteresis;
+    }
+
+    async fn compact_with_configured_summarizer(
+        &mut self,
         request: CompactionRequest,
         cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
@@ -201,10 +217,11 @@ impl SessionCoordinator {
     /// Cooperative-cancellable variant of [`Self::compact_session_with_summarizer`].
     pub async fn compact_session_with_summarizer_cancellable(
         &mut self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         summarizer: &dyn CompactionSummarizer,
         cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
+        self.apply_manual_policy(&mut request);
         self.compact_session_with_backend_cancellable(
             request,
             SummarizerBackend::Local(summarizer),
@@ -216,10 +233,11 @@ impl SessionCoordinator {
     /// Execute compaction using an explicit caller-supplied [`ProviderCompactionStrategy`].
     pub async fn compact_session_with_provider_strategy_cancellable(
         &mut self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         strategy: &dyn ProviderCompactionStrategy,
         cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
+        self.apply_manual_policy(&mut request);
         self.compact_session_with_backend_cancellable(
             request,
             SummarizerBackend::Provider(strategy),
@@ -279,7 +297,6 @@ impl SessionCoordinator {
         })?;
 
         let force_summarize = request.force_below_hysteresis
-            && self.compaction_policy.allow_manual_below_hysteresis
             && matches!(
                 request.mode,
                 CompactionMode::Soft | CompactionMode::Handoff | CompactionMode::LocalHandoff
@@ -723,7 +740,7 @@ impl SessionCoordinator {
                 )?;
                 let timeout = self.compaction_policy.summary_timeout;
                 let mut cancel_wait = cancel.clone();
-                tokio::select! {
+                let output = tokio::select! {
                     biased;
                     () = cancel_wait.cancelled() => return Err(RuntimeError::Cancelled),
                     () = tokio::time::sleep(timeout) => {
@@ -733,7 +750,11 @@ impl SessionCoordinator {
                         ))));
                     }
                     res = local.summarize(summary_req, cancel.clone()) => res?,
+                };
+                if let Some(usage) = output.usage {
+                    accumulate_usage(&mut self.summary_usage, usage);
                 }
+                output
             }
         };
         output.summary_text = self.redact_str(&output.summary_text);

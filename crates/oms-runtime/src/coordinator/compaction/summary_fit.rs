@@ -94,7 +94,8 @@ impl SessionCoordinator {
             first_dropped.entry_id,
             first_dropped.turn_id,
         );
-        if fits(&initial_msg) {
+        // A blank summary would hide the dropped messages from the model.
+        if !generated.summary_text.trim().is_empty() && fits(&initial_msg) {
             return Ok(initial_msg);
         }
 

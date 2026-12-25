@@ -254,14 +254,44 @@ impl SessionCoordinator {
             })
             .await?;
 
-        self.change_session(move |store, fence| {
-            let mut activate_fence = fence.clone();
-            activate_fence.branch_id = new_branch_id;
-            Ok(((), store.activate_branch(&activate_fence)?))
-        })
-        .await?;
+        // The copy of a compaction epoch has taken a number of the journal. If the caller drops this
+        // future now, the next run has to read it again.
+        self.needs_reconciliation = true;
 
-        // Switch coordinator state cleanly onto `new_branch_id` and reload its canonical prefix.
+        let mut transcript = self
+            .store
+            .load_transcript(self.session_id, new_branch_id)
+            .await?;
+        for message in &mut transcript {
+            message.content = self.redact_content_blocks(std::mem::take(&mut message.content));
+        }
+        let journal = self.store.load_journal(self.session_id).await?;
+        let max_journal_seq = journal
+            .iter()
+            .map(|entry| entry.journal_seq)
+            .max()
+            .unwrap_or(0);
+        let replay_attachments = self
+            .store
+            .load_replay_attachments(self.session_id, new_branch_id)?;
+        let reset_after_entry_id = self
+            .store
+            .latest_reset_boundary(&self.session_id, &new_branch_id)?
+            .map_or(0, |boundary| boundary.after_entry_id);
+        let last_entry_id = transcript.last().map(|message| message.entry_id);
+        let next_entry_id = last_entry_id
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+        self.bump_planner_cache_epoch()?;
+
+        // From here on nothing waits, so a caller that drops this future cannot leave the storage on
+        // the new branch and this coordinator on the old history.
+        let mut activate_fence = self.storage_fence();
+        activate_fence.branch_id = new_branch_id;
+        self.observed_rev = self.store.activate_branch(&activate_fence)?;
+        self.needs_reconciliation = false;
+
         self.branch_id = new_branch_id;
         if let ExecutionContextScope::Session {
             session_id,
@@ -273,43 +303,15 @@ impl SessionCoordinator {
                 branch_id: new_branch_id,
             };
         }
-
-        let reloaded_transcript = self
-            .store
-            .load_transcript(self.session_id, new_branch_id)
-            .await?;
-        let journal = self.store.load_journal(self.session_id).await?;
-        let max_journal_seq = journal
-            .iter()
-            .map(|entry| entry.journal_seq)
-            .max()
-            .unwrap_or(0);
         self.next_journal_seq = self.next_journal_seq.max(max_journal_seq.saturating_add(1));
-
-        self.transcript = reloaded_transcript
-            .into_iter()
-            .map(|mut msg| {
-                msg.content = self.redact_content_blocks(msg.content);
-                msg
-            })
-            .collect();
-        self.last_entry_id = self.transcript.last().map(|msg| msg.entry_id);
-        self.next_entry_id = self
-            .last_entry_id
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
-        self.replay_attachments = self
-            .store
-            .load_replay_attachments(self.session_id, new_branch_id)?;
+        self.transcript = transcript;
+        self.last_entry_id = last_entry_id;
+        self.next_entry_id = next_entry_id;
+        self.replay_attachments = replay_attachments;
         self.continuation = None;
         self.active_compacted_transcript = None;
-        self.context_reset_after_entry_id = self
-            .store
-            .latest_reset_boundary(&self.session_id, &new_branch_id)?
-            .map_or(0, |boundary| boundary.after_entry_id);
-        self.restore_compaction_epoch(&journal, self.context_reset_after_entry_id);
-        self.bump_planner_cache_epoch()?;
+        self.context_reset_after_entry_id = reset_after_entry_id;
+        self.restore_compaction_epoch(&journal, reset_after_entry_id);
 
         publish_event(
             &self.event_tx,

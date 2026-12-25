@@ -154,21 +154,17 @@ impl SessionCoordinator {
             return Err(RuntimeError::Cancelled);
         }
 
+        self.summary_usage = TokenUsage::default();
+
         // Pre-turn automatic compaction trigger against configured model context window.
         // Never fail the user's turn if automatic summarization fails; emit a warning instead.
-        let mut pre_turn_compaction_usage = TokenUsage::default();
         if let Some(window) = self.compaction_policy.context_window_tokens {
             if self.should_auto_compact(window) {
                 match self
                     .maybe_auto_compact_cancellable(window, cancel.clone())
                     .await
                 {
-                    Ok(Some(res)) => {
-                        if let Some(usage) = res.usage {
-                            accumulate_usage(&mut pre_turn_compaction_usage, usage);
-                        }
-                    }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(RuntimeError::Cancelled) => return Err(RuntimeError::Cancelled),
                     Err(compaction_err) => {
                         publish_event(
@@ -195,7 +191,7 @@ impl SessionCoordinator {
             frozen_receipts: Vec::new(),
             approval_invalidations: 0,
             broker_stale_epoch_rejections: 0,
-            usage: pre_turn_compaction_usage,
+            usage: TokenUsage::default(),
             context_tokens: 0,
         };
 
@@ -218,12 +214,7 @@ impl SessionCoordinator {
                                 .maybe_auto_compact_cancellable(window, cancel.clone())
                                 .await
                             {
-                                Ok(Some(res)) => {
-                                    if let Some(usage) = res.usage {
-                                        accumulate_usage(&mut run.usage, usage);
-                                    }
-                                }
-                                Ok(None) => {}
+                                Ok(_) => {}
                                 Err(RuntimeError::Cancelled) => {
                                     return Err(RuntimeError::Cancelled);
                                 }
@@ -284,12 +275,7 @@ impl SessionCoordinator {
                             )
                             .await
                         {
-                            Ok(Some(compacted)) => {
-                                if let Some(compaction_usage) = compacted.usage {
-                                    accumulate_usage(&mut summary.usage, compaction_usage);
-                                }
-                            }
-                            Ok(None) => {}
+                            Ok(_) => {}
                             Err(compaction_err) => {
                                 publish_event(
                                     &self.event_tx,
@@ -302,6 +288,7 @@ impl SessionCoordinator {
                         }
                     }
                 }
+                accumulate_usage(&mut summary.usage, std::mem::take(&mut self.summary_usage));
                 return Ok(summary);
             }
 
@@ -610,12 +597,8 @@ impl SessionCoordinator {
                                     message: "provider reported context overflow pre-delta; compacting transcript before retry".to_owned(),
                                 },
                             );
-                            let compacted = self
-                                .compact_on_overflow_cancellable(window, None, cancel.clone())
+                            self.compact_on_overflow_cancellable(window, None, cancel.clone())
                                 .await?;
-                            if let Some(usage) = compacted.usage {
-                                accumulate_usage(&mut run.usage, usage);
-                            }
                             current_effect_id = self.allocate_effect_id()?;
                             self.restage_undelivered_for_retry(
                                 &mut run.contributions,
@@ -892,7 +875,7 @@ pub(super) fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
     parts.join("")
 }
 
-fn accumulate_usage(total: &mut TokenUsage, delta: TokenUsage) {
+pub(super) fn accumulate_usage(total: &mut TokenUsage, delta: TokenUsage) {
     total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
     total.cached_input_tokens = total

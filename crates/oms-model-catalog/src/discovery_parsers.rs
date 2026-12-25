@@ -15,6 +15,7 @@ use crate::{
     discovery::{DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS, DEFAULT_CATALOG_MAX_OUTPUT_TOKENS},
     error::CatalogError,
     pricing::ModelPricing,
+    role_resolver::revision_spelling_key,
 };
 
 /// Maximum discovery HTTP response payload size accepted by parsers (`16 MiB`, `CS-37`).
@@ -130,7 +131,7 @@ pub fn parse_openai_models_response(
                 .any(|param| param.as_str() == Some("tools"));
         }
         if let Some(pricing_obj) = item.get("pricing").and_then(Value::as_object) {
-            if let Some(parsed_pricing) = parse_openrouter_pricing(pricing_obj) {
+            if let Some(parsed_pricing) = parse_openrouter_pricing(pricing_obj, model.pricing) {
                 model.pricing = Some(parsed_pricing);
             }
         }
@@ -372,6 +373,15 @@ pub fn parse_bedrock_models_response(body: &[u8]) -> Result<Vec<CatalogModel>, C
             continue;
         };
 
+        // Embedding and image models are listed too, but cannot answer.
+        let writes_text = item
+            .get("outputModalities")
+            .and_then(Value::as_array)
+            .is_none_or(|outputs| outputs.is_empty() || names_modality(outputs, "text"));
+        if !writes_text {
+            continue;
+        }
+
         let mut model = base_model_or_default("bedrock", model_id);
         if let Some(name) = item
             .get("modelName")
@@ -407,8 +417,20 @@ fn parse_bounded_json(provider: &str, body: &[u8]) -> Result<Value, CatalogError
     })
 }
 
+/// Find the bundled record of the model that a provider lists as `model_id`.
+///
+/// The aliases of a record are other spellings of its ID, such as a dated one, but also shorthands
+/// for users. A provider can list another model under a shorthand: `gpt-5` is not `gpt-5.4`.
+fn find_bundled_model(provider: &str, model_id: &str) -> Option<&'static CatalogModel> {
+    let bundled = bundled_catalog().find_model(provider, model_id)?;
+    let (name, _revision) = bundled.id.split_once('@').unwrap_or((&bundled.id, ""));
+    revision_spelling_key(model_id)
+        .contains(&revision_spelling_key(name))
+        .then_some(bundled)
+}
+
 fn base_model_or_default(provider: &str, model_id: &str) -> CatalogModel {
-    if let Some(bundled) = bundled_catalog().find_model(provider, model_id) {
+    if let Some(bundled) = find_bundled_model(provider, model_id) {
         let mut enriched = bundled.clone();
         model_id.clone_into(&mut enriched.id);
         return enriched;
@@ -490,42 +512,44 @@ fn strip_google_model_prefix(raw: &str) -> &str {
     raw
 }
 
+/// Take over an explicit list of input modalities. It is complete, so what it does not name is not
+/// supported, whatever the bundled catalog says.
 fn apply_modality_list(capabilities: &mut ModelCapabilities, modalities: &[Value]) {
-    let mut saw_any = false;
-    let mut saw_text = false;
-    for entry in modalities {
-        let Some(kind) = entry.as_str() else {
-            continue;
-        };
-        saw_any = true;
-        if kind.eq_ignore_ascii_case("text") {
-            saw_text = true;
-            capabilities.text = true;
-        } else if kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("vision") {
-            capabilities.vision = true;
-        } else if kind.eq_ignore_ascii_case("audio") {
-            capabilities.audio = true;
-        }
+    if !modalities.iter().any(Value::is_string) {
+        return;
     }
-    if saw_any && !saw_text {
-        capabilities.text = false;
-    }
+    capabilities.text = names_modality(modalities, "text");
+    capabilities.vision =
+        names_modality(modalities, "image") || names_modality(modalities, "vision");
+    capabilities.audio = names_modality(modalities, "audio");
+}
+
+fn names_modality(modalities: &[Value], name: &str) -> bool {
+    modalities
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|modality| modality.eq_ignore_ascii_case(name))
 }
 
 /// `OpenRouter` reports per-token USD strings (`"0.000003"` = `$3.00 / MTok`). Convert to
-/// USD-per-million-tokens and validate cleanly.
-fn parse_openrouter_pricing(obj: &serde_json::Map<String, Value>) -> Option<ModelPricing> {
-    let prompt_per_token = parse_numeric_field(obj.get("prompt"))?;
-    let completion_per_token = parse_numeric_field(obj.get("completion"))?;
-    let cache_read_per_token = parse_numeric_field(obj.get("input_cache_read")).unwrap_or(0.0);
-    let cache_write_per_token = parse_numeric_field(obj.get("input_cache_write")).unwrap_or(0.0);
-
-    let pricing = ModelPricing::new(
-        prompt_per_token * 1_000_000.0,
-        completion_per_token * 1_000_000.0,
-        cache_read_per_token * 1_000_000.0,
-        cache_write_per_token * 1_000_000.0,
-    );
+/// USD-per-million-tokens and validate cleanly. What the response leaves out, such as the
+/// long-context tier, stays as in `known`.
+fn parse_openrouter_pricing(
+    obj: &serde_json::Map<String, Value>,
+    known: Option<ModelPricing>,
+) -> Option<ModelPricing> {
+    let rate = |field: &str| {
+        parse_numeric_field(obj.get(field)).map(|usd_per_token| usd_per_token * 1_000_000.0)
+    };
+    let known = known.unwrap_or_default();
+    let pricing = ModelPricing {
+        input_usd_per_mtok: rate("prompt")?,
+        output_usd_per_mtok: rate("completion")?,
+        cache_read_usd_per_mtok: rate("input_cache_read").unwrap_or(known.cache_read_usd_per_mtok),
+        cache_write_usd_per_mtok: rate("input_cache_write")
+            .unwrap_or(known.cache_write_usd_per_mtok),
+        ..known
+    };
     pricing.validate().ok().map(|()| pricing)
 }
 

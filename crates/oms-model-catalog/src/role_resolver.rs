@@ -23,6 +23,7 @@ use crate::{
 
 mod matching;
 
+pub(crate) use matching::revision_spelling_key;
 use matching::{
     best_fuzzy_match, best_substring_match, default_effort_for_role, find_exact_in_provider,
     matches_any_pattern, pick_role_default_candidate, split_openrouter_route_suffix,
@@ -137,18 +138,27 @@ impl ModelRoutingPolicy {
     /// Returns `true` if `model` is permitted by both [`Self::disabled_providers`] and every
     /// active allowlist layer (`enabled_models` and any inherited global allowlists).
     pub fn is_model_allowed(&self, model: &CatalogModel) -> bool {
-        if !self.is_provider_allowed(&model.provider) {
-            return false;
-        }
-        if !self.enabled_models.is_empty() && !matches_any_pattern(&self.enabled_models, model) {
-            return false;
-        }
-        for layer in &self.inherited_allowlists {
-            if !layer.is_empty() && !matches_any_pattern(layer, model) {
-                return false;
-            }
-        }
-        true
+        self.is_provider_allowed(&model.provider)
+            && self
+                .allowlists()
+                .all(|layer| matches_any_pattern(layer, model))
+    }
+
+    /// Whether an `OpenRouter` route such as `acme/chat:free` is permitted. An allowlist can name
+    /// the route itself, or its base model for all of its routes.
+    fn is_route_allowed(&self, route: &CatalogModel, base: Option<&CatalogModel>) -> bool {
+        self.is_provider_allowed(&route.provider)
+            && self.allowlists().all(|layer| {
+                matches_any_pattern(layer, route)
+                    || base.is_some_and(|model| matches_any_pattern(layer, model))
+            })
+    }
+
+    fn allowlists(&self) -> impl Iterator<Item = &[String]> {
+        std::iter::once(&self.enabled_models)
+            .chain(&self.inherited_allowlists)
+            .filter(|layer| !layer.is_empty())
+            .map(Vec::as_slice)
     }
 
     fn provider_rank(&self, provider: &str) -> usize {
@@ -469,6 +479,36 @@ impl ModelRoleResolver {
             }
         }
 
+        let combined_query = match &parsed.provider {
+            Some(prov) => format!("{prov}/{}", parsed.model_query),
+            None => parsed.model_query.clone(),
+        };
+        let or_query = if parsed.provider.as_deref() == Some("openrouter") {
+            parsed.model_query.as_str()
+        } else {
+            combined_query.as_str()
+        };
+
+        // A policy can allow a route without its base model, so this comes before the allowed models.
+        if let Some(suffix) = &parsed.openrouter_route_suffix {
+            let found = [or_query, combined_query.as_str()]
+                .into_iter()
+                .find_map(|query| self.find_route(query, suffix));
+            if let Some((route, base)) = found {
+                if !self.policy.is_route_allowed(&route, base) {
+                    return Err(CatalogError::PolicyDenied(format!(
+                        "model `{raw_selector}` is excluded by enabled_models/disabled_providers policy"
+                    )));
+                }
+                return build_selection(
+                    &route,
+                    parsed,
+                    resolved_role,
+                    ModelMatchKind::OpenRouterRouteVariant,
+                );
+            }
+        }
+
         let allowed = self.allowed_models();
         if allowed.is_empty() {
             return Err(CatalogError::PolicyDenied(
@@ -476,21 +516,11 @@ impl ModelRoleResolver {
             ));
         }
 
-        let combined_query = match &parsed.provider {
-            Some(prov) => format!("{prov}/{}", parsed.model_query),
-            None => parsed.model_query.clone(),
-        };
-
         // Phase 0: OpenRouter route/upstream variant selectors (`:nitro`, `:free`, `@upstream`).
         // Evaluate against `openrouter` BEFORE direct provider exact matching so unprefixed
         // selectors like `anthropic/claude-sonnet-4-6:nitro` route to OpenRouter even when
         // direct `anthropic` is also permitted by policy.
         if has_openrouter_variant {
-            let or_query = if parsed.provider.as_deref() == Some("openrouter") {
-                parsed.model_query.as_str()
-            } else {
-                combined_query.as_str()
-            };
             if let Some(found) =
                 find_exact_in_provider(&allowed, "openrouter", or_query).or_else(|| {
                     (parsed.provider.as_deref() == Some("openrouter"))
@@ -572,6 +602,17 @@ impl ModelRoleResolver {
             return build_selection(found, parsed, resolved_role, ModelMatchKind::ExactAlias);
         }
 
+        // The check below ignores how a revision is spelled, so an allowed model must be found that
+        // way first.
+        let folded_query = revision_spelling_key(bare_query);
+        if let Some(found) = allowed
+            .iter()
+            .copied()
+            .find(|model| revision_spelling_key(&model.id) == folded_query)
+        {
+            return build_selection(found, parsed, resolved_role, ModelMatchKind::ExactBareId);
+        }
+
         // Check if an exact bare match exists in the full catalog but was blocked by policy.
         if self.matches_disallowed_model(None, bare_query) {
             return Err(CatalogError::PolicyDenied(format!(
@@ -626,11 +667,31 @@ impl ModelRoleResolver {
         })
     }
 
+    /// Find the `OpenRouter` route `query:suffix`, and its base model if the catalog has one. A
+    /// route without a record of its own gets the one of the base model.
+    fn find_route(
+        &self,
+        query: &str,
+        suffix: &str,
+    ) -> Option<(CatalogModel, Option<&CatalogModel>)> {
+        let pool: Vec<&CatalogModel> = self.models.iter().collect();
+        let base = find_exact_in_provider(&pool, "openrouter", query);
+        let route_id = format!("{}:{suffix}", base.map_or(query, |model| model.id.as_str()));
+        if let Some(listed) = find_exact_in_provider(&pool, "openrouter", &route_id) {
+            return Some((listed.clone(), base));
+        }
+
+        let mut route = base?.clone();
+        route.id = route_id;
+        Some((route, base))
+    }
+
     fn matches_disallowed_model(&self, provider: Option<&str>, query: &str) -> bool {
+        let folded = revision_spelling_key(query);
         self.models.iter().any(|model| {
             let prov_ok =
                 provider.is_none_or(|prov| normalize_provider_id(&model.provider) == prov);
-            let id_or_alias = model.id.eq_ignore_ascii_case(query)
+            let id_or_alias = revision_spelling_key(&model.id) == folded
                 || model
                     .aliases
                     .iter()
@@ -656,8 +717,10 @@ fn build_selection(
                 model.provider
             )));
         }
-        let suffixed_id = format!("{}:{suffix}", model.id);
-        model.id = suffixed_id;
+        let ending = format!(":{suffix}");
+        if !model.id.to_ascii_lowercase().ends_with(&ending) {
+            model.id.push_str(&ending);
+        }
         model.route_suffix = Some(suffix.clone());
     }
 
