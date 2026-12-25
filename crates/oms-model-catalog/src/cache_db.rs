@@ -470,11 +470,11 @@ fn validate_cache_path_and_sidecars(raw_path: &Path) -> Result<PathBuf, CatalogE
             "model cache database path must not be empty".to_owned(),
         ));
     }
-    if let Some(parent) = inspect_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let inspect_parent = strip_trailing_separators(parent);
-        reject_ancestor_symlinks(&inspect_parent)?;
+    if let Some(parent) = inspect_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let inspect_parent = strip_trailing_separators(parent);
+            reject_ancestor_symlinks(&inspect_parent)?;
+        }
     }
     check_optional_regular_sqlite_path(&inspect_path, "model cache database")?;
     if has_trailing_separator(raw_path) {

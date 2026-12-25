@@ -218,7 +218,8 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
             session_id,
             Some(thinking_cb),
             Some(ws_instructions),
-        )?;
+        )?
+        .into_arc_provider();
         let needs =
             provider_capabilities(&loaded.profile.endpoint_url, &loaded.profile.secret_handle)?;
         (prov, needs, loaded.profile.model_id, Some(loaded.redactor))

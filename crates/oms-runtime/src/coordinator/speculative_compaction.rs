@@ -166,7 +166,7 @@ enum SpeculativeBackend {
     Provider {
         strategy: Arc<dyn ProviderCompactionStrategy>,
         provider: Arc<dyn Provider>,
-        plan: ProviderRequestPlan,
+        plan: Box<ProviderRequestPlan>,
     },
 }
 
@@ -261,7 +261,7 @@ impl SpeculativeCompactionHandle {
                                 summary_timeout.as_millis()
                             ),
                         )),
-                        res = provider.stream_turn(plan, prov_tx) => res,
+                        res = provider.stream_turn(*plan, prov_tx) => res,
                     };
                     #[expect(
                         clippy::let_underscore_must_use,
@@ -616,7 +616,7 @@ impl SessionCoordinator {
                 SpeculativeBackend::Provider {
                     strategy,
                     provider: dispatch.provider,
-                    plan,
+                    plan: Box::new(plan),
                 }
             }
         };

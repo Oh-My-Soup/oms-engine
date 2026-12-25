@@ -5,9 +5,8 @@ use std::sync::Arc;
 use oms_contracts::{CredentialScope, SecretHandleId};
 use oms_provider_openai::{ChatCompletionsCompat, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID};
 use oms_security_runtime::{
-    BrokerSecretEntry, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, MIN_REDACTED_KEY_BYTES,
-    ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor, account_tag,
-    canonical_origin,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, account_tag, canonical_origin,
 };
 use serde_json::Value;
 use url::Url;
@@ -18,33 +17,12 @@ use crate::{
     profile::{LoadedLiveModelProfile, ResolvedLiveModelProfile},
 };
 
-pub(crate) struct ResolvedApiKey {
-    pub(crate) value: String,
-    pub(crate) is_placeholder: bool,
-}
-
-impl ResolvedApiKey {
-    pub(crate) const fn secret(value: String) -> Self {
-        Self {
-            value,
-            is_placeholder: false,
-        }
-    }
-
-    const fn placeholder(value: String) -> Self {
-        Self {
-            value,
-            is_placeholder: true,
-        }
-    }
-}
-
 pub(crate) fn resolve_provider_api_key<F>(
     provider_id: &str,
     provider_val: &Value,
     endpoint_url: &str,
     env_lookup: &F,
-) -> Result<ResolvedApiKey, OpenAiError>
+) -> Result<String, OpenAiError>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -73,7 +51,7 @@ where
                     .map(|value| value.trim().to_owned())
                     .filter(|value| !value.is_empty())
                 {
-                    return Ok(ResolvedApiKey::secret(resolved));
+                    return Ok(resolved);
                 }
                 return Err(OpenAiError::InvalidConfig(format!(
                     "environment variable `{var_name}` referenced by provider `{provider_id}` apiKey is unset or empty"
@@ -81,7 +59,7 @@ where
             }
         }
         if !trimmed.is_empty() {
-            return Ok(ResolvedApiKey::secret(trimmed.to_owned()));
+            return Ok(trimmed.to_owned());
         }
     }
 
@@ -94,14 +72,11 @@ where
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
             {
-                return Ok(ResolvedApiKey::secret(env_key));
+                return Ok(env_key);
             }
         }
         if !preset.requires_api_key {
-            return Ok(ResolvedApiKey::placeholder(format!(
-                "oms-local-no-api-key-{}",
-                preset.provider_id
-            )));
+            return Ok(format!("oms-local-no-api-key-{}", preset.provider_id));
         }
         if matches_preset_origin {
             return Err(OpenAiError::InvalidConfig(format!(
@@ -133,7 +108,7 @@ where
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
         {
-            return Ok(ResolvedApiKey::secret(fallback_env));
+            return Ok(fallback_env);
         }
         return Err(OpenAiError::InvalidConfig(format!(
             "provider `{provider_id}` in models.yml has no non-empty `apiKey` (and OPENAI_API_KEY is unset)"
@@ -169,10 +144,9 @@ pub(crate) struct ResolvedProfileMetadata {
 
 pub(crate) fn register_brokered_profile(
     meta: ResolvedProfileMetadata,
-    resolved_key: ResolvedApiKey,
+    api_key: String,
     epochs: Option<LiveEpochFence>,
 ) -> Result<LoadedLiveModelProfile, OpenAiError> {
-    let api_key = resolved_key.value;
     if api_key.trim().is_empty() {
         return Err(OpenAiError::InvalidConfig(
             "provider apiKey must not be empty".to_owned(),
@@ -187,16 +161,9 @@ pub(crate) fn register_brokered_profile(
         api_key.as_bytes().to_vec(),
         b"[REDACTED]".to_vec(),
     );
-    let max_pattern_bytes = DEFAULT_MAX_PATTERN_BYTES.max(api_key.len());
-    let redaction_rules = if resolved_key.is_placeholder || api_key.len() < MIN_REDACTED_KEY_BYTES {
-        Vec::new()
-    } else {
-        vec![protected_secret.clone()]
-    };
-    let redactor =
-        StreamingLiteralRedactor::new(redaction_rules, max_pattern_bytes).map_err(|error| {
-            OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {error}"))
-        })?;
+    let redactor = StreamingLiteralRedactor::with_default_limit(Vec::new()).map_err(|error| {
+        OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {error}"))
+    })?;
 
     let profile = ResolvedLiveModelProfile {
         provider_id: meta.provider_id,
@@ -216,9 +183,7 @@ pub(crate) fn register_brokered_profile(
     let broker = ScopedHttpCredentialBroker::new(fence.clone())?
         .with_redactor(redactor.clone())
         .map_err(|error| {
-            OpenAiError::InvalidConfig(format!(
-                "failed to attach secret redactor to credential broker: {error}"
-            ))
+            OpenAiError::InvalidConfig(format!("failed to attach secret redactor: {error}"))
         })?;
     broker.register_secret(bound_secret_entry(
         &profile,

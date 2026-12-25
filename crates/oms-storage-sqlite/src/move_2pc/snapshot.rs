@@ -33,9 +33,9 @@ use crate::{
     store::{
         BranchMetadata, EntryLabel, ResetBoundary, SessionIdCounters, StoredCheckpoint,
         StoredReplayAttachment, advance_id_counters_tx, insert_injection_receipt_for_effect_tx,
-        insert_replay_attachment_tx, insert_session_note_strict_tx, load_replay_attachment_rows_conn,
-        load_session_notes_conn, load_stored_id_counters_conn, validate_id_counters,
-        verify_blob_persisted_tx,
+        insert_replay_attachment_tx, insert_session_note_strict_tx,
+        load_replay_attachment_rows_conn, load_session_notes_conn, load_stored_id_counters_conn,
+        validate_id_counters, verify_blob_persisted_tx,
     },
     transcript_arena::{TranscriptArenaRow, load_transcript_arena_conn},
 };

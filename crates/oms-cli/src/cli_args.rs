@@ -436,7 +436,7 @@ pub(crate) struct RunArgs {
     /// Installed verified confined module ID(s) to load for this session (e.g. `oms/tool-files`).
     #[arg(long = "module")]
     pub(crate) modules: Vec<String>,
-    /// OpenAI API endpoint URL (defaults to OpenAI Responses endpoint unless `--oms-catalog` discovers one).
+    /// OpenAI API endpoint URL (defaults to the selected OpenAI API endpoint unless `--oms-catalog` discovers one).
     #[expect(clippy::doc_markdown, reason = "clap prints this comment as help text")]
     #[arg(long)]
     pub(crate) endpoint: Option<String>,

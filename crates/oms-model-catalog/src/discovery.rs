@@ -9,8 +9,6 @@ use std::{
 use oms_platform_user::home_dir;
 use oms_provider_openai::{
     ChatCompletionsCompat, DEFAULT_CODEX_BASE_URL, OpenAiApiKind, OpenAiError,
-    resolve_chat_completions_endpoint, resolve_codex_responses_endpoint,
-    resolve_responses_endpoint,
 };
 use oms_security_runtime::LiveEpochFence;
 use serde_json::{Map, Value};
@@ -19,10 +17,7 @@ use url::Url;
 use crate::{
     bundled::normalize_provider_id,
     compat_presets::find_openai_compat_preset,
-    credentials::{
-        ResolvedApiKey, ResolvedProfileMetadata, register_brokered_profile,
-        resolve_provider_api_key,
-    },
+    credentials::{ResolvedProfileMetadata, register_brokered_profile, resolve_provider_api_key},
     multi_api::{merge_model_override_json, validate_catalog_base_url},
     profile::LoadedLiveModelProfile,
     selection::{
@@ -433,11 +428,7 @@ where
     let api_str = model_api_str.or(provider_api_str);
 
     let api_kind = parse_api_kind(api_str, base_url)?;
-    let endpoint_url = match api_kind {
-        OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(base_url),
-        OpenAiApiKind::Responses => resolve_responses_endpoint(base_url),
-        OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(base_url),
-    };
+    let endpoint_url = api_kind.resolve_endpoint(base_url);
 
     let mut compat = preset
         .as_ref()
@@ -529,11 +520,7 @@ where
     });
     let base_url = validate_catalog_base_url(&provider_id, &base_url)
         .map_err(|error| OpenAiError::InvalidConfig(error.to_string()))?;
-    let endpoint_url = match api_kind {
-        OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&base_url),
-        OpenAiApiKind::Responses => resolve_responses_endpoint(&base_url),
-        OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(&base_url),
-    };
+    let endpoint_url = api_kind.resolve_endpoint(&base_url);
 
     let is_official_openai = Url::parse(&base_url).is_ok_and(|url| {
         url.scheme() == "https"
@@ -562,7 +549,7 @@ where
             endpoint_url,
             compat,
         },
-        ResolvedApiKey::secret(api_key),
+        api_key,
         epochs,
     )
 }

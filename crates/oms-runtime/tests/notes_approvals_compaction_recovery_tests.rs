@@ -738,7 +738,7 @@ async fn speculative_compaction_fences_lease_advance_redacts_artifact_runs_hook_
         async fn summarize(
             &self,
             req: CompactionSummaryRequest,
-            _cancel: oms_sdk::CancelSignal,
+            _cancel: CancelSignal,
         ) -> Result<CompactionSummaryOutput, RuntimeError> {
             Ok(CompactionSummaryOutput {
                 summary_text: format!("summary containing {}", self.secret),
@@ -901,9 +901,8 @@ async fn speculative_compaction_fences_lease_advance_redacts_artifact_runs_hook_
         BranchId::new(1),
         "gpt-5-mini",
     );
-    let summarizer_empty_caps = ProviderCompactionSummarizer::new(
-        Arc::clone(&secondary_provider) as Arc<dyn Provider>,
-    );
+    let summarizer_empty_caps =
+        ProviderCompactionSummarizer::new(Arc::clone(&secondary_provider) as Arc<dyn Provider>);
     let mut coord_2 =
         SessionCoordinator::builder(cfg_2, store, Arc::clone(&primary_2) as Arc<dyn Provider>)
             .with_compaction_policy(CompactionPolicyConfig {
@@ -1371,7 +1370,7 @@ async fn direct_compaction_redacts_structured_artifact_before_invoking_handoff_h
         async fn summarize(
             &self,
             req: CompactionSummaryRequest,
-            _cancel: oms_sdk::CancelSignal,
+            _cancel: CancelSignal,
         ) -> Result<CompactionSummaryOutput, RuntimeError> {
             Ok(CompactionSummaryOutput {
                 summary_text: format!("direct summary containing {}", self.secret),

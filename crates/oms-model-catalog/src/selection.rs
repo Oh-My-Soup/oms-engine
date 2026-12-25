@@ -2,9 +2,7 @@
 
 use std::str::FromStr;
 
-use oms_provider_openai::{
-    ChatCompletionsCompat, MaxTokensField, OpenAiApiKind, OpenAiError, is_official_codex_endpoint,
-};
+use oms_provider_openai::{ChatCompletionsCompat, MaxTokensField, OpenAiApiKind, OpenAiError};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -281,26 +279,9 @@ pub(crate) fn parse_api_kind(
     base_url: &str,
 ) -> Result<OpenAiApiKind, OpenAiError> {
     match api_str {
-        Some("openai-completions" | "openai-chat-completions" | "chat-completions") => {
-            Ok(OpenAiApiKind::ChatCompletions)
-        }
-        Some("openai-responses" | "responses") => Ok(OpenAiApiKind::Responses),
-        Some("openai-codex-responses" | "codex-responses") => Ok(OpenAiApiKind::CodexResponses),
-        Some(other) => Err(OpenAiError::InvalidConfig(format!(
-            "unsupported OpenAI catalog `api` value `{other}`; expected `openai-completions`, `openai-responses`, or `openai-codex-responses`"
-        ))),
+        Some(raw) => raw.parse::<OpenAiApiKind>(),
         None => {
-            let trimmed = base_url.trim().trim_end_matches('/');
-            if trimmed.ends_with("/codex/responses")
-                || trimmed.ends_with("/codex")
-                || is_official_codex_endpoint(trimmed)
-            {
-                Ok(OpenAiApiKind::CodexResponses)
-            } else if trimmed.ends_with("/responses") {
-                Ok(OpenAiApiKind::Responses)
-            } else {
-                Ok(OpenAiApiKind::ChatCompletions)
-            }
+            Ok(OpenAiApiKind::from_endpoint(base_url).unwrap_or(OpenAiApiKind::ChatCompletions))
         }
     }
 }
@@ -408,6 +389,10 @@ mod tests {
         );
         assert_eq!(
             parse_api_kind(Some("codex-responses"), "https://example.com").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(Some("Codex-Responses"), "https://example.com").unwrap(),
             OpenAiApiKind::CodexResponses
         );
         assert_eq!(

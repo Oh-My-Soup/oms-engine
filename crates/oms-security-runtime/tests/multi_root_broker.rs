@@ -724,6 +724,7 @@ async fn fs_grep_counts_oversized_files_ignores_gitignore_warnings_handles_unico
     assert_eq!(hit.relative_path.as_str(), "unicode.txt");
     let expected_col = unicode_line.find("NEEDLE").unwrap();
     assert_eq!(hit.column, Some(u32::try_from(expected_col).unwrap()));
+    assert!(!hit.line_truncated);
     assert!(
         hit.line_text
             .get(expected_col..)
@@ -731,7 +732,8 @@ async fn fs_grep_counts_oversized_files_ignores_gitignore_warnings_handles_unico
             .starts_with("NEEDLE")
     );
 
-    // 3. Long line (>2048 bytes before match) slices around the match with valid adjusted column!
+    // 3. Long line (>2048 bytes before match) slices around the match with valid adjusted column
+    //    and sets `line_truncated == true`!
     let long_resp = broker
         .fs_grep(HostFsGrepRequest {
             root_handle: ws_handle,
@@ -751,6 +753,7 @@ async fn fs_grep_counts_oversized_files_ignores_gitignore_warnings_handles_unico
     assert_eq!(long_resp.matches.len(), 1);
     let long_hit = &long_resp.matches[0];
     let col = long_hit.column.unwrap() as usize;
+    assert!(long_hit.line_truncated);
     assert!(
         long_hit
             .line_text
@@ -760,4 +763,70 @@ async fn fs_grep_counts_oversized_files_ignores_gitignore_warnings_handles_unico
         "long line slice must contain the match at `column`: col={col}, text={}",
         long_hit.line_text
     );
+}
+
+#[tokio::test]
+async fn fs_grep_marks_multibyte_utf8_line_truncated_even_when_slice_is_shorter_than_byte_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // 7-byte ASCII prefix + 680 * 3-byte Korean chars = 2,047 bytes (untruncated).
+    let exact_untruncated_korean = format!("needle {}", "한".repeat(680));
+    assert_eq!(exact_untruncated_korean.len(), 2_047);
+    // 7-byte ASCII prefix + 681 * 3-byte Korean chars = 2,050 bytes -> cut at char boundary 2,047
+    // bytes (< 2,048), so byte-length heuristics alone would miss truncation without `line_truncated`.
+    let truncated_korean = format!("needle {}", "한".repeat(681));
+    assert_eq!(truncated_korean.len(), 2_050);
+    // Exact 2,048-byte ASCII line is NOT truncated.
+    let exact_cap_ascii = format!("needle {}", "a".repeat(2_041));
+    assert_eq!(exact_cap_ascii.len(), 2_048);
+
+    fs::write(
+        ws.join("utf8_lines.txt"),
+        format!("{exact_untruncated_korean}\n{truncated_korean}\n{exact_cap_ascii}\n"),
+    )
+    .unwrap();
+
+    let fence = LiveEpochFence::initial();
+    let broker = ConfinedFsCapBroker::new(fence.clone());
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&home);
+    let ws_handle = broker.register_workspace_root(&ws, &policy).unwrap();
+    let live = fence.current();
+
+    let resp = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle: ws_handle,
+            relative_path: RelativeResourcePath::parse("utf8_lines.txt").unwrap(),
+            pattern: "needle".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: None,
+            max_matches: 16,
+            max_file_bytes: Some(16_384),
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(resp.matches.len(), 3);
+
+    // Line 1: 2,047-byte Korean line fits cleanly -> `line_truncated == false`.
+    assert_eq!(resp.matches[0].line_number, 1);
+    assert_eq!(resp.matches[0].line_text.len(), 2_047);
+    assert!(!resp.matches[0].line_truncated);
+
+    // Line 2: 2,050-byte Korean line cut on UTF-8 boundary to 2,047 bytes -> `line_truncated == true`.
+    assert_eq!(resp.matches[1].line_number, 2);
+    assert_eq!(resp.matches[1].line_text.len(), 2_047);
+    assert!(resp.matches[1].line_truncated);
+
+    // Line 3: exact 2,048-byte ASCII line fits cleanly -> `line_truncated == false`.
+    assert_eq!(resp.matches[2].line_number, 3);
+    assert_eq!(resp.matches[2].line_text.len(), 2_048);
+    assert!(!resp.matches[2].line_truncated);
 }

@@ -401,12 +401,14 @@ fn scan_single_file(
                 bytes_read,
             });
         }
-        let (line_text, adjusted_col) = slice_line_around_match(line, col, MAX_GREP_LINE_BYTES);
+        let (line_text, adjusted_col, line_truncated) =
+            slice_line_around_match(line, col, MAX_GREP_LINE_BYTES);
         out.push(HostFsGrepMatch {
             relative_path: rel_path.clone(),
             line_number: (line_idx as u64).saturating_add(1),
             column: u32::try_from(adjusted_col).ok(),
             line_text,
+            line_truncated,
         });
     }
     Ok(ScanFileOutcome::Scanned {
@@ -467,9 +469,13 @@ const fn map_entry_kind(kind: EntryKind) -> HostFsEntryKind {
     }
 }
 
-fn slice_line_around_match(line: &str, match_col: usize, max_bytes: usize) -> (String, usize) {
+fn slice_line_around_match(
+    line: &str,
+    match_col: usize,
+    max_bytes: usize,
+) -> (String, usize, bool) {
     if line.len() <= max_bytes {
-        return (line.to_owned(), match_col);
+        return (line.to_owned(), match_col, false);
     }
     let start = if match_col < max_bytes {
         0
@@ -485,5 +491,6 @@ fn slice_line_around_match(line: &str, match_col: usize, max_bytes: usize) -> (S
         end = end.saturating_sub(1);
     }
     let slice = line.get(start..end).unwrap_or_default().to_owned();
-    (slice, match_col.saturating_sub(start))
+    let line_truncated = start > 0 || end < line.len();
+    (slice, match_col.saturating_sub(start), line_truncated)
 }

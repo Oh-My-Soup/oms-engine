@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+oms-provider-support = { path = "../../../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-admin = { path = "../oms-admin" }
 oms-daemon = { path = "../oms-daemon" }
@@ -36,6 +37,7 @@ tokio = { version = "1", features = [
     "process",
     "rt",
     "rt-multi-thread",
+    "signal",
     "sync",
     "time",
 ] }

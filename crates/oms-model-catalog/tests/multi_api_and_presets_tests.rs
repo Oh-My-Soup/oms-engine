@@ -506,7 +506,10 @@ providers:
         !entry.model.capabilities.vision,
         "input: [text] must clear vision"
     );
-    let entry_pricing = entry.model.pricing.expect("bundled model pricing preserved");
+    let entry_pricing = entry
+        .model
+        .pricing
+        .expect("bundled model pricing preserved");
     assert!((entry_pricing.input_usd_per_mtok - 3.0).abs() < 1e-9);
     assert!((entry_pricing.output_usd_per_mtok - 18.0).abs() < 1e-9);
     assert!((entry_pricing.cache_read_usd_per_mtok - 0.3).abs() < 1e-9);
