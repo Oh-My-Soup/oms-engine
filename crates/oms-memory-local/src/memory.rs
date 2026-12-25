@@ -625,59 +625,53 @@ fn ensure_non_symlink_parent_dir(path: &Path) -> Result<(), SdkError> {
         return Ok(());
     }
 
-    match std::fs::symlink_metadata(&inspect_parent) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "refusing SQLite database inside symlinked directory `{}`",
-                    parent.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "SQLite database parent `{}` is not a directory",
-                    parent.display()
-                )));
-            }
-            Ok(())
+    // Walk every existing path prefix unconditionally (skipping macOS `/tmp`, `/var`, `/etc`
+    // system symlinks) so neither direct symlinked parents nor nested existing/missing
+    // subdirectories under a symlinked ancestor can bypass refusal.
+    let mut prefix = PathBuf::new();
+    for component in inspect_parent.components() {
+        prefix.push(component.as_os_str());
+        if matches!(
+            component,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        ) {
+            continue;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            for ancestor in inspect_parent.ancestors().skip(1) {
-                if ancestor.as_os_str().is_empty() {
-                    break;
+        #[cfg(target_os = "macos")]
+        if matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || std::fs::read_link(&prefix).is_ok() {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "refusing SQLite database inside symlinked ancestor directory `{}`",
+                        prefix.display()
+                    )));
                 }
-                #[cfg(target_os = "macos")]
-                if matches!(ancestor.to_str(), Some("/tmp" | "/var" | "/etc")) {
-                    continue;
-                }
-                match std::fs::symlink_metadata(ancestor) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(SdkError::CapabilityDenied(format!(
-                                "refusing SQLite database inside symlinked ancestor directory `{}`",
-                                ancestor.display()
-                            )));
-                        }
-                        if !meta.is_dir() {
-                            return Err(SdkError::CapabilityDenied(format!(
-                                "SQLite database ancestor `{}` is not a directory",
-                                ancestor.display()
-                            )));
-                        }
-                        break;
-                    }
-                    Err(anc_err) if anc_err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(anc_err) => {
-                        return Err(SdkError::Internal(format!(
-                            "failed to stat ancestor directory `{}`: {anc_err}",
-                            ancestor.display()
-                        )));
-                    }
+                if !meta.is_dir() {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "SQLite database ancestor `{}` is not a directory",
+                        prefix.display()
+                    )));
                 }
             }
-            private::create_dir_all(&inspect_parent).map_err(|error| {
+            Err(anc_err) if anc_err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(anc_err) => {
+                return Err(SdkError::Internal(format!(
+                    "failed to stat ancestor directory `{}`: {anc_err}",
+                    prefix.display()
+                )));
+            }
+        }
+    }
+
+    match std::fs::symlink_metadata(&inspect_parent) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            private::create_dir_all(&inspect_parent).map_err(|create_err| {
                 SdkError::Internal(format!(
-                    "failed to create parent directory `{}`: {error}",
+                    "failed to create parent directory `{}`: {create_err}",
                     parent.display()
                 ))
             })

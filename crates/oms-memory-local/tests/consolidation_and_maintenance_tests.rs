@@ -1445,7 +1445,8 @@ fn local_memory_open_rejects_symlinked_parent_directories_including_trailing_sla
 
     let tmp = LocalTempDir::new("oms-mem-parent-symlink");
     let target_dir = tmp.path().join("real_target");
-    fs::create_dir_all(&target_dir).unwrap();
+    let existing_sub = target_dir.join("existing_sub");
+    fs::create_dir_all(&existing_sub).unwrap();
     let link_dir = tmp.path().join("link_dir");
     symlink(&target_dir, &link_dir).unwrap();
 
@@ -1467,12 +1468,22 @@ fn local_memory_open_rejects_symlinked_parent_directories_including_trailing_sla
         Err(SdkError::CapabilityDenied(_))
     ));
 
-    // Missing subdirectory under a symlinked ancestor directory must also be denied.
+    // Existing or missing subdirectories under a symlinked ancestor directory must also be denied.
+    assert!(matches!(
+        LocalMemorySystem::open(link_dir.join("existing_sub/memory.sqlite")),
+        Err(SdkError::CapabilityDenied(_))
+    ));
     assert!(matches!(
         LocalMemorySystem::open(link_dir.join("nested_new/memory.sqlite")),
         Err(SdkError::CapabilityDenied(_))
     ));
+    assert!(matches!(
+        LocalMemorySystem::open(link_dir.join("existing_sub/new_sub/memory.sqlite")),
+        Err(SdkError::CapabilityDenied(_))
+    ));
 
-    // Nothing was created inside `target_dir`.
-    assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+    // Nothing new was created inside `target_dir` or `existing_sub`.
+    assert_eq!(fs::read_dir(&existing_sub).unwrap().count(), 0);
+    assert!(!target_dir.join("nested_new").exists());
+    assert!(!target_dir.join("memory.sqlite").exists());
 }

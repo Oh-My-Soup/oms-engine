@@ -7,6 +7,18 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, reason = "test code")]
 
 #[cfg(target_os = "linux")]
+fn soft_nofile_limit() -> Option<u64> {
+    let limits = std::fs::read_to_string("/proc/self/limits").ok()?;
+    for line in limits.lines() {
+        if let Some(rest) = line.strip_prefix("Max open files") {
+            let first = rest.split_whitespace().next()?;
+            return first.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn supervised_unit_survives_transient_fd_exhaustion_without_false_kill() {
     use std::{collections::BTreeMap, fs::File, time::Duration};
@@ -15,6 +27,8 @@ async fn supervised_unit_survives_transient_fd_exhaustion_without_false_kill() {
         ProcUnitSpec, ProcUnitStatus, ProcUnitSupervisor, ReadinessProbe,
         proc_supervisor::UnitRestartPolicy,
     };
+
+    const MAX_TEST_OPEN_FDS: usize = 65_536;
 
     let supervisor = ProcUnitSupervisor::new();
     let started = supervisor
@@ -44,10 +58,12 @@ async fn supervised_unit_survives_transient_fd_exhaustion_without_false_kill() {
     }
     let child_pid = pid.expect("supervised sleep unit should reach Ready with a PID");
 
+    let soft_limit = soft_nofile_limit();
+
     // Exhaust the process FD limit (EMFILE) so `/proc/{pid}/stat` reads fail transiently.
     let mut held_fds: Vec<File> = Vec::new();
     let mut hit_emfile = false;
-    for _ in 0..8_192 {
+    for _ in 0..MAX_TEST_OPEN_FDS {
         match File::open("/dev/null") {
             Ok(file) => held_fds.push(file),
             Err(error) if error.raw_os_error() == Some(libc::EMFILE) => {
@@ -55,6 +71,16 @@ async fn supervised_unit_survives_transient_fd_exhaustion_without_false_kill() {
                 break;
             }
             Err(_) => break,
+        }
+    }
+
+    if let Some(limit) = soft_limit {
+        if limit <= u64::try_from(MAX_TEST_OPEN_FDS).unwrap_or(u64::MAX) {
+            assert!(
+                hit_emfile,
+                "expected to hit EMFILE with soft RLIMIT_NOFILE={limit}, opened {} FDs",
+                held_fds.len()
+            );
         }
     }
 

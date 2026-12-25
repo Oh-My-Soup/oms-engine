@@ -47,6 +47,10 @@ async fn auth_broker_scrubs_truncated_escaped_pem_and_nested_quoted_secrets_in_e
                 "single_quoted" => {
                     "upstream: {'refresh_token': 'rt-single-quoted-777', 'password': 'ab\\'PASS_SINGLE_555'}"
                 }
+                "prefix_auth_header" => {
+                    "upstream rejected Authorization: Bearer org-prefix-1_REAL_NEW_JWT; retry later"
+                }
+                "prefix_bearer" => "upstream rejected Bearer org-prefix-1_REAL_NEW_JWT",
                 _ => "unknown",
             };
             if self.mode == "escaped_json" {
@@ -72,6 +76,8 @@ async fn auth_broker_scrubs_truncated_escaped_pem_and_nested_quoted_secrets_in_e
             "single_quoted",
             vec!["rt-single-quoted-777", "PASS_SINGLE_555"],
         ),
+        ("prefix_auth_header", vec!["org-prefix-1", "REAL_NEW_JWT"]),
+        ("prefix_bearer", vec!["org-prefix-1", "REAL_NEW_JWT"]),
     ] {
         let broker = AuthBrokerService::new(Arc::new(EchoingRefresher { mode }));
         broker
@@ -79,7 +85,7 @@ async fn auth_broker_scrubs_truncated_escaped_pem_and_nested_quoted_secrets_in_e
                 credential_id: "acct-1".to_owned(),
                 provider: "oauth-test".to_owned(),
                 account_label: Some("user".to_owned()),
-                access_token: Some("at-initial-secret".to_owned()),
+                access_token: Some("org-prefix-1".to_owned()),
                 expires_at_unix_ms: Some(1_000),
                 refresh_token: Some("rt-initial-secret".to_owned()),
                 client_secret: Some("cs-initial-secret".to_owned()),
@@ -216,20 +222,26 @@ async fn idle_exit_stays_alive_while_unexpired_session_lease_is_held() {
 async fn idle_exit_grants_full_idle_timeout_after_long_lived_unit_finishes() {
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("idle-unit-grace.sock");
-    let idle_timeout = Duration::from_millis(200);
+    let sentinel = tmp.path().join("unit-done.flag");
+    let idle_timeout = Duration::from_millis(600);
     let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
         .unwrap()
         .spawn_with_idle_timeout(Some(idle_timeout));
 
-    // Launch a unit lasting ~260ms (> idle_timeout) and disconnect immediately.
+    // Launch a unit that outlives `idle_timeout`, touches a sentinel file right before exiting,
+    // and disconnect the client immediately so zero IPC connections remain while the unit runs.
     {
         let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+        let script = format!(
+            "echo job-output; sleep 0.65; touch \"{}\"",
+            sentinel.display()
+        );
         client
             .start_unit(ProcUnitSpec {
                 unit_id: "short-job".to_owned(),
                 scope_label: None,
                 program: "/bin/sh".to_owned(),
-                args: vec!["-c".to_owned(), "echo job-output; sleep 0.26".to_owned()],
+                args: vec!["-c".to_owned(), script],
                 cwd: None,
                 env: BTreeMap::new(),
                 log_dir: None,
@@ -240,22 +252,46 @@ async fn idle_exit_grants_full_idle_timeout_after_long_lived_unit_finishes() {
             .unwrap();
     }
 
-    // Wait for unit to finish (~300ms) plus ~60ms post-exit grace (< 200ms idle_timeout).
-    tokio::time::sleep(Duration::from_millis(340)).await;
+    // Condition-wait on the sentinel file WITHOUT touching the daemon socket so no client
+    // connection refreshes idle activity.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !sentinel.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "supervised unit did not write completion sentinel in time"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Allow a brief post-exit grace window (well under the 600ms idle timeout) so any 0ms
+    // premature-exit bug would have already terminated the daemon.
+    tokio::time::sleep(Duration::from_millis(150)).await;
 
     // Daemon must still be alive so operators can inspect the completed unit's status & logs.
     let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
-    let snap = client
-        .inspect_unit("short-job")
-        .await
-        .unwrap()
-        .expect("unit snapshot must remain queryable during post-exit idle grace");
-    assert_eq!(snap.status, ProcUnitStatus::Stopped);
+    let mut settled = None;
+    let inspect_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < inspect_deadline {
+        let snap = client
+            .inspect_unit("short-job")
+            .await
+            .unwrap()
+            .expect("unit snapshot must remain queryable during post-exit idle grace");
+        if snap.status == ProcUnitStatus::Stopped {
+            settled = Some(snap);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        settled.is_some(),
+        "unit should settle to Stopped while daemon stays alive during post-exit grace"
+    );
     let logs = client.unit_logs("short-job", 20, None).await.unwrap();
     assert!(logs.iter().any(|line| line.contains("job-output")));
     drop(client);
 
-    tokio::time::timeout(Duration::from_secs(2), handle.wait_closed())
+    tokio::time::timeout(Duration::from_secs(5), handle.wait_closed())
         .await
         .expect("daemon should shut down after post-exit idle timeout expires");
 }

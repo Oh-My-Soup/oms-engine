@@ -521,7 +521,9 @@ fn evict_oldest_completed_units(
 /// Pure lowercase non-reserved IDs map to themselves (`"api"` -> `"api"`). Any ID containing
 /// uppercase ASCII, a trailing dot, or a Windows reserved device name receives a `+<sha256_prefix>`
 /// suffix (`+` is disallowed in `unit_id`, so distinct-case units such as `"Api"` and `"api"` can
-/// never collide on APFS or NTFS).
+/// never collide on APFS or NTFS); Windows reserved stems before `.` (such as `"con.api"` or
+/// `"NUL"`) are additionally prefixed with `u-` so the resulting directory name never begins with
+/// a reserved device stem.
 pub(crate) fn unit_log_dir_name(unit_id: &str) -> String {
     let has_uppercase = unit_id.bytes().any(|byte| byte.is_ascii_uppercase());
     let ends_with_dot = unit_id.ends_with('.');
@@ -561,7 +563,11 @@ pub(crate) fn unit_log_dir_name(unit_id: &str) -> String {
     }
     let lower_trimmed = unit_id.to_ascii_lowercase();
     let safe_prefix = lower_trimmed.trim_end_matches('.');
-    format!("{safe_prefix}+{suffix}")
+    if is_windows_reserved {
+        format!("u-{safe_prefix}+{suffix}")
+    } else {
+        format!("{safe_prefix}+{suffix}")
+    }
 }
 
 fn validate_unit_id(unit_id: &str) -> Result<(), DaemonError> {
@@ -629,4 +635,63 @@ pub(crate) fn now_unix_ms() -> u64 {
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unit_log_dir_name;
+
+    #[test]
+    fn unit_log_dir_name_isolates_mixed_case_trailing_dots_and_windows_reserved_stems() {
+        assert_eq!(unit_log_dir_name("api"), "api");
+
+        let upper_api = unit_log_dir_name("Api");
+        let all_caps_api = unit_log_dir_name("API");
+        assert_ne!(upper_api.to_ascii_lowercase(), "api");
+        assert_ne!(
+            upper_api.to_ascii_lowercase(),
+            all_caps_api.to_ascii_lowercase()
+        );
+
+        let trailing_dot = unit_log_dir_name("foo.");
+        assert!(!trailing_dot.ends_with('.'));
+        assert!(trailing_dot.starts_with("foo+"));
+
+        for reserved in ["con.api", "nul.log", "COM1.svc", "NUL", "lpt9.txt"] {
+            let mapped = unit_log_dir_name(reserved);
+            assert!(
+                mapped.starts_with("u-"),
+                "reserved unit_id `{reserved}` must be prefixed to avoid Windows device stems: {mapped}"
+            );
+            let mapped_stem = mapped.split('.').next().unwrap_or(&mapped);
+            assert!(
+                !matches!(
+                    mapped_stem.to_ascii_lowercase().as_str(),
+                    "con"
+                        | "prn"
+                        | "aux"
+                        | "nul"
+                        | "com1"
+                        | "com2"
+                        | "com3"
+                        | "com4"
+                        | "com5"
+                        | "com6"
+                        | "com7"
+                        | "com8"
+                        | "com9"
+                        | "lpt1"
+                        | "lpt2"
+                        | "lpt3"
+                        | "lpt4"
+                        | "lpt5"
+                        | "lpt6"
+                        | "lpt7"
+                        | "lpt8"
+                        | "lpt9"
+                ),
+                "mapped directory `{mapped}` for `{reserved}` still has a Windows reserved stem"
+            );
+        }
+    }
 }

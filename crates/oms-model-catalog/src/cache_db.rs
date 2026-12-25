@@ -436,6 +436,7 @@ fn prepare_private_cache_file(raw_path: &Path) -> Result<PathBuf, CatalogError> 
     if let Some(parent) = inspect_path.parent() {
         if !parent.as_os_str().is_empty() {
             let inspect_parent = strip_trailing_separators(parent);
+            reject_ancestor_symlinks(&inspect_parent)?;
             match std::fs::symlink_metadata(&inspect_parent) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || std::fs::read_link(&inspect_parent).is_ok()
@@ -491,13 +492,53 @@ fn prepare_private_cache_file(raw_path: &Path) -> Result<PathBuf, CatalogError> 
     }
 }
 
+fn reject_ancestor_symlinks(dir: &Path) -> Result<(), CatalogError> {
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        prefix.push(component.as_os_str());
+        if matches!(
+            component,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        ) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || std::fs::read_link(&prefix).is_ok() {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "refusing model cache inside symlinked ancestor `{}`",
+                        prefix.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(CatalogError::InvalidArgument(format!(
+                        "model cache ancestor `{}` is not a directory",
+                        prefix.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(CatalogError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
 fn harden_sqlite_sidecars(path: &Path) -> Result<(), CatalogError> {
     let _regular = check_optional_regular_sqlite_path(path, "model cache database")?;
     private::restrict_existing(path)?;
     for suffix in SQLITE_SIDECAR_SUFFIXES {
         let sidecar = sidecar_path(path, suffix);
         if check_optional_regular_sqlite_path(&sidecar, "model cache database sidecar")? {
-            private::restrict_existing(&sidecar)?;
+            match private::restrict_existing(&sidecar) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(CatalogError::Io(error)),
+            }
         }
     }
     Ok(())

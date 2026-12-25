@@ -32,6 +32,7 @@ const FORBIDDEN_WIRE_KEYS: &[&str] = &[
 ];
 
 const SENSITIVE_REASON_KEYS: &[&str] = &[
+    "proxy-authorization",
     "dpop_private_key",
     "dpop-private-key",
     "dpopprivatekey",
@@ -59,7 +60,6 @@ static GENERIC_SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         // Truncated or unterminated PEM private key blocks (raw or JSON-escaped `\\n`).
         r#"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[^"'}\\]|\\[^"])*"#,
-        r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9\-._~+/=]{6,}",
         r"\b(?:sk-[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b",
     ];
     patterns
@@ -238,6 +238,14 @@ fn scrub_sensitive_assignments(input: &str) -> String {
             idx = idx.saturating_add(total_len);
             continue;
         }
+        if let Some((prefix_len, total_len)) = match_auth_scheme(input, idx) {
+            if let Some(prefix) = tail.get(..prefix_len) {
+                out.push_str(prefix);
+            }
+            out.push_str(REDACTED_MARKER);
+            idx = idx.saturating_add(total_len);
+            continue;
+        }
         if let Some(ch) = tail.chars().next() {
             out.push(ch);
             idx = idx.saturating_add(ch.len_utf8());
@@ -246,6 +254,53 @@ fn scrub_sensitive_assignments(input: &str) -> String {
         }
     }
     out
+}
+
+fn match_auth_scheme(input: &str, idx: usize) -> Option<(usize, usize)> {
+    if idx > 0 {
+        let prev = input.as_bytes().get(idx.saturating_sub(1)).copied()?;
+        if prev.is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    let tail = input.get(idx..)?;
+    for scheme in ["bearer", "basic"] {
+        if tail.len() <= scheme.len() {
+            continue;
+        }
+        if !tail
+            .get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        {
+            continue;
+        }
+        let rest = tail.get(scheme.len()..)?;
+        let ws_len = rest
+            .bytes()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        if ws_len == 0 {
+            continue;
+        }
+        let mut token_start = scheme.len().saturating_add(ws_len);
+        let quote = detect_quote(tail.get(token_start..).unwrap_or_default());
+        if let Some((_, open_len)) = quote {
+            token_start = token_start.saturating_add(open_len);
+        }
+        let token_tail = tail.get(token_start..)?;
+        let token_len = match quote {
+            Some((style, _)) => take_quoted_value_len(token_tail, style),
+            None => take_unquoted_token_len(token_tail),
+        };
+        let token_slice = token_tail.get(..token_len)?;
+        if token_slice == REDACTED_MARKER {
+            return None;
+        }
+        if token_len >= 6 {
+            return Some((token_start, token_start.saturating_add(token_len)));
+        }
+    }
+    None
 }
 
 fn detect_escaped_double_quote(slice: &str) -> Option<usize> {
@@ -298,7 +353,7 @@ fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)>
     let quote_offset = key_quote.map_or(0, |(_, open_len)| open_len);
     let after_quote = tail.get(quote_offset..)?;
 
-    let mut cursor = if let Some((style, _)) = key_quote {
+    let (matched_key, mut cursor) = if let Some((style, _)) = key_quote {
         let key_len = after_quote
             .bytes()
             .take(MAX_QUOTED_KEY_BYTES.saturating_add(1))
@@ -308,14 +363,11 @@ fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)>
             return None;
         }
         let raw_key = after_quote.get(..key_len)?;
-        if !SENSITIVE_REASON_KEYS
+        let &matched = SENSITIVE_REASON_KEYS
             .iter()
-            .any(|&key| raw_key.eq_ignore_ascii_case(key))
-        {
-            return None;
-        }
+            .find(|&&key| raw_key.eq_ignore_ascii_case(key))?;
         let close_pos = quote_offset.saturating_add(key_len);
-        match style {
+        let after_close = match style {
             QuoteStyle::EscapedDouble(bs_count) => {
                 if !has_exact_escaped_double_close(tail.get(close_pos..)?, bs_count) {
                     return None;
@@ -328,7 +380,8 @@ fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)>
                 }
                 close_pos.saturating_add(1)
             }
-        }
+        };
+        (matched, after_close)
     } else {
         if idx > 0 {
             let prev = input.as_bytes().get(idx.saturating_sub(1)).copied()?;
@@ -336,7 +389,7 @@ fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)>
                 return None;
             }
         }
-        let mut found_len = None;
+        let mut found = None;
         for &key in SENSITIVE_REASON_KEYS {
             if after_quote.len() < key.len() {
                 continue;
@@ -350,11 +403,11 @@ fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)>
                     .copied()
                     .is_some_and(is_key_byte)
             {
-                found_len = Some(key.len());
+                found = Some((key, key.len()));
                 break;
             }
         }
-        found_len?
+        found?
     };
 
     let ws1 = tail
@@ -381,12 +434,14 @@ fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)>
     }
     let val_start = cursor;
     let val_tail = tail.get(val_start..)?;
+    let is_auth_header = matches!(matched_key, "authorization" | "proxy-authorization");
     let val_len = match val_quote {
         Some((style, _)) => take_quoted_value_len(val_tail, style),
+        None if is_auth_header => take_auth_header_value_len(val_tail),
         None => take_unquoted_value_len(val_tail),
     };
     let val_slice = val_tail.get(..val_len)?;
-    if val_len == 0 || val_slice == REDACTED_MARKER {
+    if val_len == 0 || val_slice.trim() == REDACTED_MARKER {
         return None;
     }
     Some((val_start, val_start.saturating_add(val_len)))
@@ -458,6 +513,74 @@ fn escaped_double_quote_stop(idx: usize, run: usize, bs_count: usize) -> Option<
     } else {
         Some(idx.saturating_add(run.saturating_sub(bs_count)))
     }
+}
+
+fn take_auth_header_value_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while idx < bytes.len() {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        if matches!(byte, b'\r' | b'\n') {
+            break;
+        }
+        if let Some(q_byte) = in_quote {
+            if byte == b'\\' {
+                idx = advance_escaped_char(text, idx);
+                continue;
+            }
+            idx = idx.saturating_add(1);
+            if byte == q_byte {
+                in_quote = None;
+            }
+            continue;
+        }
+        if text
+            .get(idx..)
+            .is_some_and(|rest| rest.starts_with(REDACTED_MARKER))
+        {
+            idx = idx.saturating_add(REDACTED_MARKER.len());
+            continue;
+        }
+        if matches!(byte, b'}' | b']' | b',' | b';') {
+            break;
+        }
+        if byte == b'"' || byte == b'\'' {
+            in_quote = Some(byte);
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    let clamped = text.floor_char_boundary(idx.min(bytes.len()));
+    text.get(..clamped)
+        .map_or(0, |slice| slice.trim_end().len())
+}
+
+fn take_unquoted_token_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if text
+            .get(idx..)
+            .is_some_and(|rest| rest.starts_with(REDACTED_MARKER))
+        {
+            idx = idx.saturating_add(REDACTED_MARKER.len());
+            continue;
+        }
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        if !(byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'/' | b'='))
+        {
+            break;
+        }
+        idx = idx.saturating_add(1);
+    }
+    idx
 }
 
 fn take_unquoted_value_len(text: &str) -> usize {

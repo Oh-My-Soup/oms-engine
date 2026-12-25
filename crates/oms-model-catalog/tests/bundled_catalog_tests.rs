@@ -657,9 +657,12 @@ fn model_cache_db_rejects_sidecar_symlinks_non_regular_files_and_hardens_sidecar
     std::fs::create_dir(bad_wal_dir.join("models.db-wal")).expect("mkdir wal dir");
     assert!(ModelCacheDb::open(bad_wal_dir.join("models.db"), 60_000).is_err());
 
-    // 3. Symlinked parent directory (including trailing-slash and `/.` forms) must fail closed.
+    // 3. Symlinked parent directory (including trailing-slash, `/.`, and nested existing/new
+    //    subdirectories under a symlinked ancestor) must fail closed.
     let real_parent = dir.path().join("real_parent");
     std::fs::create_dir(&real_parent).expect("mkdir real_parent");
+    let existing_sub = real_parent.join("existing_sub");
+    std::fs::create_dir(&existing_sub).expect("mkdir existing_sub");
     let link_parent = dir.path().join("link_parent");
     symlink(&real_parent, &link_parent).expect("symlink parent");
     assert!(ModelCacheDb::open(link_parent.join("models.db"), 60_000).is_err());
@@ -672,6 +675,22 @@ fn model_cache_db_rejects_sidecar_symlinks_non_regular_files_and_hardens_sidecar
     );
     assert!(
         ModelCacheDb::open(PathBuf::from(format!("{}/", link_parent.display())), 60_000).is_err()
+    );
+    assert!(
+        ModelCacheDb::open(link_parent.join("existing_sub/models.db"), 60_000).is_err(),
+        "existing subdirectory under symlinked ancestor must fail closed"
+    );
+    assert!(
+        ModelCacheDb::open(link_parent.join("new_sub/models.db"), 60_000).is_err(),
+        "new subdirectory under symlinked ancestor must fail closed"
+    );
+    assert!(
+        ModelCacheDb::open(link_parent.join("existing_sub/new_sub/models.db"), 60_000).is_err(),
+        "new subdirectory beneath existing subdirectory under symlinked ancestor must fail closed"
+    );
+    assert!(
+        !existing_sub.join("models.db").exists() && !real_parent.join("new_sub").exists(),
+        "symlink target must remain untouched"
     );
 
     // 4. Valid open hardens `models.db` and any existing `-wal`/`-shm` sidecars to `0600`.
