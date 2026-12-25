@@ -188,11 +188,21 @@ impl SessionCoordinator {
         let store = self.store.clone();
         let fence = self.storage_fence();
         self.needs_reconciliation = true;
-        let (new_branch_id, rev_after_branch) = tokio::task::spawn_blocking(move || {
+        let (new_branch_id, rev_after_branch) = match tokio::task::spawn_blocking(move || {
             store.branch_from_entry(&fence, entry_id, Some(&trigger))
         })
         .await
-        .map_err(|err| RuntimeError::Internal(format!("rewind branch task failed: {err}")))??;
+        .map_err(|err| RuntimeError::Internal(format!("rewind branch task failed: {err}")))
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(sdk_err)) => {
+                if !matches!(sdk_err, SdkError::Internal(_)) {
+                    self.needs_reconciliation = false;
+                }
+                return Err(RuntimeError::from(sdk_err));
+            }
+            Err(err) => return Err(err),
+        };
         self.observed_rev = rev_after_branch;
 
         let mut activate_fence = self.storage_fence();

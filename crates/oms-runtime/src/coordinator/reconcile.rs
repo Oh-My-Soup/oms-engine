@@ -7,10 +7,11 @@ use std::collections::BTreeSet;
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, DeliveryState, EffectId, EffectLifecycleState, EngineEvent,
-    ExecutionOwner, InjectionReceipt, JournalEntry, LogicalCallId, MessageRole, ProviderTurnResult,
-    RunId,
+    ExecutionContextScope, ExecutionOwner, InjectionReceipt, JournalEntry, LogicalCallId,
+    MessageRole, ProviderTurnResult, RunId,
 };
-use oms_kernel::{ContributionRecord, EffectCall};
+use oms_kernel::{ContributionRecord, EffectCall, KernelError};
+use oms_memory_local::PromptPlanner;
 use oms_sdk::SessionStore;
 use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::{Value, json};
@@ -71,6 +72,21 @@ impl SessionCoordinator {
         }
         self.observed_rev = header.revision;
 
+        let branch_changed = self.branch_id != header.active_branch_id;
+        if branch_changed {
+            self.branch_id = header.active_branch_id;
+            if let ExecutionContextScope::Session {
+                session_id,
+                branch_id: _,
+            } = self.context_scope
+            {
+                self.context_scope = ExecutionContextScope::Session {
+                    session_id,
+                    branch_id: self.branch_id,
+                };
+            }
+        }
+
         let journal = self.store.load_journal(self.session_id).await?;
         let last_seq = journal
             .iter()
@@ -87,24 +103,64 @@ impl SessionCoordinator {
         let attachments = self
             .store
             .load_replay_attachments(self.session_id, self.branch_id)?;
-        let mut has_new_exchange = false;
-        for mut message in transcript {
-            if message.entry_id > known {
-                has_new_exchange |= message.role == MessageRole::Assistant;
-                message.content = self.redact_content_blocks(message.content);
-                self.last_entry_id = Some(message.entry_id);
-                self.next_entry_id = self.next_entry_id.max(message.entry_id.saturating_add(1));
-                self.push_transcript_message(message);
+        if branch_changed {
+            self.transcript = transcript
+                .into_iter()
+                .map(|mut message| {
+                    message.content = self.redact_content_blocks(message.content);
+                    message
+                })
+                .collect();
+            self.last_entry_id = self.transcript.last().map(|message| message.entry_id);
+            self.next_entry_id = self
+                .last_entry_id
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+            self.replay_attachments = attachments;
+            self.active_compacted_transcript = None;
+            self.continuation = None;
+        } else {
+            let mut has_new_exchange = false;
+            for mut message in transcript {
+                if message.entry_id > known {
+                    has_new_exchange |= message.role == MessageRole::Assistant;
+                    message.content = self.redact_content_blocks(message.content);
+                    self.last_entry_id = Some(message.entry_id);
+                    self.next_entry_id = self.next_entry_id.max(message.entry_id.saturating_add(1));
+                    self.push_transcript_message(message);
+                }
+            }
+            if has_new_exchange {
+                let new_attachments = attachments
+                    .into_iter()
+                    .filter(|attachment| !self.replay_attachments.contains(attachment))
+                    .collect();
+                self.note_adopted_exchange(new_attachments);
             }
         }
-        if has_new_exchange {
-            let new_attachments = attachments
-                .into_iter()
-                .filter(|attachment| !self.replay_attachments.contains(attachment))
-                .collect();
-            self.note_adopted_exchange(new_attachments);
+
+        let latest_reset = self
+            .store
+            .latest_reset_boundary(&self.session_id, &self.branch_id)?
+            .map_or(0, |boundary| boundary.after_entry_id);
+        let reset_changed = latest_reset != self.context_reset_after_entry_id;
+        if reset_changed {
+            self.context_reset_after_entry_id = latest_reset;
+            self.active_compacted_transcript = None;
+            self.continuation = None;
         }
-        self.restore_compaction_epoch(&journal, known);
+        if branch_changed || reset_changed {
+            let mut cfg = self.planner.config().clone();
+            cfg.cache_epoch = cfg
+                .cache_epoch
+                .checked_add(1)
+                .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+            self.planner = PromptPlanner::new(cfg);
+            self.restore_compaction_epoch(&journal, self.context_reset_after_entry_id);
+        } else {
+            self.restore_compaction_epoch(&journal, known.max(self.context_reset_after_entry_id));
+        }
         Ok(())
     }
 

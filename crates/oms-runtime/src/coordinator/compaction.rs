@@ -110,25 +110,52 @@ impl SessionCoordinator {
         &mut self,
         request: CompactionRequest,
     ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_options_override(request, false)
+            .await
+    }
+
+    pub(super) async fn compact_session_with_options_override(
+        &mut self,
+        request: CompactionRequest,
+        allow_below_hysteresis_override: bool,
+    ) -> Result<CompactionResult, RuntimeError> {
         let local = LocalHandoffSummarizer;
         let configured = self.compaction_summarizer.clone();
         match (request.mode, configured) {
-            (CompactionMode::LocalHandoff, _) => {
-                self.compact_session_with_summarizer(request, &local).await
+            (CompactionMode::LocalHandoff, _) | (_, None) => {
+                self.compact_session_with_summarizer_override(
+                    request,
+                    &local,
+                    allow_below_hysteresis_override,
+                )
+                .await
             }
             (_, Some(summarizer)) => {
-                self.compact_session_with_summarizer(request, summarizer.as_ref())
-                    .await
+                self.compact_session_with_summarizer_override(
+                    request,
+                    summarizer.as_ref(),
+                    allow_below_hysteresis_override,
+                )
+                .await
             }
-            (_, None) => self.compact_session_with_summarizer(request, &local).await,
         }
     }
 
     /// Execute compaction using an explicit caller-supplied [`CompactionSummarizer`].
     pub async fn compact_session_with_summarizer(
         &mut self,
+        request: CompactionRequest,
+        summarizer: &dyn CompactionSummarizer,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_summarizer_override(request, summarizer, false)
+            .await
+    }
+
+    async fn compact_session_with_summarizer_override(
+        &mut self,
         mut request: CompactionRequest,
         summarizer: &dyn CompactionSummarizer,
+        allow_below_hysteresis_override: bool,
     ) -> Result<CompactionResult, RuntimeError> {
         let context_limit_tokens = request.context_limit_tokens;
         if context_limit_tokens == 0 {
@@ -182,7 +209,8 @@ impl SessionCoordinator {
         })?;
 
         let force_summarize = request.force_below_hysteresis
-            && self.compaction_policy.allow_manual_below_hysteresis
+            && (self.compaction_policy.allow_manual_below_hysteresis
+                || allow_below_hysteresis_override)
             && matches!(
                 request.mode,
                 CompactionMode::Soft | CompactionMode::Handoff | CompactionMode::LocalHandoff
@@ -816,7 +844,19 @@ impl SessionCoordinator {
             return;
         };
         match rebuild_projection(&entry.payload_json, &self.transcript) {
-            Some(projection) => self.active_compacted_transcript = Some(projection),
+            Some(projection) => {
+                // Re-redact every restored projection message (including inline summary messages
+                // deserialized from `execution_journal`) so imported or pre-rotation secrets never
+                // bypass `StreamingLiteralRedactor` on recovery or reconciliation.
+                let redacted = projection
+                    .into_iter()
+                    .map(|mut message| {
+                        message.content = self.redact_content_blocks(message.content);
+                        message
+                    })
+                    .collect();
+                self.active_compacted_transcript = Some(redacted);
+            }
             None => publish_event(
                 &self.event_tx,
                 EngineEvent::Warning {

@@ -114,19 +114,23 @@ impl SessionCoordinator {
             focus: focus.map(str::to_owned),
             force_below_hysteresis: true,
         };
-        // Even if manual below-hysteresis is disabled, overflow recovery must be able to shrink.
-        let prev_allow = self.compaction_policy.allow_manual_below_hysteresis;
-        self.compaction_policy.allow_manual_below_hysteresis = true;
-        let outcome = self.compact_session_with_options(req.clone()).await;
-        if outcome.is_err() && tightened_limit < context_limit_tokens {
-            // Retry against full `context_limit_tokens` if tightened target was infeasible for protected spans.
-            req.context_limit_tokens = context_limit_tokens;
-            let retry_outcome = self.compact_session_with_options(req).await;
-            self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
-            return retry_outcome;
+        // Even if manual below-hysteresis is disabled, overflow recovery must be able to shrink
+        // without mutating `self.compaction_policy` across `.await` points (cancel-safe).
+        match self
+            .compact_session_with_options_override(req.clone(), true)
+            .await
+        {
+            Ok(result) => Ok(result),
+            Err(RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible))
+                if tightened_limit < context_limit_tokens =>
+            {
+                // Retry against full `context_limit_tokens` only when the tightened target was
+                // infeasible for protected spans (never retry hook vetoes or lease/epoch errors).
+                req.context_limit_tokens = context_limit_tokens;
+                self.compact_session_with_options_override(req, true).await
+            }
+            Err(err) => Err(err),
         }
-        self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
-        outcome
     }
 
     /// Borrow the active [`CompactionPolicyConfig`].
