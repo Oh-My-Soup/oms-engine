@@ -91,6 +91,22 @@ struct Compacted {
     usage: Option<TokenUsage>,
 }
 
+/// The result of a compaction that leaves the history as it is.
+fn unchanged_history(mode: CompactionMode, tokens: u64, messages: usize) -> CompactionResult {
+    CompactionResult {
+        before_tokens: tokens,
+        after_tokens: tokens,
+        messages_before: messages,
+        messages_after: messages,
+        stage_applied: ShakeStage::Stage0None.rank(),
+        continuation_invalidated: false,
+        mode,
+        summary_text: None,
+        structured_artifact: None,
+        usage: None,
+    }
+}
+
 impl SessionCoordinator {
     /// Perform coordinator-owned, Verus-verified compaction over the active transcript
     /// projection using `oms-compaction-kernel` (80% hysteresis + minimal 4-stage selection +
@@ -234,18 +250,7 @@ impl SessionCoordinator {
         let messages_before = source_messages.len();
 
         if source_messages.is_empty() {
-            return Ok(CompactionResult {
-                before_tokens: 0,
-                after_tokens: 0,
-                messages_before: 0,
-                messages_after: 0,
-                stage_applied: ShakeStage::Stage0None.rank(),
-                continuation_invalidated: false,
-                mode: request.mode,
-                summary_text: None,
-                structured_artifact: None,
-                usage: None,
-            });
+            return Ok(unchanged_history(request.mode, 0, 0));
         }
 
         // Identify atomic `ToolCall <-> ToolResult` exchange groups, the protected tail and what
@@ -282,18 +287,11 @@ impl SessionCoordinator {
 
         // Already within the 80% ceiling and not forced to summarize/handoff -> clean no-op.
         if !force_summarize && fits_hysteresis_budget(before_tokens, context_limit_tokens) {
-            return Ok(CompactionResult {
+            return Ok(unchanged_history(
+                request.mode,
                 before_tokens,
-                after_tokens: before_tokens,
                 messages_before,
-                messages_after: messages_before,
-                stage_applied: ShakeStage::Stage0None.rank(),
-                continuation_invalidated: false,
-                mode: request.mode,
-                summary_text: None,
-                structured_artifact: None,
-                usage: None,
-            });
+            ));
         }
 
         let compacted = if force_summarize {
@@ -317,6 +315,15 @@ impl SessionCoordinator {
             )
             .await?
         };
+
+        // An epoch that changes nothing would only drop the continuation of the provider.
+        if matches!(compacted.stage, ShakeStage::Stage0None) {
+            return Ok(unchanged_history(
+                request.mode,
+                before_tokens,
+                messages_before,
+            ));
+        }
 
         self.commit_compaction_epoch(
             &source_messages,
@@ -352,15 +359,28 @@ impl SessionCoordinator {
                 ShakeStage::Stage1PruneOldToolOutputs => (staged.stage1.clone(), None),
                 ShakeStage::Stage2FoldThinkingTraces => (staged.stage2.clone(), None),
                 ShakeStage::Stage3SummarizeMiddleSpan => {
-                    self.build_stage3_middle_span_projection(
-                        &staged.stage2,
-                        &staged.items,
-                        request,
-                        before_tokens,
-                        summarizer,
-                        cancel,
-                    )
-                    .await?
+                    let projection = self
+                        .build_stage3_middle_span_projection(
+                            &staged.stage2,
+                            &staged.items,
+                            request,
+                            before_tokens,
+                            summarizer,
+                            cancel,
+                        )
+                        .await;
+                    // This stage keeps more than the protected messages, so the next one can still
+                    // find room for a summary.
+                    if matches!(
+                        projection,
+                        Err(RuntimeError::Kernel(
+                            KernelError::CompactionBudgetInfeasible
+                        ))
+                    ) {
+                        stage = ShakeStage::Stage4AggressiveTailOnly;
+                        continue;
+                    }
+                    projection?
                 }
                 ShakeStage::Stage4AggressiveTailOnly => {
                     self.build_stage4_tail_only_projection(

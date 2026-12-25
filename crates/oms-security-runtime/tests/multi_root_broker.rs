@@ -484,6 +484,63 @@ fn a_dangling_oms_link_protects_its_target_before_that_exists() {
     broker.register_extra_dirs(&[project], &policy).unwrap();
 }
 
+/// Unix follows a link with a slash behind it instead of reading it.
+#[test]
+fn dangling_links_with_a_trailing_slash_protect_their_target() {
+    let base = tempfile::tempdir().unwrap();
+    let home = base.path().join("home");
+    let vault = base.path().join("vault");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    let second = base.path().join("second");
+    let first = base.path().join("first");
+    if !link_dir(&vault.join("oms"), &second) || !link_dir(&second.join(""), &first) {
+        return;
+    }
+
+    for link in [second, first] {
+        let policy = RootRegistrationPolicy::with_protected_home_dir(&home)
+            .with_protected_data_dir(link.join(""));
+        let refused = ConfinedFsCapBroker::new(LiveEpochFence::initial())
+            .register_extra_dirs(std::slice::from_ref(&vault), &policy);
+        assert!(
+            matches!(refused, Err(SdkError::CapabilityDenied(_))),
+            "{}: {refused:?}",
+            link.display()
+        );
+    }
+}
+
+/// A writable root could replace the link, and OMS would then use another directory.
+#[test]
+fn a_root_must_not_contain_a_link_to_a_protected_directory() {
+    let base = tempfile::tempdir().unwrap();
+    let home = base.path().join("home");
+    let vault = base.path().join("vault");
+    let config = base.path().join("config");
+    let outer = base.path().join("outer");
+    for dir in [&home, &vault.join("oms"), &config, &outer] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    if !link_dir(&vault.join("oms"), &config.join("oms"))
+        || !link_dir(&config, &outer.join("config"))
+    {
+        return;
+    }
+
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&home)
+        .with_protected_data_dir(outer.join("config").join("oms"));
+    let broker = ConfinedFsCapBroker::new(LiveEpochFence::initial());
+    for root in [vault, config, outer] {
+        let refused = broker.register_extra_dirs(std::slice::from_ref(&root), &policy);
+        assert!(
+            matches!(refused, Err(SdkError::CapabilityDenied(_))),
+            "{}: {refused:?}",
+            root.display()
+        );
+    }
+}
+
 #[tokio::test]
 async fn symlinked_oms_state_dir_and_targeted_hidden_missing_and_unreadable_searches() {
     let base = tempfile::tempdir().unwrap();

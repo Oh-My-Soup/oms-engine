@@ -121,7 +121,8 @@ impl RootRegistrationPolicy {
 /// 3. Canonicalizes the directory and rejects:
 ///    - `$HOME` itself or any ancestor directory containing `$HOME` (e.g. `/home`, `/`)
 ///    - `$HOME/.oms` (or any subdirectory inside `$HOME/.oms`, protecting OMS credentials/grants)
-///    - any overlap with [`RootRegistrationPolicy::protected_data_dirs`] (either containing or inside).
+///    - any overlap with [`RootRegistrationPolicy::protected_data_dirs`] (either containing or inside)
+///    - any directory with a link that leads to one of these.
 pub(super) fn validate_root_directory(
     dir: &Path,
     policy: &RootRegistrationPolicy,
@@ -155,8 +156,8 @@ pub(super) fn validate_root_directory(
         ))
     })?;
 
-    let home_canon = canonicalize_existing_or_ancestor(&policy.protected_home_dir);
-    if home_canon.starts_with(&dir_canon) {
+    let home = ProtectedPath::resolve(&policy.protected_home_dir);
+    if home.is_reachable_from(&dir_canon) {
         return Err(SdkError::CapabilityDenied(format!(
             "refusing root `{}` because it is or contains protected home directory `{}`",
             dir.display(),
@@ -166,10 +167,10 @@ pub(super) fn validate_root_directory(
 
     // Resolve `$HOME/.oms` through symlinks as well (for example when `~/.oms` links into a
     // dotfiles repository) and refuse overlap in BOTH directions, alongside protected data dirs.
-    let home_oms = home_canon.join(".oms");
+    let home_oms = home.target.join(".oms");
     for protected in std::iter::once(&home_oms).chain(policy.protected_data_dirs.iter()) {
-        let protected_canon = canonicalize_existing_or_ancestor(protected);
-        if protected_canon.starts_with(&dir_canon) || dir_canon.starts_with(&protected_canon) {
+        let resolved = ProtectedPath::resolve(protected);
+        if resolved.is_reachable_from(&dir_canon) || dir_canon.starts_with(&resolved.target) {
             return Err(SdkError::CapabilityDenied(format!(
                 "refusing root `{}` because it overlaps protected directory `{}`",
                 dir.display(),
@@ -181,34 +182,78 @@ pub(super) fn validate_root_directory(
     Ok(dir_canon)
 }
 
-/// Dangling links followed for one protected path. The limit only ends a cycle of links.
-const MAX_DANGLING_LINKS: usize = 40;
+/// Links followed for one protected path. The limit only ends a cycle of links.
+const MAX_LINKS: usize = 40;
 
-/// Canonicalize `path` with [`oms_platform_user::canonicalize`] (resolving symlinks and stripping
-/// Windows `\\?\` verbatim prefixes), or when `path` does not yet exist on disk, follow its
-/// dangling links, canonicalize the longest existing ancestor and replay the remaining
-/// non-existent components with `.` and `..` normalized.
-fn canonicalize_existing_or_ancestor(path: &Path) -> PathBuf {
-    if let Ok(canon) = canonicalize(path) {
-        return canon;
-    }
+/// Where a protected path leads, and every link on the way.
+///
+/// The target counts even if it does not exist yet, because OMS creates it through the links later.
+struct ProtectedPath {
+    target: PathBuf,
+    links: Vec<PathBuf>,
+}
 
-    let mut absolute = if path.is_absolute() {
-        shell_path(path)
-    } else if let Ok(cwd) = std::env::current_dir() {
-        shell_path(&cwd.join(path))
-    } else {
-        shell_path(path)
-    };
-
-    for _ in 0..MAX_DANGLING_LINKS {
-        let Some(target) = follow_dangling_link(&absolute) else {
-            break;
+impl ProtectedPath {
+    fn resolve(path: &Path) -> Self {
+        let mut current = if path.is_absolute() {
+            shell_path(path)
+        } else if let Ok(cwd) = std::env::current_dir() {
+            shell_path(&cwd.join(path))
+        } else {
+            shell_path(path)
         };
-        absolute = target;
+
+        let mut links = Vec::new();
+        while links.len() < MAX_LINKS {
+            let Some((link, target)) = follow_first_link(&current) else {
+                break;
+            };
+            links.push(link);
+            current = target;
+        }
+
+        let target =
+            canonicalize(path).unwrap_or_else(|_| canonicalize_existing_or_ancestor(&current));
+        Self { target, links }
     }
 
-    if let Ok(canon) = canonicalize(&absolute) {
+    /// Whether a root at `dir` contains the target or one of the links. A writable root could
+    /// replace such a link and so lead OMS to another directory.
+    fn is_reachable_from(&self, dir: &Path) -> bool {
+        self.target.starts_with(dir) || self.links.iter().any(|link| link.starts_with(dir))
+    }
+}
+
+/// Find the first link in `path`. Returns the place of the link, and `path` with the link replaced
+/// by its target.
+///
+/// This goes component by component, because Unix follows a link that has a slash behind it instead
+/// of reading it.
+fn follow_first_link(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut parent = PathBuf::new();
+    let mut components = path.components();
+    while let Some(component) = components.next() {
+        let candidate = parent.join(component);
+        if !matches!(component, Component::Normal(_)) {
+            parent = candidate;
+            continue;
+        }
+
+        if let Ok(target) = fs::read_link(&candidate) {
+            let real_parent = canonicalize(&parent).unwrap_or_else(|_| parent.clone());
+            let target = parent.join(target).join(components.as_path());
+            return Some((real_parent.join(component), shell_path(&target)));
+        }
+        parent = candidate;
+    }
+    None
+}
+
+/// Canonicalize `absolute` with [`oms_platform_user::canonicalize`] (stripping Windows `\\?\`
+/// verbatim prefixes), or when it does not yet exist on disk, canonicalize its longest existing
+/// ancestor and replay the remaining non-existent components with `.` and `..` normalized.
+fn canonicalize_existing_or_ancestor(absolute: &Path) -> PathBuf {
+    if let Ok(canon) = canonicalize(absolute) {
         return canon;
     }
 
@@ -226,24 +271,6 @@ fn canonicalize_existing_or_ancestor(path: &Path) -> PathBuf {
     }
 
     replay_components(PathBuf::new(), absolute.components())
-}
-
-/// Replace the last dangling link in `path` with its target. The target has to be protected before
-/// it exists, because OMS creates it through the link later. Returns `None` if no part of `path`
-/// is a dangling link.
-fn follow_dangling_link(path: &Path) -> Option<PathBuf> {
-    for ancestor in path.ancestors() {
-        if canonicalize(ancestor).is_ok() {
-            return None;
-        }
-
-        if let Ok(target) = fs::read_link(ancestor) {
-            let suffix = path.strip_prefix(ancestor).ok()?;
-            let target = ancestor.parent()?.join(target);
-            return Some(shell_path(&target.join(suffix)));
-        }
-    }
-    None
 }
 
 fn replay_components<'path>(

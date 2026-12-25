@@ -1358,6 +1358,45 @@ async fn imports_and_moves_refuse_texts_that_the_store_would_not_create() {
     }
 }
 
+/// New sessions and engines get the ID after the highest one.
+#[test]
+fn a_move_leaves_ids_for_new_sessions_and_engines() {
+    let highest = i64::MAX.unsigned_abs();
+    for (session, holder) in [(highest, 11), (63, highest)] {
+        let source = SqliteSessionStore::open_in_memory().unwrap();
+        let session_id = SessionId::new(session);
+        let writer = EngineId::new(holder);
+        let header = SessionHeader {
+            session_id,
+            active_branch_id: MAIN_BRANCH,
+            revision: 0,
+            lease_holder: writer,
+            lease_epoch: LeaseEpoch::new(1),
+            context_scope: ExecutionContextScope::UserGlobal,
+            schema_version: Version::new(0, 1, 0),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 1,
+        };
+        source
+            .create_session(header, writer, LeaseEpoch::new(1))
+            .unwrap();
+        let tx_id = MoveTxId::new(30);
+        let bundle =
+            prepare_source_move_out(&source, tx_id, session_id, NodeId::new(1), NodeId::new(2))
+                .unwrap()
+                .bundle;
+
+        let dest = SqliteSessionStore::open_in_memory().unwrap();
+        let moved = prepare_dest_move_in(&dest, tx_id, &bundle);
+        assert!(
+            matches!(moved, Err(SessionMoveError::InvalidBundle(_))),
+            "session {session}, holder {holder}: {moved:?}"
+        );
+        dest.allocate_session_id().unwrap();
+        dest.allocate_engine_id().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn delete_session_records_tombstone_preserves_move_history_and_never_reuses_ids() {
     let store = SqliteSessionStore::open_in_memory().unwrap();

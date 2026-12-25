@@ -1074,6 +1074,78 @@ async fn no_summary_is_bought_if_the_protected_messages_leave_no_room_for_it() {
     assert_eq!(summary_provider.seen_plans().len(), 0);
 }
 
+/// A session of four short messages, of which only the last one is protected.
+async fn short_session(session_id: u64) -> SessionCoordinator {
+    let provider = ScriptedProvider::new("short-session");
+    provider.push_text("one");
+    provider.push_text("two");
+    let mut coord = SessionCoordinator::builder(
+        base_config(session_id),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        provider as Arc<dyn Provider>,
+    )
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("alpha").await.unwrap();
+    coord.run_turn("beta").await.unwrap();
+    coord
+}
+
+/// A handoff drops everything that is not protected. If that fits, the last stage of a normal
+/// compaction fits too, so the stage before it must not end the compaction.
+#[tokio::test]
+async fn a_compaction_goes_on_to_the_last_stage_if_the_one_before_does_not_fit() {
+    let mut handoff = short_session(42).await;
+    let mut tightest_limit = 1;
+    while handoff
+        .compact_session_with_options(CompactionRequest::local_handoff(tightest_limit))
+        .await
+        .is_err()
+    {
+        tightest_limit += 1;
+        assert!(tightest_limit < 1_000, "a handoff must fit at some point");
+    }
+
+    let compacted = short_session(43)
+        .await
+        .compact_session_with_options(CompactionRequest::soft(tightest_limit))
+        .await
+        .unwrap();
+    assert_eq!(compacted.stage_applied, 4);
+    assert_eq!(compacted.messages_after, 2);
+}
+
+#[tokio::test]
+async fn a_handoff_without_anything_to_drop_stores_no_epoch() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new("nothing-to-drop");
+    provider.push_error_pre_delta(SdkError::Internal("offline".to_owned()));
+    let mut coord = SessionCoordinator::builder(
+        base_config(44),
+        store.clone(),
+        provider as Arc<dyn Provider>,
+    )
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("only message").await.unwrap_err();
+
+    let unchanged = coord
+        .compact_session_with_options(CompactionRequest::local_handoff(50_000))
+        .await
+        .unwrap();
+    assert_eq!(unchanged.stage_applied, 0);
+    assert!(!unchanged.continuation_invalidated);
+    assert_eq!(coord.transcript().len(), 1);
+    let journal = store.load_journal(SessionId::new(44)).await.unwrap();
+    assert!(
+        journal
+            .iter()
+            .all(|entry| entry.payload_json["kind"] != json!("compaction_epoch"))
+    );
+}
+
 #[tokio::test]
 async fn provider_compaction_summary_journals_frozen_plan_fresh_ids_and_accounts_usage() {
     let store = SqliteSessionStore::open_in_memory().unwrap();
