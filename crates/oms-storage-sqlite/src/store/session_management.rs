@@ -48,14 +48,16 @@ pub struct EntryLabel {
 }
 
 impl SqliteSessionStore {
-    /// Cleanly delete an active session, all its dependent rows, and any scoped blobs that are no
-    /// longer referenced by any other session scope in a single atomic `BEGIN IMMEDIATE`
-    /// transaction.
+    /// Cleanly delete an `Active` or `MovedOut` session, all its dependent rows, and any scoped
+    /// blobs that are no longer referenced by any other session scope in a single atomic
+    /// `BEGIN IMMEDIATE` transaction.
     ///
-    /// Refuses fail-closed to delete any session whose [`MoveState`] does not permit mutation
-    /// (`Frozen`, `PreparingMove`, `MovedOut`, `PreparedInbound`, `AbortedInbound`), preserving
-    /// tombstones and monotonic 2PC replay-protection history (`session_move_tx_history`). Shared
-    /// blobs still authorized for another session/fork are preserved.
+    /// Refuses fail-closed to delete any session whose [`MoveState`] is in an in-flight or
+    /// non-deletable 2PC state (`Frozen`, `PreparingMove`, `PreparedInbound`, `AbortedInbound`).
+    /// Records a `deleted_sessions` tombstone (`was_moved_out = 1` for `MovedOut` stubs so a
+    /// newer return move remains permitted while local ID reuse stays blocked), advances the
+    /// monotonic session ID counter, and preserves `session_move_tx_history` for 2PC replay
+    /// protection. Shared blobs still authorized for another session/fork are preserved.
     pub fn delete_session(&self, session_id: &SessionId) -> Result<DeletedSessionReport, SdkError> {
         let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let sess_scope = session_blob_scope(*session_id);
@@ -108,7 +110,6 @@ impl SqliteSessionStore {
             rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
         };
 
-        // Deleting from `sessions` cascades across transcript, journal, receipts, retention,
         // Deleting from `sessions` cascades across transcript, journal, receipts, retention,
         // replay attachments, branch_metadata, entry_labels, session_checkpoints, session_notes,
         // and context_reset_boundaries. Keep `session_move_tx_history` intact so delayed 2PC

@@ -51,10 +51,13 @@ use oms_contracts::{
     SESSION_SCHEMA_VERSION, SessionHeader, SessionId, SessionNote, SessionNoteId, StorageFence,
     TurnId,
 };
+use oms_move_kernel::{MoveTxId, NodeId};
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
     DEFAULT_BLOB_GRACE_PERIOD_MS, GarbageCollectOptions, MoveState, SessionArchiveManifest,
-    SqliteSessionStore, context_blob_scope, session_blob_scope,
+    SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator, context_blob_scope,
+    execute_two_phase_session_move, prepare_dest_move_in, prepare_source_move_out,
+    session_blob_scope,
 };
 use semver::Version;
 use tar::{Archive, Builder, EntryType, Header};
@@ -1428,4 +1431,187 @@ fn rewrite_archive_with_inline_jsonl(archive_bytes: &[u8], inline_jsonl: &str) -
         builder.finish().unwrap();
     }
     gz.finish().unwrap()
+}
+
+#[tokio::test]
+async fn garbage_collect_delete_records_tombstone_preserves_move_history_and_blocks_resurrection() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+
+    let now_ms: u64 = 1_800_000_000_000;
+    let cold_ms: u64 = now_ms - (45 * 24 * 60 * 60 * 1_000);
+    let moved_sid = SessionId::new(1_250);
+
+    source
+        .create_session(
+            make_header(
+                moved_sid.as_u64(),
+                ExecutionContextScope::UserGlobal,
+                cold_ms,
+            ),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+
+    let tx_1 = coordinator
+        .reserve_next_move_tx(moved_sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    let prepared =
+        prepare_source_move_out(&source, tx_1, moved_sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    let saved_bundle = prepared.bundle.clone();
+
+    execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        tx_1,
+        moved_sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        EngineId::new(22),
+    )
+    .unwrap();
+
+    let exported_v4 = dest.export_jsonl_v4(moved_sid).unwrap();
+    let moved_updated_at = dest
+        .load_header(moved_sid)
+        .await
+        .unwrap()
+        .expect("moved session present on dest")
+        .updated_at_unix_ms;
+    let gc_now_ms = moved_updated_at.saturating_add(45 * 24 * 60 * 60 * 1_000);
+
+    // 1. `dry_run = true` must report the deletion without mutating storage or writing a tombstone.
+    let dry_report = dest
+        .garbage_collect_at(
+            &GarbageCollectOptions {
+                dry_run: true,
+                delete_older_than_days: Some(30),
+                ..GarbageCollectOptions::default()
+            },
+            gc_now_ms,
+        )
+        .unwrap();
+    assert_eq!(dry_report.deleted_sessions, 1);
+    assert!(
+        dest.load_header(moved_sid).await.unwrap().is_some(),
+        "dry_run must leave cold session intact"
+    );
+
+    // Also create a second local-only cold session to verify fresh inbound moves targeting a
+    // GC-deleted session ID fail closed on the `deleted_sessions` (`was_moved_out = 0`) tombstone.
+    let local_cold_sid = SessionId::new(1_260);
+    dest.create_session(
+        make_header(
+            local_cold_sid.as_u64(),
+            ExecutionContextScope::UserGlobal,
+            cold_ms,
+        ),
+        EngineId::new(1),
+        LeaseEpoch::initial(),
+    )
+    .unwrap();
+
+    // Verify `dry_run` rolled back cleanly without writing tombstones (calling `create_session`
+    // fails only because the active session still exists, NOT with a deleted-session tombstone).
+    let dry_create_err = dest
+        .create_session(
+            make_header(
+                moved_sid.as_u64(),
+                ExecutionContextScope::UserGlobal,
+                gc_now_ms,
+            ),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .expect_err("active session must still exist after dry_run");
+    assert!(
+        !dry_create_err.to_string().contains("deleted"),
+        "dry_run must not leave a deleted_sessions tombstone, got: {dry_create_err}"
+    );
+    assert!(dest.load_header(local_cold_sid).await.unwrap().is_some());
+
+    // 2. Live GC deletion permanently removes both aged sessions while recording tombstones,
+    //    advancing the monotonic ID counter, and preserving `session_move_tx_history`.
+    let live_report = dest
+        .garbage_collect_at(
+            &GarbageCollectOptions {
+                dry_run: false,
+                delete_older_than_days: Some(30),
+                ..GarbageCollectOptions::default()
+            },
+            gc_now_ms,
+        )
+        .unwrap();
+    assert_eq!(live_report.deleted_sessions, 2);
+    assert!(dest.load_header(moved_sid).await.unwrap().is_none());
+    assert!(dest.load_header(local_cold_sid).await.unwrap().is_none());
+
+    // Monotonic session ID allocation must stay strictly above every GC-deleted ID.
+    let next_allocated = dest.allocate_session_id().unwrap();
+    assert!(
+        next_allocated.as_u64() > local_cold_sid.as_u64(),
+        "allocate_session_id must advance past GC-deleted session IDs, got {}",
+        next_allocated.as_u64()
+    );
+
+    // Direct `create_session` reuse fails closed on the `deleted_sessions` tombstone.
+    let live_create_err = dest
+        .create_session(
+            make_header(
+                moved_sid.as_u64(),
+                ExecutionContextScope::UserGlobal,
+                gc_now_ms,
+            ),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .expect_err("recreating GC-deleted session ID must fail closed");
+    assert!(
+        matches!(live_create_err, SdkError::FenceConflict(_))
+            && live_create_err.to_string().contains("deleted"),
+        "expected deleted tombstone FenceConflict, got: {live_create_err}"
+    );
+
+    // JSONL v4 re-import fails closed on tombstone.
+    assert!(matches!(
+        dest.import_jsonl_v4(&exported_v4, EngineId::new(1), LeaseEpoch::initial()),
+        Err(SdkError::FenceConflict(_))
+    ));
+
+    // Delayed 2PC prepare replay fails closed because `session_move_tx_history` is preserved.
+    assert!(matches!(
+        prepare_dest_move_in(&dest, tx_1, &saved_bundle),
+        Err(SessionMoveError::CommitAlreadyDecided { tx_id: 1 })
+    ));
+    assert!(dest.load_header(moved_sid).await.unwrap().is_none());
+
+    // A brand-new 2PC move targeting a GC-deleted `Active` session ID fails closed on the
+    // `deleted_sessions` (`was_moved_out = 0`) tombstone.
+    source
+        .create_session(
+            make_header(
+                local_cold_sid.as_u64(),
+                ExecutionContextScope::UserGlobal,
+                now_ms,
+            ),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+    let prepared_new = prepare_source_move_out(
+        &source,
+        MoveTxId::new(2),
+        local_cold_sid,
+        NodeId::new(1),
+        NodeId::new(2),
+    )
+    .unwrap();
+    assert!(matches!(
+        prepare_dest_move_in(&dest, MoveTxId::new(2), &prepared_new.bundle),
+        Err(SessionMoveError::Storage(SdkError::FenceConflict(_)))
+    ));
+    assert!(dest.load_header(local_cold_sid).await.unwrap().is_none());
 }

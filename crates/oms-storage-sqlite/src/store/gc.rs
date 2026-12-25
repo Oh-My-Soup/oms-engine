@@ -3,8 +3,9 @@
 //! Safely sweeps unreferenced `blob_scopes` / `blobs` (honoring `stored_at` grace periods),
 //! optionally strips provider replay payloads (bumping `lease_epoch`/`revision` and invalidating
 //! `continuation_json`), optionally deletes unpinned cold sessions older than
-//! `delete_older_than_days` (cleaning up 2PC metadata and branch scopes), and optionally runs
-//! `PRAGMA wal_checkpoint(TRUNCATE)`.
+//! `delete_older_than_days` (recording `deleted_sessions` tombstones, advancing monotonic session
+//! ID counters, and preserving `session_move_tx_history` for 2PC replay protection), and
+//! optionally runs `PRAGMA wal_checkpoint(TRUNCATE)`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,10 +20,11 @@ use super::{
         COLLECTION_GRACE_MS, referenced_blobs_excluding_journal_replays_tx, referenced_blobs_tx,
         release_blob_scope_tx, session_id_from_blob_scope,
     },
+    store_counters::advance_session_id_counter_tx,
 };
 use crate::schema::{
-    MoveState, UNSCOPED_BLOB_SCOPE, i64_to_u64, now_unix_ms, session_blob_scope, sqlite_err,
-    u64_to_i64,
+    MoveState, UNSCOPED_BLOB_SCOPE, deterministic_session_uuid, i64_to_u64, now_unix_ms,
+    session_blob_scope, sqlite_err, u64_to_i64,
 };
 
 const MILLIS_PER_DAY: u64 = 24 * 60 * 60 * 1_000;
@@ -158,6 +160,13 @@ impl SqliteSessionStore {
                     && info.updated_at_unix_ms <= cutoff_ms
                 {
                     let sid_i64 = u64_to_i64(info.session_id.as_u64(), "session_id")?;
+                    // Deleting from `sessions` cascades across transcript, journal, receipts,
+                    // retention, replay attachments, branch_metadata, entry_labels,
+                    // session_checkpoints, session_notes, and context_reset_boundaries.
+                    // Keep `session_move_tx_history` intact, record a `deleted_sessions`
+                    // tombstone (`was_moved_out = 0`), and advance the monotonic session ID
+                    // counter so delayed 2PC prepares, imports, or creates can never resurrect
+                    // the deleted session ID or UUID.
                     tx.execute(
                         "DELETE FROM sessions WHERE session_id = ?1",
                         params![sid_i64],
@@ -168,11 +177,17 @@ impl SqliteSessionStore {
                         params![sid_i64],
                     )
                     .map_err(sqlite_err)?;
+                    let tombstone_uuid = info
+                        .session_uuid
+                        .clone()
+                        .unwrap_or_else(|| deterministic_session_uuid(info.session_id));
                     tx.execute(
-                        "DELETE FROM session_move_tx_history WHERE session_id = ?1",
-                        params![sid_i64],
+                        "INSERT OR REPLACE INTO deleted_sessions (session_id, session_uuid, deleted_at, was_moved_out)
+                         VALUES (?1, ?2, ?3, 0)",
+                        params![sid_i64, tombstone_uuid, now_i64],
                     )
                     .map_err(sqlite_err)?;
+                    advance_session_id_counter_tx(&tx, info.session_id)?;
                     pruned_session_ids.insert(info.session_id);
                     report.deleted_sessions = report.deleted_sessions.saturating_add(1);
                 }
@@ -457,6 +472,7 @@ impl SqliteSessionStore {
 
 struct SessionGcInfo {
     session_id: SessionId,
+    session_uuid: Option<String>,
     header: SessionHeader,
     revision: u64,
     lease_epoch: LeaseEpoch,
@@ -468,7 +484,7 @@ struct SessionGcInfo {
 fn load_session_gc_info_tx(tx: &Transaction<'_>) -> Result<Vec<SessionGcInfo>, SdkError> {
     let mut stmt = tx
         .prepare(
-            "SELECT session_id, header_json, revision, lease_epoch, move_state, pinned
+            "SELECT session_id, header_json, revision, lease_epoch, move_state, pinned, session_uuid
              FROM sessions ORDER BY session_id ASC",
         )
         .map_err(sqlite_err)?;
@@ -481,19 +497,21 @@ fn load_session_gc_info_tx(tx: &Transaction<'_>) -> Result<Vec<SessionGcInfo>, S
                 row.get::<_, i64>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(sqlite_err)?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (sid_i64, header_json, rev_i64, epoch_i64, move_state_str, pinned_i64) =
+        let (sid_i64, header_json, rev_i64, epoch_i64, move_state_str, pinned_i64, session_uuid) =
             row.map_err(sqlite_err)?;
         let header: SessionHeader = serde_json::from_str(&header_json)
             .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
         let updated_at_unix_ms = header.updated_at_unix_ms;
         out.push(SessionGcInfo {
             session_id: SessionId::new(i64_to_u64(sid_i64, "session_id")?),
+            session_uuid,
             header,
             revision: i64_to_u64(rev_i64, "revision")?,
             lease_epoch: LeaseEpoch::new(i64_to_u64(epoch_i64, "lease_epoch")?),
