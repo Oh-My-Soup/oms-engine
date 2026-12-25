@@ -350,8 +350,9 @@ impl LocalMemoryConsolidator {
         }
 
         // Phase 2: Consolidate active notes + Phase 1 rollout summaries into per-scope markdown.
-        let mut active_notes = self.memory.list_notes(scope)?;
-        active_notes.truncate(MAX_PHASE2_ACTIVE_NOTES);
+        let active_notes = self
+            .memory
+            .list_notes_bounded(scope, MAX_PHASE2_ACTIVE_NOTES)?;
         let stored_rollouts = self
             .memory
             .load_rollout_summaries(scope, MAX_PHASE2_ROLLOUT_INPUTS)?;
@@ -394,13 +395,11 @@ impl LocalMemoryConsolidator {
             })
             .await?;
 
-        // Re-check scope deletion right before writing files on disk.
-        if self.memory.is_scope_deleted(scope)? {
-            return Err(SdkError::MemoryDeleted(format!(
-                "memory scope `{}` was deleted prior to writing consolidated markdown",
-                scope_key(scope)
-            )));
-        }
+        // Re-check BOTH target scope AND every contributing rollout / Session scope right before
+        // writing files on disk so a concurrent session erasure during async summarization can
+        // never resurrect deleted session content into `MEMORY.md` / `learned.md`.
+        self.memory
+            .verify_phase2_inputs_valid(scope, &stored_rollouts)?;
 
         let (redacted_memory_md, mem_hits) = self.redactor.redact(&consolidated.memory_md);
         let (redacted_learned_md, learned_hits) = self.redactor.redact(&consolidated.learned_md);

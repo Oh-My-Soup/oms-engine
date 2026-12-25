@@ -23,6 +23,12 @@ const MAX_DIAGNOSE_ISSUES: usize = 1_024;
 /// Maximum pending/summary rollout rows loaded in one query (`CS-37`).
 const MAX_ROLLOUT_QUERY_LIMIT: usize = 1_024;
 
+/// Maximum notes loaded per keyset-paginated batch during `rebuild_index` (`CS-37`).
+const MAX_REBUILD_INDEX_BATCH_SIZE: i64 = 256;
+
+/// Bounded per-note token query cap used by `diagnose` (`MAX_TOKENS_PER_NOTE + 1`, `CS-37`).
+const DIAGNOSE_TOKEN_QUERY_LIMIT: i64 = 257;
+
 /// Summary counters returned by [`LocalMemorySystem::stats`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryMaintenanceStats {
@@ -73,6 +79,9 @@ pub(crate) struct PendingRolloutExchange {
 #[derive(Debug, Clone)]
 pub(crate) struct StoredRolloutSummary {
     pub(crate) rollout_key: String,
+    pub(crate) session_id: SessionId,
+    pub(crate) branch_id: BranchId,
+    pub(crate) source_created_at_ms: u64,
     pub(crate) summary_text: String,
     pub(crate) consolidated: bool,
 }
@@ -163,6 +172,33 @@ impl LocalMemorySystem {
             );
         }
 
+        let mut foreign_key_violations = 0usize;
+        {
+            let mut fk_stmt = tx
+                .prepare("PRAGMA foreign_key_check;")
+                .map_err(sqlite_err)?;
+            let fk_rows = fk_stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            for fk_row in fk_rows {
+                let (table, rowid, parent, fkid) = fk_row.map_err(sqlite_err)?;
+                foreign_key_violations = foreign_key_violations.saturating_add(1);
+                push_bounded_issue(
+                    &mut issues,
+                    format!(
+                        "SQLite foreign_key_check failed on `{table}` rowid {rowid:?} referencing `{parent}` (fkid {fkid})"
+                    ),
+                );
+            }
+        }
+
         {
             let mut stmt = tx
                 .prepare("SELECT blob_ref, sha256_hex, bytes FROM note_blobs ORDER BY blob_ref ASC")
@@ -220,7 +256,9 @@ impl LocalMemorySystem {
             let mut idx_stmt = tx
                 .prepare(
                     "SELECT token FROM memory_note_index
-                     WHERE scope_key = ?1 AND note_key = ?2",
+                     WHERE scope_key = ?1 AND note_key = ?2
+                     ORDER BY token ASC
+                     LIMIT ?3",
                 )
                 .map_err(sqlite_err)?;
 
@@ -254,7 +292,10 @@ impl LocalMemorySystem {
 
                 let expected_tokens = extract_index_tokens(&note_key, &content);
                 let actual_tokens: BTreeSet<String> = idx_stmt
-                    .query_map(params![&skey, &note_key], |row| row.get::<_, String>(0))
+                    .query_map(
+                        params![&skey, &note_key, DIAGNOSE_TOKEN_QUERY_LIMIT],
+                        |row| row.get::<_, String>(0),
+                    )
                     .map_err(sqlite_err)?
                     .collect::<Result<_, _>>()
                     .map_err(sqlite_err)?;
@@ -288,6 +329,7 @@ impl LocalMemorySystem {
         tx.commit().map_err(sqlite_err)?;
 
         let healthy = integrity_ok
+            && foreign_key_violations == 0
             && !note_digest_corrupt
             && corrupt_blobs.is_empty()
             && orphaned_blobs == 0
@@ -314,26 +356,55 @@ impl LocalMemorySystem {
         tx.execute("DELETE FROM memory_note_index", [])
             .map_err(sqlite_err)?;
 
-        let notes: Vec<(String, String, String)> = {
-            let mut stmt = tx
-                .prepare("SELECT scope_key, note_key, content FROM memory_notes ORDER BY scope_key ASC, note_key ASC")
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(sqlite_err)?;
-            rows.collect::<Result<_, _>>().map_err(sqlite_err)?
-        };
-
+        let mut notes_indexed = 0usize;
         let mut tokens_indexed = 0usize;
-        for (skey, note_key, content) in &notes {
-            tokens_indexed =
-                tokens_indexed.saturating_add(index_note_tx(&tx, skey, note_key, content)?);
+        let mut last_cursor: Option<(String, String)> = None;
+        loop {
+            let batch: Vec<(String, String, String)> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT scope_key, note_key, content FROM memory_notes
+                         WHERE (?1 IS NULL
+                                OR scope_key > ?1
+                                OR (scope_key = ?1 AND note_key > ?2))
+                         ORDER BY scope_key ASC, note_key ASC
+                         LIMIT ?3",
+                    )
+                    .map_err(sqlite_err)?;
+                let (last_scope, last_note) = match &last_cursor {
+                    Some((skey, nkey)) => (Some(skey.as_str()), Some(nkey.as_str())),
+                    None => (None, None),
+                };
+                let rows = stmt
+                    .query_map(
+                        params![last_scope, last_note, MAX_REBUILD_INDEX_BATCH_SIZE],
+                        |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .map_err(sqlite_err)?;
+                rows.collect::<Result<_, _>>().map_err(sqlite_err)?
+            };
+            if batch.is_empty() {
+                break;
+            }
+            for (skey, note_key, content) in &batch {
+                notes_indexed = notes_indexed.saturating_add(1);
+                tokens_indexed =
+                    tokens_indexed.saturating_add(index_note_tx(&tx, skey, note_key, content)?);
+            }
+            let reached_end =
+                i64::try_from(batch.len()).unwrap_or(i64::MAX) < MAX_REBUILD_INDEX_BATCH_SIZE;
+            last_cursor = batch
+                .last()
+                .map(|(skey, nkey, _)| (skey.clone(), nkey.clone()));
+            if reached_end {
+                break;
+            }
         }
 
         let orphaned_before = query_count_u64_tx(
@@ -346,7 +417,7 @@ impl LocalMemorySystem {
         tx.commit().map_err(sqlite_err)?;
 
         Ok(MemoryIndexRebuildReport {
-            notes_indexed: notes.len(),
+            notes_indexed,
             tokens_indexed,
             orphaned_blobs_pruned: usize::try_from(orphaned_before).unwrap_or(usize::MAX),
         })
@@ -458,30 +529,27 @@ impl LocalMemorySystem {
             )));
         }
 
-        // Check if either the target scope or originating session was erased at/after this exchange.
-        let erased: Option<i64> = tx
+        // Check if either the target scope or originating session was erased/deleted at or after
+        // this exchange. If so, purge the stale retained_exchanges row inside this transaction so
+        // Phase 1 never livelocks retrying an erased exchange forever.
+        let erased_or_session_deleted: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM scope_erasures WHERE scope_key IN (?1, ?2) AND erased_at >= ?3",
+                "SELECT 1 FROM scope_erasures WHERE scope_key IN (?1, ?2) AND erased_at >= ?3
+                 UNION
+                 SELECT 1 FROM deleted_scopes WHERE scope_key = ?2 AND deleted_at >= ?3
+                 LIMIT 1",
                 params![skey, session_key, source_created_i64],
                 |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
-        if erased.is_some() {
-            return Ok(false);
-        }
-
-        // Also skip if the originating session scope is currently marked deleted or the retained
-        // exchange row was deleted concurrently while Phase 1 summarization was in flight.
-        let session_deleted: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM deleted_scopes WHERE scope_key = ?1",
-                params![session_key],
-                |row| row.get(0),
+        if erased_or_session_deleted.is_some() {
+            tx.execute(
+                "DELETE FROM retained_exchanges WHERE idempotency_key = ?1",
+                params![rollout_key],
             )
-            .optional()
             .map_err(sqlite_err)?;
-        if session_deleted.is_some() {
+            tx.commit().map_err(sqlite_err)?;
             return Ok(false);
         }
 
@@ -537,7 +605,7 @@ impl LocalMemorySystem {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT rollout_key, summary_text, consolidated, created_at
+                "SELECT rollout_key, session_id, branch_id, source_created_at, summary_text, consolidated, created_at
                  FROM memory_rollouts
                  WHERE scope_key = ?1
                  ORDER BY consolidated ASC, created_at DESC, rollout_key DESC
@@ -548,9 +616,12 @@ impl LocalMemorySystem {
             .query_map(params![skey, limit_i64], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             })
             .map_err(sqlite_err)?;
@@ -559,17 +630,101 @@ impl LocalMemorySystem {
             raw_rows.push(row.map_err(sqlite_err)?);
         }
         // Sort selected window chronologically ascending for stable Markdown rendering.
-        raw_rows.sort_by(|left, right| left.3.cmp(&right.3).then_with(|| left.0.cmp(&right.0)));
-        Ok(raw_rows
-            .into_iter()
-            .map(
-                |(rollout_key, summary_text, consolidated_i64, _)| StoredRolloutSummary {
-                    rollout_key,
-                    summary_text,
-                    consolidated: consolidated_i64 != 0,
-                },
+        raw_rows.sort_by(|left, right| left.6.cmp(&right.6).then_with(|| left.0.cmp(&right.0)));
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (
+            rollout_key,
+            sid_i64,
+            bid_i64,
+            source_created_i64,
+            summary_text,
+            consolidated_i64,
+            _,
+        ) in raw_rows
+        {
+            out.push(StoredRolloutSummary {
+                rollout_key,
+                session_id: SessionId::new(i64_to_u64(sid_i64, "session_id")?),
+                branch_id: BranchId::new(i64_to_u64(bid_i64, "branch_id")?),
+                source_created_at_ms: i64_to_u64(source_created_i64, "source_created_at")?,
+                summary_text,
+                consolidated: consolidated_i64 != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Verify inside a single read snapshot right before Phase 2 writes `MEMORY.md`/`learned.md`
+    /// that neither `scope` nor ANY contributing rollout or originating `Session` scope was
+    /// concurrently deleted/erased while async summarization was in flight.
+    pub(crate) fn verify_phase2_inputs_valid(
+        &self,
+        scope: &ExecutionContextScope,
+        rollouts: &[StoredRolloutSummary],
+    ) -> Result<(), SdkError> {
+        let skey = scope_key(scope);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sqlite_err)?;
+
+        let target_deleted: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM deleted_scopes WHERE scope_key = ?1",
+                params![skey],
+                |row| row.get(0),
             )
-            .collect())
+            .optional()
+            .map_err(sqlite_err)?;
+        if target_deleted.is_some() {
+            return Err(SdkError::MemoryDeleted(format!(
+                "memory scope `{skey}` was deleted prior to writing consolidated markdown"
+            )));
+        }
+
+        for rollout in rollouts {
+            let still_exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM memory_rollouts WHERE rollout_key = ?1 AND scope_key = ?2",
+                    params![rollout.rollout_key, skey],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            if still_exists.is_none() {
+                return Err(SdkError::MemoryDeleted(format!(
+                    "contributing rollout `{}` was deleted concurrently during Phase 2 consolidation",
+                    rollout.rollout_key
+                )));
+            }
+            if rollout.session_id.as_u64() > 0 {
+                let session_key = scope_key(&ExecutionContextScope::Session {
+                    session_id: rollout.session_id,
+                    branch_id: rollout.branch_id,
+                });
+                let source_created_i64 =
+                    u64_to_i64(rollout.source_created_at_ms, "source_created_at")?;
+                let session_erased: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM scope_erasures WHERE scope_key = ?1 AND erased_at >= ?2
+                         UNION
+                         SELECT 1 FROM deleted_scopes WHERE scope_key = ?1 AND deleted_at >= ?2
+                         LIMIT 1",
+                        params![session_key, source_created_i64],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_err)?;
+                if session_erased.is_some() {
+                    return Err(SdkError::MemoryDeleted(format!(
+                        "contributing session `{session_key}` was deleted concurrently during Phase 2 consolidation"
+                    )));
+                }
+            }
+        }
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok(())
     }
 
     pub(crate) fn mark_rollouts_consolidated(

@@ -113,17 +113,20 @@ impl LocalMemorySystem {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let erased_later: Option<i64> = tx
+        let erased_at_or_after: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM scope_erasures WHERE scope_key IN (?1, ?2) AND erased_at > ?3",
+                "SELECT 1 FROM scope_erasures WHERE scope_key IN (?1, ?2) AND erased_at >= ?3
+                 UNION
+                 SELECT 1 FROM deleted_scopes WHERE scope_key IN (?1, ?2) AND deleted_at >= ?3
+                 LIMIT 1",
                 params![skey, session_key, created_at_i64],
                 |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
-        if erased_later.is_some() {
+        if erased_at_or_after.is_some() {
             return Err(SdkError::MemoryDeleted(format!(
-                "retention record `{}` is older than the deletion of its memory scope or session",
+                "retention record `{}` is older than or concurrent with the deletion of its memory scope or session",
                 record.idempotency_key
             )));
         }

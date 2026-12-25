@@ -1,8 +1,12 @@
 //! Transactional project-scope relocation (`move_project_scope`) for [`LocalMemorySystem`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+};
 
 use oms_contracts::{ContentDigest, ExecutionContextScope};
+use oms_platform_user::{canonicalize, shell_path};
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
@@ -13,6 +17,9 @@ use super::{
 
 /// Maximum distinct project scopes relocated in one `move_project_scope` call (`CS-37`).
 const MAX_MOVE_PROJECT_SCOPES: usize = 4_096;
+
+/// Maximum notes loaded per keyset-paginated batch when re-indexing relocated scopes (`CS-37`).
+const MAX_REINDEX_BATCH_SIZE: i64 = 256;
 
 impl LocalMemorySystem {
     /// Transactionally relocate project-scoped memory notes, retained exchanges, rollouts,
@@ -25,8 +32,8 @@ impl LocalMemorySystem {
     /// - Rebuilds `memory_note_index` for affected target scopes and prunes orphaned blobs on
     ///   target collisions.
     pub fn move_project_scope(&self, old_root: &str, new_root: &str) -> Result<usize, SdkError> {
-        let old_trimmed = normalize_project_root(old_root)?;
-        let new_trimmed = normalize_project_root(new_root)?;
+        let old_trimmed = canonicalize_project_root(old_root)?;
+        let new_trimmed = canonicalize_project_root(new_root)?;
         if old_trimmed == new_trimmed {
             return Err(SdkError::InvalidArgument(
                 "old_root and new_root must be distinct".to_owned(),
@@ -218,7 +225,18 @@ impl LocalMemorySystem {
                 params![stage_key],
             )
             .map_err(sqlite_err)?;
-            if notes_merged > 0 {
+            // Clear `deleted_scopes` whenever the target scope holds ANY active notes (either
+            // pre-existing on `new_key` or merged from `old_key`) so a scope can never
+            // simultaneously hold active notes and remain marked deleted.
+            let target_has_active_notes: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory_notes WHERE scope_key = ?1)",
+                    params![new_key],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(sqlite_err)?
+                != 0;
+            if target_has_active_notes {
                 tx.execute(
                     "DELETE FROM deleted_scopes WHERE scope_key = ?1",
                     params![new_key],
@@ -242,31 +260,50 @@ impl LocalMemorySystem {
             .map_err(sqlite_err)?;
         }
 
-        // Re-index every affected target scope completely so overwritten notes never leave stale
-        // `memory_note_index` tokens behind!
+        // Re-index every affected target scope in bounded keyset-paginated batches (`CS-37`) so
+        // overwritten notes never leave stale `memory_note_index` tokens behind.
         for target_scope in &affected_target_scopes {
             tx.execute(
                 "DELETE FROM memory_note_index WHERE scope_key = ?1",
                 params![target_scope],
             )
             .map_err(sqlite_err)?;
-            let target_notes: Vec<(String, String)> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT note_key, content FROM memory_notes
-                         WHERE scope_key = ?1
-                         ORDER BY note_key ASC",
-                    )
-                    .map_err(sqlite_err)?;
-                let rows = stmt
-                    .query_map(params![target_scope], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })
-                    .map_err(sqlite_err)?;
-                rows.collect::<Result<_, _>>().map_err(sqlite_err)?
-            };
-            for (note_key, content) in &target_notes {
-                let _ = index_note_tx(&tx, target_scope, note_key, content)?;
+            let mut last_note_key: Option<String> = None;
+            loop {
+                let batch: Vec<(String, String)> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT note_key, content FROM memory_notes
+                             WHERE scope_key = ?1
+                               AND (?2 IS NULL OR note_key > ?2)
+                             ORDER BY note_key ASC
+                             LIMIT ?3",
+                        )
+                        .map_err(sqlite_err)?;
+                    let rows = stmt
+                        .query_map(
+                            params![
+                                target_scope,
+                                last_note_key.as_deref(),
+                                MAX_REINDEX_BATCH_SIZE
+                            ],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                        )
+                        .map_err(sqlite_err)?;
+                    rows.collect::<Result<_, _>>().map_err(sqlite_err)?
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for (note_key, content) in &batch {
+                    let _ = index_note_tx(&tx, target_scope, note_key, content)?;
+                }
+                let reached_end =
+                    i64::try_from(batch.len()).unwrap_or(i64::MAX) < MAX_REINDEX_BATCH_SIZE;
+                last_note_key = batch.last().map(|(note_key, _)| note_key.clone());
+                if reached_end {
+                    break;
+                }
             }
         }
 
@@ -279,7 +316,62 @@ impl LocalMemorySystem {
     }
 }
 
-fn normalize_project_root(raw: &str) -> Result<String, SdkError> {
+/// Canonicalize a project root path consistently with `oms_store::project_context_scope` and
+/// `oms-storage-sqlite::canonicalize_project_root` (`CS-48`).
+fn canonicalize_project_root(raw: &str) -> Result<String, SdkError> {
+    let raw_norm = normalize_raw_project_root(raw)?;
+    let path = Path::new(&raw_norm);
+    let abs_path = if path.is_relative() {
+        let cwd = std::env::current_dir().map_err(|error| {
+            SdkError::Internal(format!(
+                "failed to resolve current directory for relative project root `{raw_norm}`: {error}"
+            ))
+        })?;
+        shell_path(&cwd.join(path))
+    } else {
+        shell_path(path)
+    };
+    let resolved = if let Ok(canon) = canonicalize(&abs_path) {
+        canon
+    } else {
+        canonicalize_components_left_to_right(&abs_path)
+    };
+    let text = resolved.to_str().ok_or_else(|| {
+        SdkError::InvalidArgument(format!(
+            "canonicalized project root `{}` is not valid UTF-8",
+            resolved.display()
+        ))
+    })?;
+    normalize_raw_project_root(text)
+}
+
+fn canonicalize_components_left_to_right(abs_path: &Path) -> PathBuf {
+    let mut current = PathBuf::new();
+    for component in abs_path.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = canonicalize(&current) {
+                    current = canon;
+                }
+                if current.file_name().is_some() {
+                    current.pop();
+                }
+            }
+            Component::Normal(part) => {
+                current.push(part);
+                if let Ok(canon) = canonicalize(&current) {
+                    current = canon;
+                }
+            }
+        }
+    }
+    shell_path(&current)
+}
+
+fn normalize_raw_project_root(raw: &str) -> Result<String, SdkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(SdkError::InvalidArgument(
@@ -292,7 +384,11 @@ fn normalize_project_root(raw: &str) -> Result<String, SdkError> {
         ));
     }
     let normalized = trimmed.trim_end_matches(['/', '\\']);
-    if normalized.is_empty() {
+    if normalized.is_empty()
+        || (normalized.len() == 2
+            && normalized.as_bytes().get(1) == Some(&b':')
+            && (trimmed.ends_with('/') || trimmed.ends_with('\\')))
+    {
         Ok(trimmed.to_owned())
     } else {
         Ok(normalized.to_owned())

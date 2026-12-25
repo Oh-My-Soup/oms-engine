@@ -12,11 +12,35 @@
 
 use std::{
     fs,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+struct LocalTempDir(PathBuf);
+
+impl LocalTempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        let _clean = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for LocalTempDir {
+    fn drop(&mut self) {
+        let _removed = fs::remove_dir_all(&self.0);
+    }
+}
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -585,4 +609,425 @@ async fn move_project_scope_preserves_erasures_handles_collisions_and_drains_pas
     }
 
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn project_move_canonicalizes_symlink_and_relative_paths_and_clears_deleted_marker_over_active_notes()
+ {
+    let tmp = LocalTempDir::new("oms-mem-test");
+    let real_old = tmp.path().join("real-old");
+    fs::create_dir_all(&real_old).unwrap();
+    let canonical_old = oms_platform_user::canonicalize(&real_old).unwrap();
+    let canonical_old_str = canonical_old.to_str().unwrap().to_owned();
+    let canonical_new = canonical_old.parent().unwrap().join("nonexistent-new");
+    let canonical_new_str = canonical_new.to_str().unwrap().to_owned();
+
+    let memory = LocalMemorySystem::open_in_memory().unwrap();
+    let old_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(canonical_old_str.as_bytes()),
+        label: Some(canonical_old_str.clone()),
+    };
+    let new_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(canonical_new_str.as_bytes()),
+        label: Some(canonical_new_str.clone()),
+    };
+
+    // 1. Canonicalization parity across symlinks and `..` segments.
+    #[cfg(unix)]
+    {
+        let symlink_old = tmp.path().join("link-old");
+        std::os::unix::fs::symlink(&real_old, &symlink_old).unwrap();
+        let target_via_dotdot = format!(
+            "{}/real-old/../nonexistent-new",
+            tmp.path().to_str().unwrap()
+        );
+        memory
+            .add_note(&old_scope, "arch", "canonical move note")
+            .unwrap();
+        let moved = memory
+            .move_project_scope(symlink_old.to_str().unwrap(), &target_via_dotdot)
+            .unwrap();
+        assert_eq!(moved, 1);
+        let relocated_notes = memory.list_notes(&new_scope).unwrap();
+        assert_eq!(relocated_notes.len(), 1);
+        assert_eq!(relocated_notes[0].content, "canonical move note");
+    }
+
+    // 2. Moving a deleted old_scope (0 notes) onto a new_scope that already has active notes must
+    //    NOT leave new_scope simultaneously holding active notes and marked deleted.
+    let del_old = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/virtual/deleted-old"),
+        label: Some("/virtual/deleted-old".to_owned()),
+    };
+    let active_new = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/virtual/active-new"),
+        label: Some("/virtual/active-new".to_owned()),
+    };
+    memory.delete_scope(&del_old).await.unwrap();
+    memory
+        .add_note(&active_new, "keep", "live target note")
+        .unwrap();
+    let _moved = memory
+        .move_project_scope("/virtual/deleted-old", "/virtual/active-new")
+        .unwrap();
+    assert_eq!(memory.list_notes(&active_new).unwrap().len(), 1);
+    assert!(
+        !memory.is_scope_deleted(&active_new).unwrap(),
+        "target scope holding active notes must not be marked deleted after merging deleted source"
+    );
+}
+
+#[test]
+fn memory_secret_redactor_blocks_auth_backslash_multi_param_pem_space_camel_json_and_special_passwords()
+ {
+    let redactor = MemorySecretRedactor::default();
+
+    // 1. Trailing backslash inside quoted Authorization header at EOL + multi-param AWS SigV4.
+    let auth_backslash = "Authorization: Basic \"dXNlcjpwYXNz\\";
+    let (redacted_bs, hits_bs) = redactor.redact(auth_backslash);
+    assert!(hits_bs >= 1);
+    assert!(
+        !redacted_bs.contains("dXNlcjpwYXNz"),
+        "trailing backslash leaked Basic credential: {redacted_bs}"
+    );
+
+    let aws_sig = "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260101/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=abcdef0123456789deadbeef";
+    let (redacted_aws, hits_aws) = redactor.redact(aws_sig);
+    assert!(hits_aws >= 1);
+    assert!(
+        !redacted_aws.contains("abcdef0123456789deadbeef"),
+        "multi-param Authorization Signature leaked: {redacted_aws}"
+    );
+
+    // 2. PEM header with trailing space and JSON-escaped PEM block.
+    let pem_space = "-----BEGIN RSA PRIVATE KEY----- \nMIIEowIBAAKCAQEAt0pS3cr3t\n-----END RSA PRIVATE KEY-----";
+    let (redacted_pem, hits_pem) = redactor.redact(pem_space);
+    assert!(hits_pem >= 1);
+    assert!(!redacted_pem.contains("MIIEowIBAAKCAQEAt0pS3cr3t"));
+
+    let pem_escaped =
+        r#"{"key":"-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG\n-----END PRIVATE KEY-----"}"#;
+    let (redacted_pem_esc, hits_pem_esc) = redactor.redact(pem_escaped);
+    assert!(hits_pem_esc >= 1);
+    assert!(!redacted_pem_esc.contains("MIIEvAIBADANBgkqhkiG"));
+
+    // 3. Generic token/secret, camelCase keys, escaped JSON-in-JSON, and special-char passwords.
+    let mixed = concat!(
+        "token=my_generic_token_9999 ",
+        "secret=my_generic_secret_8888 ",
+        "accessToken=camel_access_7777 ",
+        "refreshToken=camel_refresh_6666 ",
+        "clientSecret=camel_client_5555 ",
+        "privateKey=camel_priv_4444 ",
+        r#"{\"api_key\": \"escaped_json_secret_3333\"} "#,
+        "password=p@ss!word1234",
+    );
+    let (redacted_mixed, hits_mixed) = redactor.redact(mixed);
+    assert!(
+        hits_mixed >= 8,
+        "expected >=8 redactions, got {hits_mixed}: {redacted_mixed}"
+    );
+    for leaked in [
+        "my_generic_token_9999",
+        "my_generic_secret_8888",
+        "camel_access_7777",
+        "camel_refresh_6666",
+        "camel_client_5555",
+        "camel_priv_4444",
+        "escaped_json_secret_3333",
+        "p@ss!word1234",
+    ] {
+        assert!(
+            !redacted_mixed.contains(leaked),
+            "secret `{leaked}` leaked in: {redacted_mixed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn migrated_rollouts_backfill_session_erasure_avoids_rollout_livelock_checks_fks_and_sidecar_symlinks()
+ {
+    use async_trait::async_trait;
+    use oms_memory_local::{
+        ConsolidationInput, ConsolidationOutput, MemorySummarizer, RolloutExtractionInput,
+        RolloutSummaryOutput,
+    };
+
+    let tmp = LocalTempDir::new("oms-mem-test");
+
+    // 1. Legacy migrated DB backfills memory_rollouts(session_id, branch_id) from retained_exchanges
+    //    so deleting Session(9, 1) purges legacy rollouts.
+    let legacy_db = tmp.path().join("legacy.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db).unwrap();
+        let rec = RetentionRecord {
+            idempotency_key: IdempotencyKey::new("ret:legacy:9:1").unwrap(),
+            exchange_entry_id: 1,
+            module_id: LocalMemorySystem::default_module_identity().module_id,
+            session_id: SessionId::new(9),
+            branch_id: BranchId::new(1),
+            status: RetentionStatus::RetentionRequested,
+            payload_ref: BlobRef::new(format!(
+                "blob:sha256:{}",
+                ContentDigest::sha256_of(b"legacy secret exchange").as_hex()
+            ))
+            .unwrap(),
+            created_at_unix_ms: 1_700_000_000_000,
+            acknowledged_at_unix_ms: None,
+        };
+        let rec_json = serde_json::to_string(&rec).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE retained_exchanges (
+                 idempotency_key TEXT PRIMARY KEY,
+                 session_id INTEGER NOT NULL,
+                 branch_id INTEGER NOT NULL,
+                 exchange_entry_id INTEGER NOT NULL,
+                 module_id TEXT NOT NULL,
+                 payload_ref TEXT NOT NULL,
+                 record_json TEXT NOT NULL,
+                 retained_at INTEGER NOT NULL,
+                 scope_key TEXT,
+                 payload BLOB
+             );
+             CREATE TABLE memory_rollouts (
+                 rollout_key TEXT PRIMARY KEY,
+                 scope_key TEXT NOT NULL,
+                 summary_text TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 consolidated INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO retained_exchanges
+                 (idempotency_key, session_id, branch_id, exchange_entry_id, module_id, payload_ref, record_json, retained_at, scope_key, payload)
+             VALUES (?1, 9, 1, 1, 'oms-memory-local', ?2, ?3, 1700000000000, 'user_global', ?4)",
+            rusqlite::params![
+                rec.idempotency_key.as_str(),
+                rec.payload_ref.as_str(),
+                rec_json,
+                b"legacy secret exchange".as_slice()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_rollouts (rollout_key, scope_key, summary_text, created_at, consolidated)
+             VALUES (?1, 'user_global', 'legacy secret summary', 1700000000001, 0)",
+            rusqlite::params![rec.idempotency_key.as_str()],
+        )
+        .unwrap();
+        let legacy_session_key = ExecutionContextScope::Session {
+            session_id: SessionId::new(9),
+            branch_id: BranchId::new(1),
+        }
+        .scope_key();
+        conn.execute(
+            "INSERT INTO memory_rollouts (rollout_key, scope_key, summary_text, created_at, consolidated)
+             VALUES ('ret:legacy:scope_only:9:1', ?1, 'legacy session-scoped summary', 1700000000002, 0)",
+            rusqlite::params![legacy_session_key],
+        )
+        .unwrap();
+    }
+    {
+        let migrated = LocalMemorySystem::open(&legacy_db).unwrap();
+        assert_eq!(migrated.stats().unwrap().rollout_count, 2);
+        migrated
+            .delete_scope(&ExecutionContextScope::Session {
+                session_id: SessionId::new(9),
+                branch_id: BranchId::new(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            migrated.stats().unwrap().rollout_count,
+            0,
+            "deleting Session on a migrated DB must purge backfilled legacy rollouts"
+        );
+    }
+
+    // 2. Phase 1 must not livelock on stale/erased retained exchanges (including equal erased_at == created_at).
+    {
+        let mem = LocalMemorySystem::open_in_memory().unwrap();
+        let proj = ExecutionContextScope::UserGlobal;
+        let sess = ExecutionContextScope::Session {
+            session_id: SessionId::new(42),
+            branch_id: BranchId::new(1),
+        };
+        mem.delete_scope(&sess).await.unwrap();
+
+        // Retaining an exchange with created_at <= erased_at must fail with MemoryDeleted.
+        let mut stale_rec = retention_record_for(&mem, "ret:stale:42", 1, b"stale");
+        stale_rec.session_id = SessionId::new(42);
+        stale_rec.created_at_unix_ms = 1;
+        assert!(matches!(
+            mem.retain_exchange(stale_rec, b"stale", &proj).await,
+            Err(SdkError::MemoryDeleted(_))
+        ));
+
+        // Retaining a newer exchange AFTER deletion (created_at > deleted_at) must consolidate
+        // cleanly without livelocking Phase 1.
+        let mut fresh_rec = retention_record_for(&mem, "ret:fresh:42", 2, b"fresh exchange");
+        fresh_rec.session_id = SessionId::new(42);
+        fresh_rec.created_at_unix_ms = 9_500_000_000_000;
+        mem.retain_exchange(fresh_rec, b"fresh exchange", &proj)
+            .await
+            .unwrap();
+
+        let out_dir = tmp.path().join("rollout_no_livelock");
+        let consolidator = LocalMemoryConsolidator::offline(mem.clone(), &out_dir);
+        let report = consolidator.consolidate_scope(&proj).await.unwrap();
+        assert_eq!(report.phase1_processed, 1);
+        assert_eq!(consolidator.queue_len().unwrap(), 0);
+
+        // Also simulate a pre-existing DB row whose created_at == erased_at: consolidation must
+        // purge the stale row on the first pass instead of livelocking forever.
+        let livelock_db = tmp.path().join("preexisting_erased_row.sqlite");
+        {
+            let mem_live = LocalMemorySystem::open(&livelock_db).unwrap();
+            let rec_equal =
+                retention_record_for(&mem_live, "ret:equal:88", 1, b"preexisting erased");
+            let mut rec_equal = rec_equal;
+            rec_equal.session_id = SessionId::new(88);
+            rec_equal.created_at_unix_ms = 5_000;
+            mem_live
+                .retain_exchange(rec_equal, b"preexisting erased", &proj)
+                .await
+                .unwrap();
+        }
+        {
+            let raw = rusqlite::Connection::open(&livelock_db).unwrap();
+            let sess_88_key = ExecutionContextScope::Session {
+                session_id: SessionId::new(88),
+                branch_id: BranchId::new(1),
+            }
+            .scope_key();
+            raw.execute(
+                "INSERT INTO scope_erasures (scope_key, erased_at) VALUES (?1, 5000)",
+                rusqlite::params![sess_88_key],
+            )
+            .unwrap();
+        }
+        {
+            let mem_live = LocalMemorySystem::open(&livelock_db).unwrap();
+            let out_live = tmp.path().join("rollout_equal_purge");
+            let cons_live = LocalMemoryConsolidator::offline(mem_live.clone(), &out_live);
+            assert_eq!(cons_live.queue_len().unwrap(), 1);
+            let rep = cons_live.consolidate_scope(&proj).await.unwrap();
+            assert_eq!(rep.phase1_processed, 0);
+            assert_eq!(
+                cons_live.queue_len().unwrap(),
+                0,
+                "erased retained exchange must be purged on encounter rather than livelocking"
+            );
+        }
+    }
+
+    // 3. Concurrent deletion of a contributing Session scope during async Phase 2 summarization
+    //    must abort Phase 2 with MemoryDeleted before writing MEMORY.md / learned.md.
+    {
+        struct DeleteSessionMidPhase2 {
+            memory: LocalMemorySystem,
+            victim_session: ExecutionContextScope,
+        }
+
+        #[async_trait]
+        impl MemorySummarizer for DeleteSessionMidPhase2 {
+            async fn extract_rollout(
+                &self,
+                input: RolloutExtractionInput,
+            ) -> Result<RolloutSummaryOutput, SdkError> {
+                Ok(RolloutSummaryOutput {
+                    summary_text: input.payload_text,
+                })
+            }
+
+            async fn consolidate(
+                &self,
+                input: ConsolidationInput,
+            ) -> Result<ConsolidationOutput, SdkError> {
+                self.memory.delete_scope(&self.victim_session).await?;
+                Ok(ConsolidationOutput {
+                    memory_md: format!("# Memory\n{}\n", input.rollout_summaries.join("\n")),
+                    learned_md: "# Learned\n".to_owned(),
+                })
+            }
+        }
+
+        let mem = LocalMemorySystem::open_in_memory().unwrap();
+        let proj = ExecutionContextScope::UserGlobal;
+        let victim = ExecutionContextScope::Session {
+            session_id: SessionId::new(77),
+            branch_id: BranchId::new(1),
+        };
+        let mut rec = retention_record_for(&mem, "ret:victim:77", 1, b"victim session data");
+        rec.session_id = SessionId::new(77);
+        mem.retain_exchange(rec, b"victim session data", &proj)
+            .await
+            .unwrap();
+
+        let out_dir = tmp.path().join("phase2_concurrent_erasure");
+        let consolidator = LocalMemoryConsolidator::new(
+            mem.clone(),
+            &out_dir,
+            Arc::new(DeleteSessionMidPhase2 {
+                memory: mem,
+                victim_session: victim,
+            }),
+        );
+        let err = consolidator
+            .consolidate_scope(&proj)
+            .await
+            .expect_err("concurrent deletion of contributing Session must abort Phase 2");
+        assert!(matches!(err, SdkError::MemoryDeleted(_)), "{err:?}");
+        assert!(
+            !consolidator.memory_md_path(&proj).exists(),
+            "MEMORY.md must not be written when a contributing Session was deleted concurrently"
+        );
+    }
+
+    // 4. diagnose() must detect foreign key violations via PRAGMA foreign_key_check.
+    {
+        let fk_db = tmp.path().join("fk_check.sqlite");
+        let mem = LocalMemorySystem::open(&fk_db).unwrap();
+        mem.add_note(&ExecutionContextScope::UserGlobal, "k1", "value")
+            .unwrap();
+        drop(mem);
+
+        let raw = rusqlite::Connection::open(&fk_db).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DELETE FROM note_blobs;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        drop(raw);
+
+        let reopened = LocalMemorySystem::open(&fk_db).unwrap();
+        let diag = reopened.diagnose().unwrap();
+        assert!(
+            !diag.healthy,
+            "foreign key violation must mark DB unhealthy"
+        );
+        assert!(
+            diag.issues
+                .iter()
+                .any(|issue| issue.contains("foreign_key_check")),
+            "expected foreign_key_check issue, got: {:?}",
+            diag.issues
+        );
+    }
+
+    // 5. prepare_private_sqlite_file must refuse symlinked SQLite sidecars (-wal / -shm / -journal).
+    #[cfg(unix)]
+    {
+        let sidecar_db = tmp.path().join("sidecar_symlink.sqlite");
+        let outside = tmp.path().join("outside_wal");
+        fs::write(&outside, b"outside").unwrap();
+        let mut wal_path = sidecar_db.as_os_str().to_os_string();
+        wal_path.push("-wal");
+        std::os::unix::fs::symlink(&outside, PathBuf::from(wal_path)).unwrap();
+        let err = LocalMemorySystem::open(&sidecar_db)
+            .expect_err("open must refuse symlinked -wal sidecar before SQLite opens it");
+        assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
+    }
 }

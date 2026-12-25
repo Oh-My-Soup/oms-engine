@@ -371,19 +371,38 @@ impl LocalMemorySystem {
 
     /// List all notes in `scope`, ordered deterministically by `(priority DESC, note_key ASC)`.
     pub fn list_notes(&self, scope: &ExecutionContextScope) -> Result<Vec<MemoryNote>, SdkError> {
+        self.list_notes_with_optional_limit(scope, None)
+    }
+
+    /// List at most `limit` notes in `scope` directly via SQL `LIMIT` (`CS-37`).
+    pub(crate) fn list_notes_bounded(
+        &self,
+        scope: &ExecutionContextScope,
+        limit: usize,
+    ) -> Result<Vec<MemoryNote>, SdkError> {
+        self.list_notes_with_optional_limit(scope, Some(limit))
+    }
+
+    fn list_notes_with_optional_limit(
+        &self,
+        scope: &ExecutionContextScope,
+        limit: Option<usize>,
+    ) -> Result<Vec<MemoryNote>, SdkError> {
         let skey = scope_key(scope);
         let conn = self.lock_conn()?;
+        let limit_i64 = limit.map_or(-1i64, |val| i64::try_from(val).unwrap_or(i64::MAX));
         let mut stmt = conn
             .prepare(
                 "SELECT scope_json, note_key, content, placement, priority, content_digest, blob_ref, created_at, updated_at
                  FROM memory_notes
                  WHERE scope_key = ?1
-                 ORDER BY priority DESC, note_key ASC",
+                 ORDER BY priority DESC, note_key ASC
+                 LIMIT ?2",
             )
             .map_err(sqlite_err)?;
 
         let rows = stmt
-            .query_map(params![skey], |row| {
+            .query_map(params![skey, limit_i64], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,

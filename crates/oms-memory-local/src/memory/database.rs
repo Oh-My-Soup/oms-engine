@@ -1,15 +1,23 @@
 //! Database file permissions, schema and SQLite errors.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
+use oms_contracts::RetentionRecord;
 use oms_platform_user::private;
 use oms_sdk::SdkError;
-use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+
+use super::u64_to_i64;
+
+/// Maximum rows loaded per bounded migration backfill batch (`CS-37`).
+const MAX_BACKFILL_BATCH_SIZE: i64 = 256;
 
 /// How long to wait for a database that another connection has locked.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -21,27 +29,100 @@ const BUSY_PAUSE: Duration = Duration::from_millis(5);
 /// that another thread opened in the meantime.
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Refuse a symlinked database, and create a missing one for this user alone before SQLite opens
-/// it. SQLite itself would create it with the default permissions.
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
+/// Refuse a symlinked database or symlinked SQLite sidecars (`-wal`, `-shm`, `-journal`), and
+/// create a missing database for this user alone before SQLite opens it.
 pub(super) fn prepare_private_sqlite_file(path: &Path) -> Result<(), SdkError> {
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(SdkError::CapabilityDenied(format!(
-            "refusing to open symlinked SQLite database `{}`",
-            path.display()
-        )));
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refusing to open symlinked SQLite database `{}`",
+                path.display()
+            )));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(SdkError::CapabilityDenied(format!(
+                "SQLite database path `{}` is not a regular file",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(SdkError::Internal(format!(
+                "failed to inspect SQLite database `{}`: {error}",
+                path.display()
+            )));
+        }
     }
 
-    let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    // Close the file here, before the guard is released.
-    let created = private::create_new_file(path).map(drop);
-    match created {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(SdkError::Internal(format!(
-            "failed to create SQLite database `{}`: {error}",
-            path.display()
-        ))),
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar_path = sqlite_sidecar_path(path, suffix);
+        match std::fs::symlink_metadata(&sidecar_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "refusing to open SQLite database with symlinked sidecar `{}`",
+                    sidecar_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SdkError::Internal(format!(
+                    "failed to inspect SQLite sidecar `{}`: {error}",
+                    sidecar_path.display()
+                )));
+            }
+        }
     }
+
+    {
+        let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        // Close the file here, before the guard is released.
+        let created = private::create_new_file(path).map(drop);
+        match created {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(SdkError::Internal(format!(
+                    "failed to create SQLite database `{}`: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar_path = sqlite_sidecar_path(path, suffix);
+        match std::fs::symlink_metadata(&sidecar_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "refusing to open SQLite database with symlinked sidecar `{}`",
+                    sidecar_path.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "SQLite sidecar `{}` is not a regular file",
+                    sidecar_path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(SdkError::Internal(format!(
+                    "failed to inspect SQLite sidecar `{}`: {error}",
+                    sidecar_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Restrict a database that already existed, and its WAL and SHM files, to this user.
@@ -53,24 +134,24 @@ pub(super) fn harden_sqlite_db_files(path: &Path) -> Result<(), SdkError> {
         ))
     })?;
     for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        let sidecar_path = Path::new(&sidecar);
-        match std::fs::symlink_metadata(sidecar_path) {
+        let sidecar_path = sqlite_sidecar_path(path, suffix);
+        match std::fs::symlink_metadata(&sidecar_path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(SdkError::CapabilityDenied(format!(
                     "refusing symlinked SQLite sidecar `{}`",
                     sidecar_path.display()
                 )));
             }
-            Ok(meta) if meta.is_file() => {
-                private::restrict_existing(sidecar_path).map_err(|error| {
-                    SdkError::Internal(format!(
+            Ok(meta) if meta.is_file() => match private::restrict_existing(&sidecar_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(SdkError::Internal(format!(
                         "failed to restrict SQLite sidecar `{}`: {error}",
                         sidecar_path.display()
-                    ))
-                })?;
-            }
+                    )));
+                }
+            },
             Ok(_) => {
                 return Err(SdkError::CapabilityDenied(format!(
                     "SQLite sidecar `{}` is not a regular file",
@@ -245,7 +326,99 @@ fn add_memory_rollouts_session_columns(conn: &Connection) -> Result<(), SdkError
         [],
     )
     .map_err(sqlite_err)?;
+
+    // Backfill legacy `memory_rollouts` rows (`session_id = 0 AND branch_id = 0`) from
+    // `retained_exchanges` (and session `scope_key` fallback) in bounded batches so deleting a
+    // Session scope on a migrated database purges legacy rollouts cleanly.
+    let mut last_rollout_key: Option<String> = None;
+    loop {
+        let batch: Vec<(String, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rollout_key, scope_key, created_at
+                     FROM memory_rollouts
+                     WHERE session_id = 0 AND branch_id = 0
+                       AND (?1 IS NULL OR rollout_key > ?1)
+                     ORDER BY rollout_key ASC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(
+                    params![last_rollout_key.as_deref(), MAX_BACKFILL_BATCH_SIZE],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<_, _>>().map_err(sqlite_err)?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for (rollout_key, skey, rollout_created_at) in &batch {
+            let from_retained: Option<(i64, i64, String, i64)> = tx
+                .query_row(
+                    "SELECT session_id, branch_id, record_json, retained_at
+                     FROM retained_exchanges
+                     WHERE idempotency_key = ?1",
+                    params![rollout_key],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            let resolved = match from_retained {
+                Some((sid, bid, record_json, retained_at)) => {
+                    let source_created = serde_json::from_str::<RetentionRecord>(&record_json)
+                        .ok()
+                        .and_then(|rec| {
+                            u64_to_i64(rec.created_at_unix_ms, "source_created_at").ok()
+                        })
+                        .unwrap_or(retained_at);
+                    Some((sid, bid, source_created))
+                }
+                None => {
+                    parse_session_scope_key(skey).map(|(sid, bid)| (sid, bid, *rollout_created_at))
+                }
+            };
+            if let Some((sid, bid, source_created)) = resolved {
+                tx.execute(
+                    "UPDATE memory_rollouts
+                     SET session_id = ?1, branch_id = ?2, source_created_at = ?3
+                     WHERE rollout_key = ?4",
+                    params![sid, bid, source_created, rollout_key],
+                )
+                .map_err(sqlite_err)?;
+            }
+        }
+        let reached_end = i64::try_from(batch.len()).unwrap_or(i64::MAX) < MAX_BACKFILL_BATCH_SIZE;
+        last_rollout_key = batch.last().map(|(key, _, _)| key.clone());
+        if reached_end {
+            break;
+        }
+    }
+
     tx.commit().map_err(sqlite_err)
+}
+
+fn parse_session_scope_key(skey: &str) -> Option<(i64, i64)> {
+    let rest = skey.strip_prefix("session:")?;
+    let (sid_str, bid_tail) = rest.split_once(':')?;
+    let bid_str = bid_tail.strip_prefix("branch:").unwrap_or(bid_tail);
+    let sid: i64 = sid_str.parse().ok()?;
+    let bid: i64 = bid_str.parse().ok()?;
+    (sid > 0 || bid > 0).then_some((sid, bid))
 }
 
 /// Older builds recorded only which exchanges they were given, without scope and content.
