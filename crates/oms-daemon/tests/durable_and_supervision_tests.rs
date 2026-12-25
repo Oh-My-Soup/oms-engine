@@ -1157,4 +1157,61 @@ async fn rotating_log_buffer_rejects_ancestor_symlink_and_exited_unit_kills_gran
         gc_dead,
         "grandchild process {gc_pid} must be killed when unit leader exits"
     );
+
+    // 3. When a unit leader exits with a non-zero exit code (42) while leaving a background
+    //    grandchild alive, terminating the process group BEFORE reaping must kill the grandchild
+    //    AND preserve the leader's true non-zero exit code (42) without clobbering it.
+    let nz_pid_file = tmp.path().join("grandchild-nonzero.pid");
+    let nz_script = format!(
+        "sleep 30 >/dev/null 2>&1 & echo $! > \"{}\"; exit 42",
+        nz_pid_file.display()
+    );
+    supervisor
+        .start_unit(ProcUnitSpec {
+            unit_id: "leader-nonzero-with-grandchild".to_owned(),
+            scope_label: None,
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), nz_script],
+            cwd: None,
+            env: BTreeMap::new(),
+            log_dir: None,
+            readiness: ReadinessProbe::None,
+            restart_policy: UnitRestartPolicy::Never,
+        })
+        .unwrap();
+
+    let mut failed_snap = None;
+    for _ in 0..80 {
+        if let Some(snap) = supervisor.inspect_unit("leader-nonzero-with-grandchild") {
+            if snap.status == ProcUnitStatus::Failed {
+                failed_snap = Some(snap);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let failed_snap = failed_snap.expect("unit leader exiting 42 should settle as Failed");
+    assert_eq!(
+        failed_snap.exit_code,
+        Some(42),
+        "pre-reap process group kill must preserve leader's original exit code"
+    );
+
+    let nz_gc_pid: u32 = std::fs::read_to_string(&nz_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut nz_gc_dead = false;
+    for _ in 0..40 {
+        if !oms_confinement::process_is_running(nz_gc_pid) {
+            nz_gc_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        nz_gc_dead,
+        "grandchild process {nz_gc_pid} must be killed before leader is reaped"
+    );
 }

@@ -233,35 +233,24 @@ pub(crate) async fn supervise_unit_loop(
             _ => None,
         };
 
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let event = tokio::select! {
             biased;
             () = wait_stop_signal(&mut stop_rx) => RunEvent::Stopped,
             () = wait_readiness_deadline(probe_timeout_ms, ready_rx) => {
                 RunEvent::ReadinessTimedOut(probe_timeout_ms.unwrap_or(0))
             }
-            waited = tree.wait() => {
-                RunEvent::Exited(waited.ok().and_then(|status| status.code()))
-            }
-        };
-
-        #[cfg(windows)]
-        let event = tokio::select! {
-            biased;
-            () = wait_stop_signal(&mut stop_rx) => RunEvent::Stopped,
-            () = wait_readiness_deadline(probe_timeout_ms, ready_rx) => {
-                RunEvent::ReadinessTimedOut(probe_timeout_ms.unwrap_or(0))
-            }
-            () = wait_leader_exit_windows(child_pid) => {
-                // Terminate the Job Object BEFORE reaping the leader so any surviving
-                // grandchildren are killed while GetExitCodeProcess still reports the leader's
-                // true exit code.
-                let code = tree.kill().await.ok().and_then(|status| status.code());
+            () = wait_leader_exit(child_pid) => {
+                // Signal the process group / Job Object BEFORE reaping the leader so any
+                // surviving grandchildren are killed while the leader's PID/PGID cannot be
+                // reused and the leader's original exit status is preserved.
+                let _killed_tree = tree.start_kill();
+                let code = tree.wait().await.ok().and_then(|status| status.code());
                 RunEvent::Exited(code)
             }
         };
 
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let event = tokio::select! {
             biased;
             () = wait_stop_signal(&mut stop_rx) => RunEvent::Stopped,
@@ -306,16 +295,6 @@ pub(crate) async fn supervise_unit_loop(
                 return;
             }
             RunEvent::Exited(exit_code) => {
-                // Kill any grandchildren that outlived the exited unit leader before draining
-                // pipes so orphaned background helpers cannot linger or block log EOF.
-                #[cfg(unix)]
-                if let Some(pid) = child_pid {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup of any surviving grandchildren in the exited process group"
-                    )]
-                    let _ = oms_confinement::kill_process_group(pid);
-                }
                 drain_or_abort_readers(stdout_task, stderr_task).await;
                 if *stop_rx.borrow() {
                     mark_unit_stopped(&state, exit_code);
@@ -501,8 +480,8 @@ fn spawn_tcp_probe(
     })
 }
 
-#[cfg(windows)]
-async fn wait_leader_exit_windows(child_pid: Option<u32>) {
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+async fn wait_leader_exit(child_pid: Option<u32>) {
     let Some(pid) = child_pid else {
         return;
     };
