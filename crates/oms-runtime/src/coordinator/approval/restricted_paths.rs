@@ -716,10 +716,12 @@ mod tests {
 
     #[test]
     fn windows_path_rules_treat_wildcard_segments_as_restricted_across_platforms() {
+        use path_forms::windows::plain_forms as windows_plain_forms;
+
         let root = path_forms::windows::workspace_root(r"C:\Users\me\ws")
             .expect("valid windows workspace root");
         let resolve_windows = |raw: &str| -> Option<Vec<LexicalPath>> {
-            match path_forms::windows::plain_forms(raw, Some(&root)) {
+            match windows_plain_forms(raw, Some(&root)) {
                 PathForm::Plain(forms) => Some(
                     forms
                         .iter()
@@ -769,7 +771,7 @@ mod tests {
         }
 
         assert!(matches!(
-            path_forms::windows::plain_forms("what? secrets/key", Some(&root)),
+            windows_plain_forms("what? secrets/key", Some(&root)),
             PathForm::NoPath
         ));
     }
