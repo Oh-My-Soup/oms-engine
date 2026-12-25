@@ -39,7 +39,7 @@ use tokio::sync::mpsc::Sender;
 use crate::{
     CliResult,
     cli_args::TuiArgs,
-    interrupt::wait_for_interrupt,
+    interrupt::wait_for_interrupt_unless_editor_active,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
         provider_capabilities,
@@ -582,11 +582,13 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
     // 9. Run the 60 FPS interactive `oh-my-soup` graphical terminal session.
     let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx)
         .with_turn_cancel_tx(turn_cancel_tx);
-    // Ctrl-C is a key press here, so a signal comes from another process or from the end of the
-    // terminal. Dropping `run_terminal` restores the terminal.
+    let editor_active = tui_session.external_editor_active_flag();
+    // Ctrl-C is a key press here, so a signal comes from another process, from a foreground
+    // external `$EDITOR` child (`editor_active == true`), or from the end of the terminal.
+    // Dropping `run_terminal` restores the terminal.
     let run_res = tokio::select! {
         biased;
-        () = wait_for_interrupt() => Err("interrupted".to_owned()),
+        () = wait_for_interrupt_unless_editor_active(editor_active) => Err("interrupted".to_owned()),
         ended = tui_session.run_terminal() => {
             ended.map_err(|error| format!("interactive TUI session error: {error}"))
         }
