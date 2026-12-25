@@ -320,6 +320,13 @@ impl LocalMemorySystem {
 /// `oms-storage-sqlite::canonicalize_project_root` (`CS-48`).
 fn canonicalize_project_root(raw: &str) -> Result<String, SdkError> {
     let raw_norm = normalize_raw_project_root(raw)?;
+    // On Windows, a single leading `/` (without a drive letter or UNC `//` prefix) denotes a
+    // portable virtual POSIX-style scope root (e.g. `/ws/old`); keep it portable instead of
+    // joining it against the current Windows drive.
+    #[cfg(windows)]
+    if raw_norm.starts_with('/') && !raw_norm.starts_with("//") {
+        return Ok(normalize_posix_virtual_path(&raw_norm));
+    }
     let path = Path::new(&raw_norm);
     let abs_path = if path.is_relative() {
         let cwd = std::env::current_dir().map_err(|error| {
@@ -369,6 +376,25 @@ fn canonicalize_components_left_to_right(abs_path: &Path) -> PathBuf {
         }
     }
     shell_path(&current)
+}
+
+#[cfg(windows)]
+fn normalize_posix_virtual_path(raw_norm: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in raw_norm.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
 }
 
 fn normalize_raw_project_root(raw: &str) -> Result<String, SdkError> {
