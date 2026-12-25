@@ -10,8 +10,9 @@
     reason = "test code"
 )]
 
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::{
-    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,11 +21,16 @@ use async_trait::async_trait;
 use oms_contracts::{EngineId, SessionId};
 use oms_daemon::{
     AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DaemonClient, DaemonError,
-    DaemonServer, DaemonServices, LeaseHolder, ProcUnitSpec, ProcUnitStatus, ProcUnitSupervisor,
-    ReadinessProbe, RefreshOutcome, RefreshRequest, StoredCredentialInput,
+    DaemonServer, DaemonServices, LeaseHolder, RefreshOutcome, RefreshRequest,
+    StoredCredentialInput,
+};
+#[cfg(unix)]
+use oms_daemon::{
+    ProcUnitSpec, ProcUnitStatus, ProcUnitSupervisor, ReadinessProbe,
     proc_supervisor::UnitRestartPolicy,
 };
 use serde_json::json;
+#[cfg(unix)]
 use tokio::net::TcpListener;
 
 #[tokio::test]

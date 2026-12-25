@@ -324,7 +324,8 @@ impl DaemonAutoSpawnBuilder {
     }
 
     /// Connect to an already-running daemon on `socket_path`, or spawn one detached via
-    /// [`ProcessTree`] and wait until it answers `Ping` (bounded by `startup_timeout`).
+    /// `ProcessTree` (Unix) / `Command::spawn` (Windows) and wait until it answers `Ping` (bounded
+    /// by `startup_timeout`).
     ///
     /// Polls `try_wait()` so an early-exiting child fails immediately (after checking whether a
     /// concurrent daemon won the socket), and detaches the process tree only once healthy.
@@ -385,7 +386,7 @@ impl DaemonAutoSpawnBuilder {
 
 /// Platform-native handle for an auto-spawned background daemon.
 ///
-/// On Unix, wraps [`ProcessTree`] for process-group isolation and cleanup on startup timeout.
+/// On Unix, wraps `ProcessTree` for process-group isolation and cleanup on startup timeout.
 /// On Windows, spawns directly via [`Command::spawn`] so `CREATE_NEW_PROCESS_GROUP |
 /// CREATE_NO_WINDOW` configured in [`DaemonAutoSpawnBuilder::build_command`] is preserved rather
 /// than overwritten by `ProcessTree::spawn`.

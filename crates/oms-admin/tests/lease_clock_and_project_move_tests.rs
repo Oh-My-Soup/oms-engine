@@ -20,9 +20,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(unix)]
+use oms_admin::project_move_commands::move_project;
 use oms_admin::{
     gc_commands::{run_gc, run_gc_with_daemon},
-    project_move_commands::move_project,
     session_transfer_commands::inspect_session_leases,
 };
 use oms_contracts::{
