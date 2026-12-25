@@ -1374,14 +1374,14 @@ fn pack_session_archive_deduplicates_blobs_supports_legacy_inline_hex_and_enforc
         .expect_err("exceeding max_uncompressed_bytes tar stream must fail closed during pack");
     assert!(matches!(uncompressed_err, SdkError::InvalidArgument(_)));
 
-    // (d) Compressed archive limit.
+    // (d) Compressed archive limit (use a clear margin below gzip timestamp variance).
     let compressed_err = source
         .pack_session_archive_with_limits(
             sid,
             oms_storage_sqlite::MAX_ARCHIVE_ENTRIES,
             oms_storage_sqlite::MAX_ARCHIVE_MEMBER_BYTES,
             oms_storage_sqlite::MAX_ARCHIVE_UNCOMPRESSED_BYTES,
-            archive_bytes.len().saturating_sub(1),
+            (archive_bytes.len() / 2).max(1),
         )
         .expect_err("exceeding max_compressed_bytes must fail closed during pack");
     assert!(matches!(compressed_err, SdkError::InvalidArgument(_)));
