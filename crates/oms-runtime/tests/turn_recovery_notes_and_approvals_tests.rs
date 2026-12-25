@@ -1906,3 +1906,140 @@ async fn erase_memory_scope_propagates_future_clamped_deletion_timestamp_floor_t
         retained[0].created_at_unix_ms
     );
 }
+
+#[tokio::test]
+async fn compaction_mode_remote_fails_closed_across_policy_coordinator_speculative_and_summarizers()
+{
+    use oms_contracts::{AuthorizationDomain, CanonicalMessage, MessageRole, TurnId};
+    use oms_runtime::{
+        CompactionPolicyConfig, CompactionRequest, CompactionSummarizer, CompactionSummaryRequest,
+        LocalHandoffSummarizer, ProviderCompactionSummarizer,
+    };
+
+    // 1. Policy validation rejects CompactionMode::Remote fail-closed.
+    let remote_policy = CompactionPolicyConfig {
+        default_mode: CompactionMode::Remote,
+        ..CompactionPolicyConfig::default()
+    };
+    let policy_err = remote_policy
+        .validate()
+        .expect_err("CompactionPolicyConfig::validate must reject CompactionMode::Remote");
+    assert!(
+        matches!(policy_err, RuntimeError::InvalidArgument(_)),
+        "expected InvalidArgument from policy validate, got {policy_err:?}"
+    );
+
+    // 2. Both summarizers reject CompactionMode::Remote without invoking the provider.
+    let summary_provider = MockProvider::new(vec![plain_text_step("must never be called")]);
+    let provider_summarizer = ProviderCompactionSummarizer::new(
+        Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        AuthorizationDomain::new("remote-compaction-test").unwrap(),
+    );
+    let dropped_msg = CanonicalMessage {
+        entry_id: 1,
+        parent_entry_id: None,
+        turn_id: TurnId::initial(),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "earlier exchange".to_owned(),
+        }],
+        created_at_unix_ms: 1_750_000_000_000,
+        injection_receipts: Vec::new(),
+    };
+    let summary_req = CompactionSummaryRequest {
+        session_id: SessionId::new(341),
+        branch_id: BranchId::new(1),
+        model: "gpt-5-mini".to_owned(),
+        mode: CompactionMode::Remote,
+        focus: None,
+        dropped_messages: vec![dropped_msg],
+        retained_messages: Vec::new(),
+        context_limit_tokens: 4_096,
+        target_token_budget: 256,
+    };
+
+    let local_err = LocalHandoffSummarizer
+        .summarize(summary_req.clone())
+        .await
+        .expect_err("LocalHandoffSummarizer must reject CompactionMode::Remote");
+    assert!(
+        matches!(local_err, RuntimeError::InvalidArgument(_)),
+        "expected InvalidArgument from LocalHandoffSummarizer, got {local_err:?}"
+    );
+
+    let prov_err = provider_summarizer
+        .summarize(summary_req)
+        .await
+        .expect_err("ProviderCompactionSummarizer must reject CompactionMode::Remote");
+    assert!(
+        matches!(prov_err, RuntimeError::InvalidArgument(_)),
+        "expected InvalidArgument from ProviderCompactionSummarizer, got {prov_err:?}"
+    );
+    assert!(
+        summary_provider.plans().is_empty(),
+        "ProviderCompactionSummarizer must not call provider for CompactionMode::Remote"
+    );
+
+    // 3. Coordinator compaction (with options + explicit summarizer) and speculative compaction
+    //    all fail closed without mutating transcript/revision or invoking the provider.
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(342);
+    let bid = BranchId::new(1);
+    let coord_provider = MockProvider::new(vec![
+        plain_text_step("initial answer"),
+        plain_text_step("must never be called during remote compaction"),
+    ]);
+    let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5-mini");
+    let mut coord = SessionCoordinator::builder(
+        cfg,
+        store.clone(),
+        Arc::clone(&coord_provider) as Arc<dyn Provider>,
+    )
+    .with_provider_compaction_summarizer(None, None)
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("hello before remote compact").await.unwrap();
+
+    let plans_before = coord_provider.plans().len();
+    let transcript_before = coord.transcript().len();
+    let rev_before = coord.observed_rev();
+
+    let remote_request = CompactionRequest {
+        context_limit_tokens: 4_096,
+        mode: CompactionMode::Remote,
+        focus: Some("keep decisions".to_owned()),
+        force_below_hysteresis: true,
+    };
+
+    let opt_err = coord
+        .compact_session_with_options(remote_request.clone())
+        .await
+        .expect_err("compact_session_with_options must reject CompactionMode::Remote");
+    assert!(
+        matches!(opt_err, RuntimeError::InvalidArgument(_)),
+        "expected InvalidArgument from compact_session_with_options, got {opt_err:?}"
+    );
+
+    let custom_err = coord
+        .compact_session_with_summarizer(remote_request.clone(), &LocalHandoffSummarizer)
+        .await
+        .expect_err("compact_session_with_summarizer must reject CompactionMode::Remote");
+    assert!(
+        matches!(custom_err, RuntimeError::InvalidArgument(_)),
+        "expected InvalidArgument from compact_session_with_summarizer, got {custom_err:?}"
+    );
+
+    let spec_err = coord
+        .start_speculative_compaction(remote_request)
+        .await
+        .expect_err("start_speculative_compaction must reject CompactionMode::Remote");
+    assert!(
+        matches!(spec_err, RuntimeError::InvalidArgument(_)),
+        "expected InvalidArgument from start_speculative_compaction, got {spec_err:?}"
+    );
+
+    assert_eq!(coord_provider.plans().len(), plans_before);
+    assert_eq!(coord.transcript().len(), transcript_before);
+    assert_eq!(coord.observed_rev(), rev_before);
+}

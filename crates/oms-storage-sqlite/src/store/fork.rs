@@ -287,11 +287,11 @@ impl SqliteSessionStore {
         )?;
 
         tx.execute(
-            "INSERT INTO session_notes (session_id, note_id, body, created_at_ms, pinned)
-             SELECT ?1, note_id, body, created_at_ms, pinned
+            "INSERT INTO session_notes (session_id, note_id, body, created_at_unix_ms, pinned)
+             SELECT ?1, note_id, body, created_at_unix_ms, pinned
              FROM session_notes
              WHERE session_id = ?2
-             ORDER BY pinned DESC, created_at_ms ASC, note_id ASC",
+             ORDER BY pinned DESC, created_at_unix_ms ASC, note_id ASC",
             params![new_sid_i64, parent_sid_i64],
         )
         .map_err(sqlite_err)?;

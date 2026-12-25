@@ -65,11 +65,11 @@ impl SqliteSessionStore {
         }
 
         tx.execute(
-            "INSERT INTO session_notes (session_id, note_id, body, created_at_ms, pinned)
+            "INSERT INTO session_notes (session_id, note_id, body, created_at_unix_ms, pinned)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(session_id, note_id) DO UPDATE SET
                  body = excluded.body,
-                 created_at_ms = excluded.created_at_ms,
+                 created_at_unix_ms = excluded.created_at_unix_ms,
                  pinned = excluded.pinned",
             params![
                 sid_i64,
@@ -86,7 +86,7 @@ impl SqliteSessionStore {
     }
 
     /// List all notes persisted for `session_id`, ordered deterministically with pinned notes
-    /// first (`pinned DESC, created_at_ms ASC, note_id ASC`).
+    /// first (`pinned DESC, created_at_unix_ms ASC, note_id ASC`).
     pub fn list_session_notes(&self, session_id: SessionId) -> Result<Vec<SessionNote>, SdkError> {
         let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let conn = self.lock_conn()?;
@@ -137,17 +137,17 @@ impl SqliteSessionStore {
 }
 
 /// Load all compaction-surviving [`SessionNote`] rows for `session_id_i64` in deterministic
-/// `(pinned DESC, created_at_ms ASC, note_id ASC)` order.
+/// `(pinned DESC, created_at_unix_ms ASC, note_id ASC)` order.
 pub(crate) fn load_session_notes_conn(
     conn: &Connection,
     session_id_i64: i64,
 ) -> Result<Vec<SessionNote>, SdkError> {
     let mut stmt = conn
         .prepare(
-            "SELECT note_id, body, created_at_ms, pinned
+            "SELECT note_id, body, created_at_unix_ms, pinned
              FROM session_notes
              WHERE session_id = ?1
-             ORDER BY pinned DESC, created_at_ms ASC, note_id ASC",
+             ORDER BY pinned DESC, created_at_unix_ms ASC, note_id ASC",
         )
         .map_err(sqlite_err)?;
 
@@ -166,8 +166,8 @@ pub(crate) fn load_session_notes_conn(
     for row in rows {
         let (raw_id, body, created_i64, pinned_i64) = row.map_err(sqlite_err)?;
         let note_id = SessionNoteId::new(raw_id)?;
-        let created_at_ms = i64_to_u64(created_i64, "created_at_ms")?;
-        let note = SessionNote::new(note_id, body, created_at_ms, pinned_i64 != 0)?;
+        let created_at_unix_ms = i64_to_u64(created_i64, "created_at_unix_ms")?;
+        let note = SessionNote::new(note_id, body, created_at_unix_ms, pinned_i64 != 0)?;
         notes.push(note);
     }
     Ok(notes)
@@ -184,7 +184,7 @@ pub(crate) fn insert_session_note_strict_tx(
     let created_i64 = u64_to_i64(note.created_at_unix_ms, "created_at_unix_ms")?;
     let pinned_i64 = i64::from(note.pinned);
     tx.execute(
-        "INSERT INTO session_notes (session_id, note_id, body, created_at_ms, pinned)
+        "INSERT INTO session_notes (session_id, note_id, body, created_at_unix_ms, pinned)
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             session_id_i64,

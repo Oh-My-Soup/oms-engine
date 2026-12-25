@@ -178,6 +178,12 @@ impl CompactionPolicyConfig {
                 "compaction context_window_tokens must be > 0 when set".to_owned(),
             ));
         }
+        if self.default_mode.is_remote() {
+            return Err(RuntimeError::InvalidArgument(
+                "CompactionMode::Remote requires provider-native remote compaction, which is not yet supported by oms-runtime"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -403,6 +409,21 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
         &self,
         req: CompactionSummaryRequest,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        let system_instruction = match req.mode {
+            CompactionMode::Handoff => {
+                "You are an OMS session handoff summarizer. Produce a concise, high-signal continuation handoff brief in Markdown covering: Objective, Completed Work, Key Decisions, Active Files & Artifacts, Open Questions/Risks, and Immediate Next Steps. Preserve exact identifiers, paths, commands, and constraints."
+            }
+            CompactionMode::Soft | CompactionMode::LocalHandoff | CompactionMode::Shake => {
+                "You are an OMS transcript compaction summarizer. Summarize the earlier conversation span into a concise, accurate continuation brief preserving goals, decisions, modified files, tool outcomes, exact identifiers, and pending tasks."
+            }
+            CompactionMode::Remote => {
+                return Err(RuntimeError::InvalidArgument(
+                    "CompactionMode::Remote requires provider-native remote compaction, which is not yet supported by oms-runtime"
+                        .to_owned(),
+                ));
+            }
+        };
+
         if req.dropped_messages.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "compaction summarizer requires at least one dropped message".to_owned(),
@@ -423,18 +444,6 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
             .clone()
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| req.model.clone());
-
-        let system_instruction = match req.mode {
-            CompactionMode::Handoff => {
-                "You are an OMS session handoff summarizer. Produce a concise, high-signal continuation handoff brief in Markdown covering: Objective, Completed Work, Key Decisions, Active Files & Artifacts, Open Questions/Risks, and Immediate Next Steps. Preserve exact identifiers, paths, commands, and constraints."
-            }
-            CompactionMode::Soft
-            | CompactionMode::LocalHandoff
-            | CompactionMode::Shake
-            | CompactionMode::Remote => {
-                "You are an OMS transcript compaction summarizer. Summarize the earlier conversation span into a concise, accurate continuation brief preserving goals, decisions, modified files, tool outcomes, exact identifiers, and pending tasks."
-            }
-        };
 
         let now = now_unix_ms();
         let messages = vec![
@@ -540,6 +549,12 @@ impl CompactionSummarizer for LocalHandoffSummarizer {
         &self,
         req: CompactionSummaryRequest,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        if req.mode.is_remote() {
+            return Err(RuntimeError::InvalidArgument(
+                "CompactionMode::Remote requires provider-native remote compaction, which is not yet supported by oms-runtime"
+                    .to_owned(),
+            ));
+        }
         if req.dropped_messages.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "local handoff summarizer requires at least one dropped message".to_owned(),

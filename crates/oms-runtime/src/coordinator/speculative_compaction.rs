@@ -412,6 +412,12 @@ impl SessionCoordinator {
         &mut self,
         mut request: CompactionRequest,
     ) -> Result<Option<SpeculativeCompactionHandle>, RuntimeError> {
+        if request.mode.is_remote() {
+            return Err(RuntimeError::InvalidArgument(
+                "CompactionMode::Remote requires provider-native remote compaction, which is not yet supported by oms-runtime"
+                    .to_owned(),
+            ));
+        }
         if request.context_limit_tokens == 0 {
             return Err(RuntimeError::InvalidArgument(
                 "context_limit_tokens must be > 0".to_owned(),

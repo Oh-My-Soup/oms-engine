@@ -157,6 +157,12 @@ impl SessionCoordinator {
         summarizer: &dyn CompactionSummarizer,
         allow_below_hysteresis_override: bool,
     ) -> Result<CompactionResult, RuntimeError> {
+        if request.mode.is_remote() {
+            return Err(RuntimeError::InvalidArgument(
+                "CompactionMode::Remote requires provider-native remote compaction, which is not yet supported by oms-runtime"
+                    .to_owned(),
+            ));
+        }
         let context_limit_tokens = request.context_limit_tokens;
         if context_limit_tokens == 0 {
             return Err(RuntimeError::InvalidArgument(
