@@ -66,7 +66,7 @@ impl ModelCacheDb {
         validate_cache_args(ttl_ms, bundled_fingerprint)?;
         let path = path.as_ref();
         private::prepare_private_sqlite_file(path).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::PermissionDenied {
+            if err.kind() == std::io::ErrorKind::InvalidInput {
                 CatalogError::InvalidArgument(err.to_string())
             } else {
                 CatalogError::Io(err)
@@ -397,4 +397,24 @@ fn i64_to_u64(value: i64, field: &str) -> Result<u64, CatalogError> {
 )]
 fn sqlite_err(error: rusqlite::Error) -> CatalogError {
     CatalogError::CacheDb(error.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symlinked_cache_db_path_returns_invalid_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.db");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.path().join("models.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = ModelCacheDb::open(&link, DEFAULT_MODEL_CACHE_TTL_MS).unwrap_err();
+        assert!(
+            matches!(err, CatalogError::InvalidArgument(_)),
+            "symlinked models.db must return CatalogError::InvalidArgument, got {err:?}"
+        );
+    }
 }

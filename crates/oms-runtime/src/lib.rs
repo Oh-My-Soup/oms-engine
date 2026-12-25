@@ -39,11 +39,11 @@ pub use coordinator::{
     DEFAULT_COMPACTION_SUMMARY_TIMEOUT, DEFAULT_EVENT_CHANNEL_CAPACITY, DenyAllApprovalChannel,
     FallbackTarget, HandoffCompactionContext, HandoffCompactionDecision, HandoffCompactionHook,
     InMemoryBlobLoader, LocalHandoffSummarizer, MAX_FALLBACK_TARGETS, ObserverLosses,
-    PreToolIoHook, ProviderCompactionSummarizer, ProviderSummaryDispatch, RecoveredEffect,
-    RecoveryReport, RetryDelayMode, RetryFallbackChain, RewindResult, SessionCoordinator,
-    SessionCoordinatorBuilder, SessionCoordinatorConfig, SummaryTokenBudget, TurnSummary,
-    UserMessageState, erase_memory_scope, is_context_overflow_error, is_retryable_provider_error,
-    seal_envelope,
+    PreToolIoHook, ProviderCompactionStrategy, ProviderCompactionSummarizer,
+    ProviderSummaryDispatch, RecoveredEffect, RecoveryReport, RetryFallbackChain, RewindResult,
+    SessionCoordinator, SessionCoordinatorBuilder, SessionCoordinatorConfig, SummaryTokenBudget,
+    TurnSummary, UserMessageState, erase_memory_scope, is_context_overflow_error,
+    is_fallback_eligible_provider_error, is_retryable_provider_error, seal_envelope,
 };
 pub use error::{CrashFaultPoint, RuntimeError};
 pub use kernel_bridge::{

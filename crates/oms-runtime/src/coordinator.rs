@@ -40,8 +40,8 @@ pub use compaction::{
     CompactionSummaryOutput, CompactionSummaryRequest, DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_COMPACTION_RESERVE_TOKENS, DEFAULT_COMPACTION_SUMMARY_TIMEOUT,
     HandoffCompactionContext, HandoffCompactionDecision, HandoffCompactionHook,
-    LocalHandoffSummarizer, ProviderCompactionSummarizer, ProviderSummaryDispatch,
-    SummaryTokenBudget, is_context_overflow_error,
+    LocalHandoffSummarizer, ProviderCompactionStrategy, ProviderCompactionSummarizer,
+    ProviderSummaryDispatch, SummaryTokenBudget, is_context_overflow_error,
 };
 pub use contribution_blobs::{ContributionBlobLoader, InMemoryBlobLoader};
 pub use events::ObserverLosses;
@@ -49,7 +49,7 @@ pub use memory_erasure::erase_memory_scope;
 pub use recovery::{RecoveredEffect, RecoveryReport};
 pub use request_plan::seal_envelope;
 pub use retry_fallback::{
-    FallbackTarget, MAX_FALLBACK_TARGETS, RetryDelayMode, RetryFallbackChain,
+    FallbackTarget, MAX_FALLBACK_TARGETS, RetryFallbackChain, is_fallback_eligible_provider_error,
     is_retryable_provider_error,
 };
 pub use session::{ActiveRunHandle, SessionCoordinator, UserMessageState};

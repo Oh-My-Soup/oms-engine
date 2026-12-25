@@ -346,7 +346,7 @@ mod tests {
             if version < SnapshotVersion::V3 {
                 prepared.bundle.id_counters = None;
             }
-            if version < SnapshotVersion::V5 {
+            if version < SnapshotVersion::V4 {
                 prepared.bundle.pinned = false;
                 prepared.bundle.session_uuid = None;
                 prepared.bundle.branch_metadata.clear();

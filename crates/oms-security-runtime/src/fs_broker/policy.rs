@@ -6,7 +6,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use oms_platform_user::{canonicalize, config_home, data_home, home_dir, shell_path};
+use oms_platform_user::{
+    canonicalize, config_home, data_home, home_dir, oms_dir_names, shell_path,
+};
 use oms_sdk::SdkError;
 
 use super::{DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES};
@@ -47,7 +49,8 @@ pub struct RootRegistrationPolicy {
 
 impl RootRegistrationPolicy {
     /// Construct a default read-only registration policy protecting the active OS `$HOME` plus
-    /// OMS config and data directories (`config_home()/oms`, `data_home()/oms`).
+    /// every OMS shared and per-program config and data directory (`oms`, `oms-v2`, `oms-next`
+    /// below both `config_home()` and `data_home()`).
     ///
     /// Fails closed (`CS-34`) with [`SdkError::CapabilityDenied`] when the system home directory
     /// cannot be determined (for example when `HOME` is unset or relative).
@@ -58,11 +61,10 @@ impl RootRegistrationPolicy {
             )
         })?;
         let mut protected_data_dirs = Vec::new();
-        if let Some(cfg) = config_home() {
-            protected_data_dirs.push(cfg.join("oms"));
-        }
-        if let Some(data) = data_home() {
-            protected_data_dirs.push(data.join("oms"));
+        for base in [config_home(), data_home()].into_iter().flatten() {
+            for dir_name in oms_dir_names() {
+                protected_data_dirs.push(base.join(dir_name));
+            }
         }
         Ok(Self {
             protected_home_dir: home,

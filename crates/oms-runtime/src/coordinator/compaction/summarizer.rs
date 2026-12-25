@@ -5,23 +5,14 @@ use std::{collections::BTreeSet, fmt::Write, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec, CompactionMode,
-    ContentBlock, LeaseEpoch, MessageRole, ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
-    RunId, SessionId, TokenUsage, ToolOutcome, TurnId,
+    BranchId, CanonicalMessage, CapabilitySpec, CompactionMode, ContentBlock, MessageRole,
+    ProviderTurnResult, SessionId, TokenUsage, ToolOutcome,
 };
 use oms_sdk::{CancelSignal, Provider, SdkError};
-use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
+use oms_security_runtime::StreamingLiteralRedactor;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
-use crate::{
-    coordinator::{
-        request_plan::{seal_plan, unsealed_digest},
-        session::now_unix_ms,
-        turn::extract_text_from_blocks,
-    },
-    error::RuntimeError,
-};
+use crate::{coordinator::turn::extract_text_from_blocks, error::RuntimeError};
 
 /// Default automatic compaction threshold ratio of model context window (`80%`).
 pub const DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO: f64 = 0.80;
@@ -96,8 +87,8 @@ pub struct CompactionSummaryOutput {
     pub usage: Option<TokenUsage>,
 }
 
-/// Pluggable summarizer turning dropped canonical transcript spans into a continuation summary
-/// or structured handoff artifact during Stage 3/4 compaction or manual `/compact` / `/handoff`.
+/// Pluggable local/offline summarizer turning dropped canonical transcript spans into a
+/// continuation summary or structured handoff artifact without outbound provider I/O.
 #[async_trait]
 pub trait CompactionSummarizer: Send + Sync {
     async fn summarize(
@@ -105,16 +96,18 @@ pub trait CompactionSummarizer: Send + Sync {
         req: CompactionSummaryRequest,
         cancel: CancelSignal,
     ) -> Result<CompactionSummaryOutput, RuntimeError>;
+}
 
-    /// Return a [`ProviderSummaryDispatch`] when this summarizer invokes an [`oms_sdk::Provider`]
-    /// so [`crate::SessionCoordinator`] builds, seals, approves, journals, cancels, and times out
-    /// the outbound provider effect itself (`TCB.md`, `R13`).
+/// Strategy for provider-backed compaction summarization executed exclusively through
+/// [`crate::SessionCoordinator`] so every outbound provider request allocates fresh IDs, seals
+/// and journals its plan (`DispatchCommitted`), enforces kernel capability/approval admission,
+/// races against cancellation and timeout, and records billed token usage (`TCB.md`, `R13`).
+pub trait ProviderCompactionStrategy: Send + Sync {
+    /// Prepare the prompt and provider target for a coordinator-dispatched summarization call.
     fn provider_summary_dispatch(
         &self,
-        _req: &CompactionSummaryRequest,
-    ) -> Result<Option<ProviderSummaryDispatch>, RuntimeError> {
-        Ok(None)
-    }
+        req: &CompactionSummaryRequest,
+    ) -> Result<ProviderSummaryDispatch, RuntimeError>;
 
     /// Parse a completed provider turn returned for [`Self::provider_summary_dispatch`] into a
     /// [`CompactionSummaryOutput`].
@@ -125,6 +118,20 @@ pub trait CompactionSummarizer: Send + Sync {
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
         build_default_provider_summary_output(req, turn_result, None)
     }
+}
+
+/// Configured compaction summarizer backend owned by [`crate::SessionCoordinator`].
+#[derive(Clone)]
+pub(in crate::coordinator) enum ConfiguredCompactionSummarizer {
+    Local(Arc<dyn CompactionSummarizer>),
+    Provider(Arc<dyn ProviderCompactionStrategy>),
+}
+
+/// Borrowed compaction summarizer backend passed through coordinator compaction helpers.
+#[derive(Clone, Copy)]
+pub(super) enum SummarizerBackend<'a> {
+    Local(&'a dyn CompactionSummarizer),
+    Provider(&'a dyn ProviderCompactionStrategy),
 }
 
 /// Context delivered to [`HandoffCompactionHook::before_commit_compaction`] before a compaction
@@ -386,14 +393,13 @@ impl CompactionRequest {
     }
 }
 
-/// Real LLM compaction summarizer invoking an [`oms_sdk::Provider`] with a structured
-/// continuation-summary or handoff prompt (`CompactionMode::Soft` vs `CompactionMode::Handoff`).
+/// Real LLM compaction summarizer strategy preparing structured continuation-summary or handoff
+/// prompts (`CompactionMode::Soft` vs `CompactionMode::Handoff`) for coordinator-owned provider
+/// dispatch (`ProviderCompactionStrategy`).
 pub struct ProviderCompactionSummarizer {
     provider: Arc<dyn Provider>,
     model_override: Option<String>,
-    authorization_domain: AuthorizationDomain,
     capabilities: Vec<CapabilitySpec>,
-    epoch_fence: Option<(LiveEpochFence, LeaseEpoch)>,
     redactor: Option<StreamingLiteralRedactor>,
 }
 
@@ -402,21 +408,18 @@ impl std::fmt::Debug for ProviderCompactionSummarizer {
         f.debug_struct("ProviderCompactionSummarizer")
             .field("provider_id", &self.provider.provider_id())
             .field("model_override", &self.model_override)
-            .field("authorization_domain", &self.authorization_domain)
-            .field("has_epoch_fence", &self.epoch_fence.is_some())
+            .field("capabilities_count", &self.capabilities.len())
             .finish_non_exhaustive()
     }
 }
 
 impl ProviderCompactionSummarizer {
-    /// Build a summarizer backed by `provider`.
-    pub fn new(provider: Arc<dyn Provider>, authorization_domain: AuthorizationDomain) -> Self {
+    /// Build a provider compaction strategy backed by `provider`.
+    pub fn new(provider: Arc<dyn Provider>) -> Self {
         Self {
             provider,
             model_override: None,
-            authorization_domain,
             capabilities: Vec::new(),
-            epoch_fence: None,
             redactor: None,
         }
     }
@@ -432,17 +435,6 @@ impl ProviderCompactionSummarizer {
     /// admission before issuing outbound summarization requests (`R13`).
     pub fn with_capabilities(mut self, capabilities: Vec<CapabilitySpec>) -> Self {
         self.capabilities = capabilities;
-        self
-    }
-
-    /// Attach a [`LiveEpochFence`] and expected writer [`LeaseEpoch`] validated immediately
-    /// before invoking `provider.stream_turn` (`R13`, Scenario 10).
-    pub fn with_epoch_fence(
-        mut self,
-        epochs: LiveEpochFence,
-        expected_lease_epoch: LeaseEpoch,
-    ) -> Self {
-        self.epoch_fence = Some((epochs, expected_lease_epoch));
         self
     }
 
@@ -463,12 +455,11 @@ impl ProviderCompactionSummarizer {
     }
 }
 
-#[async_trait]
-impl CompactionSummarizer for ProviderCompactionSummarizer {
+impl ProviderCompactionStrategy for ProviderCompactionSummarizer {
     fn provider_summary_dispatch(
         &self,
         req: &CompactionSummaryRequest,
-    ) -> Result<Option<ProviderSummaryDispatch>, RuntimeError> {
+    ) -> Result<ProviderSummaryDispatch, RuntimeError> {
         if req.dropped_messages.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "compaction summarizer requires at least one dropped message".to_owned(),
@@ -480,13 +471,13 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
             .clone()
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| req.model.clone());
-        Ok(Some(ProviderSummaryDispatch {
+        Ok(ProviderSummaryDispatch {
             provider: Arc::clone(&self.provider),
             model,
             capabilities: self.capabilities.clone(),
             system_instruction: system_instruction_for_mode(req.mode).to_owned(),
             user_prompt,
-        }))
+        })
     }
 
     fn build_provider_summary_output(
@@ -495,104 +486,6 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
         turn_result: &ProviderTurnResult,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
         build_default_provider_summary_output(req, turn_result, self.redactor.as_ref())
-    }
-
-    async fn summarize(
-        &self,
-        req: CompactionSummaryRequest,
-        mut cancel: CancelSignal,
-    ) -> Result<CompactionSummaryOutput, RuntimeError> {
-        if cancel.is_cancelled() {
-            return Err(RuntimeError::Cancelled);
-        }
-        let Some(dispatch) = self.provider_summary_dispatch(&req)? else {
-            return Err(RuntimeError::Internal(
-                "provider compaction summarizer produced no dispatch spec".to_owned(),
-            ));
-        };
-
-        let granted_epochs = if let Some((epochs, expected_lease)) = &self.epoch_fence {
-            let live = epochs.current();
-            epochs.validate(*expected_lease, live.policy_epoch, live.capability_epoch)?;
-            Some((*expected_lease, live.policy_epoch, live.capability_epoch))
-        } else {
-            None
-        };
-
-        let now = now_unix_ms();
-        let messages = vec![
-            CanonicalMessage {
-                entry_id: 1,
-                parent_entry_id: None,
-                turn_id: TurnId::initial(),
-                role: MessageRole::System,
-                content: vec![ContentBlock::Text {
-                    text: dispatch.system_instruction,
-                }],
-                created_at_unix_ms: now,
-                injection_receipts: Vec::new(),
-            },
-            CanonicalMessage {
-                entry_id: 2,
-                parent_entry_id: Some(1),
-                turn_id: TurnId::initial(),
-                role: MessageRole::User,
-                content: vec![ContentBlock::Text {
-                    text: dispatch.user_prompt,
-                }],
-                created_at_unix_ms: now,
-                injection_receipts: Vec::new(),
-            },
-        ];
-
-        let mut plan = ProviderRequestPlan {
-            session_id: req.session_id,
-            branch_id: req.branch_id,
-            run_id: RunId::initial(),
-            turn_id: TurnId::initial(),
-            attempt_id: AttemptId::initial(),
-            model: dispatch.model,
-            messages,
-            tools: Vec::new(),
-            rendered_contributions: Vec::new(),
-            replay_attachments: Vec::new(),
-            continuation: None,
-            projection_constraints: None,
-            cache_routing_key: None,
-            prefix_fingerprint: None,
-            authorization_domain: self.authorization_domain.clone(),
-            plan_digest: unsealed_digest(),
-        };
-        let _plan_json = seal_plan(&mut plan)?;
-
-        // Revalidate live epochs immediately before outbound provider network I/O (`R13`).
-        if let (Some((epochs, _)), Some((lease, policy, capability))) =
-            (&self.epoch_fence, granted_epochs)
-        {
-            epochs.validate(lease, policy, capability)?;
-        }
-
-        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(64);
-        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let streamed = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(RuntimeError::Cancelled),
-            () = tokio::time::sleep(DEFAULT_COMPACTION_SUMMARY_TIMEOUT) => Err(RuntimeError::Sdk(
-                SdkError::TimedOut(format!(
-                    "compaction summarization timed out after {}ms",
-                    DEFAULT_COMPACTION_SUMMARY_TIMEOUT.as_millis()
-                )),
-            )),
-            res = dispatch.provider.stream_turn(plan, tx) => res.map_err(RuntimeError::from),
-        };
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "drain task only discards streaming events while stream_turn returns the full result"
-        )]
-        let _ = drain.await;
-        let turn_result = streamed?;
-
-        self.build_provider_summary_output(&req, &turn_result)
     }
 }
 

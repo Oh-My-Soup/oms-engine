@@ -6,7 +6,7 @@ use std::time::UNIX_EPOCH;
 use oms_contracts::RelativeResourcePath;
 use oms_platform_fs_safe::{
     DEFAULT_WALK_MAX_DEPTH, DEFAULT_WALK_MAX_ENTRIES, EntryKind, FsSafeError, WalkConfig,
-    glob_match,
+    WalkProblem, WalkProblemReason, glob_match,
 };
 use oms_sdk::{
     HostFsEntryKind, HostFsGlobEntry, HostFsGlobRequest, HostFsGlobResponse, HostFsGrepMatch,
@@ -14,7 +14,8 @@ use oms_sdk::{
 };
 use regex::RegexBuilder;
 
-use super::{BrokeredRoot, map_fs_safe_error};
+use super::{BrokeredRoot, RequestEpochs, map_fs_safe_error};
+use crate::LiveEpochFence;
 
 /// Hard upper bound on `fs_glob` results per call (`CS-37`).
 pub const MAX_GLOB_RESULTS: usize = 2_000;
@@ -25,6 +26,9 @@ pub const MAX_GREP_MATCHES: usize = 1_000;
 /// Hard upper bound on files scanned per `fs_grep` call (`CS-37`).
 pub const MAX_GREP_FILES_SCANNED: usize = 5_000;
 
+/// Hard upper bound on total file bytes scanned per `fs_grep` call (`64 MiB`, `CS-37`).
+pub const MAX_GREP_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Default per-file byte limit for `fs_grep` (`1 MiB`, `CS-37`).
 pub const DEFAULT_GREP_MAX_FILE_BYTES: usize = 1024 * 1024;
 
@@ -33,6 +37,32 @@ const MAX_GREP_LINE_BYTES: usize = 2_048;
 
 /// Maximum compiled regex size to prevent regex `DoS` (`1 MiB`, `CS-37`).
 const MAX_GREP_REGEX_SIZE_BYTES: usize = 1024 * 1024;
+
+const fn problem_skips_entries(reason: WalkProblemReason) -> bool {
+    match reason {
+        WalkProblemReason::PermissionDenied
+        | WalkProblemReason::SymlinkBlocked
+        | WalkProblemReason::UnreadableDirectory => true,
+        WalkProblemReason::GitignoreTruncated
+        | WalkProblemReason::GitignoreInvalidUtf8
+        | WalkProblemReason::GitignoreUnreadable
+        | WalkProblemReason::GitignoreRuleLimitExceeded
+        | WalkProblemReason::GitignoreInvalidRule => false,
+    }
+}
+
+fn count_skipped_walk_problems(problems: &[WalkProblem], omitted_problems: usize) -> u64 {
+    let skipped = problems
+        .iter()
+        .filter(|problem| problem_skips_entries(problem.reason))
+        .count();
+    let total = if skipped > 0 {
+        skipped.saturating_add(omitted_problems)
+    } else {
+        0
+    };
+    u64::try_from(total).unwrap_or(u64::MAX)
+}
 
 pub(super) fn stat_under_root(
     root: &BrokeredRoot,
@@ -119,13 +149,7 @@ pub(super) fn glob_under_root(
         .walk_confined_from(anchor, &walk_cfg)
         .map_err(map_fs_safe_error)?;
 
-    let skipped_entries = u64::try_from(
-        report
-            .problems
-            .len()
-            .saturating_add(report.omitted_problems),
-    )
-    .unwrap_or(u64::MAX);
+    let skipped_entries = count_skipped_walk_problems(&report.problems, report.omitted_problems);
     let mut entries = Vec::new();
     let mut truncated = report.truncated;
 
@@ -160,6 +184,8 @@ pub(super) fn glob_under_root(
 pub(super) fn grep_under_root(
     root: &BrokeredRoot,
     req: &HostFsGrepRequest,
+    fence: &LiveEpochFence,
+    epochs: RequestEpochs,
 ) -> Result<HostFsGrepResponse, SdkError> {
     if req.pattern.is_empty() {
         return Err(SdkError::InvalidArgument(
@@ -189,6 +215,7 @@ pub(super) fn grep_under_root(
 
     let mut hits = Vec::new();
     let mut files_scanned: u64 = 0;
+    let mut total_bytes_scanned: u64 = 0;
     let mut truncated = false;
 
     // Validate non-root target up front so missing paths return `NotFound` and single-file
@@ -200,7 +227,9 @@ pub(super) fn grep_under_root(
             .map_err(map_fs_safe_error)?;
         if info.kind == EntryKind::File {
             let mut skipped_entries = 0;
-            if info.size_bytes.unwrap_or(0) <= (max_file_bytes as u64) {
+            if info.size_bytes.unwrap_or(0) > (max_file_bytes as u64) {
+                skipped_entries = 1;
+            } else {
                 match scan_single_file(
                     root,
                     &req.relative_path,
@@ -209,14 +238,14 @@ pub(super) fn grep_under_root(
                     max_matches,
                     &mut hits,
                 )? {
-                    ScanFileOutcome::Scanned { hit_limit } => {
+                    ScanFileOutcome::Scanned { hit_limit, .. } => {
                         files_scanned = 1;
                         truncated = hit_limit;
                     }
                     ScanFileOutcome::SkippedUnreadable => {
                         skipped_entries = 1;
                     }
-                    ScanFileOutcome::SkippedNonText => {
+                    ScanFileOutcome::SkippedNonText { .. } => {
                         files_scanned = 1;
                     }
                 }
@@ -244,13 +273,8 @@ pub(super) fn grep_under_root(
         .walk_confined_from(anchor, &walk_cfg)
         .map_err(map_fs_safe_error)?;
     truncated |= report.truncated;
-    let mut skipped_entries = u64::try_from(
-        report
-            .problems
-            .len()
-            .saturating_add(report.omitted_problems),
-    )
-    .unwrap_or(u64::MAX);
+    let mut skipped_entries =
+        count_skipped_walk_problems(&report.problems, report.omitted_problems);
 
     let path_glob = req
         .path_glob
@@ -274,12 +298,18 @@ pub(super) fn grep_under_root(
             }
         }
         if walk_entry.byte_len > (max_file_bytes as u64) {
+            skipped_entries = skipped_entries.saturating_add(1);
             continue;
         }
-        if files_scanned >= (MAX_GREP_FILES_SCANNED as u64) {
+        if files_scanned >= (MAX_GREP_FILES_SCANNED as u64)
+            || total_bytes_scanned >= MAX_GREP_TOTAL_BYTES
+        {
             truncated = true;
             break;
         }
+        // Re-validate live epochs between files so a cancelled turn or revoked grant stops a
+        // multi-file grep promptly (`R13`).
+        fence.validate(epochs.0, epochs.1, epochs.2)?;
         let Ok(rel_path) = RelativeResourcePath::parse(&walk_entry.rel_path) else {
             continue;
         };
@@ -291,8 +321,12 @@ pub(super) fn grep_under_root(
             max_matches,
             &mut hits,
         )? {
-            ScanFileOutcome::Scanned { hit_limit } => {
+            ScanFileOutcome::Scanned {
+                hit_limit,
+                bytes_read,
+            } => {
                 files_scanned = files_scanned.saturating_add(1);
+                total_bytes_scanned = total_bytes_scanned.saturating_add(bytes_read);
                 if hit_limit {
                     truncated = true;
                     break;
@@ -301,8 +335,9 @@ pub(super) fn grep_under_root(
             ScanFileOutcome::SkippedUnreadable => {
                 skipped_entries = skipped_entries.saturating_add(1);
             }
-            ScanFileOutcome::SkippedNonText => {
+            ScanFileOutcome::SkippedNonText { bytes_read } => {
                 files_scanned = files_scanned.saturating_add(1);
+                total_bytes_scanned = total_bytes_scanned.saturating_add(bytes_read);
             }
         }
     }
@@ -316,9 +351,9 @@ pub(super) fn grep_under_root(
 }
 
 enum ScanFileOutcome {
-    Scanned { hit_limit: bool },
+    Scanned { hit_limit: bool, bytes_read: u64 },
     SkippedUnreadable,
-    SkippedNonText,
+    SkippedNonText { bytes_read: u64 },
 }
 
 fn scan_single_file(
@@ -346,12 +381,13 @@ fn scan_single_file(
         }
         Err(err) => return Err(map_fs_safe_error(err)),
     };
+    let bytes_read = u64::try_from(read.bytes.len()).unwrap_or(u64::MAX);
     if read.bytes.contains(&0) {
         // Skip binary files cleanly.
-        return Ok(ScanFileOutcome::SkippedNonText);
+        return Ok(ScanFileOutcome::SkippedNonText { bytes_read });
     }
     let Ok(text) = std::str::from_utf8(&read.bytes) else {
-        return Ok(ScanFileOutcome::SkippedNonText);
+        return Ok(ScanFileOutcome::SkippedNonText { bytes_read });
     };
 
     for (line_idx, raw_line) in text.lines().enumerate() {
@@ -360,40 +396,45 @@ fn scan_single_file(
             continue;
         };
         if out.len() >= max_matches {
-            return Ok(ScanFileOutcome::Scanned { hit_limit: true });
+            return Ok(ScanFileOutcome::Scanned {
+                hit_limit: true,
+                bytes_read,
+            });
         }
+        let (line_text, adjusted_col, line_truncated) =
+            slice_line_around_match(line, col, MAX_GREP_LINE_BYTES);
         out.push(HostFsGrepMatch {
             relative_path: rel_path.clone(),
             line_number: (line_idx as u64).saturating_add(1),
-            column: u32::try_from(col).ok(),
-            line_text: truncate_utf8(line, MAX_GREP_LINE_BYTES),
+            column: u32::try_from(adjusted_col).ok(),
+            line_text,
+            line_truncated,
         });
     }
-    Ok(ScanFileOutcome::Scanned { hit_limit: false })
+    Ok(ScanFileOutcome::Scanned {
+        hit_limit: false,
+        bytes_read,
+    })
 }
 
 enum GrepMatcher {
-    Literal {
-        needle: String,
-        case_insensitive: bool,
-    },
+    Literal(String),
     Regex(regex::Regex),
 }
 
 impl GrepMatcher {
     fn compile(pattern: &str, is_regex: bool, case_insensitive: bool) -> Result<Self, SdkError> {
-        if !is_regex {
-            let needle = if case_insensitive {
-                pattern.to_lowercase()
-            } else {
-                pattern.to_owned()
-            };
-            return Ok(Self::Literal {
-                needle,
-                case_insensitive,
-            });
+        if !is_regex && !case_insensitive {
+            return Ok(Self::Literal(pattern.to_owned()));
         }
-        let compiled = RegexBuilder::new(pattern)
+        let escaped;
+        let regex_source = if is_regex {
+            pattern
+        } else {
+            escaped = regex::escape(pattern);
+            escaped.as_str()
+        };
+        let compiled = RegexBuilder::new(regex_source)
             .case_insensitive(case_insensitive)
             .size_limit(MAX_GREP_REGEX_SIZE_BYTES)
             .dfa_size_limit(MAX_GREP_REGEX_SIZE_BYTES)
@@ -404,14 +445,7 @@ impl GrepMatcher {
 
     fn find_column(&self, line: &str) -> Option<usize> {
         match self {
-            Self::Literal {
-                needle,
-                case_insensitive: false,
-            } => line.find(needle.as_str()),
-            Self::Literal {
-                needle,
-                case_insensitive: true,
-            } => line.to_lowercase().find(needle.as_str()),
+            Self::Literal(needle) => line.find(needle.as_str()),
             Self::Regex(regex) => regex.find(line).map(|found| found.start()),
         }
     }
@@ -435,13 +469,28 @@ const fn map_entry_kind(kind: EntryKind) -> HostFsEntryKind {
     }
 }
 
-fn truncate_utf8(line: &str, max_bytes: usize) -> String {
+fn slice_line_around_match(
+    line: &str,
+    match_col: usize,
+    max_bytes: usize,
+) -> (String, usize, bool) {
     if line.len() <= max_bytes {
-        return line.to_owned();
+        return (line.to_owned(), match_col, false);
     }
-    let mut end = max_bytes;
-    while end > 0 && !line.is_char_boundary(end) {
+    let start = if match_col < max_bytes {
+        0
+    } else {
+        let mut candidate = match_col.saturating_sub(max_bytes / 4);
+        while candidate < match_col && !line.is_char_boundary(candidate) {
+            candidate = candidate.saturating_add(1);
+        }
+        candidate.min(match_col)
+    };
+    let mut end = start.saturating_add(max_bytes).min(line.len());
+    while end > start && !line.is_char_boundary(end) {
         end = end.saturating_sub(1);
     }
-    line.get(..end).unwrap_or_default().to_owned()
+    let slice = line.get(start..end).unwrap_or_default().to_owned();
+    let line_truncated = start > 0 || end < line.len();
+    (slice, match_col.saturating_sub(start), line_truncated)
 }

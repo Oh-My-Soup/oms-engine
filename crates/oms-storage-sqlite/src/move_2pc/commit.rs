@@ -297,6 +297,13 @@ pub fn commit_dest_move_in(
         ));
     }
 
+    // Clear any `was_moved_out = 1` tombstone left when a prior `MovedOut` stub was cleaned up.
+    tx.execute(
+        "DELETE FROM deleted_sessions WHERE session_id = ?1 AND was_moved_out = 1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+
     bind_node_meta_coordinator_if_missing_tx(&tx, session_id_i64, coordinator_id)?;
     record_node_tx_outcome_tx(
         &tx,

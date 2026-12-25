@@ -404,7 +404,8 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
         CREATE TABLE IF NOT EXISTS deleted_sessions (
             session_id      INTEGER PRIMARY KEY CHECK (session_id >= 1),
             session_uuid    TEXT,
-            deleted_at      INTEGER NOT NULL
+            deleted_at      INTEGER NOT NULL,
+            was_moved_out   INTEGER NOT NULL DEFAULT 0 CHECK (was_moved_out IN (0, 1))
         );
 
         COMMIT;",
@@ -439,6 +440,7 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
         let outbox_cols = table_columns(conn, "retention_outbox")?;
         let move_state_cols = table_columns(conn, "session_move_node_state")?;
         let tx_history_cols = table_columns(conn, "session_move_tx_history")?;
+        let deleted_sessions_cols = table_columns(conn, "deleted_sessions")?;
         let session_migrations: &[(&str, &str)] = &[
             (
                 "move_tx_id",
@@ -540,6 +542,12 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
         if !move_state_cols.contains("coordinator_id") {
             conn.execute_batch(
                 "ALTER TABLE session_move_node_state ADD COLUMN coordinator_id TEXT;",
+            )
+            .map_err(sqlite_err)?;
+        }
+        if !deleted_sessions_cols.contains("was_moved_out") {
+            conn.execute_batch(
+                "ALTER TABLE deleted_sessions ADD COLUMN was_moved_out INTEGER NOT NULL DEFAULT 0 CHECK (was_moved_out IN (0, 1));",
             )
             .map_err(sqlite_err)?;
         }

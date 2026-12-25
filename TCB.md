@@ -680,6 +680,7 @@ The code is in `oms-storage-sqlite::move_2pc`.
 - `oms-tool-board` calls `oms-beads-kernel` for bead operations: `BeadsGraphState`, `close_bead`, `atomic_claim_bead`, `check_edge_would_create_cycle`, `BeadsGraphState::compute_effective_priorities` and `compute_page_bounds`.
 - `oms-memory-mnemopi` calls `oms-mnemopi-kernel`: `BeliefLedgerState`, `RewardCounter::conservative_reward_score_bp`, `fuse_five_voices` and `rrf_term`. Superseded, contradicted and retracted beliefs must not appear in recall.
 - `SessionCoordinator` compaction in `oms-runtime` calls `select_minimal_shake_stage` and `find_valid_middle_cut` from `oms-compaction-kernel`, and `plan_compaction` from `oms-kernel`.
+- `oms-storage-sqlite` calls `oms_compaction_kernel::is_valid_exchange_cut` in `branch_from_entry` and `fork_session_at_entry` using `assign_atomic_exchange_groups` (shared with `oms-runtime` compaction staging). The groups constructed by `assign_atomic_exchange_groups` are not verified.
 - `plan_compaction` keeps exchanges whole only if the entries of a group are adjacent and protected together. `exchange_group_ids`, `compute_protected_flags` and `protect_provider_spans` in the coordinator must build them that way. They also cover the `atomic_exchange_groups` and `protected_spans` of the provider. This is not verified.
 - The projection of the last compaction epoch is stored in the journal and used again after a resume. Rebuilding it is not verified.
 - `oms-middleware-core` uses the same kernel for `ShakeCompaction` and `HandoffCompaction`: `ShakeSpanItem`, `select_minimal_shake_stage`, `is_valid_exchange_cut` and `find_valid_middle_cut`.
@@ -699,7 +700,7 @@ Core kernels are always linked into `oms-next`. The others are linked when the n
 | `oms-move-kernel` | Core | `oms-storage-sqlite`. `oms-admin` uses its ID types |
 | `oms-redaction-kernel` | Core | `oms-security-runtime` |
 | `oms-store-kernel` | Core | `oms-store` |
-| `oms-compaction-kernel` | Core | `oms-runtime`, and optionally `oms-middleware-core` (`ShakeCompaction`, `HandoffCompaction`) and `oms-tool-desktop` (`coords`) |
+| `oms-compaction-kernel` | Core | `oms-runtime`, `oms-storage-sqlite` (historical branch/fork cut validation), and optionally `oms-middleware-core` (`ShakeCompaction`, `HandoffCompaction`) and `oms-tool-desktop` (`coords`) |
 | `oms-beads-kernel` | Feature `tool-board` | `oms-tool-board` (`beads`) |
 | `oms-board-kernel` | Feature `tool-board` | `oms-tool-board` (`board`) |
 | `oms-mnemopi-kernel` | Feature `memory-mnemopi` | `oms-memory-mnemopi` (`beliefs`, `rewards`, `recall`) |

@@ -53,6 +53,7 @@ pub use store::{
     MemoryErasure, PromptHistoryEntry, ReceiptDeliveryUpdate, ResetBoundary, ScopedRetentionRecord,
     SessionForkDetails, SessionForkLineage, SessionIdCounters, SessionListItem,
     SessionRefCandidate, SessionRefError, SessionSummary, SqliteSessionStore, StoredCheckpoint,
-    StoredInjectionReceipt, StoredReplayAttachment, is_mode_gate_key,
+    StoredInjectionReceipt, StoredReplayAttachment, assign_atomic_exchange_groups,
+    is_mode_gate_key,
 };
 pub use transcript_arena::TranscriptArenaRow;

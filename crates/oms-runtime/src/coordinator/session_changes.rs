@@ -37,7 +37,7 @@ impl SessionCoordinator {
     }
 
     /// Run a change that returns the new revision of the session.
-    async fn change_session<T: Send + 'static>(
+    pub(super) async fn change_session<T: Send + 'static>(
         &mut self,
         change: impl FnOnce(&SqliteSessionStore, &StorageFence) -> Result<(T, u64), SdkError>
         + Send
