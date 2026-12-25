@@ -42,9 +42,10 @@ impl SqliteSessionStore {
     ///
     /// Copies canonical messages from `(parent_session_id, from_branch_id)` in order into
     /// `(new_session_id, BranchId::initial())`, authorizes all referenced scoped blobs for the
-    /// child session, and copies `CanonicallyAdopted` injection receipts with fresh child-scoped
-    /// `injection_id`s so primary key collisions are impossible. Replay attachments of the branch
-    /// are copied with their payloads.
+    /// child session, copies all compaction-surviving `session_notes`, and copies
+    /// `CanonicallyAdopted` injection receipts with fresh child-scoped `injection_id`s so primary
+    /// key collisions are impossible. Replay attachments of the branch are copied with their
+    /// payloads.
     ///
     /// Fails with [`SdkError::InvalidArgument`] if the branch has open work, like
     /// [`Self::create_branch`]. See [`Self::fork_session_during_turn`] for a turn that runs.
@@ -284,6 +285,16 @@ impl SqliteSessionStore {
             (new_session_id, child_branch),
             from_entry_id,
         )?;
+
+        tx.execute(
+            "INSERT INTO session_notes (session_id, note_id, body, created_at_ms, pinned)
+             SELECT ?1, note_id, body, created_at_ms, pinned
+             FROM session_notes
+             WHERE session_id = ?2
+             ORDER BY pinned DESC, created_at_ms ASC, note_id ASC",
+            params![new_sid_i64, parent_sid_i64],
+        )
+        .map_err(sqlite_err)?;
 
         if from_entry_id.is_some() || fork_trigger.is_some() {
             insert_branch_metadata_tx(

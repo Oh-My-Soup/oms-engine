@@ -120,7 +120,7 @@ async fn admin_gc_project_move_pack_unpack_and_lease_inspection_succeed_end_to_e
         &GarbageCollectOptions {
             dry_run: true,
             strip_replay_payloads: false,
-            archive_older_than_days: None,
+            delete_older_than_days: None,
             checkpoint_wal: true,
             blob_grace_period_ms: 0,
             ..GarbageCollectOptions::default()
@@ -136,7 +136,7 @@ async fn admin_gc_project_move_pack_unpack_and_lease_inspection_succeed_end_to_e
         &GarbageCollectOptions {
             dry_run: false,
             strip_replay_payloads: false,
-            archive_older_than_days: None,
+            delete_older_than_days: None,
             checkpoint_wal: true,
             blob_grace_period_ms: 0,
             ..GarbageCollectOptions::default()

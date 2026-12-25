@@ -24,6 +24,7 @@ use super::{
         write_file_rejecting_symlink, write_readonly_artifact_rejecting_symlink,
     },
     toolchain::query_rustc_version,
+    transitive_tcb::discover_and_audit_transitive_tcb_crates,
 };
 use crate::{
     attestation::{
@@ -33,8 +34,7 @@ use crate::{
     error::ProfileBuildError,
     opt_in::{TcbOptInManifest, verify_static_module_against_opt_in},
     spec::{
-        PROFILE_SCHEMA_VERSION, ProfileBuildKind, ProfileSpec, ProfileTransport,
-        RegistrationAdapterKind,
+        PROFILE_SCHEMA_VERSION, ProfileKind, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
     },
     tcb_audit::{audit_crate_tcb, sha256_hex},
 };
@@ -46,7 +46,7 @@ pub struct AssembleOptions {
     pub signing_key: Option<SigningKey>,
     /// When `true`, invokes `cargo build` on the generated crate and verifies
     /// `<binary> --print-attestation`, `--list-modules`, `--describe`, and (for
-    /// `OperationalRuntime`) `--print-runtime-manifest`.
+    /// `RuntimeLinkageProbe`) `--print-runtime-manifest`.
     pub compile_binary: bool,
     /// Compile with `--release` when `compile_binary` is `true` (defaults to `false`).
     pub release_mode: bool,
@@ -128,26 +128,26 @@ pub fn assemble_profile_bundle(
         profile,
         opt_in,
         output_dir,
-        ProfileBuildKind::LinkageProbeAttestation,
+        ProfileKind::LinkageProbeAttestation,
         options,
     )
 }
 
-/// Assemble either a [`ProfileBuildKind::LinkageProbeAttestation`] or
-/// [`ProfileBuildKind::OperationalRuntime`] profile bundle into `output_dir`.
+/// Assemble either a [`ProfileKind::LinkageProbeAttestation`] or
+/// [`ProfileKind::RuntimeLinkageProbe`] profile bundle into `output_dir`.
 pub fn assemble_profile_bundle_with_kind(
     profile: &ProfileSpec,
     opt_in: &TcbOptInManifest,
     output_dir: &Path,
-    build_kind: ProfileBuildKind,
+    build_kind: ProfileKind,
     options: &AssembleOptions,
 ) -> Result<AssembledProfileReport, ProfileBuildError> {
     profile.validate()?;
     opt_in.validate()?;
 
-    if build_kind.is_operational_runtime() && !profile.link_oms_runtime {
+    if build_kind.is_runtime_linkage_probe() && !profile.link_oms_runtime {
         return Err(ProfileBuildError::InvalidProfileSpec(
-            "OperationalRuntime profile builds require `link_oms_runtime = true`".to_owned(),
+            "RuntimeLinkageProbe profile builds require `link_oms_runtime = true`".to_owned(),
         ));
     }
 
@@ -182,18 +182,21 @@ pub fn assemble_profile_bundle_with_kind(
             crate_name: "oms-contracts".to_owned(),
             source_dir: oms_contracts_dir.clone(),
             expected_tree_sha256: oms_contracts_sha.clone(),
+            strict_tcb_audit: true,
         },
         AuditedCrateExpectation {
             module_id: "core/oms-sdk".to_owned(),
             crate_name: "oms-sdk".to_owned(),
             source_dir: oms_sdk_dir.clone(),
             expected_tree_sha256: oms_sdk_sha.clone(),
+            strict_tcb_audit: true,
         },
         AuditedCrateExpectation {
             module_id: "core/oms-kernel".to_owned(),
             crate_name: "oms-kernel".to_owned(),
             source_dir: oms_kernel_dir,
             expected_tree_sha256: verus_kernel_tree_sha256.clone(),
+            strict_tcb_audit: true,
         },
     ];
 
@@ -223,6 +226,7 @@ pub fn assemble_profile_bundle_with_kind(
             crate_name: "oms-runtime".to_owned(),
             source_dir: oms_runtime_dir.clone(),
             expected_tree_sha256: oms_runtime_sha.clone(),
+            strict_tcb_audit: true,
         });
         core_tcb_crates.insert("oms-runtime".to_owned(), oms_runtime_sha);
         cargo_path_deps.insert("oms-runtime".to_owned(), oms_runtime_dir);
@@ -233,7 +237,7 @@ pub fn assemble_profile_bundle_with_kind(
     }
 
     let mut linked_operational_crate_idents: Vec<String> = Vec::new();
-    if build_kind.is_operational_runtime() {
+    if build_kind.is_runtime_linkage_probe() {
         for crate_name in [
             "oms-storage-sqlite",
             "oms-memory-local",
@@ -246,6 +250,7 @@ pub fn assemble_profile_bundle_with_kind(
                 crate_name: crate_name.to_owned(),
                 source_dir: crate_dir.clone(),
                 expected_tree_sha256: crate_sha.clone(),
+                strict_tcb_audit: true,
             });
             core_tcb_crates.insert(crate_name.to_owned(), crate_sha);
             cargo_path_deps.insert(crate_name.to_owned(), crate_dir);
@@ -299,6 +304,7 @@ pub fn assemble_profile_bundle_with_kind(
                     crate_name: verified.audit.crate_name.clone(),
                     source_dir: canonical_crate_dir,
                     expected_tree_sha256: verified.audit.tree_sha256.clone(),
+                    strict_tcb_audit: true,
                 });
                 linked_static_crate_idents
                     .insert(verified.audit.crate_name.clone(), crate_ident.clone());
@@ -381,11 +387,11 @@ pub fn assemble_profile_bundle_with_kind(
 
     // `oms-model-catalog` unconditionally depends on `../../../oms-provider-openai` relative to
     // `oms-engine/crates/oms-model-catalog`. Only link workspace `oms-model-catalog` into
-    // `OperationalRuntime` when the operator explicitly declared and approved that exact workspace
-    // `oms-provider-openai` crate as `TrustedStatic` (never pulling in the workspace provider when
-    // a custom-path fork was approved, and never silently overwriting an explicit custom
-    // `oms-model-catalog` dependency path).
-    if build_kind.is_operational_runtime()
+    // `RuntimeLinkageProbe` when the operator explicitly declared and approved that exact
+    // workspace `oms-provider-openai` crate as `TrustedStatic` (never pulling in the workspace
+    // provider when a custom-path fork was approved, and never silently overwriting an explicit
+    // custom `oms-model-catalog` dependency path).
+    if build_kind.is_runtime_linkage_probe()
         && static_tcb_crates
             .iter()
             .any(|rec| rec.crate_name == "oms-provider-openai")
@@ -425,6 +431,7 @@ pub fn assemble_profile_bundle_with_kind(
                 crate_name: "oms-model-catalog".to_owned(),
                 source_dir: catalog_dir,
                 expected_tree_sha256: catalog_sha.clone(),
+                strict_tcb_audit: true,
             });
             core_tcb_crates.insert("oms-model-catalog".to_owned(), catalog_sha);
             linked_operational_crate_idents.push("oms_model_catalog".to_owned());
@@ -438,10 +445,32 @@ pub fn assemble_profile_bundle_with_kind(
         )));
     }
 
-    // 4a. When building `OperationalRuntime`, construct the manifest and compute its
+    // 3b. Transitively discover and Merkle-audit EVERY local path-dependency crate reachable from
+    //     all direct core and `TrustedStatic` crates so `core_tcb_crates`, pre/post-build TOCTOU
+    //     checks, and `workspace_tcb_digest` cover all linked workspace dependencies (such as
+    //     `oms-confinement`, `oms-store`, `oms-wasm-host`, `oms-redaction-kernel`, `oms-wire`,
+    //     `oms-platform-*`, and `oms-*-kernel`).
+    let seed_crates: Vec<(String, PathBuf)> = audited_crates
+        .iter()
+        .map(|rec| (rec.crate_name.clone(), rec.source_dir.clone()))
+        .collect();
+    for transitive in discover_and_audit_transitive_tcb_crates(&seed_crates)? {
+        core_tcb_crates
+            .entry(transitive.crate_name.clone())
+            .or_insert_with(|| transitive.tree_sha256.clone());
+        audited_crates.push(AuditedCrateExpectation {
+            module_id: format!("transitive/{}", transitive.crate_name),
+            crate_name: transitive.crate_name,
+            source_dir: transitive.source_dir,
+            expected_tree_sha256: transitive.tree_sha256,
+            strict_tcb_audit: false,
+        });
+    }
+
+    // 4a. When building `RuntimeLinkageProbe`, construct the manifest and compute its
     //     domain-separated `workspace_tcb_digest` BEFORE signing `TCB_BUILD_ATTESTATION.json` so
-    //     the Ed25519 signature binds `workspace_tcb_digest` and the full operational manifest.
-    let mut operational_manifest = if build_kind.is_operational_runtime() {
+    //     the Ed25519 signature binds `workspace_tcb_digest` and the full linkage-probe manifest.
+    let mut operational_manifest = if build_kind.is_runtime_linkage_probe() {
         let mut slots: Vec<OperationalSlotRecord> = codegen_entries
             .iter()
             .map(|entry| OperationalSlotRecord {
@@ -459,7 +488,6 @@ pub fn assemble_profile_bundle_with_kind(
             build_kind,
             profile_name: profile.profile_name.clone(),
             binary_name: profile.binary_name.clone(),
-            interactive_agent_loop: false,
             attestation_sha256: String::new(),
             verus_kernel_tree_sha256: verus_kernel_tree_sha256.clone(),
             workspace_tcb_digest: String::new(),

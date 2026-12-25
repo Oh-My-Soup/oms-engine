@@ -2,8 +2,8 @@
 //!
 //! Safely sweeps unreferenced `blob_scopes` / `blobs` (honoring `stored_at` grace periods),
 //! optionally strips provider replay payloads (bumping `lease_epoch`/`revision` and invalidating
-//! `continuation_json`), optionally prunes unpinned cold sessions older than
-//! `archive_older_than_days` (cleaning up 2PC metadata and branch scopes), and optionally runs
+//! `continuation_json`), optionally deletes unpinned cold sessions older than
+//! `delete_older_than_days` (cleaning up 2PC metadata and branch scopes), and optionally runs
 //! `PRAGMA wal_checkpoint(TRUNCATE)`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,10 +44,10 @@ pub struct GarbageCollectOptions {
     /// unreferenced payload blobs from unleased `Active` sessions (bumping `lease_epoch` and
     /// clearing `continuation_json`).
     pub strip_replay_payloads: bool,
-    /// When `Some(days)`, prune unpinned, unleased `Active` sessions whose `updated_at_unix_ms`
-    /// is older than `days` days.
+    /// When `Some(days)` (`days >= 1`), permanently delete unpinned, unleased `Active` sessions
+    /// whose `updated_at_unix_ms` is older than `days` days (no archive copy is retained).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archive_older_than_days: Option<u64>,
+    pub delete_older_than_days: Option<u64>,
     /// When `true` and `!dry_run`, run `PRAGMA wal_checkpoint(TRUNCATE)` after committing.
     pub checkpoint_wal: bool,
     /// Grace period in milliseconds protecting recently staged unreferenced blobs on live
@@ -64,7 +64,7 @@ impl Default for GarbageCollectOptions {
         Self {
             dry_run: true,
             strip_replay_payloads: false,
-            archive_older_than_days: None,
+            delete_older_than_days: None,
             checkpoint_wal: false,
             blob_grace_period_ms: DEFAULT_BLOB_GRACE_PERIOD_MS,
             active_leased_sessions: BTreeSet::new(),
@@ -81,7 +81,7 @@ pub struct GarbageCollectReport {
     pub freed_blob_bytes: u64,
     pub stripped_replay_attachments: usize,
     pub stripped_replay_bytes: u64,
-    pub archived_sessions_pruned: usize,
+    pub deleted_sessions: usize,
     pub wal_checkpointed: bool,
     pub wal_busy_frames: u64,
     pub wal_log_frames: u64,
@@ -101,7 +101,8 @@ impl SqliteSessionStore {
     ///
     /// - Never mutates or prunes sessions whose `move_state != Active` or that appear in
     ///   `options.active_leased_sessions`.
-    /// - Never prunes pinned sessions when `archive_older_than_days` is set.
+    /// - Never deletes pinned sessions when `delete_older_than_days` is set, and rejects
+    ///   `delete_older_than_days == Some(0)` fail-closed.
     /// - Honors `blob_scopes.stored_at` grace periods on live sessions so freshly staged blobs
     ///   for active turns are never destroyed.
     /// - Bumps `lease_epoch` and `revision` and clears `continuation_json` whenever replay
@@ -113,6 +114,12 @@ impl SqliteSessionStore {
         options: &GarbageCollectOptions,
         now_unix_ms: u64,
     ) -> Result<GarbageCollectReport, SdkError> {
+        if options.delete_older_than_days == Some(0) {
+            return Err(SdkError::InvalidArgument(
+                "delete_older_than_days must be at least 1".to_owned(),
+            ));
+        }
+
         let mut report = GarbageCollectReport {
             dry_run: options.dry_run,
             ..GarbageCollectReport::default()
@@ -135,12 +142,12 @@ impl SqliteSessionStore {
             }
         }
 
-        // 2. Optional cold-archive pruning of unpinned, unleased `Active` sessions older than `days`.
+        // 2. Optional permanent deletion of unpinned, unleased `Active` sessions older than `days`.
         let mut pruned_session_ids: BTreeSet<SessionId> = BTreeSet::new();
-        if let Some(days) = options.archive_older_than_days {
+        if let Some(days) = options.delete_older_than_days {
             let age_ms = days.checked_mul(MILLIS_PER_DAY).ok_or_else(|| {
                 SdkError::InvalidArgument(format!(
-                    "archive_older_than_days `{days}` overflows millisecond calculation"
+                    "delete_older_than_days `{days}` overflows millisecond calculation"
                 ))
             })?;
             let cutoff_ms = now_unix_ms.saturating_sub(age_ms);
@@ -167,8 +174,7 @@ impl SqliteSessionStore {
                     )
                     .map_err(sqlite_err)?;
                     pruned_session_ids.insert(info.session_id);
-                    report.archived_sessions_pruned =
-                        report.archived_sessions_pruned.saturating_add(1);
+                    report.deleted_sessions = report.deleted_sessions.saturating_add(1);
                 }
             }
         }

@@ -23,8 +23,8 @@ use super::{
 use crate::{
     attestation::TcbBuildAttestation,
     error::ProfileBuildError,
-    spec::{ProfileBuildKind, ProfileSpec},
-    tcb_audit::{audit_crate_tcb, sha256_hex},
+    spec::{ProfileKind, ProfileSpec},
+    tcb_audit::{audit_crate_tcb, compute_crate_directory_merkle, sha256_hex},
 };
 
 #[derive(Debug, Clone)]
@@ -33,6 +33,7 @@ pub(super) struct AuditedCrateExpectation {
     pub(super) crate_name: String,
     pub(super) source_dir: PathBuf,
     pub(super) expected_tree_sha256: String,
+    pub(super) strict_tcb_audit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +45,7 @@ pub(super) struct GeneratedFileExpectation {
 
 pub(super) struct BinaryVerifyContext<'a> {
     pub(super) profile: &'a ProfileSpec,
-    pub(super) build_kind: ProfileBuildKind,
+    pub(super) build_kind: ProfileKind,
     pub(super) cargo_toml_path: &'a Path,
     pub(super) output_dir: &'a Path,
     pub(super) expected_attestation: &'a TcbBuildAttestation,
@@ -180,7 +181,7 @@ where
 fn verify_compiled_binary_probes(
     binary_path: &Path,
     profile: &ProfileSpec,
-    build_kind: ProfileBuildKind,
+    build_kind: ProfileKind,
     expected_attestation: &TcbBuildAttestation,
     expected_operational_manifest: Option<&OperationalRuntimeBuildManifest>,
     expected_entries: &[CodegenModuleEntry],
@@ -305,10 +306,7 @@ fn verify_compiled_binary_probes(
         .get("profile_kind")
         .and_then(serde_json::Value::as_str)
         != Some(build_kind.as_str())
-        || desc_json
-            .get("interactive_agent_loop")
-            .and_then(serde_json::Value::as_bool)
-            != Some(false)
+        || desc_json.get("interactive_agent_loop").is_some()
         || desc_json
             .get("profile_name")
             .and_then(serde_json::Value::as_str)
@@ -324,10 +322,10 @@ fn verify_compiled_binary_probes(
         });
     }
 
-    // 4. For `OperationalRuntime`, verify `<binary> --print-runtime-manifest` parses, passes
+    // 4. For `RuntimeLinkageProbe`, verify `<binary> --print-runtime-manifest` parses, passes
     //    `OperationalRuntimeBuildManifest::verify` against `expected_attestation`, and matches
     //    the assembled `OPERATIONAL_RUNTIME_MANIFEST.json`.
-    if build_kind.is_operational_runtime() {
+    if build_kind.is_runtime_linkage_probe() {
         let Some(expected_manifest) = expected_operational_manifest else {
             return Err(ProfileBuildError::BinaryVerificationFailed {
                 flag: "--print-runtime-manifest".to_owned(),
@@ -382,20 +380,25 @@ fn verify_audited_sources_unchanged(
                 path: expected.source_dir.clone(),
             });
         }
-        let reaudit = audit_crate_tcb(&canonical_dir)?;
-        if reaudit.crate_name != expected.crate_name {
+        let (actual_crate_name, actual_tree_sha256) = if expected.strict_tcb_audit {
+            let reaudit = audit_crate_tcb(&canonical_dir)?;
+            (reaudit.crate_name, reaudit.tree_sha256)
+        } else {
+            compute_crate_directory_merkle(&canonical_dir)?
+        };
+        if actual_crate_name != expected.crate_name {
             return Err(ProfileBuildError::CrateNameMismatch {
                 module_id: expected.module_id.clone(),
                 expected: expected.crate_name.clone(),
-                actual: reaudit.crate_name,
+                actual: actual_crate_name,
             });
         }
-        if reaudit.tree_sha256 != expected.expected_tree_sha256 {
+        if actual_tree_sha256 != expected.expected_tree_sha256 {
             return Err(ProfileBuildError::TcbDigestMismatch {
                 module_id: expected.module_id.clone(),
                 crate_name: expected.crate_name.clone(),
                 expected_sha256: expected.expected_tree_sha256.clone(),
-                actual_sha256: reaudit.tree_sha256,
+                actual_sha256: actual_tree_sha256,
             });
         }
     }
@@ -735,6 +738,7 @@ mod tests {
             crate_name: "toctou-probe".to_owned(),
             source_dir: canonical_crate_dir.clone(),
             expected_tree_sha256: initial_sha.clone(),
+            strict_tcb_audit: true,
         }];
         let generated_files = vec![
             GeneratedFileExpectation {
@@ -761,7 +765,7 @@ mod tests {
         }];
         let ctx = BinaryVerifyContext {
             profile: &profile,
-            build_kind: ProfileBuildKind::LinkageProbeAttestation,
+            build_kind: ProfileKind::LinkageProbeAttestation,
             cargo_toml_path: &assembled.cargo_toml_path,
             output_dir: &assembled.output_dir,
             expected_attestation: &assembled.attestation,

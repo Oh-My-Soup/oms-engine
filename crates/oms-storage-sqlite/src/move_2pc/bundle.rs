@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oms_contracts::{
     BlobRef, BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt,
-    JournalEntry, LeaseEpoch, RetentionRecord, SessionHeader, SessionId,
+    JournalEntry, LeaseEpoch, RetentionRecord, SessionHeader, SessionId, SessionNote,
 };
 use oms_move_kernel::PayloadDigest256;
 use oms_sdk::SdkError;
@@ -20,11 +20,12 @@ use crate::{
 };
 
 /// Domain separation prefix for 256-bit canonical session move snapshot digests.
-const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
+const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V4\0";
 
 /// Domain prefixes of digests that older builds may have left in a database.
 const SNAPSHOT_DOMAIN_V1: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
 const SNAPSHOT_DOMAIN_V2: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V2\0";
+const SNAPSHOT_DOMAIN_V3: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
 
 /// Which snapshot digest to compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,15 +34,18 @@ pub(super) enum SnapshotVersion {
     V1,
     /// Does not cover replay attachments, ID counters and the scopes of retention records.
     V2,
-    /// Covers every field of the bundle, including each blob's intrinsic scope grants.
+    /// Does not cover compaction-surviving session notes.
     V3,
+    /// Covers every field of the bundle, including each blob's intrinsic scope grants and
+    /// compaction-surviving session notes.
+    V4,
 }
 
 impl SnapshotVersion {
     /// The version that this build writes.
-    pub(super) const CURRENT: Self = Self::V3;
+    pub(super) const CURRENT: Self = Self::V4;
     /// Versions that only serve to recognize moves that an older build started.
-    pub(super) const OUTDATED: [Self; 2] = [Self::V1, Self::V2];
+    pub(super) const OUTDATED: [Self; 3] = [Self::V1, Self::V2, Self::V3];
 }
 
 /// Per-blob intrinsic scope grants carried by a frozen source snapshot or staged destination bundle.
@@ -106,6 +110,9 @@ pub struct SessionMoveBundle {
     /// Scope of each record in `retention_outbox`, by its idempotency key.
     #[serde(default)]
     pub retention_scopes: BTreeMap<String, ExecutionContextScope>,
+    /// Compaction-surviving session notes attached to this session.
+    #[serde(default)]
+    pub session_notes: Vec<SessionNote>,
     pub snapshot_digest_bytes: [u8; 32],
     pub snapshot_digest_hex: String,
 }
@@ -119,7 +126,7 @@ impl SessionMoveBundle {
     /// Deterministically recompute the canonical 256-bit SHA-256 digest over this bundle's
     /// complete logical state (`header`, `title`, `transcript_arena`, `execution_journal`,
     /// `injection_receipts`, `retention_outbox` with `retention_scopes`, `blobs`,
-    /// `replay_attachments`, and `id_counters`).
+    /// `replay_attachments`, `id_counters`, and `session_notes`).
     pub fn compute_canonical_digest(&self) -> Result<PayloadDigest256, SessionMoveError> {
         self.compute_digest(SnapshotVersion::CURRENT)
     }
@@ -153,6 +160,7 @@ impl SessionMoveBundle {
             &self.replay_attachments,
             self.id_counters,
             &self.retention_scopes,
+            &self.session_notes,
         )
     }
 }
@@ -280,12 +288,14 @@ pub(super) fn compute_canonical_snapshot_digest(
     replay_attachments: &[StoredReplayAttachment],
     id_counters: Option<SessionIdCounters>,
     retention_scopes: &BTreeMap<String, ExecutionContextScope>,
+    session_notes: &[SessionNote],
 ) -> Result<PayloadDigest256, SessionMoveError> {
     let mut hasher = Sha256::new();
     hasher.update(match version {
         SnapshotVersion::V1 => SNAPSHOT_DOMAIN_V1,
         SnapshotVersion::V2 => SNAPSHOT_DOMAIN_V2,
-        SnapshotVersion::V3 => SESSION_MOVE_SNAPSHOT_DOMAIN,
+        SnapshotVersion::V3 => SNAPSHOT_DOMAIN_V3,
+        SnapshotVersion::V4 => SESSION_MOVE_SNAPSHOT_DOMAIN,
     });
 
     // 1. Authoritative logical session metadata (excluding volatile per-node lease fields).
@@ -420,6 +430,19 @@ pub(super) fn compute_canonical_snapshot_digest(
             &mut hasher,
             &serde_json::to_value(retention_scopes).map_err(|error| json_err(&error))?,
         );
+    }
+
+    // 8. Compaction-surviving session notes (sorted deterministically by note ID).
+    if version >= SnapshotVersion::V4 {
+        let mut sorted_notes: Vec<&SessionNote> = session_notes.iter().collect();
+        sorted_notes.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+        hash_u64(&mut hasher, sorted_notes.len() as u64);
+        for note in sorted_notes {
+            hash_bytes(&mut hasher, note.id.as_str().as_bytes());
+            hash_bytes(&mut hasher, note.body.as_bytes());
+            hash_u64(&mut hasher, note.created_at_ms);
+            hasher.update([u8::from(note.pinned)]);
+        }
     }
 
     let digest_arr: [u8; 32] = hasher.finalize().into();

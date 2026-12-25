@@ -305,12 +305,17 @@ pub(crate) fn parse_api_kind(
     }
 }
 
-pub(crate) fn apply_compat_overlay(
+/// Apply a `models.yml` `compat` JSON overlay onto `compat`, returning the updated
+/// [`ChatCompletionsCompat`] alongside structured warning messages for any unsupported `compat`
+/// keys (such as `openRouterRouting` or `extraBody`).
+///
+/// Known `compat` fields with invalid types or values still fail closed.
+pub fn apply_compat_overlay_with_warnings(
     mut compat: ChatCompletionsCompat,
     overlay: &Value,
-) -> Result<ChatCompletionsCompat, OpenAiError> {
+) -> Result<(ChatCompletionsCompat, Vec<String>), OpenAiError> {
     if overlay.is_null() {
-        return Ok(compat);
+        return Ok((compat, Vec::new()));
     }
     let Some(obj) = overlay.as_object() else {
         return Err(OpenAiError::InvalidConfig(
@@ -318,6 +323,7 @@ pub(crate) fn apply_compat_overlay(
         ));
     };
 
+    let mut warnings = Vec::new();
     for (key, value) in obj {
         match key.as_str() {
             "supportsDeveloperRole" => {
@@ -367,14 +373,21 @@ pub(crate) fn apply_compat_overlay(
                 compat.max_tokens_field = MaxTokensField::from_str(raw)?;
             }
             unknown => {
-                return Err(OpenAiError::InvalidConfig(format!(
-                    "unknown `compat` field `{unknown}`"
-                )));
+                warnings.push(format!(
+                    "ignoring unsupported `compat` field `{unknown}` in models.yml"
+                ));
             }
         }
     }
 
-    Ok(compat)
+    Ok((compat, warnings))
+}
+
+pub(crate) fn apply_compat_overlay(
+    compat: ChatCompletionsCompat,
+    overlay: &Value,
+) -> Result<ChatCompletionsCompat, OpenAiError> {
+    apply_compat_overlay_with_warnings(compat, overlay).map(|(resolved, _warnings)| resolved)
 }
 
 fn parse_compat_bool(field: &str, value: &Value) -> Result<bool, OpenAiError> {

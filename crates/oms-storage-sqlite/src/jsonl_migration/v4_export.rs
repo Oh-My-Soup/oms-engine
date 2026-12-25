@@ -13,8 +13,9 @@ use serde::Serialize;
 use super::v4_format::{
     JSONL_V4_HEADER_TYPE, JSONL_V4_SCHEMA_VERSION, V4_BLOB_TYPE, V4_INJECTION_RECEIPT_TYPE,
     V4_JOURNAL_ENTRY_TYPE, V4_REPLAY_ATTACHMENT_TYPE, V4_RETENTION_RECORD_TYPE,
-    V4_TRANSCRIPT_ENTRY_TYPE, V4BlobLine, V4HeaderEnvelope, V4InjectionReceiptLine,
-    V4JournalEntryLine, V4ReplayAttachmentLine, V4RetentionRecordLine, V4TranscriptEntryLine,
+    V4_SESSION_NOTE_TYPE, V4_TRANSCRIPT_ENTRY_TYPE, V4BlobLine, V4HeaderEnvelope,
+    V4InjectionReceiptLine, V4JournalEntryLine, V4ReplayAttachmentLine, V4RetentionRecordLine,
+    V4SessionNoteLine, V4TranscriptEntryLine,
 };
 use crate::{
     schema::{
@@ -22,7 +23,10 @@ use crate::{
         session_blob_scope, sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
     },
     session_rows::{collect_referenced_blob_refs, collect_scope_blob_refs, load_blob_in_scopes},
-    store::{SqliteSessionStore, load_replay_attachment_rows_conn, load_stored_id_counters_conn},
+    store::{
+        SqliteSessionStore, load_replay_attachment_rows_conn, load_session_notes_conn,
+        load_stored_id_counters_conn,
+    },
     transcript_arena::load_transcript_arena_conn,
 };
 
@@ -42,17 +46,31 @@ impl SqliteSessionStore {
     /// Preserves [`SessionHeader`], session title, `canonical_transcript` arena (`seq`, `parent_seq`),
     /// `CanonicallyAdopted` [`InjectionReceipt`]s (with verified frozen content blobs and erasure state),
     /// [`RetentionRecord`] outbox metadata, durable [`JournalEntry`] history, replay attachments
-    /// with their payloads, and the ID counters.
+    /// with their payloads, compaction-surviving `session_notes`, and the ID counters.
+    ///
+    /// Standalone JSONL v4 exports remain self-contained by embedding each blob's lowercase hex
+    /// payload (`bytes_hex: Some(...)`).
     pub fn export_jsonl_v4(&self, session_id: SessionId) -> Result<String, SdkError> {
-        Ok(self.export_jsonl_v4_snapshot(session_id)?.jsonl_v4)
+        Ok(self
+            .export_jsonl_v4_snapshot_inner(session_id, true)?
+            .jsonl_v4)
     }
 
-    /// Export `session_id` in one single consistent read transaction, returning the JSONL v4 text,
-    /// header, canonical session UUID, and the exact verified `(sha256_hex, bytes)` blobs included
-    /// in the export (covering session, context, and unscoped blobs).
+    /// Export `session_id` in one single consistent read transaction for portable archive packing,
+    /// returning the JSONL v4 text (omitting duplicate inline `bytes_hex` so raw blob bytes live
+    /// once under `blobs/<sha256>`), header, canonical session UUID, and the exact verified
+    /// `(sha256_hex, bytes)` blobs included in the export.
     pub(crate) fn export_jsonl_v4_snapshot(
         &self,
         session_id: SessionId,
+    ) -> Result<ExportedV4Snapshot, SdkError> {
+        self.export_jsonl_v4_snapshot_inner(session_id, false)
+    }
+
+    fn export_jsonl_v4_snapshot_inner(
+        &self,
+        session_id: SessionId,
+        include_inline_blob_hex: bool,
     ) -> Result<ExportedV4Snapshot, SdkError> {
         struct RawExportSessionRow {
             header_json: String,
@@ -236,7 +254,7 @@ impl SqliteSessionStore {
                 )));
             }
 
-            let bytes_hex = hex::encode(&stored.bytes);
+            let bytes_hex = include_inline_blob_hex.then(|| hex::encode(&stored.bytes));
             raw_blobs.push((stored.sha256_hex.clone(), stored.bytes));
             blob_lines.push(V4BlobLine {
                 record_type: V4_BLOB_TYPE.to_owned(),
@@ -286,11 +304,12 @@ impl SqliteSessionStore {
             }
         }
         let id_counters = load_stored_id_counters_conn(&tx, session_id_i64)?;
+        let session_notes = load_session_notes_conn(&tx, session_id_i64)?;
 
         tx.commit().map_err(sqlite_err)?;
 
         // 6. Emit deterministic JSONL v4 lines: envelope header -> blobs -> arena -> receipts -> retention -> journal
-        //    -> replay attachments.
+        //    -> replay attachments -> session notes.
         let record_count = [
             blob_lines.len(),
             arena_rows.len(),
@@ -298,6 +317,7 @@ impl SqliteSessionStore {
             retention_lines.len(),
             journal_lines.len(),
             replay_attachments.len(),
+            session_notes.len(),
         ]
         .into_iter()
         .map(|count| count as u64)
@@ -347,6 +367,16 @@ impl SqliteSessionStore {
                     record_type: V4_REPLAY_ATTACHMENT_TYPE.to_owned(),
                     schema_version: JSONL_V4_SCHEMA_VERSION,
                     record,
+                },
+            )?;
+        }
+        for note in session_notes {
+            append_jsonl_line(
+                &mut out,
+                &V4SessionNoteLine {
+                    record_type: V4_SESSION_NOTE_TYPE.to_owned(),
+                    schema_version: JSONL_V4_SCHEMA_VERSION,
+                    note,
                 },
             )?;
         }

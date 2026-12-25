@@ -93,6 +93,128 @@ pub fn compute_crate_tcb_digest(crate_dir: &Path) -> Result<String, ProfileBuild
     audit_crate_tcb(crate_dir).map(|audit| audit.tree_sha256)
 }
 
+/// Compute `(crate_name, tree_sha256)` over a local workspace/path-dependency crate directory
+/// using the same symlink-rejecting recursive walk and canonical RFC 6962 binary Merkle root as
+/// [`audit_crate_tcb`].
+///
+/// Unlike [`audit_crate_tcb`], this accepts transitive workspace crates that legitimately use
+/// `build.rs` codegen (such as `prost-build` `include!(concat!(env!("OUT_DIR"), ...))` in
+/// `oms-wire`) or targeted OS syscall FFI wrappers (such as `oms-confinement` and
+/// `oms-platform-*`), while still rejecting symlinks, store archives, store markers, and special
+/// files fail-closed.
+pub(crate) fn compute_crate_directory_merkle(
+    crate_dir: &Path,
+) -> Result<(String, String), ProfileBuildError> {
+    let normalized_dir: PathBuf = crate_dir.components().collect();
+    let crate_dir = normalized_dir.as_path();
+
+    if has_store_archive_suffix(crate_dir) {
+        return Err(
+            ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                path: crate_dir.to_path_buf(),
+                reason: "store archive or binary package cannot link as a path dependency"
+                    .to_owned(),
+            },
+        );
+    }
+
+    let dir_meta =
+        fs::symlink_metadata(crate_dir).map_err(|error| ProfileBuildError::io(crate_dir, error))?;
+    if dir_meta.file_type().is_symlink() || fs::read_link(crate_dir).is_ok() {
+        return Err(ProfileBuildError::SymlinkRejected {
+            path: crate_dir.to_path_buf(),
+        });
+    }
+    if !dir_meta.is_dir() {
+        return Err(
+            ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                path: crate_dir.to_path_buf(),
+                reason: "path dependency source_path must be a Rust crate source directory"
+                    .to_owned(),
+            },
+        );
+    }
+
+    for marker in UNTRUSTED_STORE_MARKERS {
+        let marker_path = crate_dir.join(marker);
+        if let Ok(meta) = fs::symlink_metadata(&marker_path) {
+            if meta.file_type().is_symlink() {
+                return Err(ProfileBuildError::SymlinkRejected { path: marker_path });
+            }
+            return Err(
+                ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                    path: crate_dir.to_path_buf(),
+                    reason: format!(
+                        "directory contains store package marker `{marker}` and cannot link statically"
+                    ),
+                },
+            );
+        }
+    }
+
+    let cargo_toml_path = crate_dir.join("Cargo.toml");
+    let cargo_toml_bytes = match fs::symlink_metadata(&cargo_toml_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || fs::read_link(&cargo_toml_path).is_ok() {
+                return Err(ProfileBuildError::SymlinkRejected {
+                    path: cargo_toml_path,
+                });
+            }
+            if !meta.is_file() {
+                return Err(
+                    ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                        path: crate_dir.to_path_buf(),
+                        reason: "`Cargo.toml` is not a regular file".to_owned(),
+                    },
+                );
+            }
+            fs::read(&cargo_toml_path)
+                .map_err(|error| ProfileBuildError::io(&cargo_toml_path, error))?
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(
+                ProfileBuildError::UntrustedStorePackageCannotLinkStatically {
+                    path: crate_dir.to_path_buf(),
+                    reason: "directory lacks `Cargo.toml` and is not a Rust source crate"
+                        .to_owned(),
+                },
+            );
+        }
+        Err(error) => return Err(ProfileBuildError::io(&cargo_toml_path, error)),
+    };
+
+    let cargo_toml_str = std::str::from_utf8(&cargo_toml_bytes).map_err(|error| {
+        ProfileBuildError::TomlError(format!(
+            "`{}` is not valid UTF-8: {error}",
+            cargo_toml_path.display()
+        ))
+    })?;
+    let cargo_doc: toml::Value = toml::from_str(cargo_toml_str).map_err(|error| {
+        ProfileBuildError::TomlError(format!(
+            "failed to parse `{}`: {error}",
+            cargo_toml_path.display()
+        ))
+    })?;
+    let crate_name = cargo_doc
+        .get("package")
+        .and_then(toml::Value::as_table)
+        .and_then(|pkg| pkg.get("name"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| {
+            ProfileBuildError::InvalidProfileSpec(format!(
+                "`{}` is missing `[package].name`",
+                cargo_toml_path.display()
+            ))
+        })?
+        .to_owned();
+
+    let mut merkle_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    merkle_files.insert("Cargo.toml".to_owned(), cargo_toml_bytes);
+    collect_crate_files_recursive(crate_dir, crate_dir, &mut merkle_files)?;
+    let tree_sha256 = compute_merkle_root_hex(&merkle_files);
+    Ok((crate_name, tree_sha256))
+}
+
 /// Perform a full source-tree Merkle SHA-256 & compile-time execution boundary audit on `crate_dir`.
 pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildError> {
     // Strip trailing separators and `.` segments so POSIX §4.13 trailing-slash resolution cannot

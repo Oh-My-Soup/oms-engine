@@ -20,6 +20,7 @@ use crate::{
     coordination::{MutexLeaseRecord, TranscriptIndexEntry},
     error::DaemonError,
     leases::{LeaseHolder, MoveState, SessionLeaseRecord},
+    lifecycle::DaemonLockFile,
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,10 +33,21 @@ const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
 /// never drops POSIX locks held by a concurrent SQLite handle in the same process.
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Clone, Copy)]
+enum EpochWriteCheck {
+    RequireAbsent,
+    MatchStored(LeaseEpoch),
+    Monotonic,
+}
+
 /// Durable private (`0600`) SQLite WAL state store backing `oms-daemon`.
+///
+/// Holds an exclusive [`DaemonLockFile`] (`<db_path>.lock`) for disk-backed databases so two
+/// daemons cannot concurrently share the same `--state-db` and hand out colliding lease epochs.
 pub struct DaemonStateStore {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
+    _lock: Option<DaemonLockFile>,
 }
 
 impl std::fmt::Debug for DaemonStateStore {
@@ -70,6 +82,8 @@ impl DaemonStateStore {
                 })?;
             }
         }
+        let lock_path = sidecar_path(path, ".lock");
+        let lock = DaemonLockFile::acquire(&lock_path)?;
         prepare_private_sqlite_file(path)?;
 
         let conn = Connection::open_with_flags(
@@ -86,6 +100,7 @@ impl DaemonStateStore {
         Ok(Self {
             conn: Mutex::new(conn),
             path: Some(path.to_path_buf()),
+            _lock: Some(lock),
         })
     }
 
@@ -96,6 +111,7 @@ impl DaemonStateStore {
         Ok(Self {
             conn: Mutex::new(conn),
             path: None,
+            _lock: None,
         })
     }
 
@@ -184,10 +200,39 @@ impl DaemonStateStore {
         Ok(records)
     }
 
-    /// Atomically persist a [`SessionLeaseRecord`] and advance the durable high-water epoch.
+    /// Atomically persist a [`SessionLeaseRecord`] with compare-and-swap fencing against the
+    /// stored row's `lease_epoch` and advance the durable high-water epoch.
     ///
-    /// Fails closed if the persisted `high_water_lease_epoch` metadata is corrupt (`CS-34`).
+    /// - When `expected_prior_epoch` is `None`, inserts only if no row exists for `session_id`
+    ///   (failing closed with [`DaemonError::StaleLeaseEpoch`] if another writer already created
+    ///   one).
+    /// - When `expected_prior_epoch` is `Some(expected)`, updates only if the persisted row's
+    ///   `lease_epoch` equals `expected` AND `record.lease_epoch >= expected` (failing closed
+    ///   with [`DaemonError::StaleLeaseEpoch`] on any mismatch or regression).
+    /// - Fails closed if `high_water_lease_epoch` metadata is corrupt (`CS-34`).
+    pub fn save_lease_cas(
+        &self,
+        record: &SessionLeaseRecord,
+        expected_prior_epoch: Option<LeaseEpoch>,
+    ) -> Result<(), DaemonError> {
+        let check = match expected_prior_epoch {
+            None => EpochWriteCheck::RequireAbsent,
+            Some(epoch) => EpochWriteCheck::MatchStored(epoch),
+        };
+        self.save_lease_inner(record, check)
+    }
+
+    /// Atomically persist a [`SessionLeaseRecord`] and advance the durable high-water epoch,
+    /// rejecting any epoch regression against the currently persisted row (`CS-34`).
     pub fn save_lease(&self, record: &SessionLeaseRecord) -> Result<(), DaemonError> {
+        self.save_lease_inner(record, EpochWriteCheck::Monotonic)
+    }
+
+    fn save_lease_inner(
+        &self,
+        record: &SessionLeaseRecord,
+        epoch_check: EpochWriteCheck,
+    ) -> Result<(), DaemonError> {
         let sid_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
         let epoch_i64 = u64_to_i64(record.lease_epoch.as_u64(), "lease_epoch")?;
         let expires_i64 = u64_to_i64(record.expires_at_unix_ms, "expires_at_unix_ms")?;
@@ -208,31 +253,68 @@ impl DaemonStateStore {
 
         let current_hw_val =
             load_meta_epoch(&tx, META_HIGH_WATER_EPOCH)?.map_or(0, LeaseEpoch::as_u64);
+        let stored_epoch_opt: Option<i64> = tx
+            .query_row(
+                "SELECT lease_epoch FROM session_leases WHERE session_id = ?1",
+                params![sid_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let target_stored_epoch =
+            resolve_cas_target_epoch(&record.lease_key, epoch_i64, epoch_check, stored_epoch_opt)?;
+        match target_stored_epoch {
+            None => {
+                tx.execute(
+                    "INSERT INTO session_leases
+                        (session_id, lease_key, holder_json, lease_epoch, expires_at_unix_ms, move_state, freeze_tx_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        sid_i64,
+                        record.lease_key,
+                        holder_json,
+                        epoch_i64,
+                        expires_i64,
+                        move_state_str,
+                        record.freeze_tx_id,
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
+            Some(expected_i64) => {
+                let updated = tx
+                    .execute(
+                        "UPDATE session_leases
+                         SET lease_key = ?2,
+                             holder_json = ?3,
+                             lease_epoch = ?4,
+                             expires_at_unix_ms = ?5,
+                             move_state = ?6,
+                             freeze_tx_id = ?7
+                         WHERE session_id = ?1 AND lease_epoch = ?8",
+                        params![
+                            sid_i64,
+                            record.lease_key,
+                            holder_json,
+                            epoch_i64,
+                            expires_i64,
+                            move_state_str,
+                            record.freeze_tx_id,
+                            expected_i64,
+                        ],
+                    )
+                    .map_err(sqlite_err)?;
+                if updated != 1 {
+                    return Err(DaemonError::StaleLeaseEpoch(format!(
+                        "{} CAS failed at stored epoch {expected_i64}",
+                        record.lease_key
+                    )));
+                }
+            }
+        }
+
         let next_hw = current_hw_val.max(record.lease_epoch.as_u64());
-
-        tx.execute(
-            "INSERT INTO session_leases
-                (session_id, lease_key, holder_json, lease_epoch, expires_at_unix_ms, move_state, freeze_tx_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(session_id) DO UPDATE SET
-                 lease_key = excluded.lease_key,
-                 holder_json = excluded.holder_json,
-                 lease_epoch = excluded.lease_epoch,
-                 expires_at_unix_ms = excluded.expires_at_unix_ms,
-                 move_state = excluded.move_state,
-                 freeze_tx_id = excluded.freeze_tx_id",
-            params![
-                sid_i64,
-                record.lease_key,
-                holder_json,
-                epoch_i64,
-                expires_i64,
-                move_state_str,
-                record.freeze_tx_id,
-            ],
-        )
-        .map_err(sqlite_err)?;
-
         tx.execute(
             "INSERT INTO daemon_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -287,10 +369,35 @@ impl DaemonStateStore {
         Ok(out)
     }
 
-    /// Atomically persist a [`MutexLeaseRecord`] and advance the durable mutex high-water epoch.
+    /// Atomically persist a [`MutexLeaseRecord`] with compare-and-swap fencing against the
+    /// stored row's `lease_epoch` and advance the durable mutex high-water epoch.
+    pub fn save_mutex_cas(
+        &self,
+        record: &MutexLeaseRecord,
+        expected_prior_epoch: Option<LeaseEpoch>,
+        min_high_water_epoch: u64,
+    ) -> Result<(), DaemonError> {
+        let check = match expected_prior_epoch {
+            None => EpochWriteCheck::RequireAbsent,
+            Some(epoch) => EpochWriteCheck::MatchStored(epoch),
+        };
+        self.save_mutex_inner(record, check, min_high_water_epoch)
+    }
+
+    /// Atomically persist a [`MutexLeaseRecord`] and advance the durable mutex high-water epoch,
+    /// rejecting any epoch regression against the currently persisted row (`CS-34`).
     pub fn save_mutex(
         &self,
         record: &MutexLeaseRecord,
+        min_high_water_epoch: u64,
+    ) -> Result<(), DaemonError> {
+        self.save_mutex_inner(record, EpochWriteCheck::Monotonic, min_high_water_epoch)
+    }
+
+    fn save_mutex_inner(
+        &self,
+        record: &MutexLeaseRecord,
+        epoch_check: EpochWriteCheck,
         min_high_water_epoch: u64,
     ) -> Result<(), DaemonError> {
         let epoch_i64 = u64_to_i64(record.lease_epoch.as_u64(), "lease_epoch")?;
@@ -304,29 +411,68 @@ impl DaemonStateStore {
 
         let current_hw =
             load_meta_epoch(&tx, META_HIGH_WATER_MUTEX_EPOCH)?.map_or(0, LeaseEpoch::as_u64);
+        let stored_epoch_opt: Option<i64> = tx
+            .query_row(
+                "SELECT lease_epoch FROM named_mutexes WHERE name = ?1",
+                params![record.name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let target_stored_epoch = resolve_cas_target_epoch(
+            &format!("mutex `{}`", record.name),
+            epoch_i64,
+            epoch_check,
+            stored_epoch_opt,
+        )?;
+        match target_stored_epoch {
+            None => {
+                tx.execute(
+                    "INSERT INTO named_mutexes
+                        (name, holder_id, lease_epoch, acquired_at_unix_ms, expires_at_unix_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        record.name,
+                        record.holder_id,
+                        epoch_i64,
+                        acquired_i64,
+                        expires_i64,
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
+            Some(expected_i64) => {
+                let updated = tx
+                    .execute(
+                        "UPDATE named_mutexes
+                         SET holder_id = ?2,
+                             lease_epoch = ?3,
+                             acquired_at_unix_ms = ?4,
+                             expires_at_unix_ms = ?5
+                         WHERE name = ?1 AND lease_epoch = ?6",
+                        params![
+                            record.name,
+                            record.holder_id,
+                            epoch_i64,
+                            acquired_i64,
+                            expires_i64,
+                            expected_i64,
+                        ],
+                    )
+                    .map_err(sqlite_err)?;
+                if updated != 1 {
+                    return Err(DaemonError::StaleLeaseEpoch(format!(
+                        "mutex `{}` CAS failed at stored epoch {expected_i64}",
+                        record.name
+                    )));
+                }
+            }
+        }
+
         let next_hw = current_hw
             .max(min_high_water_epoch)
             .max(record.lease_epoch.as_u64());
-
-        tx.execute(
-            "INSERT INTO named_mutexes
-                (name, holder_id, lease_epoch, acquired_at_unix_ms, expires_at_unix_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(name) DO UPDATE SET
-                 holder_id = excluded.holder_id,
-                 lease_epoch = excluded.lease_epoch,
-                 acquired_at_unix_ms = excluded.acquired_at_unix_ms,
-                 expires_at_unix_ms = excluded.expires_at_unix_ms",
-            params![
-                record.name,
-                record.holder_id,
-                epoch_i64,
-                acquired_i64,
-                expires_i64,
-            ],
-        )
-        .map_err(sqlite_err)?;
-
         tx.execute(
             "INSERT INTO daemon_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -710,6 +856,47 @@ fn i64_to_u64(value: i64, field: &str) -> Result<u64, DaemonError> {
     u64::try_from(value).map_err(|_err| {
         DaemonError::StorageError(format!("corrupt negative `{field}` value {value}"))
     })
+}
+
+fn resolve_cas_target_epoch(
+    label: &str,
+    new_epoch_i64: i64,
+    epoch_check: EpochWriteCheck,
+    stored_epoch_opt: Option<i64>,
+) -> Result<Option<i64>, DaemonError> {
+    match epoch_check {
+        EpochWriteCheck::RequireAbsent => match stored_epoch_opt {
+            None => Ok(None),
+            Some(stored_epoch) => Err(DaemonError::StaleLeaseEpoch(format!(
+                "{label} already exists in state store at epoch {stored_epoch}"
+            ))),
+        },
+        EpochWriteCheck::MatchStored(expected) => {
+            let expected_i64 = u64_to_i64(expected.as_u64(), "expected_lease_epoch")?;
+            if new_epoch_i64 < expected_i64 {
+                return Err(DaemonError::StaleLeaseEpoch(format!(
+                    "{label} cannot regress epoch from {expected_i64} to {new_epoch_i64}"
+                )));
+            }
+            if stored_epoch_opt != Some(expected_i64) {
+                return Err(DaemonError::StaleLeaseEpoch(format!(
+                    "{label} CAS failed: expected stored epoch {expected_i64}, found {stored_epoch_opt:?}"
+                )));
+            }
+            Ok(Some(expected_i64))
+        }
+        EpochWriteCheck::Monotonic => match stored_epoch_opt {
+            None => Ok(None),
+            Some(stored_epoch) => {
+                if new_epoch_i64 < stored_epoch {
+                    return Err(DaemonError::StaleLeaseEpoch(format!(
+                        "{label} stale write epoch {new_epoch_i64} behind stored epoch {stored_epoch}"
+                    )));
+                }
+                Ok(Some(stored_epoch))
+            }
+        },
+    }
 }
 
 fn sqlite_err<E: std::fmt::Display>(error: E) -> DaemonError {

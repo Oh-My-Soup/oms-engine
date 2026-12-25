@@ -346,6 +346,9 @@ mod tests {
             if version < SnapshotVersion::V3 {
                 prepared.bundle.id_counters = None;
             }
+            if version < SnapshotVersion::V4 {
+                prepared.bundle.session_notes.clear();
+            }
             let old_digest = prepared.bundle.compute_digest(version).unwrap();
             let old_hex = hex::encode(old_digest.as_bytes());
             prepared.bundle.snapshot_digest_bytes = *old_digest.as_bytes();

@@ -14,7 +14,20 @@ use crate::{
 };
 
 /// Execute storage garbage collection on `<data_dir>/sessions.sqlite` (dry-run by default).
+///
+/// Refuses destructive session-mutating options (`strip_replay_payloads`, `delete_older_than_days`)
+/// when called without a live `oms-daemon` connection (`CS-34`); use [`run_gc_with_daemon`] with
+/// `daemon_socket = Some(...)` to perform lease-aware destructive GC.
 pub fn run_gc(
+    data_dir: &Path,
+    options: &GarbageCollectOptions,
+    json_output: bool,
+) -> AdminResult<GarbageCollectReport> {
+    require_daemon_for_destructive_options(options)?;
+    run_gc_checked(data_dir, options, json_output)
+}
+
+fn run_gc_checked(
     data_dir: &Path,
     options: &GarbageCollectOptions,
     json_output: bool,
@@ -30,8 +43,21 @@ pub fn run_gc(
     Ok(report)
 }
 
+fn require_daemon_for_destructive_options(options: &GarbageCollectOptions) -> AdminResult<()> {
+    if options.strip_replay_payloads || options.delete_older_than_days.is_some() {
+        return Err(
+            "refusing destructive GC options (`strip_replay_payloads` / `delete_older_than_days`) \
+             without a live `oms-daemon` socket to verify active session leases"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Execute storage garbage collection while querying a live `oms-daemon` socket (when provided)
 /// fail-closed so active daemon-leased or frozen sessions are never pruned or mutated.
+///
+/// Refuses `strip_replay_payloads` and `delete_older_than_days` when `daemon_socket` is `None`.
 pub async fn run_gc_with_daemon(
     data_dir: &Path,
     options: &GarbageCollectOptions,
@@ -56,8 +82,10 @@ pub async fn run_gc_with_daemon(
                 effective.active_leased_sessions.insert(lease.session_id);
             }
         }
+        run_gc_checked(data_dir, &effective, json_output)
+    } else {
+        run_gc(data_dir, &effective, json_output)
     }
-    run_gc(data_dir, &effective, json_output)
 }
 
 fn emit_gc_report(report: &GarbageCollectReport, json_output: bool) -> AdminResult<()> {
@@ -83,8 +111,8 @@ fn emit_gc_report(report: &GarbageCollectReport, json_output: bool) -> AdminResu
             report.stripped_replay_attachments
         ))?;
         print_line(format_args!(
-            "  archived_sessions_pruned : {}",
-            report.archived_sessions_pruned
+            "  deleted_sessions         : {}",
+            report.deleted_sessions
         ))?;
         print_line(format_args!(
             "  wal_checkpointed         : {}",

@@ -209,7 +209,7 @@ async fn gc_dry_run_and_apply_honor_grace_period_leases_epoch_bump_and_cleanup()
         let within_grace_opts = GarbageCollectOptions {
             dry_run: false,
             strip_replay_payloads: false,
-            archive_older_than_days: None,
+            delete_older_than_days: None,
             checkpoint_wal: false,
             blob_grace_period_ms: DEFAULT_BLOB_GRACE_PERIOD_MS,
             active_leased_sessions: BTreeSet::new(),
@@ -233,14 +233,14 @@ async fn gc_dry_run_and_apply_honor_grace_period_leases_epoch_bump_and_cleanup()
         let dry_opts = GarbageCollectOptions {
             dry_run: true,
             strip_replay_payloads: true,
-            archive_older_than_days: Some(30),
+            delete_older_than_days: Some(30),
             checkpoint_wal: true,
             blob_grace_period_ms: DEFAULT_BLOB_GRACE_PERIOD_MS,
             active_leased_sessions: leased_set,
         };
         let dry_report = store.garbage_collect_at(&dry_opts, after_grace_ms).unwrap();
         assert!(dry_report.dry_run);
-        assert_eq!(dry_report.archived_sessions_pruned, 1);
+        assert_eq!(dry_report.deleted_sessions, 1);
         assert_eq!(dry_report.stripped_replay_attachments, 1);
         assert!(!dry_report.wal_checkpointed);
 
@@ -266,7 +266,7 @@ async fn gc_dry_run_and_apply_honor_grace_period_leases_epoch_bump_and_cleanup()
             .garbage_collect_at(&apply_opts, after_grace_ms)
             .unwrap();
         assert!(!apply_report.dry_run);
-        assert_eq!(apply_report.archived_sessions_pruned, 1);
+        assert_eq!(apply_report.deleted_sessions, 1);
         assert_eq!(apply_report.stripped_replay_attachments, 1);
         assert!(apply_report.wal_checkpointed);
 
@@ -821,7 +821,7 @@ async fn strip_replay_payloads_reclaims_blobs_referenced_by_journal_turn_result_
             &GarbageCollectOptions {
                 dry_run: false,
                 strip_replay_payloads: true,
-                archive_older_than_days: None,
+                delete_older_than_days: None,
                 checkpoint_wal: false,
                 blob_grace_period_ms: 0,
                 active_leased_sessions: BTreeSet::new(),
@@ -1003,4 +1003,429 @@ async fn move_project_scope_ignores_spoofed_archive_label_and_relocates_root_chi
             .unwrap(),
         child_blob
     );
+}
+
+#[tokio::test]
+async fn gc_rejects_delete_older_than_days_zero_without_modifying_sessions() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(1);
+    store
+        .create_session(
+            make_header(1, ExecutionContextScope::UserGlobal, 1_000),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+
+    let err = store
+        .garbage_collect_at(
+            &GarbageCollectOptions {
+                dry_run: false,
+                strip_replay_payloads: false,
+                delete_older_than_days: Some(0),
+                checkpoint_wal: false,
+                blob_grace_period_ms: 0,
+                active_leased_sessions: BTreeSet::new(),
+            },
+            10_000,
+        )
+        .expect_err("delete_older_than_days == Some(0) must fail closed");
+    assert!(matches!(err, SdkError::InvalidArgument(_)), "{err:?}");
+    assert!(
+        store.load_header(sid).await.unwrap().is_some(),
+        "rejected GC must leave all sessions intact"
+    );
+}
+
+#[tokio::test]
+async fn session_notes_survive_fork_jsonl_v4_archive_and_2pc_move_and_tamper_invalidates_digest() {
+    use oms_storage_sqlite::{
+        MoveTxId, NodeId, SessionMoveError, TwoPhaseMoveCoordinator,
+        execute_two_phase_session_move, prepare_dest_move_in, prepare_source_move_out,
+    };
+
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(42);
+    let bid = BranchId::initial();
+    let writer = EngineId::new(1);
+    source
+        .create_session(
+            make_header(42, ExecutionContextScope::UserGlobal, 1_000),
+            writer,
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+
+    let msg = CanonicalMessage {
+        entry_id: 1,
+        parent_entry_id: None,
+        turn_id: TurnId::initial(),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "remember our constraints".to_owned(),
+        }],
+        created_at_unix_ms: 1_001,
+        injection_receipts: Vec::new(),
+    };
+    let mut rev = source
+        .commit_grouped_exchange_atomic(oms_storage_sqlite::GroupedExchangeCommit {
+            fence: StorageFence {
+                session_id: sid,
+                branch_id: bid,
+                writer_id: writer,
+                expected_rev: 0,
+                expected_lease_epoch: LeaseEpoch::initial(),
+            },
+            terminal_journal_entries: Vec::new(),
+            canonical_messages: vec![msg],
+            adopted_injection_ids: Vec::new(),
+            retention_records: Vec::new(),
+            replay_attachments: Vec::new(),
+            continuation_update: None,
+            id_counters: None,
+        })
+        .unwrap();
+
+    let pinned_note = SessionNote::new(
+        SessionNoteId::new("pinned-invariant").unwrap(),
+        "never touch verified kernels",
+        2_000,
+        true,
+    )
+    .unwrap();
+    let working_note = SessionNote::new(
+        SessionNoteId::new("working-checklist").unwrap(),
+        "run clippy and doc checks",
+        2_100,
+        false,
+    )
+    .unwrap();
+    let expected_notes = vec![pinned_note.clone(), working_note.clone()];
+
+    for note in &expected_notes {
+        let (_, next_rev) = source
+            .add_session_note(
+                &StorageFence {
+                    session_id: sid,
+                    branch_id: bid,
+                    writer_id: writer,
+                    expected_rev: rev,
+                    expected_lease_epoch: LeaseEpoch::initial(),
+                },
+                note,
+            )
+            .unwrap();
+        rev = next_rev;
+    }
+
+    // 1. fork_session and fork_from_entry both copy all session_notes independently.
+    let forked_tip = SessionId::new(142);
+    source
+        .fork_session(sid, bid, forked_tip, Some("tip fork"))
+        .unwrap();
+    assert_eq!(
+        source.list_session_notes(forked_tip).unwrap(),
+        expected_notes
+    );
+
+    let forked_entry = SessionId::new(143);
+    source
+        .fork_from_entry(
+            sid,
+            bid,
+            1,
+            forked_entry,
+            Some("entry fork"),
+            Some("manual"),
+        )
+        .unwrap();
+    assert_eq!(
+        source.list_session_notes(forked_entry).unwrap(),
+        expected_notes
+    );
+
+    // Mutating notes on a fork must not affect the parent session.
+    source
+        .remove_session_note(
+            &StorageFence {
+                session_id: forked_tip,
+                branch_id: bid,
+                writer_id: writer,
+                expected_rev: 0,
+                expected_lease_epoch: LeaseEpoch::initial(),
+            },
+            &working_note.id,
+        )
+        .unwrap();
+    assert_eq!(source.list_session_notes(forked_tip).unwrap().len(), 1);
+    assert_eq!(source.list_session_notes(sid).unwrap(), expected_notes);
+
+    // 2. JSONL v4 export/import preserves session_notes and rejects duplicate note IDs.
+    let v4_text = source.export_jsonl_v4(sid).unwrap();
+    assert!(v4_text.contains("oms_session_note_v4"), "{v4_text}");
+    let v4_dest = SqliteSessionStore::open_in_memory().unwrap();
+    v4_dest
+        .import_jsonl_v4(&v4_text, EngineId::new(2), LeaseEpoch::initial())
+        .unwrap();
+    assert_eq!(v4_dest.list_session_notes(sid).unwrap(), expected_notes);
+
+    // Duplicate note ID in JSONL v4 must be rejected fail-closed.
+    let note_line = v4_text
+        .lines()
+        .find(|line| line.contains("oms_session_note_v4"))
+        .unwrap();
+    let mut lines: Vec<String> = v4_text.lines().map(str::to_owned).collect();
+    let mut hdr: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+    let old_count = hdr["record_count"].as_u64().unwrap();
+    hdr["record_count"] = serde_json::json!(old_count + 1);
+    lines[0] = serde_json::to_string(&hdr).unwrap();
+    lines.push(note_line.to_owned());
+    let dup_v4 = format!("{}\n", lines.join("\n"));
+    let dup_dest = SqliteSessionStore::open_in_memory().unwrap();
+    assert!(
+        dup_dest
+            .import_jsonl_v4(&dup_v4, EngineId::new(2), LeaseEpoch::initial())
+            .is_err()
+    );
+
+    // 3. Archive pack/unpack preserves session_notes losslessly.
+    let (archive_bytes, _) = source.pack_session_archive(sid).unwrap();
+    let archive_dest = SqliteSessionStore::open_in_memory().unwrap();
+    archive_dest
+        .unpack_session_archive(
+            &archive_bytes,
+            EngineId::new(3),
+            LeaseEpoch::initial(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        archive_dest.list_session_notes(sid).unwrap(),
+        expected_notes
+    );
+
+    // 4. 2PC session move preserves session_notes AND note tampering invalidates digest.
+    let move_dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let tx_id = MoveTxId::new(901);
+
+    let prepared =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    assert_eq!(prepared.bundle.session_notes, expected_notes);
+
+    let mut tampered = prepared.bundle.clone();
+    tampered.session_notes[0].body = "tampered note body".to_owned();
+    let tamper_dest = SqliteSessionStore::open_in_memory().unwrap();
+    let tamper_err = prepare_dest_move_in(&tamper_dest, tx_id, &tampered)
+        .expect_err("tampering a session note must invalidate 2PC snapshot digest");
+    assert!(
+        matches!(tamper_err, SessionMoveError::DigestMismatch { .. }),
+        "{tamper_err:?}"
+    );
+    assert_eq!(tamper_dest.list_session_notes(sid).unwrap(), Vec::new());
+
+    // Complete the legitimate move and verify destination holds identical notes.
+    execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &move_dest,
+        tx_id,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        EngineId::new(4),
+    )
+    .unwrap();
+    assert_eq!(move_dest.list_session_notes(sid).unwrap(), expected_notes);
+}
+
+#[test]
+fn pack_session_archive_deduplicates_blobs_supports_legacy_inline_hex_and_enforces_pack_limits() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(55);
+    source
+        .create_session(
+            make_header(55, ExecutionContextScope::UserGlobal, 5_000),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+
+    let scope = session_blob_scope(sid);
+    let blob_a = vec![0xABu8; 4_096];
+    let blob_b = b"second-distinct-blob-payload".to_vec();
+    let ref_a = source
+        .store_blob_scoped(&scope, &ContentDigest::sha256_of(&blob_a), &blob_a)
+        .unwrap();
+    let ref_b = source
+        .store_blob_scoped(&scope, &ContentDigest::sha256_of(&blob_b), &blob_b)
+        .unwrap();
+
+    // Standalone JSONL v4 stays self-contained with inline `bytes_hex`.
+    let standalone_v4 = source.export_jsonl_v4(sid).unwrap();
+    assert!(
+        standalone_v4.contains("\"bytes_hex\""),
+        "standalone JSONL v4 export must include inline bytes_hex"
+    );
+    let standalone_dest = SqliteSessionStore::open_in_memory().unwrap();
+    standalone_dest
+        .import_jsonl_v4(&standalone_v4, EngineId::new(2), LeaseEpoch::initial())
+        .unwrap();
+    assert_eq!(
+        standalone_dest.load_blob_scoped(&ref_a, &scope).unwrap(),
+        blob_a
+    );
+
+    // Compact archive omits `bytes_hex` inside `session.jsonl` so blobs are stored once.
+    let (archive_bytes, pack_report) = source.pack_session_archive(sid).unwrap();
+    assert_eq!(pack_report.blob_count, 2);
+
+    let mut decoder = GzDecoder::new(Cursor::new(&archive_bytes));
+    let mut tar_bytes = Vec::new();
+    decoder.read_to_end(&mut tar_bytes).unwrap();
+    let mut archive = Archive::new(Cursor::new(&tar_bytes));
+    let mut archive_jsonl = String::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.path().unwrap().to_str().unwrap() == "session.jsonl" {
+            entry.read_to_string(&mut archive_jsonl).unwrap();
+        }
+    }
+    assert!(
+        !archive_jsonl.contains("\"bytes_hex\""),
+        "archive session.jsonl must not duplicate blob bytes as hex:\n{archive_jsonl}"
+    );
+    // Archive session.jsonl without external blobs must fail closed in standalone import_jsonl_v4.
+    let missing_ext_dest = SqliteSessionStore::open_in_memory().unwrap();
+    assert!(
+        missing_ext_dest
+            .import_jsonl_v4(&archive_jsonl, EngineId::new(2), LeaseEpoch::initial())
+            .is_err()
+    );
+
+    // Unpacking the compact archive restores every blob losslessly.
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let unpack_report = dest
+        .unpack_session_archive(
+            &archive_bytes,
+            EngineId::new(3),
+            LeaseEpoch::initial(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(unpack_report.verified_blob_count, 2);
+    assert_eq!(dest.load_blob_scoped(&ref_a, &scope).unwrap(), blob_a);
+    assert_eq!(dest.load_blob_scoped(&ref_b, &scope).unwrap(), blob_b);
+
+    // Legacy archive with inline `bytes_hex` in `session.jsonl` still unpacks cleanly.
+    let legacy_archive = rewrite_archive_with_inline_jsonl(&archive_bytes, &standalone_v4);
+    let legacy_dest = SqliteSessionStore::open_in_memory().unwrap();
+    legacy_dest
+        .unpack_session_archive(
+            &legacy_archive,
+            EngineId::new(4),
+            LeaseEpoch::initial(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        legacy_dest.load_blob_scoped(&ref_a, &scope).unwrap(),
+        blob_a
+    );
+
+    // Pack limits fail closed BEFORE/WHILE packing:
+    // (a) Entry count limit (manifest + session.jsonl + 2 blobs = 4 entries).
+    let entry_err = source
+        .pack_session_archive_with_limits(
+            sid,
+            3,
+            oms_storage_sqlite::MAX_ARCHIVE_MEMBER_BYTES,
+            oms_storage_sqlite::MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+            oms_storage_sqlite::MAX_ARCHIVE_COMPRESSED_BYTES,
+        )
+        .expect_err("exceeding max_entries must fail closed during pack");
+    assert!(matches!(entry_err, SdkError::InvalidArgument(_)));
+
+    // (b) Member size limit (blob_a is 4_096 bytes).
+    let member_err = source
+        .pack_session_archive_with_limits(
+            sid,
+            oms_storage_sqlite::MAX_ARCHIVE_ENTRIES,
+            2_048,
+            oms_storage_sqlite::MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+            oms_storage_sqlite::MAX_ARCHIVE_COMPRESSED_BYTES,
+        )
+        .expect_err("exceeding max_member_bytes must fail closed during pack");
+    assert!(matches!(member_err, SdkError::InvalidArgument(_)));
+
+    // (c) Uncompressed tar stream limit (just below actual serialized tar size).
+    let tar_size = u64::try_from(tar_bytes.len()).unwrap();
+    let uncompressed_err = source
+        .pack_session_archive_with_limits(
+            sid,
+            oms_storage_sqlite::MAX_ARCHIVE_ENTRIES,
+            oms_storage_sqlite::MAX_ARCHIVE_MEMBER_BYTES,
+            tar_size.saturating_sub(1),
+            oms_storage_sqlite::MAX_ARCHIVE_COMPRESSED_BYTES,
+        )
+        .expect_err("exceeding max_uncompressed_bytes tar stream must fail closed during pack");
+    assert!(matches!(uncompressed_err, SdkError::InvalidArgument(_)));
+
+    // (d) Compressed archive limit.
+    let compressed_err = source
+        .pack_session_archive_with_limits(
+            sid,
+            oms_storage_sqlite::MAX_ARCHIVE_ENTRIES,
+            oms_storage_sqlite::MAX_ARCHIVE_MEMBER_BYTES,
+            oms_storage_sqlite::MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+            archive_bytes.len().saturating_sub(1),
+        )
+        .expect_err("exceeding max_compressed_bytes must fail closed during pack");
+    assert!(matches!(compressed_err, SdkError::InvalidArgument(_)));
+}
+
+fn rewrite_archive_with_inline_jsonl(archive_bytes: &[u8], inline_jsonl: &str) -> Vec<u8> {
+    let mut decoder = GzDecoder::new(Cursor::new(archive_bytes));
+    let mut tar_bytes = Vec::new();
+    decoder.read_to_end(&mut tar_bytes).unwrap();
+
+    let mut archive = Archive::new(Cursor::new(&tar_bytes));
+    let mut members: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().to_str().unwrap().to_owned();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if path == "session.jsonl" {
+            data = inline_jsonl.as_bytes().to_vec();
+        } else if path == "manifest.json" {
+            let mut manifest: SessionArchiveManifest = serde_json::from_slice(&data).unwrap();
+            let inline_bytes = inline_jsonl.as_bytes();
+            ContentDigest::sha256_of(inline_bytes)
+                .as_hex()
+                .clone_into(&mut manifest.jsonl_v4_sha256);
+            manifest.jsonl_v4_bytes = inline_bytes.len() as u64;
+            manifest.total_uncompressed_bytes =
+                manifest.jsonl_v4_bytes + manifest.blob_digests.values().copied().sum::<u64>();
+            data = serde_json::to_vec_pretty(&manifest).unwrap();
+        }
+        members.push((path, data));
+    }
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut builder = Builder::new(&mut gz);
+        for (path, data) in members {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, data.as_slice())
+                .unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    gz.finish().unwrap()
 }

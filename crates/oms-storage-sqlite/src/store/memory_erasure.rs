@@ -48,6 +48,9 @@ pub struct MemoryErasure {
     /// `false` if another connection still reads the database, so that deleted bytes can stay in
     /// the write-ahead log until it is done.
     pub wal_truncated: bool,
+    /// Maximum timestamp (Unix ms) observed across erased retention outbox records and injection
+    /// receipts, allowing coordinators to clamp post-erasure timestamps above future-stamped rows.
+    pub max_erased_timestamp_ms: Option<u64>,
 }
 
 impl SqliteSessionStore {
@@ -81,7 +84,7 @@ impl SqliteSessionStore {
         let receipts = receipts_in_scope_tx(&tx, &scope_key)?;
         let records = outbox_in_scope_tx(&tx, &scope_key)?;
         let mut affected = sessions_in_scope_tx(&tx, &scope_key)?;
-        affected.extend(receipts.iter().map(|(session_id, _)| *session_id));
+        affected.extend(receipts.iter().map(|(session_id, _, _)| *session_id));
         affected.extend(records.keys());
         for &session_id in &affected {
             if Some(session_id) != fenced_session {
@@ -91,11 +94,23 @@ impl SqliteSessionStore {
         erasure.affected_sessions = affected.len();
 
         let erased_at = now_unix_ms();
-        for (_, injection_id) in receipts {
+        for (_, injection_id, delivered_at_unix_ms) in receipts {
+            if let Some(ts) = delivered_at_unix_ms {
+                record_max_timestamp(&mut erasure.max_erased_timestamp_ms, ts);
+            }
             erase_receipt_content_tx(&tx, &injection_id, erased_at)?;
             erasure.erased_receipts.push(injection_id);
         }
         for (session_id, session_records) in &records {
+            for record in session_records {
+                record_max_timestamp(
+                    &mut erasure.max_erased_timestamp_ms,
+                    record.created_at_unix_ms,
+                );
+                if let Some(acked) = record.acknowledged_at_unix_ms {
+                    record_max_timestamp(&mut erasure.max_erased_timestamp_ms, acked);
+                }
+            }
             erase_outbox_tx(&tx, *session_id, session_records, &mut erasure)?;
         }
         for &session_id in &affected {
@@ -161,10 +176,14 @@ fn truncate_wal(conn: &Connection) -> Result<bool, SdkError> {
     Ok(busy == 0)
 }
 
+fn record_max_timestamp(slot: &mut Option<u64>, timestamp_ms: u64) {
+    *slot = Some(slot.map_or(timestamp_ms, |prev| prev.max(timestamp_ms)));
+}
+
 fn receipts_in_scope_tx(
     tx: &Transaction<'_>,
     scope_key: &str,
-) -> Result<Vec<(i64, String)>, SdkError> {
+) -> Result<Vec<(i64, String, Option<u64>)>, SdkError> {
     let middleware_ids = middleware_injection_ids_tx(tx)?;
     let mut stmt = tx
         .prepare(
@@ -184,6 +203,7 @@ fn receipts_in_scope_tx(
             found.push((
                 row.get(0).map_err(sqlite_err)?,
                 row.get(1).map_err(sqlite_err)?,
+                receipt.delivered_at_unix_ms,
             ));
         }
     }

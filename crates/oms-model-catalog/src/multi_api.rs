@@ -24,7 +24,7 @@ use crate::{
     },
     error::CatalogError,
     pricing::ModelPricing,
-    selection::apply_compat_overlay,
+    selection::apply_compat_overlay_with_warnings,
 };
 
 /// Canonical upstream wire API family supported in `models.yml`.
@@ -412,7 +412,17 @@ impl ModelCatalog {
     /// - Applies `providers.<provider>.modelOverrides.<model_id>` onto custom models, bundled
     ///   catalog models, or built-in OpenAI-compatible preset models without producing duplicates.
     pub fn catalog_models(&self) -> Result<Vec<CustomCatalogEntry>, CatalogError> {
+        self.catalog_models_with_warnings()
+            .map(|(entries, _warnings)| entries)
+    }
+
+    /// Extract all custom and `modelOverrides`-patched models alongside structured warning
+    /// messages for any unsupported model or `compat` fields present in `models.yml`.
+    pub fn catalog_models_with_warnings(
+        &self,
+    ) -> Result<(Vec<CustomCatalogEntry>, Vec<String>), CatalogError> {
         let mut results = Vec::new();
+        let mut warnings = Vec::new();
         let bundled = bundled_catalog();
 
         for (raw_provider_id, provider_val) in self.providers_map() {
@@ -450,10 +460,13 @@ impl ModelCatalog {
                 }
             };
 
-            let provider_compat = build_compat(
+            let provider_compat_scope = format!("provider `{raw_provider_id}`");
+            let provider_compat = build_compat_with_warnings(
                 preset.as_ref().map(|entry| entry.compat.clone()),
                 provider_obj.get("compat"),
                 None,
+                &provider_compat_scope,
+                &mut warnings,
             )?;
 
             let overrides_map = match provider_obj.get("modelOverrides") {
@@ -489,10 +502,20 @@ impl ModelCatalog {
                             model_val.get("api"),
                             provider_api,
                         )?;
-                        let model =
-                            parse_catalog_model_from_value(raw_provider_id, model_id, model_val)?;
-                        let compat =
-                            build_compat(provider_compat.clone(), None, model_val.get("compat"))?;
+                        let model = parse_catalog_model_from_value(
+                            raw_provider_id,
+                            model_id,
+                            model_val,
+                            &mut warnings,
+                        )?;
+                        let model_compat_scope = format!("model `{raw_provider_id}/{model_id}`");
+                        let compat = build_compat_with_warnings(
+                            provider_compat.clone(),
+                            None,
+                            model_val.get("compat"),
+                            &model_compat_scope,
+                            &mut warnings,
+                        )?;
                         model.validate()?;
                         let key = model.id.to_ascii_lowercase();
                         provider_entries.insert(
@@ -561,6 +584,7 @@ impl ModelCatalog {
                                 raw_provider_id,
                                 trimmed_key,
                                 override_val,
+                                &mut warnings,
                             )?;
                         }
                         continue;
@@ -600,7 +624,13 @@ impl ModelCatalog {
 
                     let key = base_model.id.to_ascii_lowercase();
                     if let Some(entry) = provider_entries.get_mut(&key) {
-                        apply_override_to_entry(entry, raw_provider_id, trimmed_key, override_val)?;
+                        apply_override_to_entry(
+                            entry,
+                            raw_provider_id,
+                            trimmed_key,
+                            override_val,
+                            &mut warnings,
+                        )?;
                         continue;
                     }
 
@@ -617,6 +647,7 @@ impl ModelCatalog {
                         raw_provider_id,
                         trimmed_key,
                         override_val,
+                        &mut warnings,
                     )?;
                     provider_entries.insert(key, entry);
                 }
@@ -625,7 +656,7 @@ impl ModelCatalog {
             results.extend(provider_entries.into_values());
         }
 
-        Ok(results)
+        Ok((results, warnings))
     }
 
     /// Resolve a `provider/model` or bare `model` entry across ALL configured API kinds in this
@@ -723,6 +754,7 @@ fn apply_override_to_entry(
     raw_provider_id: &str,
     override_key: &str,
     override_val: &Value,
+    warnings: &mut Vec<String>,
 ) -> Result<(), CatalogError> {
     let Some(override_obj) = override_val.as_object() else {
         return Err(CatalogError::InvalidArgument(format!(
@@ -735,9 +767,17 @@ fn apply_override_to_entry(
         override_obj.get("api"),
         entry.api_kind,
     )?;
-    apply_model_override_value(&mut entry.model, override_val)?;
+    let context_label = format!("{raw_provider_id}/{override_key}");
+    apply_model_override_value(&mut entry.model, override_val, &context_label, warnings)?;
     if let Some(ov_compat) = override_obj.get("compat") {
-        entry.compat = build_compat(entry.compat.clone(), None, Some(ov_compat))?;
+        let compat_scope = format!("model override `{raw_provider_id}/{override_key}`");
+        entry.compat = build_compat_with_warnings(
+            entry.compat.clone(),
+            None,
+            Some(ov_compat),
+            &compat_scope,
+            warnings,
+        )?;
     }
     entry.has_model_override = true;
     entry.model.validate()?;
@@ -761,22 +801,32 @@ fn parse_optional_api_field(
     }
 }
 
-fn build_compat(
+fn build_compat_with_warnings(
     base: Option<ChatCompletionsCompat>,
     provider_overlay: Option<&Value>,
     model_overlay: Option<&Value>,
+    scope: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<Option<ChatCompletionsCompat>, CatalogError> {
     if base.is_none() && provider_overlay.is_none() && model_overlay.is_none() {
         return Ok(None);
     }
     let mut compat = base.unwrap_or_default();
     if let Some(overlay) = provider_overlay {
-        compat = apply_compat_overlay(compat, overlay)
+        let (next, compat_warnings) = apply_compat_overlay_with_warnings(compat, overlay)
             .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
+        compat = next;
+        for warning in compat_warnings {
+            warnings.push(format!("{scope}: {warning}"));
+        }
     }
     if let Some(overlay) = model_overlay {
-        compat = apply_compat_overlay(compat, overlay)
+        let (next, compat_warnings) = apply_compat_overlay_with_warnings(compat, overlay)
             .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
+        compat = next;
+        for warning in compat_warnings {
+            warnings.push(format!("{scope}: {warning}"));
+        }
     }
     Ok(Some(compat))
 }

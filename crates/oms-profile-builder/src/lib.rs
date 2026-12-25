@@ -44,8 +44,8 @@ pub use opt_in::{
     verify_static_module_against_opt_in,
 };
 pub use spec::{
-    MAX_PROFILE_NAME_LEN, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_KIND_OPERATIONAL_RUNTIME,
-    PROFILE_SCHEMA_VERSION, ProfileBuildKind, ProfileKind, ProfileModuleSpec, ProfileSlotKind,
-    ProfileSpec, ProfileTransport, RegistrationAdapterKind,
+    MAX_PROFILE_NAME_LEN, PROFILE_KIND_LINKAGE_PROBE_ATTESTATION,
+    PROFILE_KIND_RUNTIME_LINKAGE_PROBE, PROFILE_SCHEMA_VERSION, ProfileBuildKind, ProfileKind,
+    ProfileModuleSpec, ProfileSlotKind, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
 };
 pub use tcb_audit::{CrateTcbAudit, audit_crate_tcb, compute_crate_tcb_digest, sha256_hex};

@@ -8,7 +8,7 @@ use oms_contracts::{
     ContractError, MAX_SESSION_NOTES, SessionId, SessionNote, SessionNoteId, StorageFence,
 };
 use oms_sdk::SdkError;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{SqliteSessionStore, lease::check_and_bump_fence_tx};
 use crate::schema::{i64_to_u64, sqlite_err, u64_to_i64};
@@ -90,35 +90,7 @@ impl SqliteSessionStore {
     pub fn list_session_notes(&self, session_id: SessionId) -> Result<Vec<SessionNote>, SdkError> {
         let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT note_id, body, created_at_ms, pinned
-                 FROM session_notes
-                 WHERE session_id = ?1
-                 ORDER BY pinned DESC, created_at_ms ASC, note_id ASC",
-            )
-            .map_err(sqlite_err)?;
-
-        let rows = stmt
-            .query_map(params![sid_i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-
-        let mut notes = Vec::new();
-        for row in rows {
-            let (raw_id, body, created_i64, pinned_i64) = row.map_err(sqlite_err)?;
-            let note_id = SessionNoteId::new(raw_id)?;
-            let created_at_ms = i64_to_u64(created_i64, "created_at_ms")?;
-            let note = SessionNote::new(note_id, body, created_at_ms, pinned_i64 != 0)?;
-            notes.push(note);
-        }
-        Ok(notes)
+        load_session_notes_conn(&conn, sid_i64)
     }
 
     /// Remove a single session note by `note_id` under atomic fenced CAS (`R13`/`R14`).
@@ -162,4 +134,66 @@ impl SqliteSessionStore {
         tx.commit().map_err(sqlite_err)?;
         Ok((deleted, new_rev))
     }
+}
+
+/// Load all compaction-surviving [`SessionNote`] rows for `session_id_i64` in deterministic
+/// `(pinned DESC, created_at_ms ASC, note_id ASC)` order.
+pub(crate) fn load_session_notes_conn(
+    conn: &Connection,
+    session_id_i64: i64,
+) -> Result<Vec<SessionNote>, SdkError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT note_id, body, created_at_ms, pinned
+             FROM session_notes
+             WHERE session_id = ?1
+             ORDER BY pinned DESC, created_at_ms ASC, note_id ASC",
+        )
+        .map_err(sqlite_err)?;
+
+    let rows = stmt
+        .query_map(params![session_id_i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    let mut notes = Vec::new();
+    for row in rows {
+        let (raw_id, body, created_i64, pinned_i64) = row.map_err(sqlite_err)?;
+        let note_id = SessionNoteId::new(raw_id)?;
+        let created_at_ms = i64_to_u64(created_i64, "created_at_ms")?;
+        let note = SessionNote::new(note_id, body, created_at_ms, pinned_i64 != 0)?;
+        notes.push(note);
+    }
+    Ok(notes)
+}
+
+/// Validate and strictly insert one [`SessionNote`] into `session_notes` (failing on duplicate
+/// `(session_id, note_id)`).
+pub(crate) fn insert_session_note_strict_tx(
+    tx: &Transaction<'_>,
+    session_id_i64: i64,
+    note: &SessionNote,
+) -> Result<(), SdkError> {
+    note.validate()?;
+    let created_i64 = u64_to_i64(note.created_at_ms, "created_at_ms")?;
+    let pinned_i64 = i64::from(note.pinned);
+    tx.execute(
+        "INSERT INTO session_notes (session_id, note_id, body, created_at_ms, pinned)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            session_id_i64,
+            note.id.as_str(),
+            note.body,
+            created_i64,
+            pinned_i64
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
 }

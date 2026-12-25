@@ -56,6 +56,10 @@ enum ScriptedStep {
         arguments: serde_json::Value,
     },
     HangForever,
+    DelayedThenText {
+        delay: Duration,
+        text: String,
+    },
     PartialTextThenHang {
         prefix: String,
     },
@@ -171,6 +175,28 @@ impl Provider for MockProvider {
                 })
             }
             ScriptedStep::HangForever => std::future::pending().await,
+            ScriptedStep::DelayedThenText { delay, text } => {
+                tokio::time::sleep(delay).await;
+                let _ = event_tx
+                    .send(ProviderEvent::TextDelta {
+                        delta: text.clone(),
+                    })
+                    .await;
+                Ok(ProviderTurnResult {
+                    response_id: Some("resp-delayed".to_owned()),
+                    assistant_content: vec![ContentBlock::Text { text }],
+                    tool_calls: Vec::new(),
+                    finish_reason: ProviderFinishReason::Stop,
+                    usage: TokenUsage {
+                        input_tokens: 60,
+                        output_tokens: 15,
+                        cached_input_tokens: 0,
+                        reasoning_tokens: 0,
+                    },
+                    replay_attachments: Vec::new(),
+                    continuation: None,
+                })
+            }
             ScriptedStep::PartialTextThenHang { prefix } => {
                 let _ = event_tx
                     .send(ProviderEvent::TextDelta { delta: prefix })
@@ -435,6 +461,7 @@ async fn stream_stall_timeout_cancels_hung_stream_and_recovers_within_budget() {
             .with_event_sender(event_tx)
             .with_turn_recovery_policy(
                 TurnRecoveryPolicy::disabled()
+                    .with_first_event_timeout(Some(Duration::from_millis(80)))
                     .with_stream_stall_timeout(Some(Duration::from_millis(80)))
                     .with_stream_stall_retries(1),
             )
@@ -1451,5 +1478,300 @@ async fn connection_lost_after_partial_delta_never_flushes_healer_or_misclassifi
             EngineEvent::Warning { code, .. } if code == "THINKING_LOOP_DETECTED"
         )),
         "ConnectionLost must not emit THINKING_LOOP_DETECTED"
+    );
+}
+
+#[tokio::test]
+async fn image_and_artifact_only_assistant_stops_are_accepted_without_empty_retry() {
+    use oms_contracts::{BlobRef, ContentDigest};
+
+    let digest = ContentDigest::sha256_of(b"rendered-diagram");
+    let blob_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap();
+    let image_block = ContentBlock::ImageRef {
+        blob_ref: blob_ref.clone(),
+        media_type: "image/png".to_owned(),
+    };
+    let artifact_block = ContentBlock::ArtifactRef {
+        blob_ref,
+        media_type: "application/pdf".to_owned(),
+        label: Some("architecture-report".to_owned()),
+    };
+
+    for (idx, block) in [image_block, artifact_block].into_iter().enumerate() {
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let provider = MockProvider::new(vec![
+            ScriptedStep::Text {
+                streamed_deltas: Vec::new(),
+                final_blocks: vec![block],
+                finish_reason: ProviderFinishReason::Stop,
+            },
+            plain_text_step("must never trigger empty-stop retry"),
+        ]);
+        let cfg = SessionCoordinatorConfig::new(
+            EngineId::new(1),
+            SessionId::new(300 + u64::try_from(idx).unwrap()),
+            BranchId::new(1),
+            "gpt-5-mini",
+        );
+        let mut coord =
+            SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+                .with_turn_recovery_policy(TurnRecoveryPolicy::standard())
+                .create_session()
+                .await
+                .unwrap();
+
+        let summary = coord.run_turn("generate visual output").await.unwrap();
+        assert_eq!(summary.finish_reason, ProviderFinishReason::Stop);
+        assert_eq!(
+            provider.plans().len(),
+            1,
+            "image/artifact-only answer must NOT be discarded as empty stop"
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_first_event_succeeds_under_separate_first_event_timeout_while_mid_stream_stall_aborts()
+ {
+    let standard = TurnRecoveryPolicy::standard();
+    assert!(
+        standard.first_event_timeout > standard.stream_stall_timeout,
+        "standard policy must give pre-first-event thinking a longer budget than mid-stream stall"
+    );
+
+    // 1. Pre-first-event delay (120ms) exceeds `stream_stall_timeout` (40ms) but is well within
+    //    `first_event_timeout` (500ms) -> must complete cleanly without triggering a stall!
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = MockProvider::new(vec![ScriptedStep::DelayedThenText {
+        delay: Duration::from_millis(120),
+        text: "Finished deep reasoning cleanly".to_owned(),
+    }]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(310),
+        BranchId::new(1),
+        "o3-reasoning",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_turn_recovery_policy(
+                TurnRecoveryPolicy::disabled()
+                    .with_first_event_timeout(Some(Duration::from_millis(500)))
+                    .with_stream_stall_timeout(Some(Duration::from_millis(40)))
+                    .with_stream_stall_retries(1),
+            )
+            .create_session()
+            .await
+            .unwrap();
+    let summary = coord.run_turn("think carefully").await.unwrap();
+    assert_eq!(summary.final_text, "Finished deep reasoning cleanly");
+    assert_eq!(provider.plans().len(), 1);
+
+    // 2. Once the first event arrives, a pause longer than `stream_stall_timeout` (40ms) must
+    //    still abort cleanly even though `first_event_timeout` (5s) has not elapsed.
+    let store2 = SqliteSessionStore::open_in_memory().unwrap();
+    let provider2 = MockProvider::new(vec![ScriptedStep::PartialTextThenHang {
+        prefix: "first token".to_owned(),
+    }]);
+    let cfg2 = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(311),
+        BranchId::new(1),
+        "o3-reasoning",
+    );
+    let mut coord2 =
+        SessionCoordinator::builder(cfg2, store2, Arc::clone(&provider2) as Arc<dyn Provider>)
+            .with_turn_recovery_policy(
+                TurnRecoveryPolicy::disabled()
+                    .with_first_event_timeout(Some(Duration::from_secs(5)))
+                    .with_stream_stall_timeout(Some(Duration::from_millis(40))),
+            )
+            .create_session()
+            .await
+            .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), coord2.run_turn("stream then stall"))
+        .await
+        .expect("mid-stream stall must abort promptly under stream_stall_timeout")
+        .unwrap_err();
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("aborted")
+            || err.to_string().to_ascii_lowercase().contains("timed out"),
+        "expected stream stall timeout error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn session_notes_scrubs_short_sk_ghr_and_standalone_basic_uniformly() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = MockProvider::new(vec![plain_text_step("ok")]);
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(320),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .create_session()
+            .await
+            .unwrap();
+
+    let note = SessionNote::new(
+        SessionNoteId::new("creds-note").unwrap(),
+        "tokens: sk-abcdefgh ghr_1234567890ab Basic dXNlcjpwYXNzMTIz",
+        1_750_000_000_000,
+        true,
+    )
+    .unwrap();
+    let stored = coord.add_session_note(note).await.unwrap();
+    for secret in ["sk-abcdefgh", "ghr_1234567890ab", "dXNlcjpwYXNzMTIz"] {
+        assert!(
+            !stored.body.contains(secret),
+            "session note leaked `{secret}`: {}",
+            stored.body
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_coordinator_claims_heartbeats_and_releases_daemon_session_lease() {
+    use oms_daemon::{DaemonClient, DaemonServer, DaemonServices, LeaseHolder};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("runtime-lease.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = MockProvider::new(vec![plain_text_step("leased turn ok")]);
+    let sid = SessionId::new(330);
+    let cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, BranchId::new(1), "gpt-5-mini");
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_daemon_socket(handle.socket_path())
+            .with_daemon_lease_ttl_ms(60_000)
+            .create_session()
+            .await
+            .unwrap();
+
+    let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+    let (leases, server_now) = client.list_leases_with_server_time().await.unwrap();
+    let now = server_now.unwrap_or(0);
+    assert!(
+        leases
+            .iter()
+            .any(|lease| lease.session_id == sid && lease.is_held_and_valid(now)),
+        "daemon must show active held lease while SessionCoordinator is open: {leases:?}"
+    );
+
+    // A competing engine must fail closed while the coordinator holds the lease.
+    let conflict = client
+        .claim_lease(
+            sid,
+            LeaseHolder {
+                engine_id: EngineId::new(2),
+                pid: 99999,
+                started_at_unix_ms: now,
+            },
+            60_000,
+        )
+        .await;
+    assert!(
+        conflict.is_err(),
+        "competing engine must be blocked while session is open: {conflict:?}"
+    );
+
+    let summary = coord.run_turn("hello with daemon lease").await.unwrap();
+    assert_eq!(summary.final_text, "leased turn ok");
+
+    coord.release_daemon_lease().await.unwrap();
+    let (leases_after, server_now_after) = client.list_leases_with_server_time().await.unwrap();
+    let now_after = server_now_after.unwrap_or(0);
+    assert!(
+        !leases_after
+            .iter()
+            .any(|lease| lease.session_id == sid && lease.is_held_and_valid(now_after)),
+        "releasing daemon lease must clear held status: {leases_after:?}"
+    );
+
+    drop(client);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn erase_memory_scope_propagates_future_clamped_deletion_timestamp_floor_to_next_exchange() {
+    use oms_contracts::{BlobRef, ContentDigest, IdempotencyKey, RetentionRecord, RetentionStatus};
+    use oms_sdk::MemorySystem;
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let memory = Arc::new(LocalMemorySystem::open_in_memory().unwrap());
+    let sid = SessionId::new(340);
+    let bid = BranchId::new(1);
+    let scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/work/future-clock-project"),
+        label: Some("/work/future-clock-project".to_owned()),
+    };
+
+    // Seed a retained exchange stamped 60 seconds in the future (simulating prior ahead clock).
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let future_ts = now_ms.saturating_add(60_000);
+    let old_payload = b"future-clock-exchange-before-erasure";
+    let old_digest = ContentDigest::sha256_of(old_payload);
+    let old_record = RetentionRecord {
+        idempotency_key: IdempotencyKey::new("future-clock-old-key").unwrap(),
+        session_id: sid,
+        branch_id: bid,
+        exchange_entry_id: 1,
+        module_id: memory.module_identity().module_id.clone(),
+        payload_ref: BlobRef::new(format!("blob:sha256:{}", old_digest.as_hex())).unwrap(),
+        status: RetentionStatus::RetentionRequested,
+        created_at_unix_ms: future_ts,
+        acknowledged_at_unix_ms: None,
+    };
+    memory
+        .retain_exchange(old_record, old_payload, &scope)
+        .await
+        .unwrap();
+
+    let provider = MockProvider::new(vec![plain_text_step("fresh post-erasure answer")]);
+    let mut cfg = SessionCoordinatorConfig::new(EngineId::new(1), sid, bid, "gpt-5-mini");
+    cfg.context_scope = scope.clone();
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_local_memory(Arc::clone(&memory))
+            .create_session()
+            .await
+            .unwrap();
+
+    // Erase the scope; `scope_erasures.erased_at` is clamped >= `future_ts`.
+    coord.erase_memory_scope(&scope).await.unwrap();
+    let erased_at = memory.latest_scope_erasure_ms(&scope).unwrap().unwrap();
+    assert!(
+        erased_at >= future_ts,
+        "erased_at ({erased_at}) should clamp >= future exchange timestamp ({future_ts})"
+    );
+
+    // Run a new turn immediately while wall clock is still 60s behind `erased_at`.
+    let summary = coord.run_turn("new post-erasure prompt").await.unwrap();
+    assert_eq!(summary.final_text, "fresh post-erasure answer");
+    coord.drain_pending_retention().await.unwrap();
+
+    let retained = memory.retained_records(sid).unwrap();
+    assert!(
+        !retained.is_empty(),
+        "new post-erasure exchange must be accepted immediately instead of discarded until wall clock passes future erased_at"
+    );
+    assert!(
+        retained[0].created_at_unix_ms > erased_at,
+        "new exchange timestamp ({}) must strictly exceed future-clamped erased_at ({erased_at})",
+        retained[0].created_at_unix_ms
     );
 }

@@ -676,3 +676,33 @@ fn a_note_named_like_a_mode_instruction_is_erased() {
         b"plan only"
     );
 }
+
+#[test]
+fn erasing_scope_reports_max_erased_timestamp_across_future_stamped_records() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let scope = project("future-clock");
+    let session_id = create_session(&store, 1, &scope);
+
+    let future_outbox_ts = now_ms() + 120_000;
+    let exchange = text_message(1, "clock skew turn");
+    let mut record = retention_record(session_id, &exchange);
+    record.created_at_unix_ms = future_outbox_ts;
+    commit(
+        &store,
+        fence(session_id, 0),
+        vec![exchange],
+        Vec::new(),
+        vec![record],
+    )
+    .unwrap();
+
+    let erasure = store.erase_memory_scope(&scope, None).unwrap();
+    assert_eq!(erasure.removed_outbox_records, 1);
+    assert_eq!(erasure.max_erased_timestamp_ms, Some(future_outbox_ts));
+
+    // Empty scope erasure reports None.
+    let empty_erasure = store
+        .erase_memory_scope(&project("empty-scope"), None)
+        .unwrap();
+    assert_eq!(empty_erasure.max_erased_timestamp_ms, None);
+}

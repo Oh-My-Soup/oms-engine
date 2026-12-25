@@ -151,9 +151,13 @@ impl SessionLeaseService {
         })
     }
 
-    fn persist_if_backed(&self, record: &SessionLeaseRecord) -> Result<(), DaemonError> {
+    fn persist_if_backed(
+        &self,
+        record: &SessionLeaseRecord,
+        expected_prior_epoch: Option<LeaseEpoch>,
+    ) -> Result<(), DaemonError> {
         if let Some(store) = &self.state_store {
-            store.save_lease(record)?;
+            store.save_lease_cas(record, expected_prior_epoch)?;
         }
         Ok(())
     }
@@ -198,6 +202,7 @@ impl SessionLeaseService {
                     rec.lease_key, rec.freeze_tx_id
                 )));
             }
+            let prior_epoch = rec.lease_epoch;
             let updated = if rec.is_held_and_valid(now_unix_ms) {
                 if rec.holder.as_ref() == Some(&holder) {
                     let mut next = rec.clone();
@@ -224,7 +229,7 @@ impl SessionLeaseService {
                 next.expires_at_unix_ms = expires_at;
                 next
             };
-            self.persist_if_backed(&updated)?;
+            self.persist_if_backed(&updated, Some(prior_epoch))?;
             guard.insert(session_id, updated.clone());
             Ok(updated)
         } else {
@@ -237,7 +242,7 @@ impl SessionLeaseService {
                 move_state: MoveState::Active,
                 freeze_tx_id: None,
             };
-            self.persist_if_backed(&rec)?;
+            self.persist_if_backed(&rec, None)?;
             guard.insert(session_id, rec.clone());
             Ok(rec)
         }
@@ -288,9 +293,10 @@ impl SessionLeaseService {
             )));
         }
 
+        let prior_epoch = rec.lease_epoch;
         let mut updated = rec.clone();
         updated.expires_at_unix_ms = expiry(now_unix_ms, ttl_ms)?;
-        self.persist_if_backed(&updated)?;
+        self.persist_if_backed(&updated, Some(prior_epoch))?;
         guard.insert(session_id, updated.clone());
         Ok(updated)
     }
@@ -326,10 +332,11 @@ impl SessionLeaseService {
             )));
         }
 
+        let prior_epoch = rec.lease_epoch;
         let mut updated = rec.clone();
         updated.holder = None;
         updated.expires_at_unix_ms = now_unix_ms;
-        self.persist_if_backed(&updated)?;
+        self.persist_if_backed(&updated, Some(prior_epoch))?;
         guard.insert(session_id, updated);
         Ok(())
     }
@@ -361,6 +368,7 @@ impl SessionLeaseService {
                     rec.lease_key, rec.freeze_tx_id
                 )));
             }
+            let prior_epoch = rec.lease_epoch;
             let next_epoch = rec
                 .lease_epoch
                 .checked_next()
@@ -369,7 +377,7 @@ impl SessionLeaseService {
             updated.lease_epoch = next_epoch;
             updated.holder = Some(new_holder);
             updated.expires_at_unix_ms = expires_at;
-            self.persist_if_backed(&updated)?;
+            self.persist_if_backed(&updated, Some(prior_epoch))?;
             guard.insert(session_id, updated.clone());
             Ok(updated)
         } else {
@@ -382,7 +390,7 @@ impl SessionLeaseService {
                 move_state: MoveState::Active,
                 freeze_tx_id: None,
             };
-            self.persist_if_backed(&rec)?;
+            self.persist_if_backed(&rec, None)?;
             guard.insert(session_id, rec.clone());
             Ok(rec)
         }
@@ -409,10 +417,11 @@ impl SessionLeaseService {
 
         match rec.move_state {
             MoveState::Active => {
+                let prior_epoch = rec.lease_epoch;
                 let mut updated = rec.clone();
                 updated.move_state = MoveState::Frozen;
                 updated.freeze_tx_id = Some(tx_id);
-                self.persist_if_backed(&updated)?;
+                self.persist_if_backed(&updated, Some(prior_epoch))?;
                 guard.insert(session_id, updated);
                 Ok(MoveState::Frozen)
             }
@@ -447,10 +456,11 @@ impl SessionLeaseService {
             )));
         }
 
+        let prior_epoch = rec.lease_epoch;
         let mut updated = rec.clone();
         updated.move_state = MoveState::Active;
         updated.freeze_tx_id = None;
-        self.persist_if_backed(&updated)?;
+        self.persist_if_backed(&updated, Some(prior_epoch))?;
         guard.insert(session_id, updated);
         Ok(MoveState::Active)
     }

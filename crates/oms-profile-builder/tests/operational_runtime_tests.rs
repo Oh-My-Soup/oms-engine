@@ -1,5 +1,6 @@
-//! Integration tests for [`ProfileBuildKind::OperationalRuntime`] workspace Cargo profile
-//! generation, operational build manifest verification, and deterministic workspace TCB digests.
+//! Integration tests for [`ProfileKind::RuntimeLinkageProbe`] workspace Cargo profile
+//! generation, runtime linkage-probe manifest verification, and deterministic transitive
+//! workspace TCB digests.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -15,7 +16,7 @@ use std::{fs, path::PathBuf};
 use ed25519_dalek::SigningKey;
 use oms_profile_builder::{
     AssembleOptions, OPERATIONAL_MANIFEST_FILENAME, OperationalRuntimeBuildManifest,
-    PROFILE_KIND_OPERATIONAL_RUNTIME, PROFILE_SCHEMA_VERSION, ProfileBuildError, ProfileBuildKind,
+    PROFILE_KIND_RUNTIME_LINKAGE_PROBE, PROFILE_SCHEMA_VERSION, ProfileBuildError, ProfileKind,
     ProfileModuleSpec, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
     TCB_OPT_IN_SCHEMA_VERSION, TcbApprovalEntry, TcbOptInManifest,
     assemble_operational_runtime_profile, assemble_profile_bundle_with_kind,
@@ -49,7 +50,7 @@ fn operational_profile(profile_name: &str, binary_name: &str) -> ProfileSpec {
 }
 
 #[test]
-fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tcb_digest() {
+fn runtime_linkage_probe_profile_emits_validated_cargo_spec_manifest_and_signed_tcb_digest() {
     let root = oms_next_root();
     let provider_dir = root.join("oms-provider-openai");
     let provider_sha = compute_crate_tcb_digest(&provider_dir).unwrap();
@@ -97,10 +98,11 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
     let report_b =
         assemble_operational_runtime_profile(&profile, &opt_in, out_b.path(), &options).unwrap();
 
-    assert_eq!(report_a.build_kind, ProfileBuildKind::OperationalRuntime);
+    assert_eq!(report_a.build_kind, ProfileKind::RuntimeLinkageProbe);
+    assert!(report_a.build_kind.is_runtime_linkage_probe());
     assert_eq!(
         report_a.assembled.attestation.profile_kind,
-        PROFILE_KIND_OPERATIONAL_RUNTIME
+        PROFILE_KIND_RUNTIME_LINKAGE_PROBE
     );
     report_a
         .assembled
@@ -126,8 +128,6 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
         Some(report_a.manifest.workspace_tcb_digest.as_str()),
         "signed TCB_BUILD_ATTESTATION.json must cryptographically bind workspace_tcb_digest"
     );
-    // Honest capability flag: linkage-probe operational bundle is not an interactive agent loop.
-    assert!(!report_a.manifest.interactive_agent_loop);
     // RFC-0002 CS-35: release panic MUST be "unwind", NEVER "abort".
     assert_eq!(report_a.manifest.cargo_profile_spec.release_panic, "unwind");
     // Host absolute paths must NEVER appear in workspace_path_dependencies.
@@ -152,10 +152,32 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
         "oms-security-runtime",
         "oms-daemon",
         "oms-model-catalog",
+        // Transitive local path-dependency crates MUST be hashed into core_tcb_crates too.
+        "oms-confinement",
+        "oms-store",
+        "oms-wasm-host",
+        "oms-redaction-kernel",
+        "oms-wire",
+        "oms-wit",
+        "oms-platform-fs-safe",
+        "oms-platform-ipc",
+        "oms-platform-user",
+        "oms-compaction-kernel",
+        "oms-move-kernel",
+        "oms-store-kernel",
+        "oms-provider-support",
     ] {
         assert!(
             report_a.manifest.core_tcb_crates.contains_key(core_crate),
-            "expected operational runtime TCB to include `{core_crate}`"
+            "expected runtime linkage-probe TCB to include `{core_crate}`"
+        );
+        assert!(
+            report_a
+                .assembled
+                .attestation
+                .core_tcb_crates
+                .contains_key(core_crate),
+            "expected signed attestation core_tcb_crates to include `{core_crate}`"
         );
     }
 
@@ -168,7 +190,9 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
     assert!(cargo_toml.contains("oms-daemon"));
 
     let main_rs = fs::read_to_string(&report_a.assembled.main_rs_path).unwrap();
-    assert!(main_rs.contains("INTERACTIVE_AGENT_LOOP: bool = false"));
+    assert!(!main_rs.contains("interactive_agent_loop"));
+    assert!(!main_rs.contains("INTERACTIVE_AGENT_LOOP"));
+    assert!(main_rs.contains("pub const PROFILE_KIND: &str = \"runtime_linkage_probe\";"));
     assert!(main_rs.contains("use oms_storage_sqlite as _;"));
     assert!(main_rs.contains("use oms_memory_local as _;"));
     assert!(main_rs.contains("use oms_security_runtime as _;"));
@@ -176,6 +200,8 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
     assert!(main_rs.contains("use oms_model_catalog as _;"));
     assert!(main_rs.contains("--print-runtime-manifest"));
     assert!(out_a.path().join(OPERATIONAL_MANIFEST_FILENAME).is_file());
+    let raw_manifest_json = fs::read_to_string(&report_a.manifest_path).unwrap();
+    assert!(!raw_manifest_json.contains("interactive_agent_loop"));
 
     // Tampering with workspace_tcb_digest, core_tcb_crates, slots, or release_panic fails closed.
     let mut tampered = OperationalRuntimeBuildManifest::from_json_str(
@@ -211,7 +237,7 @@ fn operational_runtime_profile_emits_validated_cargo_spec_manifest_and_signed_tc
 }
 
 #[test]
-fn operational_runtime_without_openai_opt_in_does_not_transitively_link_oms_model_catalog() {
+fn runtime_linkage_probe_without_openai_opt_in_does_not_transitively_link_oms_model_catalog() {
     let profile = operational_profile("ops_no_provider", "oms_ops_no_provider");
     let opt_in = TcbOptInManifest {
         opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
@@ -247,7 +273,7 @@ fn operational_runtime_without_openai_opt_in_does_not_transitively_link_oms_mode
 }
 
 #[test]
-fn operational_runtime_profile_rejects_disabled_oms_runtime_fail_closed() {
+fn runtime_linkage_probe_profile_rejects_disabled_oms_runtime_fail_closed() {
     let mut profile = operational_profile("ops_no_runtime", "oms_ops_no_runtime");
     profile.link_oms_runtime = false;
     let opt_in = TcbOptInManifest {
@@ -261,7 +287,7 @@ fn operational_runtime_profile_rejects_disabled_oms_runtime_fail_closed() {
         &profile,
         &opt_in,
         out.path(),
-        ProfileBuildKind::OperationalRuntime,
+        ProfileKind::RuntimeLinkageProbe,
         &AssembleOptions::default(),
     );
     assert!(matches!(
@@ -271,7 +297,7 @@ fn operational_runtime_profile_rejects_disabled_oms_runtime_fail_closed() {
 }
 
 #[test]
-fn operational_runtime_custom_openai_fork_does_not_link_workspace_catalog_and_detects_catalog_conflict()
+fn runtime_linkage_probe_custom_openai_fork_does_not_link_workspace_catalog_and_detects_catalog_conflict()
  {
     let root = oms_next_root();
     let tmp = TempDir::new().unwrap();
@@ -419,7 +445,7 @@ fn operational_runtime_custom_openai_fork_does_not_link_workspace_catalog_and_de
 }
 
 #[test]
-fn operational_runtime_compiles_binary_and_verifies_print_runtime_manifest_end_to_end() {
+fn runtime_linkage_probe_compiles_binary_and_verifies_print_runtime_manifest_end_to_end() {
     let profile = operational_profile("ops_e2e_compile", "oms_ops_e2e_compile");
     let opt_in = TcbOptInManifest {
         opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
@@ -445,7 +471,7 @@ fn operational_runtime_compiles_binary_and_verifies_print_runtime_manifest_end_t
             rustc_bin: None,
         },
     )
-    .expect("OperationalRuntime compile_binary=true assembly + verification must succeed");
+    .expect("RuntimeLinkageProbe compile_binary=true assembly + verification must succeed");
 
     let binary_path = report
         .assembled
@@ -459,15 +485,224 @@ fn operational_runtime_compiles_binary_and_verifies_print_runtime_manifest_end_t
         .output()
         .expect("execute --print-runtime-manifest");
     assert!(manifest_out.status.success());
-    let printed_manifest = OperationalRuntimeBuildManifest::from_json_str(
-        std::str::from_utf8(&manifest_out.stdout).unwrap(),
-    )
-    .unwrap();
+    let manifest_stdout = std::str::from_utf8(&manifest_out.stdout).unwrap();
+    assert!(!manifest_stdout.contains("interactive_agent_loop"));
+    let printed_manifest = OperationalRuntimeBuildManifest::from_json_str(manifest_stdout).unwrap();
     printed_manifest
         .verify(&report.assembled.attestation)
         .unwrap();
     assert_eq!(printed_manifest, report.manifest);
-    assert!(!printed_manifest.interactive_agent_loop);
+    assert_eq!(
+        printed_manifest.build_kind,
+        ProfileKind::RuntimeLinkageProbe
+    );
+}
+
+#[test]
+fn mutating_single_byte_in_transitive_path_dependency_changes_workspace_tcb_digest() {
+    let scratch = TempDir::new().unwrap();
+    let contracts_ws = scratch.path().join("oms-contracts");
+    let engine_ws = scratch.path().join("oms-engine");
+    let platform_ws = scratch.path().join("oms-platform");
+
+    // 1. Minimal workspace `oms-contracts` with workspace-inherited transitive crate `oms-wire`.
+    fs::create_dir_all(contracts_ws.join("crates")).unwrap();
+    fs::write(
+        contracts_ws.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/oms-contracts", "crates/oms-sdk", "crates/oms-wire"]
+
+[workspace.dependencies]
+oms-contracts = { path = "crates/oms-contracts" }
+oms-wire = { path = "crates/oms-wire" }
+"#,
+    )
+    .unwrap();
+    for (name, extra_deps) in [
+        ("oms-contracts", ""),
+        (
+            "oms-sdk",
+            "[dependencies]\noms-contracts.workspace = true\noms-wire.workspace = true\n",
+        ),
+        (
+            "oms-wire",
+            "[dependencies]\noms-contracts.workspace = true\n",
+        ),
+    ] {
+        let dir = contracts_ws.join("crates").join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra_deps}"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "#![forbid(unsafe_code)]\npub const MARKER: u8 = 1;\n",
+        )
+        .unwrap();
+    }
+
+    // 2. Minimal workspace `oms-platform` with transitive crate `oms-confinement` (plus a dev-only
+    //    crate that must NOT be hashed into `core_tcb_crates`).
+    let confinement_dir = platform_ws.join("crates/oms-confinement");
+    fs::create_dir_all(confinement_dir.join("src")).unwrap();
+    fs::write(
+        confinement_dir.join("Cargo.toml"),
+        "[package]\nname = \"oms-confinement\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        confinement_dir.join("src/lib.rs"),
+        "#![deny(unsafe_code)]\npub const CONFINEMENT_VER: u8 = 1;\n",
+    )
+    .unwrap();
+
+    let dev_only_dir = engine_ws.join("crates/oms-dev-fixture");
+    fs::create_dir_all(dev_only_dir.join("src")).unwrap();
+    fs::write(
+        dev_only_dir.join("Cargo.toml"),
+        "[package]\nname = \"oms-dev-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dev_only_dir.join("src/lib.rs"),
+        "#![forbid(unsafe_code)]\npub const DEV_ONLY: u8 = 1;\n",
+    )
+    .unwrap();
+
+    // 3. Minimal workspace `oms-engine` linking `oms-confinement` transitively from `oms-runtime`
+    //    and `oms-dev-fixture` only in `[dev-dependencies]`.
+    fs::create_dir_all(engine_ws.join("crates")).unwrap();
+    for (name, extra_deps) in [
+        ("oms-kernel", ""),
+        (
+            "oms-runtime",
+            "[dependencies]\noms-confinement = { path = \"../../../oms-platform/crates/oms-confinement\" }\n[dev-dependencies]\noms-dev-fixture = { path = \"../oms-dev-fixture\" }\n",
+        ),
+        ("oms-storage-sqlite", ""),
+        ("oms-memory-local", ""),
+        ("oms-security-runtime", ""),
+        ("oms-daemon", ""),
+    ] {
+        let dir = engine_ws.join("crates").join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra_deps}"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "#![forbid(unsafe_code)]\npub const CORE_OK: bool = true;\n",
+        )
+        .unwrap();
+    }
+
+    let profile = ProfileSpec {
+        profile_schema_version: PROFILE_SCHEMA_VERSION.to_owned(),
+        profile_name: "transitive_probe".to_owned(),
+        binary_name: "oms_transitive_probe".to_owned(),
+        engine_workspace_path: engine_ws.clone(),
+        contracts_workspace_path: contracts_ws.clone(),
+        link_oms_runtime: true,
+        providers: Vec::new(),
+        memory: None,
+        observers: Vec::new(),
+        tools: Vec::new(),
+        middlewares: Vec::new(),
+        frontends: Vec::new(),
+    };
+    let opt_in = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "transitive_probe".to_owned(),
+        approved_by: "secops@oms.local".to_owned(),
+        approved_modules: Vec::new(),
+    };
+
+    let out_initial = TempDir::new().unwrap();
+    let initial = assemble_operational_runtime_profile(
+        &profile,
+        &opt_in,
+        out_initial.path(),
+        &AssembleOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        initial
+            .manifest
+            .core_tcb_crates
+            .contains_key("oms-confinement")
+    );
+    assert!(initial.manifest.core_tcb_crates.contains_key("oms-wire"));
+    assert!(
+        !initial
+            .manifest
+            .core_tcb_crates
+            .contains_key("oms-dev-fixture"),
+        "[dev-dependencies] crates must not enter core_tcb_crates"
+    );
+
+    // Mutate 1 byte in direct-path transitive crate (`oms-confinement`): digest MUST change!
+    fs::write(
+        confinement_dir.join("src/lib.rs"),
+        "#![deny(unsafe_code)]\npub const CONFINEMENT_VER: u8 = 2;\n",
+    )
+    .unwrap();
+    let out_after_confinement = TempDir::new().unwrap();
+    let after_confinement = assemble_operational_runtime_profile(
+        &profile,
+        &opt_in,
+        out_after_confinement.path(),
+        &AssembleOptions::default(),
+    )
+    .unwrap();
+    assert_ne!(
+        initial.manifest.workspace_tcb_digest, after_confinement.manifest.workspace_tcb_digest,
+        "1-byte mutation in transitive path dependency must change workspace_tcb_digest"
+    );
+    assert_ne!(
+        initial.assembled.attestation.attestation_sha256,
+        after_confinement.assembled.attestation.attestation_sha256,
+    );
+
+    // Mutate 1 byte in workspace-inherited transitive crate (`oms-wire`): digest MUST change!
+    fs::write(
+        contracts_ws.join("crates/oms-wire/src/lib.rs"),
+        "#![forbid(unsafe_code)]\npub const MARKER: u8 = 2;\n",
+    )
+    .unwrap();
+    let out_after_wire = TempDir::new().unwrap();
+    let after_wire = assemble_operational_runtime_profile(
+        &profile,
+        &opt_in,
+        out_after_wire.path(),
+        &AssembleOptions::default(),
+    )
+    .unwrap();
+    assert_ne!(
+        after_confinement.manifest.workspace_tcb_digest, after_wire.manifest.workspace_tcb_digest,
+        "1-byte mutation in workspace-inherited transitive crate must change workspace_tcb_digest"
+    );
+
+    // Mutate 1 byte in `[dev-dependencies]` crate: digest MUST stay unchanged!
+    fs::write(
+        dev_only_dir.join("src/lib.rs"),
+        "#![forbid(unsafe_code)]\npub const DEV_ONLY: u8 = 9;\n",
+    )
+    .unwrap();
+    let out_after_dev = TempDir::new().unwrap();
+    let after_dev = assemble_operational_runtime_profile(
+        &profile,
+        &opt_in,
+        out_after_dev.path(),
+        &AssembleOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_wire.manifest.workspace_tcb_digest, after_dev.manifest.workspace_tcb_digest,
+        "[dev-dependencies] mutation must not alter workspace_tcb_digest"
+    );
 }
 
 #[cfg(unix)]

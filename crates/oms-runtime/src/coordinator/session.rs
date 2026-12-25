@@ -19,7 +19,7 @@ use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator, KernelError,
     LogicalCallIdAllocator as KernelLogicalCallIdAllocator, NativeCorrelationPolicy,
 };
-use oms_memory_local::PromptPlanner;
+use oms_memory_local::{LocalMemorySystem, PromptPlanner};
 use oms_sdk::{
     HostCapProxy, MemorySystem, Middleware, Provider, TrajectoryObserver, TrustedApprovalChannel,
 };
@@ -33,6 +33,7 @@ use super::{
     builder::{PreToolIoHook, SessionCoordinatorBuilder, SessionCoordinatorConfig},
     compaction::{CompactionPolicyConfig, CompactionSummarizer, HandoffCompactionHook},
     contribution_blobs::ContributionBlobLoader,
+    daemon_lease::DaemonSessionLease,
     events::ObserverLosses,
     late_evidence::LateEvidence,
     request_plan::project_message,
@@ -102,8 +103,10 @@ pub struct SessionCoordinator {
     pub(super) epochs: LiveEpochFence,
     pub(super) writer_lease_epoch: LeaseEpoch,
     pub(super) observed_rev: u64,
+    pub(super) daemon_lease: Option<DaemonSessionLease>,
 
     pub(super) memory: Option<Arc<dyn MemorySystem>>,
+    pub(super) local_memory: Option<Arc<LocalMemorySystem>>,
     pub(super) contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
     pub(super) planner: PromptPlanner,
     pub(super) provider: Arc<dyn Provider>,
@@ -165,6 +168,15 @@ pub struct SessionCoordinator {
 }
 
 impl SessionCoordinator {
+    /// Explicitly release any active `oms-daemon` session lease held by this coordinator and
+    /// stop its background heartbeat task.
+    pub async fn release_daemon_lease(&mut self) -> Result<(), RuntimeError> {
+        if let Some(lease) = self.daemon_lease.take() {
+            lease.release().await?;
+        }
+        Ok(())
+    }
+
     /// Wall-clock unix millisecond timestamp clamped above any prior in-session memory erasure
     /// floor so rapid post-erasure turns never collide with `erased_at` in the same millisecond.
     pub(super) fn current_timestamp_unix_ms(&self) -> u64 {

@@ -1,5 +1,5 @@
-//! Operational runtime profile build manifest, workspace Cargo profile spec, and domain-separated
-//! workspace TCB digest verification (`ProfileBuildKind::OperationalRuntime`).
+//! Runtime linkage-probe build manifest, workspace Cargo profile spec, and domain-separated
+//! transitive workspace TCB digest verification (`ProfileKind::RuntimeLinkageProbe`).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,9 +18,20 @@ use crate::{
     attestation::{TcbBuildAttestation, canonical_json_bytes},
     error::ProfileBuildError,
     opt_in::TcbOptInManifest,
-    spec::{ProfileBuildKind, ProfileSpec, ProfileTransport},
+    spec::{ProfileKind, ProfileSpec, ProfileTransport},
     tcb_audit::sha256_hex,
 };
+
+/// Direct core workspace crates always linked into a [`ProfileKind::RuntimeLinkageProbe`] bundle.
+const REQUIRED_LINKAGE_PROBE_DIRECT_CORE_CRATES: &[&str] = &[
+    "oms-contracts",
+    "oms-sdk",
+    "oms-runtime",
+    "oms-storage-sqlite",
+    "oms-memory-local",
+    "oms-security-runtime",
+    "oms-daemon",
+];
 
 /// Schema version for `OPERATIONAL_RUNTIME_MANIFEST.json`.
 pub const OPERATIONAL_MANIFEST_SCHEMA_VERSION: &str = "0.1.0";
@@ -67,17 +78,16 @@ pub struct OperationalSlotRecord {
     pub bundled_rel_path: Option<String>,
 }
 
-/// Complete validated operational runtime build manifest (`OPERATIONAL_RUNTIME_MANIFEST.json`)
-/// binding Cargo workspace profile dependencies, slot wiring, Verus kernel digest, and
-/// domain-separated `workspace_tcb_digest` (which is cryptographically signed inside
-/// `TCB_BUILD_ATTESTATION.json`).
+/// Complete validated runtime linkage-probe build manifest (`OPERATIONAL_RUNTIME_MANIFEST.json`)
+/// binding Cargo workspace profile dependencies, slot wiring, Verus kernel digest, transitive
+/// workspace TCB crate digests, and domain-separated `workspace_tcb_digest` (which is
+/// cryptographically signed inside `TCB_BUILD_ATTESTATION.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationalRuntimeBuildManifest {
     pub manifest_schema_version: String,
-    pub build_kind: ProfileBuildKind,
+    pub build_kind: ProfileKind,
     pub profile_name: String,
     pub binary_name: String,
-    pub interactive_agent_loop: bool,
     pub attestation_sha256: String,
     pub verus_kernel_tree_sha256: String,
     pub workspace_tcb_digest: String,
@@ -92,7 +102,6 @@ struct WorkspaceTcbDigestPayload<'a> {
     build_kind: &'a str,
     profile_name: &'a str,
     binary_name: &'a str,
-    interactive_agent_loop: bool,
     verus_kernel_tree_sha256: &'a str,
     core_tcb_crates: &'a BTreeMap<String, String>,
     cargo_profile_spec: &'a WorkspaceCargoProfileSpec,
@@ -113,7 +122,6 @@ impl OperationalRuntimeBuildManifest {
             build_kind: self.build_kind.as_str(),
             profile_name: &self.profile_name,
             binary_name: &self.binary_name,
-            interactive_agent_loop: self.interactive_agent_loop,
             verus_kernel_tree_sha256: &self.verus_kernel_tree_sha256,
             core_tcb_crates: &self.core_tcb_crates,
             cargo_profile_spec: &self.cargo_profile_spec,
@@ -133,23 +141,25 @@ impl OperationalRuntimeBuildManifest {
     pub fn verify(&self, attestation: &TcbBuildAttestation) -> Result<(), ProfileBuildError> {
         if self.manifest_schema_version != OPERATIONAL_MANIFEST_SCHEMA_VERSION {
             return Err(ProfileBuildError::AttestationVerificationFailed(format!(
-                "unsupported operational manifest schema `{}`",
+                "unsupported runtime linkage-probe manifest schema `{}`",
                 self.manifest_schema_version
             )));
         }
-        if self.build_kind != ProfileBuildKind::OperationalRuntime {
+        if self.build_kind != ProfileKind::RuntimeLinkageProbe {
             return Err(ProfileBuildError::AttestationVerificationFailed(
-                "operational runtime manifest must declare OperationalRuntime build_kind"
-                    .to_owned(),
-            ));
-        }
-        if self.interactive_agent_loop {
-            return Err(ProfileBuildError::AttestationVerificationFailed(
-                "operational linkage-probe manifest must not claim interactive_agent_loop = true"
+                "runtime linkage-probe manifest must declare RuntimeLinkageProbe build_kind"
                     .to_owned(),
             ));
         }
         validate_cargo_profile_spec(&self.cargo_profile_spec, &self.binary_name)?;
+
+        for (crate_name, digest_hex) in &self.core_tcb_crates {
+            ArtifactDigest::from_hex(digest_hex).map_err(|error| {
+                ProfileBuildError::AttestationVerificationFailed(format!(
+                    "malformed core_tcb_crates digest for `{crate_name}`: {error}"
+                ))
+            })?;
+        }
 
         ArtifactDigest::from_hex(&self.workspace_tcb_digest).map_err(|error| {
             ProfileBuildError::AttestationVerificationFailed(format!(
@@ -175,17 +185,27 @@ impl OperationalRuntimeBuildManifest {
             || self.verus_kernel_tree_sha256 != attestation.verus_kernel_tree_sha256
             || self.profile_name != attestation.profile_name
             || self.binary_name != attestation.binary_name
-            || attestation.profile_kind != ProfileBuildKind::OperationalRuntime.as_str()
+            || attestation.profile_kind != ProfileKind::RuntimeLinkageProbe.as_str()
         {
             return Err(ProfileBuildError::AttestationVerificationFailed(
-                "operational runtime manifest does not match TCB_BUILD_ATTESTATION.json".to_owned(),
+                "runtime linkage-probe manifest does not match TCB_BUILD_ATTESTATION.json"
+                    .to_owned(),
             ));
         }
 
-        // Cross-check `core_tcb_crates` verbatim against `attestation.core_tcb_crates`.
+        // Cross-check `core_tcb_crates` verbatim against `attestation.core_tcb_crates` and verify
+        // the Verus kernel entry matches `verus_kernel_tree_sha256`.
         if self.core_tcb_crates != attestation.core_tcb_crates {
             return Err(ProfileBuildError::AttestationVerificationFailed(
-                "operational runtime manifest core_tcb_crates does not match attestation"
+                "runtime linkage-probe manifest core_tcb_crates does not match attestation"
+                    .to_owned(),
+            ));
+        }
+        if self.core_tcb_crates.get("oms-kernel").map(String::as_str)
+            != Some(self.verus_kernel_tree_sha256.as_str())
+        {
+            return Err(ProfileBuildError::AttestationVerificationFailed(
+                "runtime linkage-probe manifest core_tcb_crates `oms-kernel` does not match verus_kernel_tree_sha256"
                     .to_owned(),
             ));
         }
@@ -197,33 +217,55 @@ impl OperationalRuntimeBuildManifest {
         actual_slots.sort();
         if actual_slots != expected_slots {
             return Err(ProfileBuildError::AttestationVerificationFailed(
-                "operational runtime manifest slots do not match attested modules".to_owned(),
+                "runtime linkage-probe manifest slots do not match attested modules".to_owned(),
             ));
         }
 
-        // Cross-check `cargo_profile_spec.workspace_path_dependencies` keys against the exact set
-        // of linked core crates (excluding `oms-kernel`, which is audited as Verus kernel tree)
-        // plus attested static TCB crates.
-        let mut expected_dep_crates: BTreeSet<String> = attestation
-            .core_tcb_crates
-            .keys()
-            .filter(|name| name.as_str() != "oms-kernel")
-            .cloned()
-            .collect();
-        for static_rec in &attestation.static_tcb_crates {
-            expected_dep_crates.insert(static_rec.crate_name.clone());
-        }
-        let actual_dep_crates: BTreeSet<String> = self
+        // Cross-check `cargo_profile_spec.workspace_path_dependencies` against attested crates:
+        // - `core_tcb_crates` includes BOTH direct core crates and transitively discovered local
+        //   path-dependency crates (e.g. `oms-confinement`, `oms-store`, `oms-wire`).
+        // - Every required direct core crate and every attested static TCB crate MUST be declared
+        //   in `cargo_profile_spec.workspace_path_dependencies`.
+        // - Every dependency declared in `cargo_profile_spec.workspace_path_dependencies` MUST be
+        //   attested in `core_tcb_crates` or `static_tcb_crates` (zero unattested direct deps).
+        let actual_dep_crates: BTreeSet<&str> = self
             .cargo_profile_spec
             .workspace_path_dependencies
             .keys()
-            .cloned()
+            .map(String::as_str)
             .collect();
-        if actual_dep_crates != expected_dep_crates {
-            return Err(ProfileBuildError::AttestationVerificationFailed(
-                "operational runtime manifest cargo_profile_spec dependencies do not match attested crate set"
-                    .to_owned(),
-            ));
+
+        for &required_core in REQUIRED_LINKAGE_PROBE_DIRECT_CORE_CRATES {
+            if !attestation.core_tcb_crates.contains_key(required_core)
+                || !actual_dep_crates.contains(required_core)
+            {
+                return Err(ProfileBuildError::AttestationVerificationFailed(format!(
+                    "runtime linkage-probe manifest is missing required core crate `{required_core}`"
+                )));
+            }
+        }
+
+        let mut attested_crates: BTreeSet<&str> = attestation
+            .core_tcb_crates
+            .keys()
+            .filter(|name| name.as_str() != "oms-kernel")
+            .map(String::as_str)
+            .collect();
+        for static_rec in &attestation.static_tcb_crates {
+            attested_crates.insert(static_rec.crate_name.as_str());
+            if !actual_dep_crates.contains(static_rec.crate_name.as_str()) {
+                return Err(ProfileBuildError::AttestationVerificationFailed(format!(
+                    "attested static TCB crate `{}` is missing from cargo_profile_spec dependencies",
+                    static_rec.crate_name
+                )));
+            }
+        }
+        for dep_crate in &actual_dep_crates {
+            if !attested_crates.contains(dep_crate) {
+                return Err(ProfileBuildError::AttestationVerificationFailed(format!(
+                    "cargo_profile_spec dependency `{dep_crate}` is not present in attested TCB crate set"
+                )));
+            }
         }
 
         Ok(())
@@ -331,14 +373,14 @@ fn expected_slots_from_attestation(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationalProfileReport {
     pub assembled: AssembledProfileReport,
-    pub build_kind: ProfileBuildKind,
+    pub build_kind: ProfileKind,
     pub manifest_path: PathBuf,
     pub manifest: OperationalRuntimeBuildManifest,
 }
 
-/// Assemble a validated [`ProfileBuildKind::OperationalRuntime`] workspace Cargo profile crate,
+/// Assemble a validated [`ProfileKind::RuntimeLinkageProbe`] workspace Cargo profile crate,
 /// signed `TCB_BUILD_ATTESTATION.json`, and `OPERATIONAL_RUNTIME_MANIFEST.json` with deterministic
-/// domain-separated `workspace_tcb_digest`.
+/// domain-separated transitive `workspace_tcb_digest`.
 pub fn assemble_operational_runtime_profile(
     profile: &ProfileSpec,
     opt_in: &TcbOptInManifest,
@@ -350,7 +392,7 @@ pub fn assemble_operational_runtime_profile(
         profile,
         opt_in,
         &clean_output_dir,
-        ProfileBuildKind::OperationalRuntime,
+        ProfileKind::RuntimeLinkageProbe,
         options,
     )?;
     let manifest_path = clean_output_dir.join(OPERATIONAL_MANIFEST_FILENAME);
@@ -379,7 +421,7 @@ pub fn assemble_operational_runtime_profile(
         })?;
     if bounded.truncated {
         return Err(ProfileBuildError::AttestationVerificationFailed(format!(
-            "operational runtime manifest exceeds maximum size ({MAX_OPERATIONAL_MANIFEST_BYTES} bytes)"
+            "runtime linkage-probe manifest exceeds maximum size ({MAX_OPERATIONAL_MANIFEST_BYTES} bytes)"
         )));
     }
     let raw_manifest = String::from_utf8(bounded.bytes).map_err(|error| {
@@ -389,7 +431,7 @@ pub fn assemble_operational_runtime_profile(
     manifest.verify(&assembled.attestation)?;
     Ok(OperationalProfileReport {
         assembled,
-        build_kind: ProfileBuildKind::OperationalRuntime,
+        build_kind: ProfileKind::RuntimeLinkageProbe,
         manifest_path,
         manifest,
     })

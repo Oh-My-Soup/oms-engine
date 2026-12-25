@@ -1,11 +1,11 @@
 //! JSONL v4 records, and validation of a complete v4 document.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oms_contracts::{
     BlobRef, BranchId, CanonicalMessage, ContentDigest, ContractError, DeliveryState,
-    ExecutionContextScope, InjectionReceipt, JournalEntry, RetentionRecord, RetentionStatus,
-    SESSION_SCHEMA_VERSION, SessionHeader,
+    ExecutionContextScope, InjectionReceipt, JournalEntry, MAX_SESSION_NOTES, RetentionRecord,
+    RetentionStatus, SESSION_SCHEMA_VERSION, SessionHeader, SessionNote,
 };
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,7 @@ pub(super) const V4_INJECTION_RECEIPT_TYPE: &str = "oms_injection_receipt_v4";
 pub(super) const V4_RETENTION_RECORD_TYPE: &str = "oms_retention_record_v4";
 pub(super) const V4_JOURNAL_ENTRY_TYPE: &str = "oms_journal_entry_v4";
 pub(super) const V4_REPLAY_ATTACHMENT_TYPE: &str = "oms_replay_attachment_v4";
+pub(super) const V4_SESSION_NOTE_TYPE: &str = "oms_session_note_v4";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct V4HeaderEnvelope {
@@ -71,7 +72,10 @@ pub(super) struct V4BlobLine {
     pub(super) blob_ref: BlobRef,
     pub(super) sha256_hex: String,
     pub(super) scopes: Vec<String>,
-    pub(super) bytes_hex: String,
+    /// Inline lowercase hex bytes for standalone JSONL v4 exports and legacy archives.
+    /// Omitted inside portable archives where blob bytes live once under `blobs/<sha256>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) bytes_hex: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +140,14 @@ pub(super) struct V4ReplayAttachmentLine {
     pub(super) record: StoredReplayAttachment,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct V4SessionNoteLine {
+    #[serde(rename = "type")]
+    pub(super) record_type: String,
+    pub(super) schema_version: u32,
+    pub(super) note: SessionNote,
+}
+
 #[derive(Debug)]
 pub(crate) struct ParsedV4Document {
     pub(crate) envelope: V4HeaderEnvelope,
@@ -145,9 +157,17 @@ pub(crate) struct ParsedV4Document {
     pub(super) retention_records: Vec<V4RetentionRecordLine>,
     pub(super) journal_entries: Vec<V4JournalEntryLine>,
     pub(super) replay_attachments: Vec<StoredReplayAttachment>,
+    pub(super) session_notes: Vec<SessionNote>,
 }
 
 pub(crate) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
+    parse_and_validate_v4_with_external_blobs(jsonl_v4, None)
+}
+
+pub(crate) fn parse_and_validate_v4_with_external_blobs(
+    jsonl_v4: &str,
+    external_blobs: Option<&BTreeMap<String, Vec<u8>>>,
+) -> Result<ParsedV4Document, SdkError> {
     let mut non_empty_lines: Vec<(usize, &str)> = Vec::new();
     for (idx, raw_line) in jsonl_v4.split('\n').enumerate() {
         let line_no = idx + 1;
@@ -231,6 +251,8 @@ pub(crate) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
     let mut journal_entries: Vec<V4JournalEntryLine> = Vec::new();
     let mut prev_journal_seq: u64 = 0;
     let mut replay_attachments: Vec<StoredReplayAttachment> = Vec::new();
+    let mut session_notes: Vec<SessionNote> = Vec::new();
+    let mut seen_note_ids: HashSet<String> = HashSet::new();
 
     for &(line_no, raw) in record_lines {
         let obj = parse_json_object(line_no, raw)?;
@@ -261,13 +283,36 @@ pub(crate) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
                     }
                     .into());
                 }
-                let bytes = hex::decode(&blob_line.bytes_hex).map_err(|error| {
-                    JsonlMigrationError::InvalidFormat {
+                let expected_digest = ContentDigest::from_hex(&blob_line.sha256_hex)?;
+                let bytes = if let Some(raw_hex) = &blob_line.bytes_hex {
+                    hex::decode(raw_hex).map_err(|error| JsonlMigrationError::InvalidFormat {
                         line: line_no,
                         reason: format!("invalid hex in `bytes_hex`: {error}"),
-                    }
-                })?;
-                let expected_digest = ContentDigest::from_hex(&blob_line.sha256_hex)?;
+                    })?
+                } else {
+                    let Some(ext_map) = external_blobs else {
+                        return Err(JsonlMigrationError::InvalidFormat {
+                            line: line_no,
+                            reason: format!(
+                                "blob `{}` omits inline `bytes_hex` and no external archive blobs were provided",
+                                blob_line.blob_ref
+                            ),
+                        }
+                        .into());
+                    };
+                    let Some(ext_bytes) = ext_map.get(expected_digest.as_hex()) else {
+                        return Err(JsonlMigrationError::InvalidFormat {
+                            line: line_no,
+                            reason: format!(
+                                "blob `{}` (`blobs/{}`) is missing from external archive blobs",
+                                blob_line.blob_ref,
+                                expected_digest.as_hex()
+                            ),
+                        }
+                        .into());
+                    };
+                    ext_bytes.clone()
+                };
                 let (canonical_ref, computed_hex) =
                     verify_digest_and_blob_ref(&expected_digest, &bytes)?;
                 if canonical_ref != blob_line.blob_ref {
@@ -279,6 +324,20 @@ pub(crate) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
                         ),
                     }
                     .into());
+                }
+                if blob_line.bytes_hex.is_some() {
+                    if let Some(ext_bytes) = external_blobs.and_then(|map| map.get(&computed_hex)) {
+                        if ext_bytes != &bytes {
+                            return Err(JsonlMigrationError::InvalidFormat {
+                                line: line_no,
+                                reason: format!(
+                                    "inline `bytes_hex` for blob `{}` does not match external archive bytes",
+                                    blob_line.blob_ref
+                                ),
+                            }
+                            .into());
+                        }
+                    }
                 }
                 blob_hex_by_ref
                     .insert(blob_line.blob_ref.as_str().to_owned(), computed_hex.clone());
@@ -506,6 +565,31 @@ pub(crate) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
                 replay_attachments.push(line.record);
             }
 
+            V4_SESSION_NOTE_TYPE => {
+                let line: V4SessionNoteLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!("invalid `{V4_SESSION_NOTE_TYPE}` record: {error}"),
+                    }
+                })?;
+                line.note.validate()?;
+                if !seen_note_ids.insert(line.note.id.as_str().to_owned()) {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!("duplicate session note `{}`", line.note.id),
+                    }
+                    .into());
+                }
+                if session_notes.len() >= MAX_SESSION_NOTES {
+                    return Err(SdkError::Contract(ContractError::SchemaLimitExceeded {
+                        field: "session_notes",
+                        max: MAX_SESSION_NOTES,
+                        actual: session_notes.len().saturating_add(1),
+                    }));
+                }
+                session_notes.push(line.note);
+            }
+
             other => {
                 return Err(JsonlMigrationError::InvalidFormat {
                     line: line_no,
@@ -595,5 +679,6 @@ pub(crate) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
         retention_records,
         journal_entries,
         replay_attachments,
+        session_notes,
     })
 }

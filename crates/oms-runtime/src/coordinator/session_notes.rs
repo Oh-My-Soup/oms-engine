@@ -7,8 +7,6 @@
 //! - Atomic [`StorageFence`] write-lease + `MoveState::Active` fencing on all mutating CRUD
 //!   operations (`R13`/`R14`).
 
-mod scrubber;
-
 use std::fmt::Write as _;
 
 use oms_contracts::{
@@ -17,11 +15,12 @@ use oms_contracts::{
     PromptRegion, PublisherId, SessionId, SessionNote, SessionNoteId, StorageFence,
     StoreTrustRootId, TargetTriple, TrustClass,
 };
-use oms_security_runtime::StreamingLiteralRedactor;
+use oms_security_runtime::{
+    GENERIC_REDACTION_SENTINEL, StreamingLiteralRedactor, scrub_generic_secret_patterns,
+};
 use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 use semver::Version;
 
-use self::scrubber::{REDACTED_MARKER, scrub_generic_secret_patterns};
 use super::session::SessionCoordinator;
 use crate::error::RuntimeError;
 
@@ -66,14 +65,14 @@ impl SessionNotesStore {
             }
             None => input.to_owned(),
         };
-        scrub_generic_secret_patterns(&after_literals)
+        scrub_generic_secret_patterns(&after_literals).0
     }
 
     fn redact_note(&self, note: &SessionNote) -> Result<SessionNote, RuntimeError> {
         let raw_id = self.redact_text(note.id.as_str());
         let bounded_id = truncate_utf8_trimmed(&raw_id, MAX_BOUNDED_ID_LEN);
         let safe_id = if bounded_id.is_empty() {
-            REDACTED_MARKER.to_owned()
+            GENERIC_REDACTION_SENTINEL.to_owned()
         } else {
             bounded_id
         };
@@ -82,7 +81,7 @@ impl SessionNotesStore {
         let raw_body = self.redact_text(&note.body);
         let bounded_body = truncate_utf8(&raw_body, MAX_SESSION_NOTE_BODY_BYTES);
         let safe_body = if bounded_body.trim().is_empty() {
-            REDACTED_MARKER.to_owned()
+            GENERIC_REDACTION_SENTINEL.to_owned()
         } else {
             bounded_body
         };

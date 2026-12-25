@@ -20,7 +20,9 @@ pub mod account_tag;
 pub mod credential_bounds;
 pub mod epochs;
 pub mod fs_broker;
+pub mod generic_redactor;
 pub mod http_broker;
+pub mod project_scope;
 pub mod redactor;
 
 pub use account_tag::account_tag;
@@ -31,10 +33,15 @@ pub use fs_broker::{
     DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_WRITE_BYTES, DEFAULT_WORKSPACE_HANDLE, MAX_EXTRA_ROOTS,
     MAX_GLOB_RESULTS, MAX_GREP_FILES_SCANNED, MAX_GREP_MATCHES, RootRegistrationPolicy,
 };
+pub use generic_redactor::{GENERIC_REDACTION_SENTINEL, scrub_generic_secret_patterns};
 pub use http_broker::{
     BrokerSecretEntry, DEFAULT_CREDENTIAL_HEADER, DEFAULT_MAX_REDIRECTS,
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_MS, ScopedHttpCredentialBroker, canonical_origin,
     parse_canonical_origin, path_matches_prefixes,
+};
+pub use project_scope::{
+    canonicalize_project_root, normalize_raw_project_root, project_context_scope,
+    relocate_context_scope, relocate_nested_path,
 };
 pub use redactor::{
     DEFAULT_MAX_PATTERN_BYTES, MAX_PROTECTED_SECRET_BYTES, MIN_REDACTED_KEY_BYTES, ProtectedSecret,

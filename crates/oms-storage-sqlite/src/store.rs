@@ -75,6 +75,7 @@ pub use retention::ScopedRetentionRecord;
 pub use session_management::{
     DeletedSessionReport, EntryLabel, MAX_SESSION_LABEL_BYTES, ResetBoundary,
 };
+pub(crate) use session_notes::{insert_session_note_strict_tx, load_session_notes_conn};
 pub use session_refs::{SessionRefCandidate, SessionRefError};
 pub use session_summaries::{BranchSummary, SessionSummary};
 pub use transfer::{

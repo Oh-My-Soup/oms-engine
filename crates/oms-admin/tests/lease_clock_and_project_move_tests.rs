@@ -21,7 +21,8 @@ use std::{
 };
 
 use oms_admin::{
-    gc_commands::run_gc_with_daemon, project_move_commands::move_project,
+    gc_commands::{run_gc, run_gc_with_daemon},
+    project_move_commands::move_project,
     session_transfer_commands::inspect_session_leases,
 };
 use oms_contracts::{
@@ -137,9 +138,36 @@ async fn gc_and_lease_inspection_honor_live_daemon_leases_across_restart() {
 
     let gc_opts = GarbageCollectOptions {
         dry_run: false,
-        archive_older_than_days: Some(1),
+        delete_older_than_days: Some(1),
         ..GarbageCollectOptions::default()
     };
+    // Without a live daemon socket, destructive GC options MUST be refused fail-closed.
+    assert!(
+        run_gc(&data_dir, &gc_opts, false).is_err(),
+        "run_gc must refuse delete_older_than_days without a daemon"
+    );
+    assert!(
+        run_gc_with_daemon(&data_dir, &gc_opts, None, false)
+            .await
+            .is_err(),
+        "run_gc_with_daemon must refuse delete_older_than_days when daemon_socket is None"
+    );
+    let strip_opts = GarbageCollectOptions {
+        dry_run: false,
+        strip_replay_payloads: true,
+        ..GarbageCollectOptions::default()
+    };
+    assert!(
+        run_gc(&data_dir, &strip_opts, false).is_err(),
+        "run_gc must refuse strip_replay_payloads without a daemon"
+    );
+    assert!(
+        run_gc_with_daemon(&data_dir, &strip_opts, None, false)
+            .await
+            .is_err(),
+        "run_gc_with_daemon must refuse strip_replay_payloads when daemon_socket is None"
+    );
+
     let gc_report = run_gc_with_daemon(
         &data_dir,
         &gc_opts,
@@ -149,7 +177,7 @@ async fn gc_and_lease_inspection_honor_live_daemon_leases_across_restart() {
     .await
     .unwrap();
     assert_eq!(
-        gc_report.archived_sessions_pruned, 0,
+        gc_report.deleted_sessions, 0,
         "hydrated live daemon-leased session must remain protected from GC after restart"
     );
 

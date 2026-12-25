@@ -73,12 +73,14 @@ impl SessionCoordinator {
 
         let stream_heal_config = self.turn_recovery_policy.stream_heal_config;
         let thinking_loop_config = self.turn_recovery_policy.thinking_loop_config;
+        let first_event_timeout = self.turn_recovery_policy.first_event_timeout;
         let stream_stall_timeout = self.turn_recovery_policy.stream_stall_timeout;
 
         let forwarder = tokio::spawn(async move {
             let mut healer = stream_heal_config.map(StreamMarkupHealer::with_config);
             let mut loop_detector = thinking_loop_config.map(ThinkingLoopDetector::new);
             let mut aborted = false;
+            let mut received_first_event = false;
 
             let publish_text = |delta: String| {
                 if !delta.is_empty() {
@@ -109,7 +111,12 @@ impl SessionCoordinator {
             };
 
             loop {
-                let next_ev = match stream_stall_timeout {
+                let active_timeout = if received_first_event {
+                    stream_stall_timeout
+                } else {
+                    first_event_timeout
+                };
+                let next_ev = match active_timeout {
                     Some(timeout) => {
                         tokio::select! {
                             biased;
@@ -122,14 +129,22 @@ impl SessionCoordinator {
                                 Err(_elapsed) => {
                                     stalled_writer.store(true, Ordering::Release);
                                     aborted = true;
+                                    let message = if received_first_event {
+                                        format!(
+                                            "provider stream stalled for {}ms without emitting events",
+                                            timeout.as_millis()
+                                        )
+                                    } else {
+                                        format!(
+                                            "provider stream timed out waiting for first event after {}ms",
+                                            timeout.as_millis()
+                                        )
+                                    };
                                     publish_event(
                                         &event_tx,
                                         EngineEvent::Warning {
                                             code: "STREAM_STALL_DETECTED".to_owned(),
-                                            message: format!(
-                                                "provider stream stalled for {}ms without emitting events",
-                                                timeout.as_millis()
-                                            ),
+                                            message,
                                         },
                                     );
                                     internal_abort_writer.notify_one();
@@ -193,6 +208,8 @@ impl SessionCoordinator {
                     }
                     break;
                 };
+
+                received_first_event = true;
 
                 match ev {
                     ProviderEvent::RequestAcknowledged {

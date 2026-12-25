@@ -19,7 +19,8 @@ use crate::{
     },
     store::{
         SqliteSessionStore, advance_id_counters_tx, insert_replay_attachment_tx,
-        persist_verified_blob_tx, validate_id_counters, verify_blob_persisted_tx,
+        insert_session_note_strict_tx, persist_verified_blob_tx, validate_id_counters,
+        verify_blob_persisted_tx,
     },
 };
 
@@ -243,6 +244,9 @@ impl SqliteSessionStore {
 
         for stored in &parsed.replay_attachments {
             insert_replay_attachment_tx(&tx, session_id, stored)?;
+        }
+        for note in &parsed.session_notes {
+            insert_session_note_strict_tx(&tx, session_id_i64, note)?;
         }
         if let Some(counters) = parsed.envelope.id_counters {
             validate_id_counters(counters)?;

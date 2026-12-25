@@ -16,7 +16,7 @@ use crate::{
     coordination::{MutexLeaseRecord, TranscriptIndexEntry},
     error::{DaemonError, DaemonErrorCode},
     leases::{LeaseHolder, MoveState, SessionLeaseRecord},
-    proc_supervisor::{ProcUnitSnapshot, ProcUnitSpec},
+    proc_supervisor::ProcUnitSnapshot,
     slots::{SlotGrant, SlotLaneSnapshot},
 };
 
@@ -97,9 +97,6 @@ pub enum DaemonRequest {
         credential_id: String,
     },
     LeaseList,
-    ProcStart {
-        spec: ProcUnitSpec,
-    },
     ProcList,
     ProcInspect {
         unit_id: String,

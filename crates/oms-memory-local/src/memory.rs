@@ -2,11 +2,14 @@
 //! scoped per [`ExecutionContextScope`] (RFC-0001 §4.4 Slot 2).
 
 mod database;
+mod deletion;
 mod maintenance;
+pub(crate) mod output_files;
 mod project_move;
 mod retention;
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -14,7 +17,6 @@ use std::{
 use async_trait::async_trait;
 use database::{
     configure_and_init, harden_sqlite_db_files, prepare_private_sqlite_file, sqlite_err,
-    truncate_wal,
 };
 pub(crate) use maintenance::Phase2NoteIdentity;
 pub use maintenance::{MemoryDiagnosticsReport, MemoryIndexRebuildReport, MemoryMaintenanceStats};
@@ -50,6 +52,7 @@ pub struct MemoryNote {
 #[derive(Clone)]
 pub struct LocalMemorySystem {
     conn: Arc<Mutex<Connection>>,
+    output_dirs: Arc<Mutex<BTreeSet<PathBuf>>>,
     identity: ModuleIdentity,
     trust_class: TrustClass,
 }
@@ -117,6 +120,7 @@ impl LocalMemorySystem {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            output_dirs: Arc::new(Mutex::new(BTreeSet::new())),
             identity,
             trust_class,
         })
@@ -140,6 +144,7 @@ impl LocalMemorySystem {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            output_dirs: Arc::new(Mutex::new(BTreeSet::new())),
             identity,
             trust_class,
         })
@@ -469,95 +474,6 @@ impl LocalMemorySystem {
         }
         Ok(contributions)
     }
-
-    fn delete_scope_sync(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
-        let skey = scope_key(scope);
-        let scope_json = serde_json::to_string(scope)
-            .map_err(|error| SdkError::Internal(format!("failed to serialize scope: {error}")))?;
-        let deleted_at_i64 = u64_to_i64(now_unix_ms(), "deleted_at")?;
-
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_err)?;
-
-        // Cover any retained exchange timestamps already persisted in this scope (e.g. a rapid
-        // post-erasure turn stamped at `erased_at + 1` within the same wall-clock millisecond).
-        let max_scope_created: Option<i64> = tx
-            .query_row(
-                "SELECT MAX(MAX(retained_at, COALESCE(CAST(json_extract(record_json, '$.created_at_unix_ms') AS INTEGER), 0)))
-                 FROM retained_exchanges WHERE scope_key = ?1",
-                params![skey],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_err)?;
-        let mut deleted_at_i64 = deleted_at_i64.max(max_scope_created.unwrap_or(0));
-
-        tx.execute(
-            "DELETE FROM memory_notes WHERE scope_key = ?1",
-            params![skey],
-        )
-        .map_err(sqlite_err)?;
-        tx.execute(
-            "DELETE FROM retained_exchanges WHERE scope_key = ?1",
-            params![skey],
-        )
-        .map_err(sqlite_err)?;
-
-        if let ExecutionContextScope::Session {
-            session_id,
-            branch_id,
-        } = scope
-        {
-            let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-            let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
-            let max_session_created: Option<i64> = tx
-                .query_row(
-                    "SELECT MAX(MAX(retained_at, COALESCE(CAST(json_extract(record_json, '$.created_at_unix_ms') AS INTEGER), 0)))
-                     FROM retained_exchanges WHERE session_id = ?1 AND branch_id = ?2",
-                    params![sid_i64, bid_i64],
-                    |row| row.get(0),
-                )
-                .map_err(sqlite_err)?;
-            deleted_at_i64 = deleted_at_i64.max(max_session_created.unwrap_or(0));
-            tx.execute(
-                "DELETE FROM retained_exchanges WHERE session_id = ?1 AND branch_id = ?2",
-                params![sid_i64, bid_i64],
-            )
-            .map_err(sqlite_err)?;
-            tx.execute(
-                "DELETE FROM memory_rollouts WHERE session_id = ?1 AND branch_id = ?2",
-                params![sid_i64, bid_i64],
-            )
-            .map_err(sqlite_err)?;
-        }
-
-        tx.execute(
-            "INSERT INTO deleted_scopes (scope_key, scope_json, deleted_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(scope_key) DO UPDATE
-                 SET deleted_at = MAX(deleted_scopes.deleted_at, excluded.deleted_at)",
-            params![skey, scope_json, deleted_at_i64],
-        )
-        .map_err(sqlite_err)?;
-        // The clock can have been set back since the last deletion, which must stay in force.
-        // Advance `erasure_gen` monotonically so even same-millisecond repeated erasures are
-        // detected by in-flight async Phase 2 consolidation checks.
-        tx.execute(
-            "INSERT INTO scope_erasures (scope_key, erased_at, erasure_gen) VALUES (?1, ?2, 1)
-             ON CONFLICT(scope_key) DO UPDATE
-                 SET erased_at = MAX(scope_erasures.erased_at, excluded.erased_at),
-                     erasure_gen = scope_erasures.erasure_gen + 1",
-            params![skey, deleted_at_i64],
-        )
-        .map_err(sqlite_err)?;
-
-        maintenance::remove_scope_index_tx(&tx, &skey)?;
-        prune_orphaned_blobs_tx(&tx)?;
-
-        tx.commit().map_err(sqlite_err)?;
-        truncate_wal(&conn)
-    }
 }
 
 #[async_trait]
@@ -600,7 +516,7 @@ impl MemorySystem for LocalMemorySystem {
     async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
         let mem = self.clone();
         let scope = scope.clone();
-        tokio::task::spawn_blocking(move || mem.delete_scope_sync(&scope))
+        tokio::task::spawn_blocking(move || mem.delete_scope_sync(&scope).map(|_| ()))
             .await
             .map_err(|error| SdkError::Internal(format!("memory blocking task failed: {error}")))?
     }

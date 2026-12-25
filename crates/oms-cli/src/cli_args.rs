@@ -465,6 +465,10 @@ pub(crate) struct RunArgs {
     /// Automatically approve interactive approval prompts via `AutoApproveTrustedChannel`.
     #[arg(long)]
     pub(crate) auto_approve: bool,
+    /// Optional `oms-daemon` socket path for claiming an exclusive session lease during the run
+    /// (auto-discovered from the default per-user daemon socket when running).
+    #[arg(long)]
+    pub(crate) daemon_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]

@@ -679,10 +679,6 @@ async fn dispatch_request(
             records: services.leases.list_leases(),
             server_now_unix_ms: Some(now),
         }),
-        DaemonRequest::ProcStart { spec } => services
-            .proc_units
-            .start_unit_ipc(spec)
-            .map(DaemonResponse::ProcUnitStatus),
         DaemonRequest::ProcList => Ok(DaemonResponse::ProcUnitsListed {
             units: services.proc_units.list_units(),
         }),

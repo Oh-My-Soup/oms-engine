@@ -12,13 +12,12 @@ mod redaction;
 
 use std::{
     fmt::Write as _,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{BranchId, ContentDigest, ExecutionContextScope, SessionId};
-use oms_platform_user::private;
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
 
@@ -27,14 +26,14 @@ pub use self::redaction::{
 };
 use crate::memory::{
     LocalMemorySystem, MemoryDiagnosticsReport, MemoryIndexRebuildReport, MemoryMaintenanceStats,
-    MemoryNote, Phase2NoteIdentity, scope_key,
+    MemoryNote, Phase2NoteIdentity, output_files, scope_key,
 };
 
 /// Canonical filename for consolidated long-term memory markdown.
-pub const MEMORY_MD_FILENAME: &str = "MEMORY.md";
+pub const MEMORY_MD_FILENAME: &str = output_files::MEMORY_MD_FILENAME;
 
 /// Canonical filename for consolidated distilled lessons markdown.
-pub const LEARNED_MD_FILENAME: &str = "learned.md";
+pub const LEARNED_MD_FILENAME: &str = output_files::LEARNED_MD_FILENAME;
 
 /// Hard upper bound on Phase 1 rollouts processed per consolidation pass (`CS-37`).
 pub const MAX_ROLLOUTS_PER_PASS: usize = 64;
@@ -232,14 +231,21 @@ impl std::fmt::Debug for LocalMemoryConsolidator {
 
 impl LocalMemoryConsolidator {
     /// Construct a consolidator using a pluggable [`MemorySummarizer`].
+    ///
+    /// Automatically registers `output_dir` on `memory` (best-effort if the directory does not
+    /// exist yet) so scope deletions also clean up `MEMORY.md` and `learned.md` on disk.
     pub fn new(
         memory: LocalMemorySystem,
         output_dir: impl Into<PathBuf>,
         summarizer: Arc<dyn MemorySummarizer>,
     ) -> Self {
+        let output_dir = output_dir.into();
+        if std::fs::symlink_metadata(&output_dir).is_ok() {
+            drop(memory.with_memory_output_dir(&output_dir));
+        }
         Self {
             memory,
-            output_dir: output_dir.into(),
+            output_dir,
             summarizer,
             redactor: MemorySecretRedactor::default(),
         }
@@ -270,7 +276,8 @@ impl LocalMemoryConsolidator {
     /// Return the isolated per-scope output directory under [`Self::memory_dir`] so different
     /// scopes can never overwrite each other's `MEMORY.md` / `learned.md`.
     pub fn scope_output_dir(&self, scope: &ExecutionContextScope) -> PathBuf {
-        self.output_dir.join(scope_output_subdir(scope))
+        self.output_dir
+            .join(output_files::scope_output_subdir(scope))
     }
 
     /// Path of the consolidated `MEMORY.md` file for `scope`.
@@ -283,15 +290,40 @@ impl LocalMemoryConsolidator {
         self.scope_output_dir(scope).join(LEARNED_MD_FILENAME)
     }
 
+    /// Delete `scope` in the underlying [`LocalMemorySystem`], ensure its `MEMORY.md` and
+    /// `learned.md` are removed on disk, and immediately re-consolidate every non-deleted affected
+    /// parent scope (such as the owning `Project` scope when one of its sessions is deleted) so
+    /// deleted session text is purged from parent markdown while surviving sessions remain.
+    pub async fn delete_scope(
+        &self,
+        scope: &ExecutionContextScope,
+    ) -> Result<Vec<ConsolidationReport>, SdkError> {
+        let outcome = self.memory.delete_scope_with_outcome(scope).await?;
+        output_files::remove_scope_markdown_files_in_dir(
+            &self.output_dir,
+            &output_files::scope_output_subdir(scope),
+        )?;
+
+        let mut reports = Vec::new();
+        for parent_scope in outcome.affected_parent_scopes {
+            if self.memory.is_scope_deleted(&parent_scope)? {
+                continue;
+            }
+            let report = self.consolidate_scope(&parent_scope).await?;
+            reports.push(report);
+        }
+        Ok(reports)
+    }
+
     /// Execute 2-phase rollout consolidation for `scope`, atomically writing redacted per-scope
     /// `MEMORY.md` and `learned.md` inside the confined output directory (`CS-55`, `CS-37`).
     pub async fn consolidate_scope(
         &self,
         scope: &ExecutionContextScope,
     ) -> Result<ConsolidationReport, SdkError> {
-        ensure_confined_memory_dir(&self.output_dir)?;
+        output_files::ensure_confined_memory_dir(&self.output_dir)?;
         let scope_dir = self.scope_output_dir(scope);
-        ensure_confined_memory_dir(&scope_dir)?;
+        output_files::ensure_confined_memory_dir(&scope_dir)?;
 
         if self.memory.is_scope_deleted(scope)? {
             return Err(SdkError::MemoryDeleted(format!(
@@ -420,14 +452,17 @@ impl LocalMemoryConsolidator {
         let bounded_learned_md =
             truncate_utf8(&redacted_learned_md, MAX_CONSOLIDATED_MARKDOWN_BYTES);
 
-        // Re-verify confined dirs right before writing.
-        ensure_confined_memory_dir(&self.output_dir)?;
-        ensure_confined_memory_dir(&scope_dir)?;
+        // Re-verify confined dirs and record `output_dir` durably BEFORE writing markdown so
+        // scope deletion always discovers and cleans up written files even after a crash.
+        output_files::ensure_confined_memory_dir(&self.output_dir)?;
+        output_files::ensure_confined_memory_dir(&scope_dir)?;
+        self.memory
+            .record_consolidated_output_dir(scope, &self.output_dir)?;
 
         let memory_md_path = self.memory_md_path(scope);
         let learned_md_path = self.learned_md_path(scope);
-        write_confined_markdown(&memory_md_path, bounded_memory_md.as_bytes())?;
-        write_confined_markdown(&learned_md_path, bounded_learned_md.as_bytes())?;
+        output_files::write_confined_markdown(&memory_md_path, bounded_memory_md.as_bytes())?;
+        output_files::write_confined_markdown(&learned_md_path, bounded_learned_md.as_bytes())?;
 
         self.memory
             .mark_rollouts_consolidated(&unconsolidated_keys)?;
@@ -466,140 +501,6 @@ impl LocalMemoryConsolidator {
     pub fn rebuild_index(&self) -> Result<MemoryIndexRebuildReport, SdkError> {
         self.memory.rebuild_index()
     }
-}
-
-fn scope_output_subdir(scope: &ExecutionContextScope) -> String {
-    match scope {
-        ExecutionContextScope::UserGlobal => "user_global".to_owned(),
-        ExecutionContextScope::Profile { .. } => {
-            format!(
-                "profile_{}",
-                ContentDigest::sha256_of(scope.scope_key().as_bytes()).as_hex()
-            )
-        }
-        ExecutionContextScope::Project {
-            project_fingerprint,
-            ..
-        } => format!("project_{}", project_fingerprint.as_hex()),
-        ExecutionContextScope::Session {
-            session_id,
-            branch_id,
-        } => format!(
-            "session_{}_branch_{}",
-            session_id.as_u64(),
-            branch_id.as_u64()
-        ),
-    }
-}
-
-/// Ensure `dir` has no `..` traversal components, no ancestor or leaf symlinks (`CS-48`),
-/// and is an owner-only private (`0700`) directory (`CS-49`).
-///
-/// Pre-existing directories that are permissive or owned by another user fail closed!
-fn ensure_confined_memory_dir(dir: &Path) -> Result<(), SdkError> {
-    if dir.as_os_str().is_empty() {
-        return Err(SdkError::InvalidArgument(
-            "confined memory output_dir must not be empty".to_owned(),
-        ));
-    }
-
-    // 1. Walk every prefix component to reject `..` traversal and any existing ancestor symlink.
-    let mut prefix = PathBuf::new();
-    for component in dir.components() {
-        if matches!(component, Component::ParentDir) {
-            return Err(SdkError::CapabilityDenied(format!(
-                "refusing parent traversal in confined memory directory `{}`",
-                dir.display()
-            )));
-        }
-        prefix.push(component.as_os_str());
-        if matches!(component, Component::RootDir | Component::Prefix(_)) {
-            continue;
-        }
-        #[cfg(target_os = "macos")]
-        if matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc")) {
-            continue;
-        }
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "refusing to traverse symlinked ancestor `{}` for confined memory directory `{}`",
-                        prefix.display(),
-                        dir.display()
-                    )));
-                }
-                if !meta.is_dir() {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "confined memory directory component `{}` is not a directory",
-                        prefix.display()
-                    )));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(SdkError::Internal(format!(
-                    "failed to inspect ancestor `{}`: {error}",
-                    prefix.display()
-                )));
-            }
-        }
-    }
-
-    // 2. If `dir` already exists, verify strictly that it is a real private directory owned by
-    //    this user (fail-closed on existing permissive/foreign-owned directories, CS-49).
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "refusing to consolidate into non-directory or symlink `{}`",
-                    dir.display()
-                )));
-            }
-            private::check_private(dir).map_err(|error| {
-                SdkError::CapabilityDenied(format!(
-                    "existing confined memory directory `{}` failed private/owner check: {error}",
-                    dir.display()
-                ))
-            })?;
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            private::create_trusted_dir(dir).map_err(|err| {
-                SdkError::Internal(format!(
-                    "failed to create confined memory directory `{}`: {err}",
-                    dir.display()
-                ))
-            })?;
-            private::check_private(dir).map_err(|err| {
-                SdkError::CapabilityDenied(format!(
-                    "created confined memory directory `{}` failed private/owner check: {err}",
-                    dir.display()
-                ))
-            })?;
-            Ok(())
-        }
-        Err(error) => Err(SdkError::Internal(format!(
-            "failed to stat confined memory directory `{}`: {error}",
-            dir.display()
-        ))),
-    }
-}
-
-fn write_confined_markdown(path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(SdkError::CapabilityDenied(format!(
-            "refusing to overwrite symlinked memory markdown `{}`",
-            path.display()
-        )));
-    }
-    private::replace_file(path, bytes).map_err(|error| {
-        SdkError::Internal(format!(
-            "failed to atomically write `{}`: {error}",
-            path.display()
-        ))
-    })?;
-    Ok(())
 }
 
 fn collapse_whitespace_excerpt(raw: &str, max_bytes: usize) -> String {

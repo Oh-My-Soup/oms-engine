@@ -644,12 +644,12 @@ async fn proc_unit_supervisor_tracks_probes_isolates_env_kills_grandchildren_and
     let tmp = tempfile::tempdir().unwrap();
     let sock_path = tmp.path().join("proc-daemon.sock");
     let log_root = tmp.path().join("unit-logs");
-    let services = DaemonServices::new()
-        .with_proc_supervisor(Arc::new(ProcUnitSupervisor::with_log_root(&log_root)));
+    let supervisor = Arc::new(ProcUnitSupervisor::with_log_root(&log_root));
+    let services = DaemonServices::new().with_proc_supervisor(Arc::clone(&supervisor));
     let handle = DaemonServer::bind(&sock_path, services).unwrap().spawn();
     let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
 
-    // IPC ProcStart must reject custom spec.log_dir overrides without creating the directory.
+    // Custom spec.log_dir overrides must be rejected without creating the directory.
     let rogue_dir = tmp.path().join("rogue-log-dir");
     let rogue_spec = ProcUnitSpec {
         unit_id: "rogue".to_owned(),
@@ -662,7 +662,7 @@ async fn proc_unit_supervisor_tracks_probes_isolates_env_kills_grandchildren_and
         readiness: ReadinessProbe::None,
         restart_policy: UnitRestartPolicy::Never,
     };
-    assert!(client.start_unit(rogue_spec).await.is_err());
+    assert!(supervisor.start_unit(rogue_spec).is_err());
     assert!(!rogue_dir.exists());
 
     // Bind a local TCP listener to satisfy the TCP readiness probe deterministically.
@@ -696,7 +696,7 @@ async fn proc_unit_supervisor_tracks_probes_isolates_env_kills_grandchildren_and
         restart_policy: UnitRestartPolicy::Never,
     };
 
-    let started = client.start_unit(spec).await.unwrap();
+    let started = supervisor.start_unit(spec).unwrap();
     assert_eq!(started.unit_id, "web-dev");
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -755,7 +755,7 @@ async fn proc_unit_supervisor_tracks_probes_isolates_env_kills_grandchildren_and
         },
         restart_policy: UnitRestartPolicy::Never,
     };
-    let _ = client.start_unit(timeout_spec).await.unwrap();
+    let _ = supervisor.start_unit(timeout_spec).unwrap();
     let timeout_deadline = Instant::now() + Duration::from_secs(5);
     let mut final_timeout_snap = None;
     while Instant::now() < timeout_deadline {

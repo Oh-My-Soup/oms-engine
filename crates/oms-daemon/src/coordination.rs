@@ -152,9 +152,10 @@ impl MutexRegistry {
                 next
             };
 
+            let prior_epoch = existing.lease_epoch;
             let next_hw = guard.high_water_epoch.max(updated.lease_epoch.as_u64());
             if let Some(store) = &self.state_store {
-                store.save_mutex(&updated, next_hw)?;
+                store.save_mutex_cas(&updated, Some(prior_epoch), next_hw)?;
             }
             guard.high_water_epoch = next_hw;
             guard.records.insert(name.to_owned(), updated.clone());
@@ -203,7 +204,7 @@ impl MutexRegistry {
         };
         let next_hw = guard.high_water_epoch.max(next_epoch.as_u64());
         if let Some(store) = &self.state_store {
-            store.save_mutex(&record, next_hw)?;
+            store.save_mutex_cas(&record, None, next_hw)?;
         }
         guard.high_water_epoch = next_hw;
         guard.records.insert(name.to_owned(), record.clone());
@@ -243,11 +244,12 @@ impl MutexRegistry {
                 "mutex `{name}` holder/epoch mismatch or expired"
             )));
         }
+        let prior_epoch = existing.lease_epoch;
         let mut updated = existing.clone();
         updated.expires_at_unix_ms = expires_at;
         let hw = guard.high_water_epoch.max(updated.lease_epoch.as_u64());
         if let Some(store) = &self.state_store {
-            store.save_mutex(&updated, hw)?;
+            store.save_mutex_cas(&updated, Some(prior_epoch), hw)?;
         }
         guard.high_water_epoch = hw;
         guard.records.insert(name.to_owned(), updated.clone());
@@ -277,12 +279,13 @@ impl MutexRegistry {
                 "mutex `{name}` release rejected: holder/epoch mismatch or already expired"
             )));
         }
+        let prior_epoch = existing.lease_epoch;
         let mut updated = existing.clone();
         updated.holder_id = None;
         updated.expires_at_unix_ms = now_unix_ms;
         let hw = guard.high_water_epoch.max(updated.lease_epoch.as_u64());
         if let Some(store) = &self.state_store {
-            store.save_mutex(&updated, hw)?;
+            store.save_mutex_cas(&updated, Some(prior_epoch), hw)?;
         }
         guard.high_water_epoch = hw;
         guard.records.insert(name.to_owned(), updated);

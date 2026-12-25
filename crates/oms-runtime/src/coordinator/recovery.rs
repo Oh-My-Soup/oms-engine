@@ -13,7 +13,8 @@ use oms_storage_sqlite::SessionIdCounters;
 use serde_json::Value;
 
 use super::{
-    builder::SessionCoordinatorBuilder, events::publish_event, session::SessionCoordinator,
+    builder::SessionCoordinatorBuilder, daemon_lease::DaemonSessionLease, events::publish_event,
+    session::SessionCoordinator,
 };
 use crate::error::RuntimeError;
 
@@ -60,22 +61,65 @@ impl SessionCoordinatorBuilder {
         self,
         take_over_lease: bool,
     ) -> Result<(SessionCoordinator, RecoveryReport), RuntimeError> {
-        let mut header = self
-            .store
-            .load_header(self.config.session_id)
-            .await?
-            .ok_or(RuntimeError::SessionNotFound(self.config.session_id))?;
+        let daemon_lease = if let Some(sock) = &self.daemon_socket {
+            let lease = DaemonSessionLease::acquire(
+                sock,
+                self.config.session_id,
+                self.config.engine_id,
+                self.daemon_lease_ttl_ms,
+                take_over_lease,
+            )
+            .await?;
+            self.epochs.advance_lease(lease.lease_epoch());
+            Some(lease)
+        } else {
+            None
+        };
 
-        if take_over_lease || header.lease_holder != self.config.engine_id {
+        let mut header = match self.store.load_header(self.config.session_id).await {
+            Ok(Some(header)) => header,
+            Ok(None) => {
+                if let Some(lease) = daemon_lease {
+                    let _released = lease.release().await;
+                }
+                return Err(RuntimeError::SessionNotFound(self.config.session_id));
+            }
+            Err(error) => {
+                if let Some(lease) = daemon_lease {
+                    let _released = lease.release().await;
+                }
+                return Err(error.into());
+            }
+        };
+
+        let needs_store_epoch_advance = daemon_lease
+            .as_ref()
+            .is_some_and(|lease| lease.lease_epoch() > header.lease_epoch);
+        if take_over_lease
+            || header.lease_holder != self.config.engine_id
+            || needs_store_epoch_advance
+        {
             let live_epoch = self.epochs.current().lease_epoch;
-            let next_epoch = header.lease_epoch.max(live_epoch).checked_next()?;
-            header = SessionCoordinator::take_over_lease(
+            let next_epoch = if live_epoch > header.lease_epoch {
+                live_epoch
+            } else {
+                header.lease_epoch.max(live_epoch).checked_next()?
+            };
+            header = match SessionCoordinator::take_over_lease(
                 &self.store,
                 self.config.session_id,
                 self.config.engine_id,
                 next_epoch,
                 &self.epochs,
-            )?;
+            ) {
+                Ok(updated) => updated,
+                Err(error) => {
+                    if let Some(lease) = daemon_lease {
+                        let _released = lease.release().await;
+                    }
+                    return Err(error);
+                }
+            };
         } else {
             self.epochs.advance_lease(header.lease_epoch);
         }
@@ -98,7 +142,7 @@ impl SessionCoordinatorBuilder {
             .unwrap_or(0);
 
         let retrieve_memory_every_run = self.config.retrieve_memory_on_resume;
-        let mut coordinator = self.into_coordinator(&header, &id_counters);
+        let mut coordinator = self.into_coordinator(&header, &id_counters, daemon_lease);
         coordinator.retrieve_memory_every_run = retrieve_memory_every_run;
         // Switching live middleware (e.g. `ModeGateMiddleware` Plan -> Normal) must never replay
         // obsolete middleware instructions on recovery.

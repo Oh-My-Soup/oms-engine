@@ -999,7 +999,7 @@ fn discovery_fails_closed_on_invalid_base_url_or_api_checks_exact_openai_host_an
         "providers:\n  deepseek:\n    api: \"\"\n    apiKey: \"sk-test-0123456789\"\n",
     ] {
         let res =
-            load_live_model_from_yaml_strs(None, bad_yaml, Some("deepseek/deepseek-chat"), None);
+            load_live_model_from_yaml_strs(None, bad_yaml, Some("deepseek/deepseek-flash"), None);
         assert!(
             res.is_err(),
             "expected invalid provider baseUrl/api to fail closed for:\n{bad_yaml}"

@@ -14,6 +14,7 @@ path = "src/main.rs"
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-admin = { path = "../oms-admin" }
+oms-daemon = { path = "../oms-daemon" }
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }
 oms-model-catalog = { path = "../oms-model-catalog" }

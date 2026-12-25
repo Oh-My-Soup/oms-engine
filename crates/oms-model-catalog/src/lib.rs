@@ -78,4 +78,5 @@ pub use role_resolver::{
     ModelRoutingPolicy, ParsedModelSelector, ROLE_SELECTOR_PREFIX, ResolvedModelSelection,
     parse_model_selector,
 };
+pub use selection::apply_compat_overlay_with_warnings;
 pub use yaml::parse_yaml_to_json;

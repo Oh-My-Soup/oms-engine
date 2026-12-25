@@ -296,6 +296,14 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     if let Some(active_redactor) = redactor {
         builder = builder.with_redactor(active_redactor);
     }
+    let effective_daemon_socket = args.daemon_socket.clone().or_else(|| {
+        oms_daemon::default_daemon_socket_path()
+            .ok()
+            .filter(|path| path.exists())
+    });
+    if let Some(sock) = effective_daemon_socket {
+        builder = builder.with_daemon_socket(sock);
+    }
     if args.auto_approve {
         builder = builder.with_approval_channel(Arc::new(AutoApproveTrustedChannel));
     } else {
@@ -350,6 +358,11 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     let shutdown_tools_res = coordinator.tools().shutdown_confined_tools().await;
     let shutdown_host_res = tool_host.shutdown_all().await;
     let retention_warning = flush_retention(&coordinator, output_redactor.as_ref()).await;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort daemon lease release during CLI teardown"
+    )]
+    let _ = coordinator.release_daemon_lease().await;
     drop(coordinator);
     // A panic of the printer has already printed its message.
     let mut printed = event_task.await.unwrap_or(Printed {

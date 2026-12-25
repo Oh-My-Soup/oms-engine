@@ -287,32 +287,15 @@ impl ProcUnitSupervisor {
         self.units.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Start and supervise a background `proc` unit according to `spec`.
+    /// Start and supervise a background `proc` unit according to `spec` (in-process API only;
+    /// IPC process spawning is intentionally omitted until grant verification is wired, `CS-34`).
     ///
     /// Fails closed if `unit_id` is already live/unsettled, if `spec.log_dir` tries to override
     /// a configured `default_log_root`, or if [`MAX_SUPERVISED_UNITS`] live units are running.
     pub fn start_unit(&self, spec: ProcUnitSpec) -> Result<ProcUnitSnapshot, DaemonError> {
-        self.start_unit_checked(spec, true)
-    }
-
-    /// Start a supervised unit on behalf of an IPC client.
-    ///
-    /// Strictly refuses caller-supplied `spec.log_dir` overrides over IPC (`CS-34`).
-    pub(crate) fn start_unit_ipc(
-        &self,
-        spec: ProcUnitSpec,
-    ) -> Result<ProcUnitSnapshot, DaemonError> {
-        self.start_unit_checked(spec, false)
-    }
-
-    fn start_unit_checked(
-        &self,
-        spec: ProcUnitSpec,
-        allow_custom_log_dir: bool,
-    ) -> Result<ProcUnitSnapshot, DaemonError> {
         spec.validate()?;
 
-        if spec.log_dir.is_some() && (!allow_custom_log_dir || self.default_log_root.is_some()) {
+        if spec.log_dir.is_some() && self.default_log_root.is_some() {
             return Err(DaemonError::InvalidArgument(
                 "custom spec.log_dir override is not permitted".to_owned(),
             ));

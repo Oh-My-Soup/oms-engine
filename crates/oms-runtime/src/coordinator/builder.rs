@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeSet,
+    path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
 };
 
@@ -30,6 +31,7 @@ use super::{
         ProviderCompactionSummarizer,
     },
     contribution_blobs::ContributionBlobLoader,
+    daemon_lease::{DEFAULT_DAEMON_LEASE_TTL_MS, DaemonSessionLease},
     events::{ObserverLosses, publish_event},
     late_evidence::LateEvidence,
     retention::RetentionWorker,
@@ -130,7 +132,10 @@ pub struct SessionCoordinatorBuilder {
     provider: Arc<dyn Provider>,
     provider_capabilities: Vec<CapabilitySpec>,
     pub(super) epochs: LiveEpochFence,
+    pub(super) daemon_socket: Option<PathBuf>,
+    pub(super) daemon_lease_ttl_ms: u64,
     memory: Option<Arc<dyn MemorySystem>>,
+    local_memory: Option<Arc<LocalMemorySystem>>,
     contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
     planner: PromptPlanner,
     middlewares: Vec<Arc<dyn Middleware>>,
@@ -166,7 +171,10 @@ impl SessionCoordinatorBuilder {
             provider,
             provider_capabilities: Vec::new(),
             epochs: LiveEpochFence::initial(),
+            daemon_socket: None,
+            daemon_lease_ttl_ms: DEFAULT_DAEMON_LEASE_TTL_MS,
             memory: None,
+            local_memory: None,
             contribution_loader: None,
             planner: PromptPlanner::default(),
             middlewares: Vec::new(),
@@ -205,12 +213,27 @@ impl SessionCoordinatorBuilder {
         self
     }
 
+    /// Claim and heartbeat an exclusive `session:<id>` lease against a live `oms-daemon` socket
+    /// when creating or recovering the session so storage GC observes the active session (`R14`).
+    pub fn with_daemon_socket(mut self, socket: impl Into<PathBuf>) -> Self {
+        self.daemon_socket = Some(socket.into());
+        self
+    }
+
+    /// Override the TTL (in milliseconds) requested when claiming a session lease from
+    /// `oms-daemon` via [`Self::with_daemon_socket`].
+    pub const fn with_daemon_lease_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.daemon_lease_ttl_ms = ttl_ms;
+        self
+    }
+
     pub fn with_memory(
         mut self,
         memory: Arc<dyn MemorySystem>,
         loader: Option<Arc<dyn ContributionBlobLoader>>,
     ) -> Self {
         self.memory = Some(memory);
+        self.local_memory = None;
         self.contribution_loader = loader;
         self
     }
@@ -225,8 +248,9 @@ impl SessionCoordinatorBuilder {
     pub fn with_local_memory(mut self, memory: Arc<LocalMemorySystem>) -> Self {
         let loader: Arc<dyn ContributionBlobLoader> =
             Arc::clone(&memory) as Arc<dyn ContributionBlobLoader>;
-        let mem: Arc<dyn MemorySystem> = memory;
+        let mem: Arc<dyn MemorySystem> = Arc::clone(&memory) as Arc<dyn MemorySystem>;
         self.memory = Some(mem);
+        self.local_memory = Some(memory);
         self.contribution_loader = Some(loader);
         self
     }
@@ -356,12 +380,22 @@ impl SessionCoordinatorBuilder {
     }
 
     /// Create a brand-new durable session in SQLite WAL and return a ready [`SessionCoordinator`].
-    #[expect(
-        clippy::unused_async,
-        clippy::unused_async_trait_impl,
-        reason = "public async signature that callers in other crates await"
-    )]
     pub async fn create_session(self) -> Result<SessionCoordinator, RuntimeError> {
+        let daemon_lease = if let Some(sock) = &self.daemon_socket {
+            let lease = DaemonSessionLease::acquire(
+                sock,
+                self.config.session_id,
+                self.config.engine_id,
+                self.daemon_lease_ttl_ms,
+                false,
+            )
+            .await?;
+            self.epochs.advance_lease(lease.lease_epoch());
+            Some(lease)
+        } else {
+            None
+        };
+
         let now = now_unix_ms();
         let initial_lease = self.epochs.current().lease_epoch;
         let schema_version =
@@ -379,14 +413,29 @@ impl SessionCoordinatorBuilder {
             updated_at_unix_ms: now,
         };
 
-        let created = self
+        let created = match self
             .store
-            .create_session(header, self.config.engine_id, initial_lease)?;
-        let id_counters = self
-            .store
-            .load_session_id_counters(self.config.session_id)?;
+            .create_session(header, self.config.engine_id, initial_lease)
+        {
+            Ok(created) => created,
+            Err(error) => {
+                if let Some(lease) = daemon_lease {
+                    let _released = lease.release().await;
+                }
+                return Err(error.into());
+            }
+        };
+        let id_counters = match self.store.load_session_id_counters(self.config.session_id) {
+            Ok(counters) => counters,
+            Err(error) => {
+                if let Some(lease) = daemon_lease {
+                    let _released = lease.release().await;
+                }
+                return Err(error.into());
+            }
+        };
 
-        let coordinator = self.into_coordinator(&created, &id_counters);
+        let coordinator = self.into_coordinator(&created, &id_counters, daemon_lease);
 
         publish_event(
             &coordinator.event_tx,
@@ -406,6 +455,7 @@ impl SessionCoordinatorBuilder {
         self,
         header: &SessionHeader,
         id_counters: &SessionIdCounters,
+        daemon_lease: Option<DaemonSessionLease>,
     ) -> SessionCoordinator {
         let event_tx = self
             .event_tx
@@ -436,6 +486,33 @@ impl SessionCoordinatorBuilder {
             None => self.compaction_summarizer,
         };
 
+        let session_scope = ExecutionContextScope::Session {
+            session_id: self.config.session_id,
+            branch_id: self.config.branch_id,
+        };
+        let initial_erasure_floor_ms = self
+            .local_memory
+            .as_ref()
+            .map_or(0, |mem| {
+                let ctx_ts = mem
+                    .latest_scope_erasure_ms(&self.config.context_scope)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                let sess_ts = mem
+                    .latest_scope_erasure_ms(&session_scope)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                ctx_ts.max(sess_ts)
+            })
+            .saturating_add(1);
+        let post_erasure_timestamp_floor_ms = if initial_erasure_floor_ms > 1 {
+            initial_erasure_floor_ms
+        } else {
+            0
+        };
+
         SessionCoordinator {
             engine_id: self.config.engine_id,
             session_id: self.config.session_id,
@@ -451,7 +528,10 @@ impl SessionCoordinatorBuilder {
             epochs: self.epochs,
             writer_lease_epoch: header.lease_epoch,
             observed_rev: header.revision,
+            daemon_lease,
+
             memory: self.memory,
+            local_memory: self.local_memory,
             contribution_loader: self.contribution_loader,
             planner: self.planner,
             provider: self.provider,
@@ -479,7 +559,7 @@ impl SessionCoordinatorBuilder {
             crash_hook: self.crash_hook,
             pre_tool_io_hook: self.pre_tool_io_hook,
             revoked_scopes: Vec::new(),
-            post_erasure_timestamp_floor_ms: 0,
+            post_erasure_timestamp_floor_ms,
             transcript: Vec::new(),
             active_compacted_transcript: None,
             session_start_memory_retrieved: false,

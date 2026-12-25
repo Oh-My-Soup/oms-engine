@@ -12,7 +12,7 @@ use crate::{
     coordination::{MutexLeaseRecord, TranscriptIndexEntry},
     error::DaemonError,
     leases::{LeaseHolder, MoveState, SessionLeaseRecord},
-    proc_supervisor::{ProcUnitSnapshot, ProcUnitSpec},
+    proc_supervisor::ProcUnitSnapshot,
     protocol::{
         DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
         write_ipc_frame,
@@ -442,19 +442,6 @@ impl DaemonClient {
             DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
             other => Err(DaemonError::MalformedFrame(format!(
                 "unexpected response to LeaseList: {other:?}"
-            ))),
-        }
-    }
-
-    pub async fn start_unit(
-        &mut self,
-        spec: ProcUnitSpec,
-    ) -> Result<ProcUnitSnapshot, DaemonError> {
-        match self.call(&DaemonRequest::ProcStart { spec }).await? {
-            DaemonResponse::ProcUnitStatus(snapshot) => Ok(snapshot),
-            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
-            other => Err(DaemonError::MalformedFrame(format!(
-                "unexpected response to ProcStart: {other:?}"
             ))),
         }
     }

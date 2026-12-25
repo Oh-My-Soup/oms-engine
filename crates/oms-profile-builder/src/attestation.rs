@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::ProfileBuildError,
-    spec::{PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_KIND_OPERATIONAL_RUNTIME},
+    spec::{PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_KIND_RUNTIME_LINKAGE_PROBE},
     tcb_audit::sha256_hex,
 };
 
@@ -218,10 +218,10 @@ impl TcbBuildAttestation {
                 "malformed verus_kernel_tree_sha256: {error}"
             ))
         })?;
-        if self.profile_kind == PROFILE_KIND_OPERATIONAL_RUNTIME {
+        if self.profile_kind == PROFILE_KIND_RUNTIME_LINKAGE_PROBE {
             let Some(ref digest_hex) = self.workspace_tcb_digest else {
                 return Err(ProfileBuildError::AttestationVerificationFailed(
-                    "operational_runtime attestation must bind workspace_tcb_digest".to_owned(),
+                    "runtime_linkage_probe attestation must bind workspace_tcb_digest".to_owned(),
                 ));
             };
             ArtifactDigest::from_hex(digest_hex).map_err(|error| {

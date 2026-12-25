@@ -243,6 +243,7 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
              record_json       TEXT NOT NULL,
              retained_at       INTEGER NOT NULL,
              scope_key         TEXT,
+             scope_json        TEXT,
              payload           BLOB
          );
 
@@ -264,6 +265,7 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
          CREATE TABLE IF NOT EXISTS memory_rollouts (
              rollout_key       TEXT PRIMARY KEY,
              scope_key         TEXT NOT NULL,
+             scope_json        TEXT,
              session_id        INTEGER NOT NULL DEFAULT 0,
              branch_id         INTEGER NOT NULL DEFAULT 0,
              source_created_at INTEGER NOT NULL DEFAULT 0,
@@ -273,6 +275,14 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
          );
          CREATE INDEX IF NOT EXISTS idx_memory_rollouts_scope
              ON memory_rollouts (scope_key, consolidated, created_at);
+
+         -- Confined consolidated markdown output directories written per scope so scope/session
+         -- deletions remove stale `MEMORY.md` and `learned.md` files on disk.
+         CREATE TABLE IF NOT EXISTS consolidated_output_dirs (
+             scope_key  TEXT NOT NULL,
+             output_dir TEXT NOT NULL,
+             PRIMARY KEY (scope_key, output_dir)
+         );
 
          -- Deterministic inverted keyword index over `memory_notes` (rebuilt by `rebuild_index`).
          CREATE TABLE IF NOT EXISTS memory_note_index (
@@ -331,6 +341,10 @@ fn add_memory_rollouts_session_columns(conn: &Connection) -> Result<(), SdkError
         rows.collect::<Result<_, _>>().map_err(sqlite_err)?
     };
     for (column, ddl) in [
+        (
+            "scope_json",
+            "ALTER TABLE memory_rollouts ADD COLUMN scope_json TEXT",
+        ),
         (
             "session_id",
             "ALTER TABLE memory_rollouts ADD COLUMN session_id INTEGER NOT NULL DEFAULT 0",
@@ -466,6 +480,10 @@ fn add_retained_content_columns(conn: &Connection) -> Result<(), SdkError> {
         (
             "scope_key",
             "ALTER TABLE retained_exchanges ADD COLUMN scope_key TEXT",
+        ),
+        (
+            "scope_json",
+            "ALTER TABLE retained_exchanges ADD COLUMN scope_json TEXT",
         ),
         (
             "payload",

@@ -48,7 +48,12 @@ pub struct TurnRecoveryPolicy {
     pub max_stream_stall_retries: u8,
     /// Maximum automatic recovery retries when a degenerate thinking loop is interrupted (`0..=4`).
     pub max_thinking_loop_retries: u8,
-    /// Optional per-chunk stream stall timeout. `None` disables stall timeout detection.
+    /// Optional timeout waiting for the first stream event from the provider (covers slow
+    /// reasoning models whose providers buffer events prior to the first visible delta).
+    /// `None` disables the pre-first-event timeout.
+    pub first_event_timeout: Option<Duration>,
+    /// Optional inter-event stream stall timeout enforced *after* the first stream event arrives.
+    /// `None` disables inter-event stall timeout detection.
     pub stream_stall_timeout: Option<Duration>,
     /// Optional streaming [`ThinkingLoopConfig`]. `None` disables thinking-loop interruption.
     pub thinking_loop_config: Option<ThinkingLoopConfig>,
@@ -78,6 +83,7 @@ impl TurnRecoveryPolicy {
             max_empty_stop_retries: 0,
             max_stream_stall_retries: 0,
             max_thinking_loop_retries: 0,
+            first_event_timeout: None,
             stream_stall_timeout: None,
             thinking_loop_config: None,
             stream_heal_config: None,
@@ -94,6 +100,7 @@ impl TurnRecoveryPolicy {
             max_empty_stop_retries: 2,
             max_stream_stall_retries: 2,
             max_thinking_loop_retries: 1,
+            first_event_timeout: Some(Duration::from_secs(300)),
             stream_stall_timeout: Some(Duration::from_secs(60)),
             thinking_loop_config: Some(ThinkingLoopConfig::default()),
             stream_heal_config: Some(StreamHealConfig::default()),
@@ -133,7 +140,14 @@ impl TurnRecoveryPolicy {
         self
     }
 
-    /// Configure the optional per-event stream stall timeout.
+    /// Configure the optional pre-first-event timeout (before the first stream event arrives).
+    pub const fn with_first_event_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.first_event_timeout = timeout;
+        self
+    }
+
+    /// Configure the optional inter-event stream stall timeout (started once the first stream
+    /// event arrives).
     pub const fn with_stream_stall_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.stream_stall_timeout = timeout;
         self
@@ -237,16 +251,13 @@ impl TurnRecoveryBudget {
     }
 }
 
-/// Returns `true` if `result` terminated cleanly (`ProviderFinishReason::Stop`) without emitting
-/// any non-whitespace visible text or tool calls.
+/// Returns `true` if `result` terminated cleanly (`ProviderFinishReason::Stop`) without any
+/// visible assistant content (non-whitespace text, image, artifact, or tool call), delegating
+/// to the canonical [`oms_provider_support::has_visible_assistant_content`] helper (`CS-34`,
+/// `CS-85`).
 pub(super) fn is_empty_assistant_stop(result: &ProviderTurnResult) -> bool {
-    if result.finish_reason != ProviderFinishReason::Stop || !result.tool_calls.is_empty() {
-        return false;
-    }
-    !result.assistant_content.iter().any(|block| match block {
-        ContentBlock::Text { text } => !text.trim().is_empty(),
-        _ => false,
-    })
+    result.finish_reason == ProviderFinishReason::Stop
+        && !oms_provider_support::has_visible_assistant_content(result)
 }
 
 /// Heal leaked reasoning tags, Harmony control tokens, and `DeepSeek` `DSML` markup out of

@@ -9,6 +9,7 @@ mod confined_artifact;
 mod operational;
 mod output_files;
 mod toolchain;
+mod transitive_tcb;
 
 pub use bundle::{
     AssembleOptions, AssembledProfileReport, assemble_profile_bundle,

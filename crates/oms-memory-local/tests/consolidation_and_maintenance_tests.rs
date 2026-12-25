@@ -1487,3 +1487,344 @@ fn local_memory_open_rejects_symlinked_parent_directories_including_trailing_sla
     assert!(!target_dir.join("nested_new").exists());
     assert!(!target_dir.join("memory.sqlite").exists());
 }
+
+#[test]
+fn memory_secret_redactor_matches_security_runtime_for_ghr_basic_and_short_sk_tokens() {
+    let redactor = MemorySecretRedactor::default();
+    let sample = concat!(
+        "refresh=ghr_1234567890ab ",
+        "ghr_1234567890ab ",
+        "Basic dXNlcjpwYXNzMTIz ",
+        "sk-abcdefgh ",
+        "keep-safe-prose"
+    );
+
+    let (mem_clean, mem_hits) = redactor.redact(sample);
+    let (rt_clean, rt_hits) = oms_security_runtime::scrub_generic_secret_patterns(sample);
+
+    assert_eq!(mem_clean, rt_clean);
+    assert_eq!(mem_hits, rt_hits);
+    assert!(
+        mem_hits >= 4,
+        "expected >= 4 redactions, got {mem_hits}: {mem_clean}"
+    );
+    for leaked in ["ghr_1234567890ab", "dXNlcjpwYXNzMTIz", "sk-abcdefgh"] {
+        assert!(
+            !mem_clean.contains(leaked),
+            "leaked `{leaked}` in {mem_clean}"
+        );
+    }
+    assert!(mem_clean.contains("keep-safe-prose"), "{mem_clean}");
+}
+
+#[tokio::test]
+async fn deleting_scope_removes_markdown_and_deleting_session_rewrites_project_markdown() {
+    let tmp = LocalTempDir::new("oms-mem-delete-md");
+    let db_path = tmp.path().join("memory.sqlite");
+    let out_dir = tmp.path().join("consolidated");
+
+    let proj_del = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/ws/delete-whole-project"),
+        label: Some("/ws/delete-whole-project".to_owned()),
+    };
+    let proj_shared = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/ws/shared-project"),
+        label: Some("/ws/shared-project".to_owned()),
+    };
+    let session_1 = ExecutionContextScope::Session {
+        session_id: SessionId::new(101),
+        branch_id: BranchId::new(1),
+    };
+    let session_2 = ExecutionContextScope::Session {
+        session_id: SessionId::new(102),
+        branch_id: BranchId::new(1),
+    };
+
+    // (a) Consolidate `proj_del`, close handles, reopen ONLY `LocalMemorySystem`, and delete
+    // `proj_del` -> `MEMORY.md` and `learned.md` must be removed from disk!
+    let (proj_del_mem_path, proj_del_learned_path) = {
+        let mem = LocalMemorySystem::open(&db_path).unwrap();
+        mem.add_note(&proj_del, "secret-note", "deleted-project-secret-text")
+            .unwrap();
+        let consolidator = LocalMemoryConsolidator::offline(mem, &out_dir);
+        let report = consolidator.consolidate_scope(&proj_del).await.unwrap();
+        assert!(report.memory_md_path.exists());
+        assert!(report.learned_md_path.exists());
+        (report.memory_md_path, report.learned_md_path)
+    };
+
+    {
+        let reopened = LocalMemorySystem::open(&db_path).unwrap();
+        reopened.delete_scope(&proj_del).await.unwrap();
+    }
+    assert!(
+        !proj_del_mem_path.exists(),
+        "deleting a project scope must remove MEMORY.md on disk"
+    );
+    assert!(
+        !proj_del_learned_path.exists(),
+        "deleting a project scope must remove learned.md on disk"
+    );
+
+    // (b) Consolidate `proj_shared` with active note + session 101 + session 102, then test BOTH:
+    //     1) direct `MemorySystem::delete_scope(&session_1)` immediately removes stale project markdown,
+    //     2) `LocalMemoryConsolidator::delete_scope(&session_1)` rewrites project markdown so
+    //        deleted session text is gone while surviving session and note remain!
+    {
+        let direct_mem = LocalMemorySystem::open_in_memory().unwrap();
+        let direct_out = tmp.path().join("direct-out");
+        direct_mem
+            .add_note(&proj_shared, "proj-rule", "keep surviving project rule")
+            .unwrap();
+        let mut r1 =
+            retention_record_for(&direct_mem, "ret:direct:101", 1, b"ephemeral-secret-s101");
+        r1.session_id = SessionId::new(101);
+        let mut r2 = retention_record_for(&direct_mem, "ret:direct:102", 2, b"durable-fact-s102");
+        r2.session_id = SessionId::new(102);
+        direct_mem
+            .retain_exchange(r1, b"ephemeral-secret-s101", &proj_shared)
+            .await
+            .unwrap();
+        direct_mem
+            .retain_exchange(r2, b"durable-fact-s102", &proj_shared)
+            .await
+            .unwrap();
+
+        let direct_cons = LocalMemoryConsolidator::offline(direct_mem.clone(), &direct_out);
+        let before = direct_cons.consolidate_scope(&proj_shared).await.unwrap();
+        assert!(
+            fs::read_to_string(&before.memory_md_path)
+                .unwrap()
+                .contains("ephemeral-secret-s101")
+        );
+
+        // Direct `MemorySystem::delete_scope` removes stale project files on disk immediately.
+        direct_mem.delete_scope(&session_1).await.unwrap();
+        assert!(
+            !before.memory_md_path.exists(),
+            "direct session deletion must remove stale parent MEMORY.md"
+        );
+        assert!(
+            !before.learned_md_path.exists(),
+            "direct session deletion must remove stale parent learned.md"
+        );
+        // Surviving session 102 rollout was reset to unconsolidated so queue_len() > 0!
+        assert!(direct_cons.queue_len().unwrap() >= 1);
+    }
+
+    {
+        let cons_mem = LocalMemorySystem::open_in_memory().unwrap();
+        let cons_out = tmp.path().join("consolidator-delete-out");
+        cons_mem
+            .add_note(&proj_shared, "proj-rule", "keep surviving project rule")
+            .unwrap();
+        let mut r1 =
+            retention_record_for(&cons_mem, "ret:cons:101", 1, b"deleted-session-101-quote");
+        r1.session_id = SessionId::new(101);
+        let mut r2 =
+            retention_record_for(&cons_mem, "ret:cons:102", 2, b"surviving-session-102-fact");
+        r2.session_id = SessionId::new(102);
+        cons_mem
+            .retain_exchange(r1, b"deleted-session-101-quote", &proj_shared)
+            .await
+            .unwrap();
+        cons_mem
+            .retain_exchange(r2, b"surviving-session-102-fact", &proj_shared)
+            .await
+            .unwrap();
+
+        let consolidator = LocalMemoryConsolidator::offline(cons_mem.clone(), &cons_out);
+        let before = consolidator.consolidate_scope(&proj_shared).await.unwrap();
+        let before_md = fs::read_to_string(&before.memory_md_path).unwrap();
+        assert!(
+            before_md.contains("deleted-session-101-quote"),
+            "{before_md}"
+        );
+        assert!(
+            before_md.contains("surviving-session-102-fact"),
+            "{before_md}"
+        );
+
+        let reports = consolidator.delete_scope(&session_1).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].scope_key, proj_shared.scope_key());
+
+        let after_md = fs::read_to_string(&reports[0].memory_md_path).unwrap();
+        let after_learned = fs::read_to_string(&reports[0].learned_md_path).unwrap();
+        for text in [&after_md, &after_learned] {
+            assert!(
+                !text.contains("deleted-session-101-quote"),
+                "deleted session text must be gone from rewritten project markdown:\n{text}"
+            );
+            assert!(
+                text.contains("surviving-session-102-fact"),
+                "surviving session text must remain in rewritten project markdown:\n{text}"
+            );
+            assert!(
+                text.contains("keep surviving project rule"),
+                "active project note must remain in rewritten project markdown:\n{text}"
+            );
+        }
+        assert!(!cons_mem.is_scope_deleted(&session_2).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn future_clamped_deletion_timestamp_is_returned_and_queryable_for_post_erasure_floor() {
+    let mem = LocalMemorySystem::open_in_memory().unwrap();
+    let scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/ws/clock-skew"),
+        label: Some("/ws/clock-skew".to_owned()),
+    };
+    assert_eq!(mem.latest_scope_erasure_ms(&scope).unwrap(), None);
+
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let future_ts = now_ms.saturating_add(600_000);
+    let mut future_rec = retention_record_for(&mem, "ret:skew:1", 1, b"skewed exchange");
+    future_rec.created_at_unix_ms = future_ts;
+    mem.retain_exchange(future_rec, b"skewed exchange", &scope)
+        .await
+        .unwrap();
+
+    let effective_deleted_at = mem.delete_scope_returning_timestamp(&scope).unwrap();
+    assert!(
+        effective_deleted_at >= future_ts,
+        "effective deletion timestamp {effective_deleted_at} must clamp >= {future_ts}"
+    );
+    assert_eq!(
+        mem.latest_scope_erasure_ms(&scope).unwrap(),
+        Some(effective_deleted_at)
+    );
+
+    // Exchange stamped at `effective_deleted_at` is rejected; `effective_deleted_at + 1` succeeds!
+    let mut at_boundary = retention_record_for(&mem, "ret:skew:2", 2, b"at boundary");
+    at_boundary.created_at_unix_ms = effective_deleted_at;
+    assert!(matches!(
+        mem.retain_exchange(at_boundary, b"at boundary", &scope)
+            .await,
+        Err(SdkError::MemoryDeleted(_))
+    ));
+
+    let mut after_floor = retention_record_for(&mem, "ret:skew:3", 3, b"above floor");
+    after_floor.created_at_unix_ms = effective_deleted_at.saturating_add(1);
+    mem.retain_exchange(after_floor, b"above floor", &scope)
+        .await
+        .unwrap();
+    assert_eq!(
+        mem.retained_payload(&IdempotencyKey::new("ret:skew:3").unwrap())
+            .unwrap(),
+        Some(b"above floor".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn move_project_scope_relocates_subprojects_with_only_retained_exchanges_or_rollouts() {
+    let tmp = LocalTempDir::new("oms-mem-subproject-move");
+    let db_path = tmp.path().join("memory.sqlite");
+    let out_dir = tmp.path().join("out");
+
+    let old_sub_retained = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/old/sub"),
+        label: Some("/old/sub".to_owned()),
+    };
+    let new_sub_retained = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/new/sub"),
+        label: Some("/new/sub".to_owned()),
+    };
+    let old_sub_rollout = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/old/sub2"),
+        label: Some("/old/sub2".to_owned()),
+    };
+    let new_sub_rollout = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/new/sub2"),
+        label: Some("/new/sub2".to_owned()),
+    };
+
+    {
+        let mem = LocalMemorySystem::open(&db_path).unwrap();
+        // `/old/sub` has ONLY a retained exchange (0 notes, 0 deleted_scopes, 0 rollouts).
+        let r1 = retention_record_for(&mem, "ret:sub:1", 1, b"sub1-only-retained");
+        mem.retain_exchange(r1, b"sub1-only-retained", &old_sub_retained)
+            .await
+            .unwrap();
+
+        // `/old/sub2` gets a Phase 1 rollout, then we remove its retained_exchanges row so it
+        // has ONLY a `memory_rollouts` row (0 notes, 0 deleted_scopes, 0 retained_exchanges).
+        let r2 = retention_record_for(&mem, "ret:sub2:1", 2, b"sub2-only-rollout");
+        mem.retain_exchange(r2, b"sub2-only-rollout", &old_sub_rollout)
+            .await
+            .unwrap();
+        let cons = LocalMemoryConsolidator::offline(mem, &out_dir);
+        cons.consolidate_scope(&old_sub_rollout).await.unwrap();
+    }
+
+    // Remove `/old/sub2`'s retained_exchanges row so only `memory_rollouts` remains for `/old/sub2`.
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute(
+            "DELETE FROM retained_exchanges WHERE idempotency_key = 'ret:sub2:1'",
+            [],
+        )
+        .unwrap();
+    }
+
+    {
+        let mem = LocalMemorySystem::open(&db_path).unwrap();
+        assert_eq!(mem.stats().unwrap().note_count, 0);
+        assert_eq!(mem.stats().unwrap().deleted_scope_count, 0);
+        assert_eq!(mem.stats().unwrap().retained_exchange_count, 1);
+        assert_eq!(mem.stats().unwrap().rollout_count, 1);
+
+        let moved = mem.move_project_scope("/old", "/new").unwrap();
+        assert_eq!(
+            moved, 2,
+            "both retained-only and rollout-only subprojects must relocate"
+        );
+
+        // Deleting `/new/sub` erases the relocated retained exchange!
+        mem.delete_scope(&new_sub_retained).await.unwrap();
+        assert_eq!(mem.stats().unwrap().retained_exchange_count, 0);
+
+        // Deleting `/new/sub2` erases the relocated rollout!
+        mem.delete_scope(&new_sub_rollout).await.unwrap();
+        assert_eq!(mem.stats().unwrap().rollout_count, 0);
+    }
+
+    // Also verify `move_project_scope_with_known_scopes` relocates legacy rows with NULL `scope_json`.
+    let legacy_db = tmp.path().join("legacy_sub.sqlite");
+    let old_legacy = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/legacy-old/pkg"),
+        label: Some("/legacy-old/pkg".to_owned()),
+    };
+    let new_legacy = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/legacy-new/pkg"),
+        label: Some("/legacy-new/pkg".to_owned()),
+    };
+    {
+        let mem = LocalMemorySystem::open(&legacy_db).unwrap();
+        let rec = retention_record_for(&mem, "ret:legacy-sub:1", 1, b"legacy-retained");
+        mem.retain_exchange(rec, b"legacy-retained", &old_legacy)
+            .await
+            .unwrap();
+    }
+    {
+        let raw = rusqlite::Connection::open(&legacy_db).unwrap();
+        raw.execute("UPDATE retained_exchanges SET scope_json = NULL", [])
+            .unwrap();
+    }
+    {
+        let mem = LocalMemorySystem::open(&legacy_db).unwrap();
+        let moved = mem
+            .move_project_scope_with_known_scopes("/legacy-old", "/legacy-new", &[old_legacy])
+            .unwrap();
+        assert_eq!(moved, 1);
+        mem.delete_scope(&new_legacy).await.unwrap();
+        assert_eq!(mem.stats().unwrap().retained_exchange_count, 0);
+    }
+}

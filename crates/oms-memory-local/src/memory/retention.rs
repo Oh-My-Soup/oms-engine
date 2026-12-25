@@ -95,6 +95,8 @@ impl LocalMemorySystem {
             )));
         }
         let skey = scope_key(scope);
+        let scope_json = serde_json::to_string(scope)
+            .map_err(|error| SdkError::Internal(format!("failed to serialize scope: {error}")))?;
         let session_key = scope_key(&ExecutionContextScope::Session {
             session_id: record.session_id,
             branch_id: record.branch_id,
@@ -163,11 +165,16 @@ impl LocalMemorySystem {
         // content comes from an older build or was over the size limit.
         tx.execute(
             "INSERT INTO retained_exchanges
-                (idempotency_key, session_id, branch_id, exchange_entry_id, module_id, payload_ref, record_json, retained_at, scope_key, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                (idempotency_key, session_id, branch_id, exchange_entry_id, module_id, payload_ref, record_json, retained_at, scope_key, scope_json, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (idempotency_key) DO UPDATE
-                 SET scope_key = excluded.scope_key, payload = excluded.payload
-                 WHERE retained_exchanges.payload IS NULL",
+                 SET scope_key = excluded.scope_key,
+                     scope_json = COALESCE(excluded.scope_json, retained_exchanges.scope_json),
+                     payload = CASE
+                         WHEN retained_exchanges.payload IS NULL THEN excluded.payload
+                         ELSE retained_exchanges.payload
+                     END
+                 WHERE retained_exchanges.payload IS NULL OR retained_exchanges.scope_json IS NULL",
             params![
                 stored_key,
                 sid_i64,
@@ -178,6 +185,7 @@ impl LocalMemorySystem {
                 record_json,
                 retained_at_i64,
                 skey,
+                scope_json,
                 payload
             ],
         )

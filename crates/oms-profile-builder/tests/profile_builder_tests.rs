@@ -1122,13 +1122,13 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
         desc_json["profile_kind"],
         PROFILE_KIND_LINKAGE_PROBE_ATTESTATION
     );
-    assert_eq!(desc_json["interactive_agent_loop"], false);
+    assert!(desc_json.get("interactive_agent_loop").is_none());
     assert_eq!(desc_json["profile_name"], "e2e-minimal-openai");
     assert_eq!(desc_json["binary_name"], "oms-custom-minimal");
     assert_eq!(desc_json["module_count"], 3);
     assert_eq!(desc_json["modules"].as_array().unwrap().len(), 3);
 
-    // Execute `<binary> --print-profile` and verify `profile_kind` & `interactive_agent_loop`.
+    // Execute `<binary> --print-profile` and verify `profile_kind`.
     let prof_out = Command::new(bin_path)
         .arg("--print-profile")
         .output()
@@ -1140,7 +1140,7 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
         prof_json["profile_kind"],
         PROFILE_KIND_LINKAGE_PROBE_ATTESTATION
     );
-    assert_eq!(prof_json["interactive_agent_loop"], false);
+    assert!(prof_json.get("interactive_agent_loop").is_none());
 
     // Execute `<binary> --help` and verify honest linkage-probe banner.
     let help_out = Command::new(bin_path)
@@ -1151,7 +1151,7 @@ fn test_7_live_end_to_end_compile_and_execute_real_oms_profile_binary() {
     let help_str = String::from_utf8(help_out.stdout).expect("UTF-8 help stdout");
     assert!(help_str.contains("linkage_probe_attestation"));
     assert!(help_str.contains("--describe"));
-    assert!(help_str.contains("interactive_agent_loop=false"));
+    assert!(!help_str.contains("interactive_agent_loop"));
 }
 
 // ============================================================================
@@ -1437,7 +1437,7 @@ fn test_10_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
         profile.profile_kind_str(),
         PROFILE_KIND_LINKAGE_PROBE_ATTESTATION
     );
-    assert!(!profile.profile_kind().is_operational_runtime());
+    assert!(!profile.profile_kind().is_runtime_linkage_probe());
 
     profile.providers.push(make_static_module(
         "oms/provider-openai",
@@ -1472,7 +1472,8 @@ fn test_10_no_hardcoded_cargo_paths_and_honest_linkage_probe_metadata() {
     assert!(main_rs.contains("pub struct RuntimeModuleInventory"));
     assert!(main_rs.contains("Some(\"--describe\")"));
     assert!(main_rs.contains("Some(\"--list-modules\")"));
-    assert!(main_rs.contains("INTERACTIVE_AGENT_LOOP: bool = false"));
+    assert!(!main_rs.contains("INTERACTIVE_AGENT_LOOP"));
+    assert!(!main_rs.contains("interactive_agent_loop"));
 }
 
 // ============================================================================

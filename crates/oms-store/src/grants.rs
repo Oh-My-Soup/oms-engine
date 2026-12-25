@@ -28,7 +28,9 @@ mod tool_capabilities;
 mod workspace_handle;
 
 pub use capability_containment::capability_is_satisfied_by;
-pub use context_scope::{execution_context_key, project_context_scope};
+pub use context_scope::{
+    canonicalize_project_root, execution_context_key, project_context_scope, relocate_context_scope,
+};
 pub use grant_record::{GrantCheck, HostGrantRecord};
 pub use grant_store::HostGrantStore;
 pub use tool_capabilities::{limit_to_grant, tools_exceeding_capabilities};

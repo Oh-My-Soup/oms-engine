@@ -13,6 +13,7 @@ oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-kernel = { path = "../oms-kernel" }
 oms-platform-ipc = { path = "../../../oms-platform/crates/oms-platform-ipc" }
 oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
+oms-security-runtime = { path = "../oms-security-runtime" }
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

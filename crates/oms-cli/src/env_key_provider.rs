@@ -348,6 +348,7 @@ mod tests {
                 memory_notes: Vec::new(),
                 context: None,
                 auto_approve: false,
+                daemon_socket: None,
             };
             let Err(err) = build_env_key_provider(
                 &run_args,

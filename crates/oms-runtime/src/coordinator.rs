@@ -10,6 +10,7 @@ mod checkpoints;
 mod compaction;
 mod contribution_blobs;
 mod contributions;
+mod daemon_lease;
 mod events;
 mod late_evidence;
 mod memory_erasure;
@@ -47,6 +48,7 @@ pub use compaction::{
     is_context_overflow_error,
 };
 pub use contribution_blobs::{ContributionBlobLoader, InMemoryBlobLoader};
+pub use daemon_lease::DEFAULT_DAEMON_LEASE_TTL_MS;
 pub use events::ObserverLosses;
 pub use memory_erasure::erase_memory_scope;
 pub use recovery::{RecoveredEffect, RecoveryReport};

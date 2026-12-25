@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use oms_contracts::{
     BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt, JournalEntry,
-    RetentionRecord, RetentionStatus, SessionHeader, SessionId,
+    MAX_SESSION_NOTES, RetentionRecord, RetentionStatus, SessionHeader, SessionId, SessionNote,
 };
 use oms_move_kernel::{MoveTxId, NodeId, PayloadDigest256};
 use oms_sdk::SdkError;
@@ -30,24 +30,25 @@ use crate::{
     store::{
         SessionIdCounters, StoredReplayAttachment, advance_id_counters_tx,
         insert_injection_receipt_for_effect_tx, insert_replay_attachment_tx,
-        load_replay_attachment_rows_conn, load_stored_id_counters_conn, validate_id_counters,
-        verify_blob_persisted_tx,
+        insert_session_note_strict_tx, load_replay_attachment_rows_conn, load_session_notes_conn,
+        load_stored_id_counters_conn, validate_id_counters, verify_blob_persisted_tx,
     },
     transcript_arena::{TranscriptArenaRow, load_transcript_arena_conn},
 };
 
-type AuthoritativeSessionState = (
-    SessionHeader,
-    Option<String>,
-    Vec<TranscriptArenaRow>,
-    Vec<JournalEntry>,
-    Vec<SessionMoveReceiptRecord>,
-    Vec<RetentionRecord>,
-    Vec<SessionMoveBlob>,
-    Vec<StoredReplayAttachment>,
-    Option<SessionIdCounters>,
-    BTreeMap<String, ExecutionContextScope>,
-);
+struct AuthoritativeSessionState {
+    header: SessionHeader,
+    title: Option<String>,
+    transcript_arena: Vec<TranscriptArenaRow>,
+    execution_journal: Vec<JournalEntry>,
+    injection_receipts: Vec<SessionMoveReceiptRecord>,
+    retention_outbox: Vec<RetentionRecord>,
+    blobs: Vec<SessionMoveBlob>,
+    replay_attachments: Vec<StoredReplayAttachment>,
+    id_counters: Option<SessionIdCounters>,
+    retention_scopes: BTreeMap<String, ExecutionContextScope>,
+    session_notes: Vec<SessionNote>,
+}
 
 pub(super) struct BundleExportContext {
     pub(super) tx_id: MoveTxId,
@@ -62,31 +63,21 @@ pub(super) fn export_session_move_bundle_conn(
     context: &BundleExportContext,
     scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<SessionMoveBundle, SessionMoveError> {
-    let (
-        header,
-        title,
-        transcript_arena,
-        execution_journal,
-        injection_receipts,
-        retention_outbox,
-        blobs,
-        replay_attachments,
-        id_counters,
-        retention_scopes,
-    ) = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
+    let state = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
 
     let digest = compute_canonical_snapshot_digest(
         SnapshotVersion::CURRENT,
-        &header,
-        title.as_deref(),
-        &transcript_arena,
-        &execution_journal,
-        &injection_receipts,
-        &retention_outbox,
-        &blobs,
-        &replay_attachments,
-        id_counters,
-        &retention_scopes,
+        &state.header,
+        state.title.as_deref(),
+        &state.transcript_arena,
+        &state.execution_journal,
+        &state.injection_receipts,
+        &state.retention_outbox,
+        &state.blobs,
+        &state.replay_attachments,
+        state.id_counters,
+        &state.retention_scopes,
+        &state.session_notes,
     )?;
     let snapshot_digest_bytes = *digest.as_bytes();
     let snapshot_digest_hex = hex::encode(snapshot_digest_bytes);
@@ -96,16 +87,17 @@ pub(super) fn export_session_move_bundle_conn(
         source_node_id: context.source_node_id.as_u64(),
         dest_node_id: context.dest_node_id.as_u64(),
         source_pre_prepare_epoch: context.source_pre_prepare_epoch,
-        header,
-        title,
-        transcript_arena,
-        execution_journal,
-        injection_receipts,
-        retention_outbox,
-        blobs,
-        replay_attachments,
-        id_counters,
-        retention_scopes,
+        header: state.header,
+        title: state.title,
+        transcript_arena: state.transcript_arena,
+        execution_journal: state.execution_journal,
+        injection_receipts: state.injection_receipts,
+        retention_outbox: state.retention_outbox,
+        blobs: state.blobs,
+        replay_attachments: state.replay_attachments,
+        id_counters: state.id_counters,
+        retention_scopes: state.retention_scopes,
+        session_notes: state.session_notes,
         snapshot_digest_bytes,
         snapshot_digest_hex,
     })
@@ -133,33 +125,23 @@ pub(super) fn compute_session_snapshot_from_conn(
     version: SnapshotVersion,
     scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<(u64, PayloadDigest256), SessionMoveError> {
-    let (
-        header,
-        title,
-        transcript_arena,
-        execution_journal,
-        injection_receipts,
-        retention_outbox,
-        blobs,
-        replay_attachments,
-        id_counters,
-        retention_scopes,
-    ) = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
+    let state = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
 
     let digest = compute_canonical_snapshot_digest(
         version,
-        &header,
-        title.as_deref(),
-        &transcript_arena,
-        &execution_journal,
-        &injection_receipts,
-        &retention_outbox,
-        &blobs,
-        &replay_attachments,
-        id_counters,
-        &retention_scopes,
+        &state.header,
+        state.title.as_deref(),
+        &state.transcript_arena,
+        &state.execution_journal,
+        &state.injection_receipts,
+        &state.retention_outbox,
+        &state.blobs,
+        &state.replay_attachments,
+        state.id_counters,
+        &state.retention_scopes,
+        &state.session_notes,
     )?;
-    Ok((header.revision, digest))
+    Ok((state.header.revision, digest))
 }
 
 fn read_authoritative_session_state_conn(
@@ -397,8 +379,9 @@ fn read_authoritative_session_state_conn(
         }
     }
     let id_counters = load_stored_id_counters_conn(conn, session_id_i64)?;
+    let session_notes = load_session_notes_conn(conn, session_id_i64)?;
 
-    Ok((
+    Ok(AuthoritativeSessionState {
         header,
         title,
         transcript_arena,
@@ -409,7 +392,8 @@ fn read_authoritative_session_state_conn(
         replay_attachments,
         id_counters,
         retention_scopes,
-    ))
+        session_notes,
+    })
 }
 
 /// Return whether `scope` belongs exclusively to `session_id` (and is therefore fenced against
@@ -588,6 +572,32 @@ pub(super) fn stage_replay_state_tx(
     Ok(())
 }
 
+pub(super) fn stage_session_notes_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    notes: &[SessionNote],
+) -> Result<(), SessionMoveError> {
+    if notes.len() > MAX_SESSION_NOTES {
+        return Err(SessionMoveError::InvalidBundle(format!(
+            "session {session_id} carries {} session notes, exceeding limit {MAX_SESSION_NOTES}",
+            notes.len()
+        )));
+    }
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(notes.len());
+    for note in notes {
+        note.validate().map_err(SdkError::from)?;
+        if !seen_ids.insert(note.id.as_str()) {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "duplicate session note `{}` in move bundle for session {session_id}",
+                note.id
+            )));
+        }
+        insert_session_note_strict_tx(tx, session_id_i64, note)?;
+    }
+    Ok(())
+}
+
 pub(super) fn purge_session_child_rows_and_blobs_tx(
     tx: &Transaction<'_>,
     session_id: SessionId,
@@ -651,6 +661,11 @@ pub(super) fn purge_session_child_rows_and_blobs_tx(
     .map_err(sqlite_err)?;
     tx.execute(
         "DELETE FROM context_reset_boundaries WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM session_notes WHERE session_id = ?1",
         params![session_id_i64],
     )
     .map_err(sqlite_err)?;

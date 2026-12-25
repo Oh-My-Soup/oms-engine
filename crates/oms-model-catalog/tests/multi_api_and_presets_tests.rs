@@ -17,8 +17,9 @@ use oms_contracts::{
 use oms_model_catalog::{
     CatalogApiKind, CatalogModel, ModelCapabilities, ModelCatalog, ModelPresetRegistry,
     ModelPricing, ModelRoleResolver, ModelRoutingPolicy, OPENAI_COMPAT_PRESET_PROVIDERS,
-    builtin_openai_compat_presets, clamp_effort_for_model, clamp_effort_for_model_with_parent,
-    find_openai_compat_preset, gemini_25_thinking_budget, load_live_model_from_yaml_strs,
+    apply_compat_overlay_with_warnings, builtin_openai_compat_presets, clamp_effort_for_model,
+    clamp_effort_for_model_with_parent, find_openai_compat_preset, gemini_25_thinking_budget,
+    load_live_model_from_yaml_strs,
 };
 
 #[test]
@@ -62,10 +63,10 @@ providers:
   deepseek:
     apiKey: "sk-deepseek-test-0123456789"
     models:
-      - id: deepseek-reasoner
+      - id: deepseek-v4-pro
         reasoning: true
     modelOverrides:
-      deepseek-reasoner:
+      deepseek-v4-pro:
         contextWindow: 256000
         maxTokens: 32768
 "#;
@@ -107,7 +108,7 @@ providers:
     assert_eq!(ollama_entry.api_kind, CatalogApiKind::Ollama);
 
     let deepseek_entry = catalog
-        .resolve_catalog_entry(Some("deepseek/deepseek-reasoner"))
+        .resolve_catalog_entry(Some("deepseek/deepseek-v4-pro"))
         .unwrap();
     assert_eq!(deepseek_entry.api_kind, CatalogApiKind::OpenAiCompletions);
     assert_eq!(
@@ -119,7 +120,7 @@ providers:
 
     // Loading DeepSeek via OpenAI live loader picks up preset baseUrl + modelOverrides!
     let loaded =
-        load_live_model_from_yaml_strs(None, models_yml, Some("deepseek/deepseek-reasoner"), None)
+        load_live_model_from_yaml_strs(None, models_yml, Some("deepseek/deepseek-v4-pro"), None)
             .unwrap();
     assert_eq!(loaded.profile.context_window_tokens, 256_000);
     assert_eq!(loaded.profile.max_output_tokens, 32_768);
@@ -506,8 +507,8 @@ providers:
     assert!((entry.model.pricing.cache_read_usd_per_mtok - 0.3).abs() < 1e-9);
     assert!((entry.model.pricing.cache_write_usd_per_mtok - 3.75).abs() < 1e-9);
 
-    // Unknown cost field must fail closed (not silently wipe pricing to $0.00).
-    let bad_cost_yaml = r"
+    // Unknown cost sub-key warns while preserving bundled pricing; mistyped known cost key fails closed.
+    let unknown_cost_yaml = r"
 providers:
   anthropic:
     modelOverrides:
@@ -515,8 +516,32 @@ providers:
         cost:
           bogusField: 12.0
 ";
+    let (cost_entries, cost_warnings) = ModelCatalog::parse_yaml(None, unknown_cost_yaml)
+        .unwrap()
+        .catalog_models_with_warnings()
+        .unwrap();
+    assert_eq!(cost_entries.len(), 1);
     assert!(
-        ModelCatalog::parse_yaml(None, bad_cost_yaml)
+        cost_entries[0].model.pricing.input_usd_per_mtok > 0.0,
+        "unsupported cost sub-key must not wipe bundled pricing"
+    );
+    assert!(
+        cost_warnings
+            .iter()
+            .any(|warning| warning.contains("bogusField")),
+        "expected warning for unsupported cost sub-key, got {cost_warnings:?}"
+    );
+
+    let mistyped_cost_yaml = r#"
+providers:
+  anthropic:
+    modelOverrides:
+      claude-sonnet-4-6:
+        cost:
+          input: "not-a-number"
+"#;
+    assert!(
+        ModelCatalog::parse_yaml(None, mistyped_cost_yaml)
             .unwrap()
             .catalog_models()
             .is_err()
@@ -603,21 +628,23 @@ presets:
             .unwrap();
     assert_eq!(loaded_lm.profile.provider_id, "lmstudio");
 
-    // DeepSeek preset does not ship dead `thinking_format = "deepseek"` and reads DEEPSEEK_API_KEY.
+    // DeepSeek preset does not ship dead `thinking_format = "deepseek"`, enables reasoning_effort,
+    // and reads DEEPSEEK_API_KEY.
     let ds_preset = find_openai_compat_preset("deepseek").unwrap();
     assert_eq!(ds_preset.compat.thinking_format, None);
+    assert!(ds_preset.compat.supports_reasoning_effort);
     let ds_yaml = "providers:\n  deepseek: {}\n";
     let ds_dir = tempfile::tempdir().unwrap();
     std::fs::write(ds_dir.path().join("models.yml"), ds_yaml).unwrap();
     let loaded_ds = oms_model_catalog::load_live_model_from_agent_dir_with_env(
         ds_dir.path(),
-        Some("deepseek-ai/deepseek-reasoner"),
+        Some("deepseek-ai/deepseek-v4-pro"),
         None,
         |key| (key == "DEEPSEEK_API_KEY").then(|| "sk-ds-env-0123456789".to_owned()),
     )
     .unwrap();
     assert_eq!(loaded_ds.profile.provider_id, "deepseek");
-    assert_eq!(loaded_ds.profile.model_id, "deepseek-reasoner");
+    assert_eq!(loaded_ds.profile.model_id, "deepseek-v4-pro");
     assert_eq!(loaded_ds.protected_secret.literal, b"sk-ds-env-0123456789");
 }
 
@@ -690,49 +717,120 @@ providers:
 }
 
 #[test]
-fn strict_model_override_compat_and_preset_validation_rejects_unknown_and_mistyped_fields() {
-    // 1. Mistyped reasoning boolean ("false" string) must fail closed, not silently leave reasoning=true.
-    let bad_reasoning = r#"
-providers:
-  anthropic:
-    modelOverrides:
-      claude-sonnet-4-6:
-        reasoning: "false"
-"#;
-    assert!(
-        ModelCatalog::parse_yaml(None, bad_reasoning)
-            .unwrap()
-            .catalog_models()
-            .is_err()
-    );
-
-    // 2. Unknown field in model entry or modelOverrides must fail closed in both catalog_models and live loader.
-    let unknown_override_field = r#"
+fn unsupported_model_and_compat_fields_warn_while_mistyped_fields_and_unknown_presets_fail_closed()
+{
+    // 1. Documented unsupported model fields (`headers`, `maxContextWindow`, `imageInputDecoder`),
+    //    unsupported `thinking` / `cost` sub-keys, and unsupported `compat` fields
+    //    (`openRouterRouting`, `extraBody`) load cleanly AND emit structured warnings.
+    let documented_unsupported_yaml = r#"
 providers:
   own:
     baseUrl: https://own.example/v1
     apiKey: "sk-own-0123456789"
+    compat:
+      supportsDeveloperRole: false
+      openRouterRouting:
+        order: [anthropic]
     models:
       - id: m1
+        contextWindow: 200000
+        headers:
+          X-Custom: "abc"
+        maxContextWindow: 1000000
+        imageInputDecoder: "native"
+        thinking:
+          efforts: [low, high]
+          unsupportedThinkingFlag: true
+        compat:
+          extraBody:
+            top_k: 40
     modelOverrides:
       m1:
-        unrecognizedKey: 42
+        unrecognizedOverrideKey: 42
+        cost:
+          input: 1.5
+          futureBillingTier: 9.0
 "#;
+    let catalog = ModelCatalog::parse_yaml(None, documented_unsupported_yaml).unwrap();
+    let (entries, warnings) = catalog.catalog_models_with_warnings().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].model.context_window_tokens, 200_000);
+    assert!((entries[0].model.pricing.input_usd_per_mtok - 1.5).abs() < 1e-9);
+    assert!(!entries[0].compat.as_ref().unwrap().supports_developer_role);
+    for expected_key in [
+        "openRouterRouting",
+        "headers",
+        "maxContextWindow",
+        "imageInputDecoder",
+        "unsupportedThinkingFlag",
+        "extraBody",
+        "unrecognizedOverrideKey",
+        "futureBillingTier",
+    ] {
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(expected_key)),
+            "expected warning for unsupported field `{expected_key}`, got {warnings:?}"
+        );
+    }
+
+    let loaded =
+        load_live_model_from_yaml_strs(None, documented_unsupported_yaml, Some("own/m1"), None)
+            .expect("live loader must tolerate documented unsupported model & compat fields");
+    assert_eq!(loaded.profile.context_window_tokens, 200_000);
+    assert!(!loaded.profile.compat.supports_developer_role);
+
+    // Direct `apply_compat_overlay_with_warnings` preserves known flags and warns on unsupported keys.
+    let (compat, compat_warnings) = apply_compat_overlay_with_warnings(
+        oms_provider_openai::ChatCompletionsCompat::default(),
+        &serde_json::json!({
+            "supportsDeveloperRole": false,
+            "openRouterRouting": { "order": ["openai"] },
+            "extraBody": { "seed": 7 }
+        }),
+    )
+    .unwrap();
+    assert!(!compat.supports_developer_role);
     assert!(
-        ModelCatalog::parse_yaml(None, unknown_override_field)
-            .unwrap()
-            .catalog_models()
-            .is_err()
+        compat_warnings
+            .iter()
+            .any(|warning| warning.contains("openRouterRouting"))
     );
     assert!(
-        load_live_model_from_yaml_strs(None, unknown_override_field, Some("own/m1"), None).is_err()
+        compat_warnings
+            .iter()
+            .any(|warning| warning.contains("extraBody"))
     );
 
-    // 3. Non-object compat and unknown/mistyped compat fields must fail closed.
+    // 2. Mistyped known model fields (`reasoning`, `contextWindow`, `maxTokens`, `input`) still fail closed.
+    for bad_field in [
+        "reasoning: \"false\"",
+        "contextWindow: \"bad\"",
+        "maxTokens: 0",
+        "input: [hologram]",
+    ] {
+        let yaml = format!(
+            "providers:\n  own:\n    baseUrl: https://own.example/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: m1\n        {bad_field}\n"
+        );
+        assert!(
+            ModelCatalog::parse_yaml(None, &yaml)
+                .unwrap()
+                .catalog_models()
+                .is_err(),
+            "expected catalog_models to reject mistyped known field `{bad_field}`"
+        );
+        assert!(
+            load_live_model_from_yaml_strs(None, &yaml, Some("own/m1"), None).is_err(),
+            "expected live loader to reject mistyped known field `{bad_field}`"
+        );
+    }
+
+    // 3. Non-object compat and mistyped known compat fields still fail closed.
     for bad_compat in [
         "compat: true",
-        "compat:\n          unknownCompatFlag: true",
         "compat:\n          supportsDeveloperRole: \"no\"",
+        "compat:\n          maxTokensField: \"bogus_tokens_field\"",
     ] {
         let yaml = format!(
             "providers:\n  own:\n    baseUrl: https://own.example/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: m1\n        {bad_compat}\n"
@@ -772,6 +870,68 @@ presets:
     bogus: 123
 ";
     assert!(ModelPresetRegistry::from_yaml_str(unknown_preset_yaml).is_err());
+}
+
+#[test]
+fn builtin_openai_compat_presets_contain_no_retired_models_and_ship_active_defaults() {
+    const RETIRED_MODEL_IDS: &[&str] = &[
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "llama-3.3-70b-versatile",
+        "qwen/qwen3-32b",
+        "kimi-k2-0711-preview",
+        "kimi-k2-thinking",
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "Qwen/Qwen3-235B-A22B-fp8-tput",
+    ];
+
+    let presets = builtin_openai_compat_presets();
+    for preset in &presets {
+        for model in &preset.default_models {
+            assert!(
+                !RETIRED_MODEL_IDS
+                    .iter()
+                    .any(|retired| model.id.eq_ignore_ascii_case(retired)),
+                "retired model `{}` still present in preset `{}`",
+                model.id,
+                preset.provider_id
+            );
+            assert!(
+                !model.id.to_ascii_lowercase().starts_with("kimi-k2-"),
+                "retired kimi-k2 model `{}` still present in preset `{}`",
+                model.id,
+                preset.provider_id
+            );
+        }
+    }
+
+    let deepseek = find_openai_compat_preset("deepseek").unwrap();
+    assert!(deepseek.compat.supports_reasoning_effort);
+    assert_eq!(deepseek.default_models[0].id, "deepseek-flash");
+    assert_eq!(deepseek.default_models[0].context_window_tokens, 1_000_000);
+    assert_eq!(deepseek.default_models[0].max_output_tokens, 384_000);
+    assert_eq!(deepseek.default_models[1].id, "deepseek-v4-pro");
+
+    let groq = find_openai_compat_preset("groq").unwrap();
+    assert_eq!(groq.default_models[0].id, "openai/gpt-oss-120b");
+    assert_eq!(groq.default_models[0].max_output_tokens, 65_536);
+    assert_eq!(groq.default_models[1].id, "llama-3.1-8b-instant");
+    assert_eq!(groq.default_models[1].max_output_tokens, 131_072);
+
+    let moonshot = find_openai_compat_preset("moonshot").unwrap();
+    assert!(moonshot.compat.supports_reasoning_effort);
+    assert_eq!(moonshot.default_models[0].id, "kimi-k3.1-pro");
+    assert_eq!(moonshot.default_models[0].context_window_tokens, 1_048_576);
+    assert_eq!(moonshot.default_models[1].id, "kimi-k3.1-pro-highspeed");
+
+    let together = find_openai_compat_preset("together").unwrap();
+    assert_eq!(
+        together.default_models[0].id,
+        "deepseek-ai/DeepSeek-V4.1-Flash"
+    );
+    assert_eq!(together.default_models[0].context_window_tokens, 1_000_000);
+    assert_eq!(together.default_models[1].id, "Qwen/Qwen3.5-9B");
+    assert_eq!(together.default_models[1].context_window_tokens, 262_144);
 }
 
 #[test]
@@ -894,12 +1054,12 @@ providers:
   deepseek:
     apiKey: "sk-0123456789"
     modelOverrides:
-      deepseek-reasoner:
+      deepseek-v4-pro:
         defaultThinkingEffort: low
 "#;
     let ds_cat = ModelCatalog::parse_yaml(None, deepseek_override_yaml).unwrap();
     let ds_entry = ds_cat
-        .resolve_catalog_entry(Some("deepseek/deepseek-reasoner"))
+        .resolve_catalog_entry(Some("deepseek/deepseek-v4-pro"))
         .unwrap();
     assert_eq!(
         ds_entry.model.default_thinking_effort.as_deref(),
@@ -908,7 +1068,7 @@ providers:
     let ds_loaded = load_live_model_from_yaml_strs(
         None,
         deepseek_override_yaml,
-        Some("deepseek/deepseek-reasoner"),
+        Some("deepseek/deepseek-v4-pro"),
         None,
     )
     .unwrap();

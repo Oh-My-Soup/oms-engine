@@ -28,7 +28,7 @@ use super::{
         BundleExportContext, compute_session_snapshot_from_conn, export_session_move_bundle_conn,
         has_outdated_snapshot_digest, purge_session_rows_tx, stage_execution_journal_tx,
         stage_injection_receipts_tx, stage_replay_state_tx, stage_retention_outbox_tx,
-        stage_transcript_arena_tx,
+        stage_session_notes_tx, stage_transcript_arena_tx,
     },
 };
 use crate::{
@@ -767,6 +767,7 @@ fn prepare_dest_move_in_inner(
         &bundle.replay_attachments,
         bundle.id_counters,
     )?;
+    stage_session_notes_tx(&tx, session_id, &bundle.session_notes)?;
 
     let bundle_grants = blob_scope_grants_from_blobs(&bundle.blobs);
 

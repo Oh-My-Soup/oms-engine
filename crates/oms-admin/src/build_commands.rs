@@ -211,8 +211,9 @@ impl From<&OperationalProfileReport> for BuildOperationalProfileOutput {
     }
 }
 
-/// Assemble an operational runtime static profile crate (`ProfileBuildKind::OperationalRuntime`)
-/// emitting `OPERATIONAL_RUNTIME_MANIFEST.json` alongside `TCB_BUILD_ATTESTATION.json`.
+/// Assemble a runtime linkage-probe static profile crate
+/// (`ProfileBuildKind::RuntimeLinkageProbe`) emitting `OPERATIONAL_RUNTIME_MANIFEST.json`
+/// alongside `TCB_BUILD_ATTESTATION.json`.
 pub fn build_operational_profile(
     request: BuildProfileRequest<'_>,
     json_output: bool,

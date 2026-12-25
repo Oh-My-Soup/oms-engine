@@ -1,4 +1,5 @@
-//! Strict model field/override parsing and partial pricing merges for multi-API `models.yml`.
+//! Model field/override parsing, structured unsupported-field warnings, and partial pricing
+//! merges for multi-API `models.yml`.
 
 use oms_provider_openai::ChatCompletionsCompat;
 use serde_json::{Map, Value};
@@ -8,14 +9,15 @@ use crate::{
     discovery::{DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS, DEFAULT_CATALOG_MAX_OUTPUT_TOKENS},
     error::CatalogError,
     pricing::ModelPricing,
-    selection::apply_compat_overlay,
+    selection::apply_compat_overlay_with_warnings,
 };
 
 pub(super) fn validate_model_json_value(model_id: &str, value: &Value) -> Result<(), CatalogError> {
-    let model = parse_catalog_model_from_value("validation", model_id, value)?;
+    let mut warnings = Vec::new();
+    let model = parse_catalog_model_from_value("validation", model_id, value, &mut warnings)?;
     model.validate()?;
     if let Some(compat_val) = value.as_object().and_then(|obj| obj.get("compat")) {
-        let _ = apply_compat_overlay(ChatCompletionsCompat::default(), compat_val)
+        let _ = apply_compat_overlay_with_warnings(ChatCompletionsCompat::default(), compat_val)
             .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
     }
     Ok(())
@@ -25,6 +27,7 @@ pub(super) fn parse_catalog_model_from_value(
     provider_id: &str,
     model_id: &str,
     value: &Value,
+    warnings: &mut Vec<String>,
 ) -> Result<CatalogModel, CatalogError> {
     let mut model = CatalogModel {
         provider: provider_id.to_owned(),
@@ -40,7 +43,8 @@ pub(super) fn parse_catalog_model_from_value(
         route_suffix: None,
         upstream_pin: None,
     };
-    apply_model_override_value(&mut model, value)?;
+    let context_label = format!("{provider_id}/{model_id}");
+    apply_model_override_value(&mut model, value, &context_label, warnings)?;
     Ok(model)
 }
 
@@ -83,6 +87,8 @@ fn parse_positive_u64_field(
 pub(super) fn apply_model_override_value(
     model: &mut CatalogModel,
     value: &Value,
+    context_label: &str,
+    warnings: &mut Vec<String>,
 ) -> Result<(), CatalogError> {
     let Some(obj) = value.as_object() else {
         return Err(CatalogError::InvalidArgument(
@@ -90,7 +96,9 @@ pub(super) fn apply_model_override_value(
         ));
     };
 
-    // Reject unknown keys fail-closed (`CS-33`, `CS-34`).
+    // Warn on unsupported top-level model fields (e.g. `headers`, `maxContextWindow`,
+    // `imageInputDecoder`) rather than failing closed, while keeping strict validation for all
+    // known fields and duplicate alias pairs.
     for key in obj.keys() {
         if !matches!(
             key.as_str(),
@@ -117,9 +125,9 @@ pub(super) fn apply_model_override_value(
                 | "cost"
                 | "pricing"
         ) {
-            return Err(CatalogError::InvalidArgument(format!(
-                "unknown model field `{key}` in models.yml"
-            )));
+            warnings.push(format!(
+                "model `{context_label}`: ignoring unsupported field `{key}` in models.yml"
+            ));
         }
     }
 
@@ -266,9 +274,9 @@ pub(super) fn apply_model_override_value(
                         }
                     }
                     unknown => {
-                        return Err(CatalogError::InvalidArgument(format!(
-                            "unknown model `thinking` field `{unknown}`"
-                        )));
+                        warnings.push(format!(
+                            "model `{context_label}`: ignoring unsupported `thinking.{unknown}` field in models.yml"
+                        ));
                     }
                 }
             }
@@ -352,21 +360,27 @@ pub(super) fn apply_model_override_value(
         (None, None) => {}
         (Some(cost_val), None) => {
             if !cost_val.is_null() {
-                apply_pricing_override(&mut model.pricing, cost_val)?;
+                apply_pricing_override(&mut model.pricing, cost_val, context_label, warnings)?;
             }
         }
         (None, Some(pricing_val)) => {
             if !pricing_val.is_null() {
-                apply_pricing_override(&mut model.pricing, pricing_val)?;
+                apply_pricing_override(&mut model.pricing, pricing_val, context_label, warnings)?;
             }
         }
         (Some(cost_val), Some(pricing_val)) => {
             let mut probe = model.pricing;
+            let mut probe_warnings = Vec::new();
             if !cost_val.is_null() {
-                apply_pricing_override(&mut probe, cost_val)?;
+                apply_pricing_override(&mut probe, cost_val, context_label, &mut probe_warnings)?;
             }
             if !pricing_val.is_null() {
-                apply_pricing_override(&mut probe, pricing_val)?;
+                apply_pricing_override(
+                    &mut probe,
+                    pricing_val,
+                    context_label,
+                    &mut probe_warnings,
+                )?;
             }
             return Err(CatalogError::InvalidArgument(
                 "model fields `cost` and `pricing` cannot both be specified".to_owned(),
@@ -425,9 +439,14 @@ fn parse_string_list_lower(field: &str, value: &Value) -> Result<Vec<String>, Ca
 }
 
 /// Merge a partial or full `cost` / `pricing` override object onto `pricing` without wiping
-/// untouched fields, failing closed on unknown keys, duplicate sub-aliases, or non-numeric
-/// values (`CS-33`, `CS-34`).
-fn apply_pricing_override(pricing: &mut ModelPricing, value: &Value) -> Result<(), CatalogError> {
+/// untouched fields, warning on unsupported keys while failing closed on duplicate sub-aliases or
+/// non-numeric values.
+fn apply_pricing_override(
+    pricing: &mut ModelPricing,
+    value: &Value,
+    context_label: &str,
+    warnings: &mut Vec<String>,
+) -> Result<(), CatalogError> {
     let Some(obj) = value.as_object() else {
         return Err(CatalogError::InvalidArgument(
             "model `cost`/`pricing` override must be a mapping".to_owned(),
@@ -481,9 +500,9 @@ fn apply_pricing_override(pricing: &mut ModelPricing, value: &Value) -> Result<(
                 record_unique_pricing_alias(&mut seen_long_ctx_multiplier, key)?;
             }
             unknown => {
-                return Err(CatalogError::InvalidArgument(format!(
-                    "unknown model `cost`/`pricing` field `{unknown}`"
-                )));
+                warnings.push(format!(
+                    "model `{context_label}`: ignoring unsupported `cost`/`pricing` field `{unknown}` in models.yml"
+                ));
             }
         }
     }

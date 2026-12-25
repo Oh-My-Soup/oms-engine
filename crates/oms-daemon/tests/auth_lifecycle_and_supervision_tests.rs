@@ -51,6 +51,7 @@ async fn auth_broker_scrubs_truncated_escaped_pem_and_nested_quoted_secrets_in_e
                     "upstream rejected Authorization: Bearer org-prefix-1_REAL_NEW_JWT; retry later"
                 }
                 "prefix_bearer" => "upstream rejected Bearer org-prefix-1_REAL_NEW_JWT",
+                "unified_patterns" => "echoed ghr_1234567890ab Basic dXNlcjpwYXNzMTIz sk-abcdefgh",
                 _ => "unknown",
             };
             if self.mode == "escaped_json" {
@@ -78,6 +79,10 @@ async fn auth_broker_scrubs_truncated_escaped_pem_and_nested_quoted_secrets_in_e
         ),
         ("prefix_auth_header", vec!["org-prefix-1", "REAL_NEW_JWT"]),
         ("prefix_bearer", vec!["org-prefix-1", "REAL_NEW_JWT"]),
+        (
+            "unified_patterns",
+            vec!["ghr_1234567890ab", "dXNlcjpwYXNzMTIz", "sk-abcdefgh"],
+        ),
     ] {
         let broker = AuthBrokerService::new(Arc::new(EchoingRefresher { mode }));
         broker
@@ -224,33 +229,31 @@ async fn idle_exit_grants_full_idle_timeout_after_long_lived_unit_finishes() {
     let sock_path = tmp.path().join("idle-unit-grace.sock");
     let sentinel = tmp.path().join("unit-done.flag");
     let idle_timeout = Duration::from_millis(600);
-    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+    let supervisor = Arc::new(ProcUnitSupervisor::new());
+    let services = DaemonServices::new().with_proc_supervisor(Arc::clone(&supervisor));
+    let handle = DaemonServer::bind(&sock_path, services)
         .unwrap()
         .spawn_with_idle_timeout(Some(idle_timeout));
 
-    // Launch a unit that outlives `idle_timeout`, touches a sentinel file right before exiting,
-    // and disconnect the client immediately so zero IPC connections remain while the unit runs.
-    {
-        let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
-        let script = format!(
-            "echo job-output; sleep 0.65; touch \"{}\"",
-            sentinel.display()
-        );
-        client
-            .start_unit(ProcUnitSpec {
-                unit_id: "short-job".to_owned(),
-                scope_label: None,
-                program: "/bin/sh".to_owned(),
-                args: vec!["-c".to_owned(), script],
-                cwd: None,
-                env: BTreeMap::new(),
-                log_dir: None,
-                readiness: ReadinessProbe::None,
-                restart_policy: UnitRestartPolicy::Never,
-            })
-            .await
-            .unwrap();
-    }
+    // Launch a unit in-process that outlives `idle_timeout`, touches a sentinel file right before
+    // exiting, with zero IPC connections open while the unit runs.
+    let script = format!(
+        "echo job-output; sleep 0.65; touch \"{}\"",
+        sentinel.display()
+    );
+    supervisor
+        .start_unit(ProcUnitSpec {
+            unit_id: "short-job".to_owned(),
+            scope_label: None,
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            cwd: None,
+            env: BTreeMap::new(),
+            log_dir: None,
+            readiness: ReadinessProbe::None,
+            restart_policy: UnitRestartPolicy::Never,
+        })
+        .unwrap();
 
     // Condition-wait on the sentinel file WITHOUT touching the daemon socket so no client
     // connection refreshes idle activity.
@@ -409,4 +412,164 @@ async fn mixed_case_unit_ids_use_isolated_log_directories_without_collision() {
         !lower_log.contains("FROM_UPPER_API"),
         "lowercase unit log must not interleave uppercase unit output: {lower_log}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_protocol_rejects_raw_proc_start_frames_without_spawning() {
+    use oms_daemon::protocol::{DaemonResponse, read_ipc_frame, write_ipc_frame};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("no-proc-start.sock");
+    let canary = tmp.path().join("should-not-exist.flag");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let mut stream = tokio::net::UnixStream::connect(handle.socket_path())
+        .await
+        .unwrap();
+    let raw_payload = serde_json::to_vec(&json!({
+        "op": "proc_start",
+        "spec": {
+            "unit_id": "injected",
+            "program": "/bin/sh",
+            "args": ["-c", format!("touch \"{}\"", canary.display())],
+            "env": {},
+            "readiness": { "kind": "none" },
+            "restart_policy": { "kind": "never" }
+        }
+    }))
+    .unwrap();
+    write_ipc_frame(&mut stream, &raw_payload).await.unwrap();
+    let reply_bytes = read_ipc_frame(&mut stream)
+        .await
+        .unwrap()
+        .expect("daemon must return an error frame for rejected proc_start");
+    let reply: DaemonResponse = serde_json::from_slice(&reply_bytes).unwrap();
+    assert!(
+        matches!(
+            reply,
+            DaemonResponse::Error {
+                code: oms_daemon::DaemonErrorCode::MalformedFrame,
+                ..
+            }
+        ),
+        "raw proc_start frame must be rejected fail-closed: {reply:?}"
+    );
+    assert!(
+        !canary.exists(),
+        "rejected proc_start frame must never execute a child process"
+    );
+
+    drop(stream);
+    handle.shutdown().await;
+}
+
+#[test]
+fn state_store_enforces_exclusive_lock_and_epoch_cas_for_leases_and_mutexes() {
+    use oms_contracts::LeaseEpoch;
+    use oms_daemon::{DaemonStateStore, MoveState, MutexLeaseRecord, SessionLeaseRecord};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("locked-state.sqlite");
+    let store = DaemonStateStore::open(&db_path).unwrap();
+
+    // A second daemon opening the exact same `--state-db` must fail closed immediately.
+    let dup = DaemonStateStore::open(&db_path);
+    assert!(
+        matches!(dup, Err(DaemonError::AlreadyRunning(_))),
+        "concurrent DaemonStateStore::open must fail closed with AlreadyRunning: {dup:?}"
+    );
+
+    // Insert lease at epoch 1, advance to epoch 2, then verify stale CAS & epoch regression fail.
+    let sid = SessionId::new(91);
+    let lease_e1 = SessionLeaseRecord {
+        lease_key: "session:91".to_owned(),
+        session_id: sid,
+        holder: Some(LeaseHolder {
+            engine_id: EngineId::new(1),
+            pid: 1001,
+            started_at_unix_ms: 1_000,
+        }),
+        lease_epoch: LeaseEpoch::new(1),
+        expires_at_unix_ms: 60_000,
+        move_state: MoveState::Active,
+        freeze_tx_id: None,
+    };
+    store.save_lease_cas(&lease_e1, None).unwrap();
+
+    // Duplicate initial insert (expected None) must fail closed.
+    assert!(matches!(
+        store.save_lease_cas(&lease_e1, None),
+        Err(DaemonError::StaleLeaseEpoch(_))
+    ));
+
+    let lease_e2 = SessionLeaseRecord {
+        holder: Some(LeaseHolder {
+            engine_id: EngineId::new(2),
+            pid: 2002,
+            started_at_unix_ms: 2_000,
+        }),
+        lease_epoch: LeaseEpoch::new(2),
+        expires_at_unix_ms: 120_000,
+        ..lease_e1.clone()
+    };
+    store
+        .save_lease_cas(&lease_e2, Some(LeaseEpoch::new(1)))
+        .unwrap();
+
+    // Competing stale writer expecting epoch 1 or regressing epoch to 1 must fail closed.
+    let competing_e2 = SessionLeaseRecord {
+        holder: Some(LeaseHolder {
+            engine_id: EngineId::new(3),
+            pid: 3003,
+            started_at_unix_ms: 2_500,
+        }),
+        ..lease_e2.clone()
+    };
+    assert!(matches!(
+        store.save_lease_cas(&competing_e2, Some(LeaseEpoch::new(1))),
+        Err(DaemonError::StaleLeaseEpoch(_))
+    ));
+    assert!(matches!(
+        store.save_lease(&lease_e1),
+        Err(DaemonError::StaleLeaseEpoch(_))
+    ));
+    let stored = store.load_all_leases().unwrap();
+    assert_eq!(stored, vec![lease_e2]);
+
+    // Same CAS & monotonic-epoch enforcement for named mutexes.
+    let mutex_e1 = MutexLeaseRecord {
+        name: "deploy".to_owned(),
+        holder_id: Some("holder-1".to_owned()),
+        lease_epoch: LeaseEpoch::new(1),
+        acquired_at_unix_ms: 1_000,
+        expires_at_unix_ms: 60_000,
+    };
+    store.save_mutex_cas(&mutex_e1, None, 1).unwrap();
+    let mutex_e2 = MutexLeaseRecord {
+        holder_id: Some("holder-2".to_owned()),
+        lease_epoch: LeaseEpoch::new(2),
+        acquired_at_unix_ms: 2_000,
+        expires_at_unix_ms: 120_000,
+        ..mutex_e1.clone()
+    };
+    store
+        .save_mutex_cas(&mutex_e2, Some(LeaseEpoch::new(1)), 2)
+        .unwrap();
+    assert!(matches!(
+        store.save_mutex_cas(&mutex_e2, Some(LeaseEpoch::new(1)), 2),
+        Err(DaemonError::StaleLeaseEpoch(_))
+    ));
+    assert!(matches!(
+        store.save_mutex(&mutex_e1, 1),
+        Err(DaemonError::StaleLeaseEpoch(_))
+    ));
+    assert_eq!(store.load_all_mutexes().unwrap(), vec![mutex_e2]);
+
+    // Dropping the first store releases the lockfile so a restart succeeds cleanly.
+    drop(store);
+    let reopened = DaemonStateStore::open(&db_path).unwrap();
+    assert_eq!(reopened.load_all_leases().unwrap().len(), 1);
 }

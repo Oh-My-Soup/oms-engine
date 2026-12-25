@@ -517,6 +517,8 @@ impl LocalMemorySystem {
         summary_text: &str,
     ) -> Result<bool, SdkError> {
         let skey = scope_key(scope);
+        let scope_json = serde_json::to_string(scope)
+            .map_err(|error| SdkError::Internal(format!("failed to serialize scope: {error}")))?;
         let session_key = scope_key(&ExecutionContextScope::Session {
             session_id,
             branch_id,
@@ -585,9 +587,10 @@ impl LocalMemorySystem {
 
         tx.execute(
             "INSERT INTO memory_rollouts
-                (rollout_key, scope_key, session_id, branch_id, source_created_at, summary_text, created_at, consolidated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+                (rollout_key, scope_key, scope_json, session_id, branch_id, source_created_at, summary_text, created_at, consolidated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
              ON CONFLICT(rollout_key) DO UPDATE SET
+                 scope_json = excluded.scope_json,
                  session_id = excluded.session_id,
                  branch_id = excluded.branch_id,
                  source_created_at = excluded.source_created_at,
@@ -596,6 +599,7 @@ impl LocalMemorySystem {
             params![
                 rollout_key,
                 skey,
+                scope_json,
                 sid_i64,
                 bid_i64,
                 source_created_i64,

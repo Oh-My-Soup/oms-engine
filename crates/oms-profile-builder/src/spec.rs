@@ -18,9 +18,9 @@ pub const PROFILE_SCHEMA_VERSION: &str = "0.1.0";
 /// Honest profile kind identifier emitted for linkage-probe & TCB attestation profile binaries.
 pub const PROFILE_KIND_LINKAGE_PROBE_ATTESTATION: &str = "linkage_probe_attestation";
 
-/// Profile kind identifier emitted for operational runtime profile bundles (workspace Cargo
-/// profile spec, core crate linkage, and signed manifest; `interactive_agent_loop = false`).
-pub const PROFILE_KIND_OPERATIONAL_RUNTIME: &str = "operational_runtime";
+/// Profile kind identifier emitted for runtime linkage-probe profile bundles (workspace Cargo
+/// profile spec, core runtime/storage/memory/daemon crate linkage, and signed manifest).
+pub const PROFILE_KIND_RUNTIME_LINKAGE_PROBE: &str = "runtime_linkage_probe";
 
 /// Maximum byte length for `profile_name` and `binary_name`.
 pub const MAX_PROFILE_NAME_LEN: usize = 128;
@@ -29,8 +29,8 @@ pub const MAX_PROFILE_NAME_LEN: usize = 128;
 ///
 /// Supports both [`ProfileKind::LinkageProbeAttestation`] (verifying static Rust crate linkage
 /// and serving embedded signed `TCB_BUILD_ATTESTATION.json`) and
-/// [`ProfileKind::OperationalRuntime`] (generating a validated workspace Cargo profile spec,
-/// `OPERATIONAL_RUNTIME_MANIFEST.json`, and full workspace TCB digest).
+/// [`ProfileKind::RuntimeLinkageProbe`] (generating a validated workspace Cargo profile spec,
+/// `OPERATIONAL_RUNTIME_MANIFEST.json`, and transitive workspace TCB digest).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -39,12 +39,12 @@ pub enum ProfileKind {
     /// Linkage-probe and signed TCB attestation binary with declared runtime module inventory.
     #[default]
     LinkageProbeAttestation,
-    /// Operational runtime profile bundle linking core runtime/storage/memory/daemon crates with
-    /// workspace Cargo profile spec and verified build manifest (`interactive_agent_loop = false`).
-    OperationalRuntime,
+    /// Runtime linkage-probe profile bundle linking core runtime/storage/memory/daemon crates with
+    /// workspace Cargo profile spec and verified build manifest.
+    RuntimeLinkageProbe,
 }
 
-/// Type alias for [`ProfileKind`] used by operational runtime profile builders.
+/// Type alias for [`ProfileKind`] retained for caller compatibility.
 pub type ProfileBuildKind = ProfileKind;
 
 impl ProfileKind {
@@ -52,14 +52,14 @@ impl ProfileKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LinkageProbeAttestation => PROFILE_KIND_LINKAGE_PROBE_ATTESTATION,
-            Self::OperationalRuntime => PROFILE_KIND_OPERATIONAL_RUNTIME,
+            Self::RuntimeLinkageProbe => PROFILE_KIND_RUNTIME_LINKAGE_PROBE,
         }
     }
 
-    /// Returns `true` for [`ProfileKind::OperationalRuntime`] profile bundles (`false` for
+    /// Returns `true` for [`ProfileKind::RuntimeLinkageProbe`] profile bundles (`false` for
     /// [`ProfileKind::LinkageProbeAttestation`] binaries).
-    pub const fn is_operational_runtime(self) -> bool {
-        matches!(self, Self::OperationalRuntime)
+    pub const fn is_runtime_linkage_probe(self) -> bool {
+        matches!(self, Self::RuntimeLinkageProbe)
     }
 }
 
