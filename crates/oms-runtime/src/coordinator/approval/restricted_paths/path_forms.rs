@@ -8,7 +8,7 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(windows, test))]
-mod windows;
+pub(super) mod windows;
 
 use std::borrow::Cow;
 
