@@ -495,6 +495,7 @@ fn failure_after_send(error: SdkError) -> FailedCall {
         | SdkError::FenceConflict(_)
         | SdkError::MemoryDeleted(_)
         | SdkError::Contract(_)
+        | SdkError::ProviderRejected { .. }
         | SdkError::Internal(_)) => failed(500, "tool_execution_failed", error.to_string()),
     }
 }

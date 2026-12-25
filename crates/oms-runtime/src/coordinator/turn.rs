@@ -17,7 +17,7 @@ use super::{
     events::publish_event,
     provider_call::ProviderCall,
     request_plan::{REQUEST_PLAN_REF, seal_plan, unsealed_digest},
-    retry_fallback::is_retryable_provider_error,
+    retry_fallback::{RetryDelayMode, is_retryable_provider_error},
     run_contributions::RunContributions,
     session::{ActiveRunHandle, SessionCoordinator, UserMessageState, now_unix_ms},
 };
@@ -154,9 +154,31 @@ impl SessionCoordinator {
         }
 
         // Pre-turn automatic compaction trigger against configured model context window.
+        // Never fail the user's turn if automatic summarization fails; emit a warning instead.
+        let mut pre_turn_compaction_usage = TokenUsage::default();
         if let Some(window) = self.compaction_policy.context_window_tokens {
             if self.should_auto_compact(window) {
-                let _ = self.maybe_auto_compact(window).await?;
+                match self
+                    .maybe_auto_compact_cancellable(window, cancel.clone())
+                    .await
+                {
+                    Ok(Some(res)) => {
+                        if let Some(usage) = res.usage {
+                            accumulate_usage(&mut pre_turn_compaction_usage, usage);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(RuntimeError::Cancelled) => return Err(RuntimeError::Cancelled),
+                    Err(compaction_err) => {
+                        publish_event(
+                            &self.event_tx,
+                            EngineEvent::Warning {
+                                code: "PRE_TURN_AUTO_COMPACTION_FAILED".to_owned(),
+                                message: self.redact_str(&compaction_err.to_string()),
+                            },
+                        );
+                    }
+                }
             }
         }
 
@@ -172,7 +194,7 @@ impl SessionCoordinator {
             frozen_receipts: Vec::new(),
             approval_invalidations: 0,
             broker_stale_epoch_rejections: 0,
-            usage: TokenUsage::default(),
+            usage: pre_turn_compaction_usage,
             context_tokens: 0,
         };
 
@@ -186,10 +208,34 @@ impl SessionCoordinator {
             } else {
                 // Safe mid-turn tool-loop compaction trigger (respecting exchange-atomic boundaries
                 // via `oms-compaction-kernel` after the prior tool batch was durably adopted).
+                // Like pre-turn and post-turn compaction, non-cancellation failures warn and
+                // continue the turn instead of aborting work already in progress.
                 if self.compaction_policy.mid_turn_tool_loop_enabled {
                     if let Some(window) = self.compaction_policy.context_window_tokens {
                         if self.should_auto_compact(window) {
-                            let _ = self.maybe_auto_compact(window).await?;
+                            match self
+                                .maybe_auto_compact_cancellable(window, cancel.clone())
+                                .await
+                            {
+                                Ok(Some(res)) => {
+                                    if let Some(usage) = res.usage {
+                                        accumulate_usage(&mut run.usage, usage);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(RuntimeError::Cancelled) => {
+                                    return Err(RuntimeError::Cancelled);
+                                }
+                                Err(compaction_err) => {
+                                    publish_event(
+                                        &self.event_tx,
+                                        EngineEvent::Warning {
+                                            code: "MID_TURN_AUTO_COMPACTION_FAILED".to_owned(),
+                                            message: self.redact_str(&compaction_err.to_string()),
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -226,7 +272,11 @@ impl SessionCoordinator {
                         .should_trigger(observed_tokens, window)
                     {
                         if let Err(compaction_err) = self
-                            .maybe_auto_compact_with_observed_tokens(window, observed_tokens)
+                            .maybe_auto_compact_with_observed_tokens_cancellable(
+                                window,
+                                observed_tokens,
+                                cancel.clone(),
+                            )
                             .await
                         {
                             publish_event(
@@ -368,6 +418,7 @@ impl SessionCoordinator {
         let mut controller = self.retry_fallback_chain.build_controller()?;
         let mut active_candidate = controller.try_next_candidate()?;
         let mut retries_used_on_candidate: u32 = 0;
+        let mut cumulative_retry_wait = std::time::Duration::ZERO;
         let mut current_effect_id = first_effect_id;
         let mut overflow_recovered = false;
 
@@ -541,7 +592,12 @@ impl SessionCoordinator {
                                     message: "provider reported context overflow pre-delta; compacting transcript before retry".to_owned(),
                                 },
                             );
-                            let _ = self.compact_on_overflow(window, None).await?;
+                            let compacted = self
+                                .compact_on_overflow_cancellable(window, None, cancel.clone())
+                                .await?;
+                            if let Some(usage) = compacted.usage {
+                                accumulate_usage(&mut run.usage, usage);
+                            }
                             current_effect_id = self.allocate_effect_id()?;
                             self.restage_undelivered_for_retry(
                                 &mut run.contributions,
@@ -555,16 +611,25 @@ impl SessionCoordinator {
                     if is_retryable_provider_error(&error) {
                         let per_candidate_limit = self.retry_fallback_chain.retries_per_candidate();
                         let next_step = if retries_used_on_candidate < per_candidate_limit {
-                            match controller.retry_current_with_budget() {
-                                Ok(same_candidate) => {
-                                    let delay = self
-                                        .retry_fallback_chain
-                                        .backoff_delay(retries_used_on_candidate);
-                                    retries_used_on_candidate =
-                                        retries_used_on_candidate.saturating_add(1);
-                                    Some((same_candidate, delay, false))
+                            if let Some(delay) = self.retry_fallback_chain.retry_delay_for_error(
+                                retries_used_on_candidate,
+                                &error,
+                                cumulative_retry_wait,
+                            ) {
+                                match controller.retry_current_with_budget() {
+                                    Ok(same_candidate) => {
+                                        cumulative_retry_wait =
+                                            cumulative_retry_wait.saturating_add(delay);
+                                        retries_used_on_candidate =
+                                            retries_used_on_candidate.saturating_add(1);
+                                        Some((same_candidate, delay, false))
+                                    }
+                                    Err(_) => None,
                                 }
-                                Err(_) => None,
+                            } else {
+                                // Server Retry-After exceeded max_delay or remaining total wait:
+                                // fail fast on this candidate and advance to fallback if available.
+                                None
                             }
                         } else {
                             None
@@ -598,14 +663,21 @@ impl SessionCoordinator {
                                     ),
                                 },
                             );
-                            if !delay.is_zero() {
+                            let sleep_delay = if self.retry_fallback_chain.delay_mode()
+                                == RetryDelayMode::NoDelay
+                            {
+                                std::time::Duration::ZERO
+                            } else {
+                                delay
+                            };
+                            if !sleep_delay.is_zero() {
                                 let mut cancel_wait = cancel.clone();
                                 tokio::select! {
                                     biased;
                                     () = cancel_wait.cancelled() => {
                                         return Err(RuntimeError::Cancelled);
                                     }
-                                    () = tokio::time::sleep(delay) => {}
+                                    () = tokio::time::sleep(sleep_delay) => {}
                                 }
                             }
                             active_candidate = next_candidate;

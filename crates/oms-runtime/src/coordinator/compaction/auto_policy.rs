@@ -1,9 +1,10 @@
 //! Automatic, mid-turn, post-turn, and context-overflow compaction policy helpers on
-//! [`SessionCoordinator`] (`[P0-08]`).
+//! [`SessionCoordinator`].
 
 use oms_compaction_kernel::fits_hysteresis_budget;
 use oms_contracts::CanonicalMessage;
 use oms_kernel::KernelError;
+use oms_sdk::CancelSignal;
 
 use super::{
     CompactionPolicyConfig, CompactionRequest, CompactionResult, staging::estimate_message_tokens,
@@ -24,9 +25,20 @@ impl SessionCoordinator {
         &mut self,
         context_window_tokens: u64,
     ) -> Result<Option<CompactionResult>, RuntimeError> {
-        self.maybe_auto_compact_with_observed_tokens(
+        self.maybe_auto_compact_cancellable(context_window_tokens, CancelSignal::never())
+            .await
+    }
+
+    /// Cooperative-cancellable variant of [`Self::maybe_auto_compact`].
+    pub async fn maybe_auto_compact_cancellable(
+        &mut self,
+        context_window_tokens: u64,
+        cancel: CancelSignal,
+    ) -> Result<Option<CompactionResult>, RuntimeError> {
+        self.maybe_auto_compact_with_observed_tokens_cancellable(
             context_window_tokens,
             self.estimated_history_tokens(),
+            cancel,
         )
         .await
     }
@@ -39,6 +51,21 @@ impl SessionCoordinator {
         &mut self,
         context_window_tokens: u64,
         observed_tokens: u64,
+    ) -> Result<Option<CompactionResult>, RuntimeError> {
+        self.maybe_auto_compact_with_observed_tokens_cancellable(
+            context_window_tokens,
+            observed_tokens,
+            CancelSignal::never(),
+        )
+        .await
+    }
+
+    /// Cooperative-cancellable variant of [`Self::maybe_auto_compact_with_observed_tokens`].
+    pub async fn maybe_auto_compact_with_observed_tokens_cancellable(
+        &mut self,
+        context_window_tokens: u64,
+        observed_tokens: u64,
+        cancel: CancelSignal,
     ) -> Result<Option<CompactionResult>, RuntimeError> {
         let estimated = self.estimated_history_tokens();
         let effective_observed = observed_tokens.max(estimated);
@@ -62,7 +89,10 @@ impl SessionCoordinator {
             focus: None,
             force_below_hysteresis: false,
         };
-        match self.compact_session_with_options(primary_req).await {
+        match self
+            .compact_session_with_options_cancellable(primary_req, cancel.clone())
+            .await
+        {
             Ok(result) => Ok(Some(result)),
             Err(RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible)) => {
                 if let Some(break_even) = fallback_limit {
@@ -72,7 +102,10 @@ impl SessionCoordinator {
                         focus: None,
                         force_below_hysteresis: false,
                     };
-                    return self.compact_session_with_options(retry_req).await.map(Some);
+                    return self
+                        .compact_session_with_options_cancellable(retry_req, cancel)
+                        .await
+                        .map(Some);
                 }
                 Err(RuntimeError::Kernel(
                     KernelError::CompactionBudgetInfeasible,
@@ -82,8 +115,7 @@ impl SessionCoordinator {
         }
     }
 
-    /// Context-overflow recovery helper invoked when a provider reports context-length exceeded
-    /// (`[P0-08]`).
+    /// Context-overflow recovery helper invoked when a provider reports context-length exceeded.
     ///
     /// Computes an effective target budget strictly tighter than the current estimated history
     /// size when local heuristics underestimate provider tokenization, ensuring history shrinks
@@ -92,6 +124,17 @@ impl SessionCoordinator {
         &mut self,
         context_limit_tokens: u64,
         focus: Option<&str>,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_on_overflow_cancellable(context_limit_tokens, focus, CancelSignal::never())
+            .await
+    }
+
+    /// Cooperative-cancellable variant of [`Self::compact_on_overflow`].
+    pub async fn compact_on_overflow_cancellable(
+        &mut self,
+        context_limit_tokens: u64,
+        focus: Option<&str>,
+        cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
         if context_limit_tokens == 0 {
             return Err(RuntimeError::InvalidArgument(
@@ -117,13 +160,19 @@ impl SessionCoordinator {
         // Even if manual below-hysteresis is disabled, overflow recovery must be able to shrink.
         let prev_allow = self.compaction_policy.allow_manual_below_hysteresis;
         self.compaction_policy.allow_manual_below_hysteresis = true;
-        let outcome = self.compact_session_with_options(req.clone()).await;
-        if outcome.is_err() && tightened_limit < context_limit_tokens {
-            // Retry against full `context_limit_tokens` if tightened target was infeasible for protected spans.
-            req.context_limit_tokens = context_limit_tokens;
-            let retry_outcome = self.compact_session_with_options(req).await;
-            self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
-            return retry_outcome;
+        let outcome = self
+            .compact_session_with_options_cancellable(req.clone(), cancel.clone())
+            .await;
+        if let Err(err) = &outcome {
+            if !matches!(err, RuntimeError::Cancelled) && tightened_limit < context_limit_tokens {
+                // Retry against full `context_limit_tokens` if tightened target was infeasible for protected spans.
+                req.context_limit_tokens = context_limit_tokens;
+                let retry_outcome = self
+                    .compact_session_with_options_cancellable(req, cancel)
+                    .await;
+                self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
+                return retry_outcome;
+            }
         }
         self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
         outcome

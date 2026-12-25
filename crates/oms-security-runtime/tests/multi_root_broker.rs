@@ -39,8 +39,7 @@ async fn repeatable_extra_roots_work_alongside_workspace_with_default_deny_write
     let epochs = LiveEpochFence::initial();
     let broker = ConfinedFsCapBroker::new(epochs.clone());
 
-    let ws_policy = RootRegistrationPolicy::with_system_home_protection()
-        .with_protected_home_dir(&fake_home)
+    let ws_policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home)
         .with_write_enabled(DEFAULT_MAX_WRITE_BYTES);
     let ws_handle = broker
         .register_workspace_root(&workspace, &ws_policy)
@@ -49,8 +48,7 @@ async fn repeatable_extra_roots_work_alongside_workspace_with_default_deny_write
     assert_eq!(broker.is_root_writable(&ws_handle), Some(true));
 
     // Repeatable `--add-dir` defaults to read-only (`R13` default-deny!).
-    let extra_policy =
-        RootRegistrationPolicy::with_system_home_protection().with_protected_home_dir(&fake_home);
+    let extra_policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home);
     let extra_handles = broker
         .register_extra_dirs(&[extra_docs, extra_shared], &extra_policy)
         .unwrap();
@@ -190,8 +188,7 @@ fn extra_root_registration_blocks_home_oms_state_data_dir_and_symlinks() {
     fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&safe_dir).unwrap();
 
-    let policy = RootRegistrationPolicy::with_system_home_protection()
-        .with_protected_home_dir(&fake_home)
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home)
         .with_protected_data_dir(&data_dir);
     let broker = ConfinedFsCapBroker::new(LiveEpochFence::initial());
 
@@ -276,12 +273,12 @@ async fn fs_grep_strictly_enforces_root_max_read_bytes_and_default_grep_cap() {
     )
     .unwrap();
 
+    let fake_home = base.path().join("isolated-home");
+    fs::create_dir_all(&fake_home).unwrap();
     let epochs = LiveEpochFence::initial();
     let broker = ConfinedFsCapBroker::new(epochs.clone());
-    let small_limit_policy = RootRegistrationPolicy::without_home_protection(
-        RootRegistrationPolicy::with_system_home_protection(),
-    )
-    .with_read_list_limits(64, 64);
+    let small_limit_policy =
+        RootRegistrationPolicy::with_protected_home_dir(&fake_home).with_read_list_limits(64, 64);
     let handle = broker
         .register_workspace_root(&workspace, &small_limit_policy)
         .unwrap();
@@ -318,8 +315,7 @@ async fn fs_grep_strictly_enforces_root_max_read_bytes_and_default_grep_cap() {
     let mut big_payload = vec![b'x'; oms_security_runtime::DEFAULT_GREP_MAX_FILE_BYTES + 128];
     big_payload.extend_from_slice(b"needle\n");
     fs::write(huge_dir.join("big.txt"), &big_payload).unwrap();
-    let huge_policy = RootRegistrationPolicy::with_system_home_protection()
-        .without_home_protection()
+    let huge_policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home)
         .with_read_list_limits(4 * 1024 * 1024, 64);
     let huge_handle = ResourceHandleId::new("huge").unwrap();
     broker
@@ -359,8 +355,7 @@ fn root_validation_rejects_trailing_slash_symlinks_uncreated_protected_dirs_and_
     {
         let link_path = base.path().join("symlink-root");
         std::os::unix::fs::symlink(&safe_dir, &link_path).unwrap();
-        let policy = RootRegistrationPolicy::with_system_home_protection()
-            .with_protected_home_dir(&fake_home);
+        let policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home);
 
         // Trailing slash, repeated slashes, and trailing `/.` MUST NOT bypass symlink rejection!
         let variants = [
@@ -393,8 +388,7 @@ fn root_validation_rejects_trailing_slash_symlinks_uncreated_protected_dirs_and_
         let uncreated_data_dir = alias_container.join("future-oms-data");
         assert!(!uncreated_data_dir.exists());
 
-        let uncreated_policy = RootRegistrationPolicy::with_system_home_protection()
-            .with_protected_home_dir(&fake_home)
+        let uncreated_policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home)
             .with_protected_data_dir(&uncreated_data_dir);
         let err = broker
             .register_extra_root(
@@ -408,8 +402,7 @@ fn root_validation_rejects_trailing_slash_symlinks_uncreated_protected_dirs_and_
 
     // Concurrent `register_extra_dirs` batches allocate disjoint handles atomically and never
     // leave partial batches registered when MAX_EXTRA_ROOTS would be exceeded.
-    let policy =
-        RootRegistrationPolicy::with_system_home_protection().with_protected_home_dir(&fake_home);
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home);
     let mut dirs = Vec::new();
     for idx in 0..4 {
         let dir = fake_home.join(format!("extra-dir-{idx}"));
@@ -443,4 +436,165 @@ fn root_validation_rejects_trailing_slash_symlinks_uncreated_protected_dirs_and_
         .unwrap_err();
     assert!(matches!(overflow_err, SdkError::CapabilityDenied(_)));
     assert_eq!(broker.list_roots().len(), 4);
+}
+
+#[tokio::test]
+async fn symlinked_oms_state_dir_and_targeted_hidden_missing_and_unreadable_searches() {
+    let base = tempfile::tempdir().unwrap();
+    let fake_home = base.path().join("home");
+    let dotfiles_oms = fake_home.join("dotfiles").join("oms");
+    let workspace = fake_home.join("repo");
+    fs::create_dir_all(&dotfiles_oms).unwrap();
+    fs::create_dir_all(workspace.join(".github/workflows")).unwrap();
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(
+        workspace.join(".github/workflows/ci.yml"),
+        "name: CI\nsecret_needle: yes\n",
+    )
+    .unwrap();
+    fs::write(
+        workspace.join("src/ok.rs"),
+        "const NEEDLE: &str = \"secret_needle\";\n",
+    )
+    .unwrap();
+
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home);
+    let epochs = LiveEpochFence::initial();
+    let broker = ConfinedFsCapBroker::new(epochs.clone());
+
+    // Symlinked `~/.oms -> ~/dotfiles/oms` must block registering `~/dotfiles/oms` AND `~/dotfiles`.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&dotfiles_oms, fake_home.join(".oms")).unwrap();
+        let err_target = broker
+            .register_extra_root(
+                ResourceHandleId::new("bad-dotfiles-oms").unwrap(),
+                &dotfiles_oms,
+                &policy,
+            )
+            .unwrap_err();
+        assert!(matches!(err_target, SdkError::CapabilityDenied(_)));
+
+        let err_parent = broker
+            .register_extra_root(
+                ResourceHandleId::new("bad-dotfiles-parent").unwrap(),
+                &fake_home.join("dotfiles"),
+                &policy,
+            )
+            .unwrap_err();
+        assert!(matches!(err_parent, SdkError::CapabilityDenied(_)));
+    }
+
+    let ws_handle = broker.register_workspace_root(&workspace, &policy).unwrap();
+    let live = epochs.current();
+
+    // Targeting `.github` explicitly MUST enter the hidden directory for both fs_glob and fs_grep!
+    let hidden_glob = broker
+        .fs_glob(HostFsGlobRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::parse(".github").unwrap(),
+            pattern: "**/*.yml".to_owned(),
+            max_results: 16,
+            include_hidden: false,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hidden_glob.entries.len(), 1);
+    assert_eq!(
+        hidden_glob.entries[0].relative_path.as_str(),
+        ".github/workflows/ci.yml"
+    );
+
+    let hidden_grep = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::parse(".github").unwrap(),
+            pattern: "secret_needle".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: None,
+            max_matches: 16,
+            max_file_bytes: None,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hidden_grep.matches.len(), 1);
+    assert_eq!(
+        hidden_grep.matches[0].relative_path.as_str(),
+        ".github/workflows/ci.yml"
+    );
+
+    // Non-existent relative_path MUST return SdkError::NotFound instead of empty Ok!
+    let missing_glob = broker
+        .fs_glob(HostFsGlobRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::parse("does/not/exist").unwrap(),
+            pattern: "*.rs".to_owned(),
+            max_results: 16,
+            include_hidden: false,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_glob, SdkError::NotFound(_)));
+
+    let missing_grep = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::parse("does/not/exist").unwrap(),
+            pattern: "secret_needle".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: None,
+            max_matches: 16,
+            max_file_bytes: None,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_grep, SdkError::NotFound(_)));
+
+    // Unreadable file in workspace MUST be skipped and counted instead of aborting fs_grep!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = workspace.join("src/unreadable.rs");
+        fs::write(&unreadable, "const HIDDEN: &str = \"secret_needle\";\n").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let grep_resp = broker
+            .fs_grep(HostFsGrepRequest {
+                root_handle: ws_handle,
+                relative_path: RelativeResourcePath::parse("src").unwrap(),
+                pattern: "secret_needle".to_owned(),
+                regex: false,
+                case_insensitive: false,
+                path_glob: None,
+                max_matches: 16,
+                max_file_bytes: None,
+                lease_epoch: live.lease_epoch,
+                policy_epoch: live.policy_epoch,
+                capability_epoch: live.capability_epoch,
+            })
+            .await
+            .unwrap();
+        // Restore mode so tempdir cleanup always succeeds.
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(grep_resp.matches.len(), 1);
+        assert_eq!(grep_resp.matches[0].relative_path.as_str(), "src/ok.rs");
+        assert!(
+            grep_resp.skipped_entries >= 1,
+            "unreadable file must be counted in skipped_entries"
+        );
+    }
 }

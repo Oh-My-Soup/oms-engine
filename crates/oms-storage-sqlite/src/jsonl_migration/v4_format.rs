@@ -16,8 +16,13 @@ use super::{
     json_fields::{parse_json_object, required_non_empty_str},
 };
 use crate::{
-    schema::{MoveState, sha256_hex_from_blob_ref, verify_digest_and_blob_ref},
-    store::{SessionIdCounters, StoredReplayAttachment},
+    schema::{
+        MoveState, sha256_hex_from_blob_ref, validate_session_uuid, verify_digest_and_blob_ref,
+    },
+    store::{
+        BranchMetadata, EntryLabel, ResetBoundary, SessionIdCounters, StoredCheckpoint,
+        StoredReplayAttachment,
+    },
     transcript_arena::TranscriptArenaRow,
 };
 
@@ -33,6 +38,10 @@ pub(super) const V4_INJECTION_RECEIPT_TYPE: &str = "oms_injection_receipt_v4";
 pub(super) const V4_RETENTION_RECORD_TYPE: &str = "oms_retention_record_v4";
 pub(super) const V4_JOURNAL_ENTRY_TYPE: &str = "oms_journal_entry_v4";
 pub(super) const V4_REPLAY_ATTACHMENT_TYPE: &str = "oms_replay_attachment_v4";
+pub(super) const V4_BRANCH_METADATA_TYPE: &str = "oms_branch_metadata_v4";
+pub(super) const V4_ENTRY_LABEL_TYPE: &str = "oms_entry_label_v4";
+pub(super) const V4_CHECKPOINT_TYPE: &str = "oms_checkpoint_v4";
+pub(super) const V4_RESET_BOUNDARY_TYPE: &str = "oms_reset_boundary_v4";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct V4HeaderEnvelope {
@@ -46,6 +55,10 @@ pub(super) struct V4HeaderEnvelope {
     pub(super) title: Option<String>,
     #[serde(default = "default_active_move_state")]
     pub(super) move_state: MoveState,
+    #[serde(default)]
+    pub(super) pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) session_uuid: Option<String>,
     /// Files from older builds do not have the ID counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) id_counters: Option<SessionIdCounters>,
@@ -136,6 +149,38 @@ pub(super) struct V4ReplayAttachmentLine {
     pub(super) record: StoredReplayAttachment,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct V4BranchMetadataLine {
+    #[serde(rename = "type")]
+    pub(super) record_type: String,
+    pub(super) schema_version: u32,
+    pub(super) record: BranchMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct V4EntryLabelLine {
+    #[serde(rename = "type")]
+    pub(super) record_type: String,
+    pub(super) schema_version: u32,
+    pub(super) record: EntryLabel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct V4CheckpointLine {
+    #[serde(rename = "type")]
+    pub(super) record_type: String,
+    pub(super) schema_version: u32,
+    pub(super) record: StoredCheckpoint,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct V4ResetBoundaryLine {
+    #[serde(rename = "type")]
+    pub(super) record_type: String,
+    pub(super) schema_version: u32,
+    pub(super) record: ResetBoundary,
+}
+
 #[derive(Debug)]
 pub(super) struct ParsedV4Document {
     pub(super) envelope: V4HeaderEnvelope,
@@ -145,6 +190,10 @@ pub(super) struct ParsedV4Document {
     pub(super) retention_records: Vec<V4RetentionRecordLine>,
     pub(super) journal_entries: Vec<V4JournalEntryLine>,
     pub(super) replay_attachments: Vec<StoredReplayAttachment>,
+    pub(super) branch_metadata: Vec<BranchMetadata>,
+    pub(super) entry_labels: Vec<EntryLabel>,
+    pub(super) checkpoints: Vec<StoredCheckpoint>,
+    pub(super) reset_boundaries: Vec<ResetBoundary>,
 }
 
 pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, SdkError> {
@@ -198,11 +247,15 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
         .into());
     }
 
-    let envelope: V4HeaderEnvelope =
+    let mut envelope: V4HeaderEnvelope =
         serde_json::from_str(hdr_raw).map_err(|error| JsonlMigrationError::InvalidFormat {
             line: hdr_line_no,
             reason: format!("invalid `{JSONL_V4_HEADER_TYPE}` header payload: {error}"),
         })?;
+    if let Some(ref raw_uuid) = envelope.session_uuid {
+        let normalized = validate_session_uuid(raw_uuid)?;
+        envelope.session_uuid = Some(normalized);
+    }
     let session_id = envelope.header.session_id;
 
     let found_records = record_lines.len() as u64;
@@ -231,6 +284,13 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
     let mut journal_entries: Vec<V4JournalEntryLine> = Vec::new();
     let mut prev_journal_seq: u64 = 0;
     let mut replay_attachments: Vec<StoredReplayAttachment> = Vec::new();
+    let mut branch_metadata: Vec<BranchMetadata> = Vec::new();
+    let mut seen_branch_metadata: HashSet<u64> = HashSet::new();
+    let mut entry_labels: Vec<EntryLabel> = Vec::new();
+    let mut seen_entry_labels: HashSet<(u64, u64)> = HashSet::new();
+    let mut checkpoints: Vec<StoredCheckpoint> = Vec::new();
+    let mut seen_checkpoints: HashSet<(u64, String)> = HashSet::new();
+    let mut reset_boundaries: Vec<ResetBoundary> = Vec::new();
 
     for &(line_no, raw) in record_lines {
         let obj = parse_json_object(line_no, raw)?;
@@ -506,6 +566,183 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
                 replay_attachments.push(line.record);
             }
 
+            V4_BRANCH_METADATA_TYPE => {
+                let line: V4BranchMetadataLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!("invalid `{V4_BRANCH_METADATA_TYPE}` record: {error}"),
+                    }
+                })?;
+                if line.record.session_id != session_id {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!(
+                            "branch metadata session_id {} does not match header {}",
+                            line.record.session_id, session_id
+                        ),
+                    }
+                    .into());
+                }
+                if line.record.branch_id.as_u64() == 0
+                    || line
+                        .record
+                        .parent_branch_id
+                        .is_some_and(|parent| parent.as_u64() == 0)
+                    || line.record.branch_of_entry_id == Some(0)
+                {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "branch metadata IDs must be >= 1".to_owned(),
+                    }
+                    .into());
+                }
+                if !seen_branch_metadata.insert(line.record.branch_id.as_u64()) {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!(
+                            "duplicate branch metadata for branch_id {}",
+                            line.record.branch_id
+                        ),
+                    }
+                    .into());
+                }
+                branch_metadata.push(line.record);
+            }
+
+            V4_ENTRY_LABEL_TYPE => {
+                let line: V4EntryLabelLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!("invalid `{V4_ENTRY_LABEL_TYPE}` record: {error}"),
+                    }
+                })?;
+                if line.record.session_id != session_id {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!(
+                            "entry label session_id {} does not match header {}",
+                            line.record.session_id, session_id
+                        ),
+                    }
+                    .into());
+                }
+                if line.record.branch_id.as_u64() == 0 || line.record.entry_id == 0 {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "entry label `branch_id` and `entry_id` must be >= 1".to_owned(),
+                    }
+                    .into());
+                }
+                if line.record.label.trim().is_empty()
+                    || line.record.label.bytes().any(|byte| byte == 0)
+                {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "entry label text must be non-empty and contain no NUL bytes"
+                            .to_owned(),
+                    }
+                    .into());
+                }
+                if !seen_entry_labels.insert((line.record.branch_id.as_u64(), line.record.entry_id))
+                {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!(
+                            "duplicate entry label for `(branch_id={}, entry_id={})`",
+                            line.record.branch_id, line.record.entry_id
+                        ),
+                    }
+                    .into());
+                }
+                entry_labels.push(line.record);
+            }
+
+            V4_CHECKPOINT_TYPE => {
+                let line: V4CheckpointLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!("invalid `{V4_CHECKPOINT_TYPE}` record: {error}"),
+                    }
+                })?;
+                if line.record.session_id != session_id {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!(
+                            "checkpoint session_id {} does not match header {}",
+                            line.record.session_id, session_id
+                        ),
+                    }
+                    .into());
+                }
+                if line.record.branch_id.as_u64() == 0 || line.record.entry_id == 0 {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "checkpoint `branch_id` and `entry_id` must be >= 1".to_owned(),
+                    }
+                    .into());
+                }
+                if line.record.name.trim().is_empty()
+                    || line.record.name.bytes().any(|byte| byte == 0)
+                {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "checkpoint name must be non-empty and contain no NUL bytes"
+                            .to_owned(),
+                    }
+                    .into());
+                }
+                if !seen_checkpoints
+                    .insert((line.record.branch_id.as_u64(), line.record.name.clone()))
+                {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!(
+                            "duplicate checkpoint `{}` on branch {}",
+                            line.record.name, line.record.branch_id
+                        ),
+                    }
+                    .into());
+                }
+                checkpoints.push(line.record);
+            }
+
+            V4_RESET_BOUNDARY_TYPE => {
+                let line: V4ResetBoundaryLine = serde_json::from_str(raw).map_err(|error| {
+                    JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!("invalid `{V4_RESET_BOUNDARY_TYPE}` record: {error}"),
+                    }
+                })?;
+                if line.record.session_id != session_id {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: format!(
+                            "reset boundary session_id {} does not match header {}",
+                            line.record.session_id, session_id
+                        ),
+                    }
+                    .into());
+                }
+                if line.record.branch_id.as_u64() == 0 {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "reset boundary `branch_id` must be >= 1".to_owned(),
+                    }
+                    .into());
+                }
+                if line.record.reason.trim().is_empty()
+                    || line.record.reason.bytes().any(|byte| byte == 0)
+                {
+                    return Err(JsonlMigrationError::InvalidFormat {
+                        line: line_no,
+                        reason: "reset boundary reason must be non-empty and contain no NUL bytes"
+                            .to_owned(),
+                    }
+                    .into());
+                }
+                reset_boundaries.push(line.record);
+            }
+
             other => {
                 return Err(JsonlMigrationError::InvalidFormat {
                     line: line_no,
@@ -595,5 +832,9 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
         retention_records,
         journal_entries,
         replay_attachments,
+        branch_metadata,
+        entry_labels,
+        checkpoints,
+        reset_boundaries,
     })
 }

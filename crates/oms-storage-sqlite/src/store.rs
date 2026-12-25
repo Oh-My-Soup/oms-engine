@@ -23,10 +23,12 @@ use crate::schema::{
 mod blobs;
 mod branch_copy;
 mod branches;
+mod checkpoints;
 mod compaction_epoch;
 mod database_file;
 mod effect_step;
 mod exchange_commit;
+mod exchange_cut;
 mod fork;
 mod id_counters;
 mod journal;
@@ -45,6 +47,7 @@ mod store_counters;
 pub use blobs::BlobCollection;
 pub(crate) use blobs::{persist_verified_blob_tx, verify_blob_persisted_tx};
 pub use branches::BranchMetadata;
+pub use checkpoints::StoredCheckpoint;
 pub(crate) use database_file::{harden_sqlite_db_files, prepare_private_sqlite_path};
 pub use effect_step::{EffectStepCommit, ReceiptDeliveryUpdate};
 pub use exchange_commit::GroupedExchangeCommit;
@@ -66,6 +69,7 @@ pub(crate) use replay_attachments::{
     insert_replay_attachment_tx, load_replay_attachment_rows_conn,
 };
 pub use retention::ScopedRetentionRecord;
+pub(crate) use session_management::ensure_session_not_deleted_tx;
 pub use session_management::{
     DeletedSessionReport, EntryLabel, MAX_SESSION_LABEL_BYTES, ResetBoundary,
 };
@@ -260,6 +264,7 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         if exists.is_none() {
+            ensure_session_not_deleted_tx(&tx, header.session_id)?;
             let header_json = header_to_json(header)?;
             let session_uuid = deterministic_session_uuid(header.session_id);
             tx.execute(

@@ -189,6 +189,15 @@ impl PricingCalculator {
         Self::calculate_with_cache_write(usage, 0, pricing)
     }
 
+    /// Compute exact micro-USD costs when `pricing` is known, returning `Ok(None)` for models
+    /// whose rate card is unknown instead of silently reporting `$0.00`.
+    pub fn calculate_optional(
+        usage: TokenUsage,
+        pricing: Option<&ModelPricing>,
+    ) -> Result<Option<CostBreakdown>, CatalogError> {
+        pricing.map(|rate| Self::calculate(usage, rate)).transpose()
+    }
+
     /// Compute exact micro-USD costs for `usage` plus optional `cache_write_tokens`
     /// (for providers such as Anthropic that bill cache-creation writes separately).
     ///

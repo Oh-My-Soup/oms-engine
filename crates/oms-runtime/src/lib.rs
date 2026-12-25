@@ -36,13 +36,14 @@ pub use coordinator::{
     CompactionPolicyConfig, CompactionRequest, CompactionResult, CompactionSummarizer,
     CompactionSummaryOutput, CompactionSummaryRequest, ContributionBlobLoader,
     DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO, DEFAULT_COMPACTION_RESERVE_TOKENS,
-    DEFAULT_EVENT_CHANNEL_CAPACITY, DenyAllApprovalChannel, FallbackTarget,
-    HandoffCompactionContext, HandoffCompactionDecision, HandoffCompactionHook, InMemoryBlobLoader,
-    LocalHandoffSummarizer, MAX_FALLBACK_TARGETS, ObserverLosses, PreToolIoHook,
-    ProviderCompactionSummarizer, RecoveredEffect, RecoveryReport, RetryDelayMode,
-    RetryFallbackChain, RewindResult, SessionCoordinator, SessionCoordinatorBuilder,
-    SessionCoordinatorConfig, TurnSummary, UserMessageState, erase_memory_scope,
-    is_context_overflow_error, is_retryable_provider_error,
+    DEFAULT_COMPACTION_SUMMARY_TIMEOUT, DEFAULT_EVENT_CHANNEL_CAPACITY, DenyAllApprovalChannel,
+    FallbackTarget, HandoffCompactionContext, HandoffCompactionDecision, HandoffCompactionHook,
+    InMemoryBlobLoader, LocalHandoffSummarizer, MAX_FALLBACK_TARGETS, ObserverLosses,
+    PreToolIoHook, ProviderCompactionSummarizer, ProviderSummaryDispatch, RecoveredEffect,
+    RecoveryReport, RetryDelayMode, RetryFallbackChain, RewindResult, SessionCoordinator,
+    SessionCoordinatorBuilder, SessionCoordinatorConfig, SummaryTokenBudget, TurnSummary,
+    UserMessageState, erase_memory_scope, is_context_overflow_error, is_retryable_provider_error,
+    seal_envelope,
 };
 pub use error::{CrashFaultPoint, RuntimeError};
 pub use kernel_bridge::{

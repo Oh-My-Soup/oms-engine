@@ -28,14 +28,18 @@ use super::{
         BundleExportContext, compute_session_snapshot_from_conn, export_session_move_bundle_conn,
         has_outdated_snapshot_digest, purge_session_rows_tx, stage_execution_journal_tx,
         stage_injection_receipts_tx, stage_replay_state_tx, stage_retention_outbox_tx,
-        stage_transcript_arena_tx,
+        stage_session_lifecycle_metadata_tx, stage_transcript_arena_tx,
     },
 };
 use crate::{
     schema::{
         MoveState, context_blob_scope, i64_to_u64, session_blob_scope, sqlite_err, u64_to_i64,
+        validate_session_uuid,
     },
-    store::{SqliteSessionStore, persist_verified_blob_tx, verify_blob_persisted_tx},
+    store::{
+        SqliteSessionStore, ensure_session_not_deleted_tx, persist_verified_blob_tx,
+        verify_blob_persisted_tx,
+    },
 };
 
 impl SqliteSessionStore {
@@ -468,6 +472,14 @@ fn prepare_dest_move_in_inner(
             "session_id and active_branch_id must be >= 1".to_owned(),
         ));
     }
+    if let Some(ref uuid) = bundle.session_uuid {
+        let normalized = validate_session_uuid(uuid)?;
+        if normalized != *uuid {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "bundle session_uuid `{uuid}` must use canonical lowercase format `{normalized}`"
+            )));
+        }
+    }
 
     let sess_scope = session_blob_scope(session_id);
     let ctx_scope = context_blob_scope(&bundle.header.context_scope);
@@ -491,6 +503,7 @@ fn prepare_dest_move_in_inner(
         .map_err(sqlite_err)?;
 
     check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id, coordinator_id)?;
+    ensure_session_not_deleted_tx(&tx, session_id)?;
 
     let existing_session: Option<(i64, i64, i64, String)> = tx
         .query_row(
@@ -738,8 +751,9 @@ fn prepare_dest_move_in_inner(
 
     tx.execute(
         "INSERT INTO sessions
-            (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, move_tx_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 'PreparedInbound', ?7)",
+            (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid,
+             move_state, move_tx_id, pinned, session_uuid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 'PreparedInbound', ?7, ?8, ?9)",
         params![
             session_id_i64,
             staged_header_json,
@@ -747,10 +761,21 @@ fn prepare_dest_move_in_inner(
             u64_to_i64(bundle.header.revision, "revision")?,
             u64_to_i64(bundle.header.lease_holder.as_u64(), "lease_holder")?,
             u64_to_i64(tentative_dest_epoch, "lease_epoch")?,
-            u64_to_i64(tx_id.as_u64(), "move_tx_id")?
+            u64_to_i64(tx_id.as_u64(), "move_tx_id")?,
+            i64::from(bundle.pinned),
+            bundle.session_uuid.as_deref(),
         ],
     )
-    .map_err(sqlite_err)?;
+    .map_err(|err| match &err {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            SdkError::FenceConflict(format!(
+                "staged session {session_id} violates uniqueness constraint: {err}"
+            ))
+        }
+        _ => sqlite_err(err),
+    })?;
 
     stage_transcript_arena_tx(&tx, session_id, &bundle.transcript_arena)?;
     stage_execution_journal_tx(&tx, session_id, &bundle.execution_journal)?;
@@ -766,6 +791,14 @@ fn prepare_dest_move_in_inner(
         session_id,
         &bundle.replay_attachments,
         bundle.id_counters,
+    )?;
+    stage_session_lifecycle_metadata_tx(
+        &tx,
+        session_id,
+        &bundle.branch_metadata,
+        &bundle.entry_labels,
+        &bundle.checkpoints,
+        &bundle.reset_boundaries,
     )?;
 
     let bundle_grants = blob_scope_grants_from_blobs(&bundle.blobs);

@@ -387,6 +387,26 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
         CREATE INDEX IF NOT EXISTS idx_prompt_history_created
             ON prompt_history (created_at DESC, id DESC);
 
+        -- 15. Durable named session checkpoints anchored at canonical transcript entries.
+        CREATE TABLE IF NOT EXISTS session_checkpoints (
+            session_id      INTEGER NOT NULL,
+            branch_id       INTEGER NOT NULL CHECK (branch_id >= 1),
+            name            TEXT NOT NULL,
+            entry_id        INTEGER NOT NULL CHECK (entry_id >= 1),
+            created_at      INTEGER NOT NULL,
+            PRIMARY KEY (session_id, branch_id, name),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_checkpoints_branch_entry
+            ON session_checkpoints (session_id, branch_id, entry_id);
+
+        -- 16. Tombstones of deleted sessions so deleted session IDs are never reused.
+        CREATE TABLE IF NOT EXISTS deleted_sessions (
+            session_id      INTEGER PRIMARY KEY CHECK (session_id >= 1),
+            session_uuid    TEXT,
+            deleted_at      INTEGER NOT NULL
+        );
+
         COMMIT;",
     )
     .map_err(sqlite_err)?;

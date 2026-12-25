@@ -52,7 +52,7 @@ pub use store::{
     HARD_MAX_PROMPT_HISTORY_ROWS, MAX_PROMPT_HISTORY_ENTRY_BYTES, MAX_SESSION_LABEL_BYTES,
     MemoryErasure, PromptHistoryEntry, ReceiptDeliveryUpdate, ResetBoundary, ScopedRetentionRecord,
     SessionForkDetails, SessionForkLineage, SessionIdCounters, SessionListItem,
-    SessionRefCandidate, SessionRefError, SessionSummary, SqliteSessionStore,
+    SessionRefCandidate, SessionRefError, SessionSummary, SqliteSessionStore, StoredCheckpoint,
     StoredInjectionReceipt, StoredReplayAttachment, is_mode_gate_key,
 };
 pub use transcript_arena::TranscriptArenaRow;

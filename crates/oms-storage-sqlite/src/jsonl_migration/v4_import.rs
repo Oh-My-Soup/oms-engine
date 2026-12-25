@@ -6,14 +6,19 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::{error::JsonlMigrationError, v4_format::parse_and_validate_v4};
 use crate::{
-    schema::{UNSCOPED_BLOB_SCOPE, context_blob_scope, session_blob_scope, sqlite_err, u64_to_i64},
+    schema::{
+        UNSCOPED_BLOB_SCOPE, context_blob_scope, deterministic_session_uuid, session_blob_scope,
+        sqlite_err, u64_to_i64,
+    },
     session_rows::{
-        MAX_IMPORTED_ROW_NUMBER, TranscriptWriter, insert_journal_row_tx, insert_receipt_row_tx,
-        insert_retention_row_tx,
+        MAX_IMPORTED_ROW_NUMBER, TranscriptWriter, insert_branch_metadata_row_tx,
+        insert_checkpoint_row_tx, insert_entry_label_row_tx, insert_journal_row_tx,
+        insert_receipt_row_tx, insert_reset_boundary_row_tx, insert_retention_row_tx,
     },
     store::{
-        SqliteSessionStore, advance_id_counters_tx, insert_replay_attachment_tx,
-        persist_verified_blob_tx, validate_id_counters, verify_blob_persisted_tx,
+        SqliteSessionStore, advance_id_counters_tx, ensure_session_not_deleted_tx,
+        insert_replay_attachment_tx, persist_verified_blob_tx, validate_id_counters,
+        verify_blob_persisted_tx,
     },
 };
 
@@ -97,21 +102,39 @@ impl SqliteSessionStore {
                 "session {session_id} already exists"
             )));
         }
+        ensure_session_not_deleted_tx(&tx, session_id)?;
+
+        let session_uuid = parsed
+            .envelope
+            .session_uuid
+            .unwrap_or_else(|| deterministic_session_uuid(session_id));
 
         tx.execute(
             "INSERT INTO sessions
-                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'Active')",
+                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid,
+                 move_state, pinned, session_uuid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'Active', ?7, ?8)",
             params![
                 session_id_i64,
                 header_json,
                 parsed.envelope.title.as_deref(),
                 revision_i64,
                 lease_holder_i64,
-                lease_epoch_i64
+                lease_epoch_i64,
+                i64::from(parsed.envelope.pinned),
+                session_uuid
             ],
         )
-        .map_err(sqlite_err)?;
+        .map_err(|err| match &err {
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                SdkError::FenceConflict(format!(
+                    "imported session {session_id} violates uniqueness constraint: {err}"
+                ))
+            }
+            _ => sqlite_err(err),
+        })?;
 
         // Persist & digest-verify all blobs before committing referencing receipts/messages (RFC §8.2).
         for blob in &parsed.blobs {
@@ -186,6 +209,21 @@ impl SqliteSessionStore {
         if let Some(counters) = parsed.envelope.id_counters {
             validate_id_counters(counters)?;
             advance_id_counters_tx(&tx, session_id, counters)?;
+        }
+
+        for meta in &parsed.branch_metadata {
+            insert_branch_metadata_row_tx(&tx, meta)?;
+        }
+        for label in &parsed.entry_labels {
+            insert_entry_label_row_tx(&tx, label)?;
+        }
+        for checkpoint in &parsed.checkpoints {
+            insert_checkpoint_row_tx(&tx, checkpoint)?;
+        }
+        let mut ordered_boundaries: Vec<_> = parsed.reset_boundaries.iter().collect();
+        ordered_boundaries.sort_by_key(|boundary| (boundary.branch_id.as_u64(), boundary.seq));
+        for boundary in ordered_boundaries {
+            insert_reset_boundary_row_tx(&tx, boundary)?;
         }
 
         tx.commit().map_err(sqlite_err)?;

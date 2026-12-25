@@ -16,6 +16,7 @@ use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::{Value, json};
 
 use super::{
+    compaction::COMPACTION_SUMMARY_KIND,
     events::publish_event,
     recovery::RecoveredEffect,
     session::{SessionCoordinator, now_unix_ms},
@@ -361,7 +362,10 @@ impl SessionCoordinator {
     ) -> Result<(), RuntimeError> {
         let field = |name: &str| entry.payload_json.get(name).and_then(Value::as_str);
         let tool_name = field("tool_name").map(ToOwned::to_owned);
-        let is_side_question = field("kind") == Some(SIDE_QUESTION_KIND);
+        let is_side_question = matches!(
+            field("kind"),
+            Some(SIDE_QUESTION_KIND | COMPACTION_SUMMARY_KIND)
+        );
         let reason = format!(
             "crash recovery observed pending effect {:?} (call {:?}, tool {tool_name:?}) in {:?} without terminal outcome; conservatively marked OutcomeUnknown without automatic replay",
             entry.effect_id, entry.logical_call_id, entry.state

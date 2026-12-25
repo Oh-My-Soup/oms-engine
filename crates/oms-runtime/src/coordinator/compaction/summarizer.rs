@@ -1,15 +1,15 @@
 //! Pluggable LLM and local-handoff compaction summarizers, `HandoffCompaction` hook,
-//! auto-compaction policy configuration, and context-overflow detection (`[P0-08]`).
+//! auto-compaction policy configuration, and structured context-overflow detection.
 
-use std::{collections::BTreeSet, fmt::Write, sync::Arc};
+use std::{collections::BTreeSet, fmt::Write, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
     AttemptId, AuthorizationDomain, BranchId, CanonicalMessage, CapabilitySpec, CompactionMode,
-    ContentBlock, LeaseEpoch, MessageRole, ProviderEvent, ProviderRequestPlan, RunId, SessionId,
-    TokenUsage, ToolOutcome, TurnId,
+    ContentBlock, LeaseEpoch, MessageRole, ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
+    RunId, SessionId, TokenUsage, ToolOutcome, TurnId,
 };
-use oms_sdk::{Provider, SdkError};
+use oms_sdk::{CancelSignal, Provider, SdkError};
 use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -29,13 +29,36 @@ pub const DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO: f64 = 0.80;
 /// Default token reserve kept available for the upcoming prompt and assistant response.
 pub const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 8_192;
 
+/// Default wall-clock deadline for one compaction summarization call (`CS-37`).
+pub const DEFAULT_COMPACTION_SUMMARY_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Hard cap on dropped messages rendered verbatim into a summarization prompt (`CS-37`).
 const MAX_SUMMARIZER_INPUT_MESSAGES: usize = 256;
 
 /// Hard cap on characters per individual message excerpt fed to a summarizer (`CS-37`).
 const MAX_EXCERPT_CHARS_PER_MESSAGE: usize = 1_200;
 
-/// Request passed to [`CompactionSummarizer::summarize`].
+/// Explicit token budget for a compaction summary so `0` (no room left under the hysteresis
+/// ceiling) is never confused with an unbounded summary (`CS-34`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryTokenBudget {
+    /// No explicit token ceiling beyond provider limits.
+    Unbounded,
+    /// Hard upper bound on summary tokens (`MaxTokens(0)` means zero headroom remains).
+    MaxTokens(u64),
+}
+
+impl SummaryTokenBudget {
+    /// Return the bounded token ceiling if [`Self::MaxTokens`], or `None` if [`Self::Unbounded`].
+    pub const fn max_tokens(self) -> Option<u64> {
+        match self {
+            Self::Unbounded => None,
+            Self::MaxTokens(tokens) => Some(tokens),
+        }
+    }
+}
+
+/// Request passed to [`CompactionSummarizer`].
 #[derive(Debug, Clone)]
 pub struct CompactionSummaryRequest {
     pub session_id: SessionId,
@@ -45,8 +68,19 @@ pub struct CompactionSummaryRequest {
     pub dropped_messages: Vec<CanonicalMessage>,
     pub retained_messages: Vec<CanonicalMessage>,
     pub focus: Option<String>,
-    pub target_token_budget: u64,
+    pub target_token_budget: SummaryTokenBudget,
     pub context_limit_tokens: u64,
+}
+
+/// Prompt and provider target prepared by a provider-backed [`CompactionSummarizer`] so
+/// [`crate::SessionCoordinator`] can build, seal, approve, journal (`DispatchCommitted` +
+/// frozen plan), race against [`CancelSignal`] and `summary_timeout`, and record usage uniformly.
+pub struct ProviderSummaryDispatch {
+    pub provider: Arc<dyn Provider>,
+    pub model: String,
+    pub capabilities: Vec<CapabilitySpec>,
+    pub system_instruction: String,
+    pub user_prompt: String,
 }
 
 /// Output produced by [`CompactionSummarizer::summarize`].
@@ -69,13 +103,27 @@ pub trait CompactionSummarizer: Send + Sync {
     async fn summarize(
         &self,
         req: CompactionSummaryRequest,
+        cancel: CancelSignal,
     ) -> Result<CompactionSummaryOutput, RuntimeError>;
 
-    /// Optional provider identity and declared capabilities used by [`crate::SessionCoordinator`]
-    /// to enforce kernel provider admission (`authorize_provider_request_for` /
-    /// `revalidate_provider_request`) before issuing an outbound LLM summarization call (`R13`).
-    fn provider_admission_target(&self) -> Option<(&str, &[CapabilitySpec])> {
-        None
+    /// Return a [`ProviderSummaryDispatch`] when this summarizer invokes an [`oms_sdk::Provider`]
+    /// so [`crate::SessionCoordinator`] builds, seals, approves, journals, cancels, and times out
+    /// the outbound provider effect itself (`TCB.md`, `R13`).
+    fn provider_summary_dispatch(
+        &self,
+        _req: &CompactionSummaryRequest,
+    ) -> Result<Option<ProviderSummaryDispatch>, RuntimeError> {
+        Ok(None)
+    }
+
+    /// Parse a completed provider turn returned for [`Self::provider_summary_dispatch`] into a
+    /// [`CompactionSummaryOutput`].
+    fn build_provider_summary_output(
+        &self,
+        req: &CompactionSummaryRequest,
+        turn_result: &ProviderTurnResult,
+    ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        build_default_provider_summary_output(req, turn_result, None)
     }
 }
 
@@ -109,7 +157,7 @@ pub enum HandoffCompactionDecision {
 }
 
 /// Hook invoked prior to committing a compaction or handoff epoch so extensions or frontends
-/// can inspect, augment, or veto handoff summaries (`[P0-08]`).
+/// can inspect, augment, or veto handoff summaries.
 #[async_trait]
 pub trait HandoffCompactionHook: Send + Sync {
     async fn before_commit_compaction(
@@ -119,7 +167,7 @@ pub trait HandoffCompactionHook: Send + Sync {
 }
 
 /// Policy configuration governing automatic, manual, mid-turn tool-loop, and overflow-recovery
-/// compaction (`[P0-08]`).
+/// compaction.
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -130,7 +178,8 @@ pub struct CompactionPolicyConfig {
     pub auto_enabled: bool,
     /// Fraction of `context_window_tokens` triggering automatic compaction (`(0.0, 1.0]`).
     pub threshold_ratio: f64,
-    /// Minimum headroom tokens reserved below `context_window_tokens`.
+    /// Minimum headroom tokens reserved below `context_window_tokens` (capped to at most one
+    /// quarter of `context_window_tokens` so small local-model windows stay usable).
     pub reserve_tokens: u64,
     /// Allow explicit manual compaction (`/compact`, `/handoff`) even when current tokens are
     /// already below the 80% hysteresis budget.
@@ -144,6 +193,8 @@ pub struct CompactionPolicyConfig {
     pub context_window_tokens: Option<u64>,
     /// Default [`CompactionMode`] applied to automatic compaction triggers.
     pub default_mode: CompactionMode,
+    /// Wall-clock deadline enforced on each compaction summarization call (`CS-37`).
+    pub summary_timeout: Duration,
 }
 
 impl Default for CompactionPolicyConfig {
@@ -157,6 +208,7 @@ impl Default for CompactionPolicyConfig {
             overflow_recovery_enabled: true,
             context_window_tokens: None,
             default_mode: CompactionMode::Soft,
+            summary_timeout: DEFAULT_COMPACTION_SUMMARY_TIMEOUT,
         }
     }
 }
@@ -178,7 +230,23 @@ impl CompactionPolicyConfig {
                 "compaction context_window_tokens must be > 0 when set".to_owned(),
             ));
         }
+        if self.summary_timeout.is_zero() {
+            return Err(RuntimeError::InvalidArgument(
+                "compaction summary_timeout must be > 0".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Reserve tokens capped to at most one quarter of `context_window_tokens` so small windows
+    /// (such as 4,096 or 8,192 tokens for local models) never collapse to a 1-token trigger.
+    pub const fn effective_reserve_tokens(&self, context_window_tokens: u64) -> u64 {
+        let max_quarter = context_window_tokens / 4;
+        if self.reserve_tokens < max_quarter {
+            self.reserve_tokens
+        } else {
+            max_quarter
+        }
     }
 
     /// Compute the effective token threshold at which automatic compaction triggers for
@@ -199,7 +267,8 @@ impl CompactionPolicyConfig {
             reason = "context_window_tokens * ratio is bounded to 0..=context_window_tokens"
         )]
         let ratio_threshold = ((context_window_tokens as f64) * ratio).floor() as u64;
-        let reserve_threshold = context_window_tokens.saturating_sub(self.reserve_tokens);
+        let effective_reserve = self.effective_reserve_tokens(context_window_tokens);
+        let reserve_threshold = context_window_tokens.saturating_sub(effective_reserve);
         ratio_threshold.min(reserve_threshold).max(1)
     }
 
@@ -226,8 +295,9 @@ impl CompactionPolicyConfig {
         observed_tokens: u64,
     ) -> (u64, Option<u64>) {
         let trigger = self.effective_trigger_tokens(context_window_tokens);
+        let effective_reserve = self.effective_reserve_tokens(context_window_tokens);
         let reserve_limit = context_window_tokens
-            .saturating_sub(self.reserve_tokens)
+            .saturating_sub(effective_reserve)
             .max(1);
         // `5 * trigger > 4 * trigger_limit` ensures `fits_hysteresis_budget(trigger, limit)` is false.
         let trigger_limit = (trigger.saturating_mul(5).saturating_sub(1) / 4).max(1);
@@ -395,19 +465,51 @@ impl ProviderCompactionSummarizer {
 
 #[async_trait]
 impl CompactionSummarizer for ProviderCompactionSummarizer {
-    fn provider_admission_target(&self) -> Option<(&str, &[CapabilitySpec])> {
-        Some((self.provider.provider_id(), &self.capabilities))
-    }
-
-    async fn summarize(
+    fn provider_summary_dispatch(
         &self,
-        req: CompactionSummaryRequest,
-    ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        req: &CompactionSummaryRequest,
+    ) -> Result<Option<ProviderSummaryDispatch>, RuntimeError> {
         if req.dropped_messages.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "compaction summarizer requires at least one dropped message".to_owned(),
             ));
         }
+        let user_prompt = self.redact_text(&build_provider_summary_prompt(req));
+        let model = self
+            .model_override
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| req.model.clone());
+        Ok(Some(ProviderSummaryDispatch {
+            provider: Arc::clone(&self.provider),
+            model,
+            capabilities: self.capabilities.clone(),
+            system_instruction: system_instruction_for_mode(req.mode).to_owned(),
+            user_prompt,
+        }))
+    }
+
+    fn build_provider_summary_output(
+        &self,
+        req: &CompactionSummaryRequest,
+        turn_result: &ProviderTurnResult,
+    ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        build_default_provider_summary_output(req, turn_result, self.redactor.as_ref())
+    }
+
+    async fn summarize(
+        &self,
+        req: CompactionSummaryRequest,
+        mut cancel: CancelSignal,
+    ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        let Some(dispatch) = self.provider_summary_dispatch(&req)? else {
+            return Err(RuntimeError::Internal(
+                "provider compaction summarizer produced no dispatch spec".to_owned(),
+            ));
+        };
 
         let granted_epochs = if let Some((epochs, expected_lease)) = &self.epoch_fence {
             let live = epochs.current();
@@ -415,22 +517,6 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
             Some((*expected_lease, live.policy_epoch, live.capability_epoch))
         } else {
             None
-        };
-
-        let prompt_text = self.redact_text(&build_provider_summary_prompt(&req));
-        let model = self
-            .model_override
-            .clone()
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| req.model.clone());
-
-        let system_instruction = match req.mode {
-            CompactionMode::Handoff => {
-                "You are an OMS session handoff summarizer. Produce a concise, high-signal continuation handoff brief in Markdown covering: Objective, Completed Work, Key Decisions, Active Files & Artifacts, Open Questions/Risks, and Immediate Next Steps. Preserve exact identifiers, paths, commands, and constraints."
-            }
-            CompactionMode::Soft | CompactionMode::LocalHandoff | CompactionMode::Shake => {
-                "You are an OMS transcript compaction summarizer. Summarize the earlier conversation span into a concise, accurate continuation brief preserving goals, decisions, modified files, tool outcomes, exact identifiers, and pending tasks."
-            }
         };
 
         let now = now_unix_ms();
@@ -441,7 +527,7 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
                 turn_id: TurnId::initial(),
                 role: MessageRole::System,
                 content: vec![ContentBlock::Text {
-                    text: system_instruction.to_owned(),
+                    text: dispatch.system_instruction,
                 }],
                 created_at_unix_ms: now,
                 injection_receipts: Vec::new(),
@@ -451,7 +537,9 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
                 parent_entry_id: Some(1),
                 turn_id: TurnId::initial(),
                 role: MessageRole::User,
-                content: vec![ContentBlock::Text { text: prompt_text }],
+                content: vec![ContentBlock::Text {
+                    text: dispatch.user_prompt,
+                }],
                 created_at_unix_ms: now,
                 injection_receipts: Vec::new(),
             },
@@ -463,7 +551,7 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
             run_id: RunId::initial(),
             turn_id: TurnId::initial(),
             attempt_id: AttemptId::initial(),
-            model,
+            model: dispatch.model,
             messages,
             tools: Vec::new(),
             rendered_contributions: Vec::new(),
@@ -486,44 +574,77 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
 
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(64);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let turn_result = self.provider.stream_turn(plan, tx).await?;
+        let streamed = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(RuntimeError::Cancelled),
+            () = tokio::time::sleep(DEFAULT_COMPACTION_SUMMARY_TIMEOUT) => Err(RuntimeError::Sdk(
+                SdkError::TimedOut(format!(
+                    "compaction summarization timed out after {}ms",
+                    DEFAULT_COMPACTION_SUMMARY_TIMEOUT.as_millis()
+                )),
+            )),
+            res = dispatch.provider.stream_turn(plan, tx) => res.map_err(RuntimeError::from),
+        };
         #[expect(
             clippy::let_underscore_must_use,
             reason = "drain task only discards streaming events while stream_turn returns the full result"
         )]
         let _ = drain.await;
+        let turn_result = streamed?;
 
-        let raw_summary = extract_text_from_blocks(&turn_result.assistant_content);
-        let redacted_summary = self.redact_text(raw_summary.trim());
-        if redacted_summary.trim().is_empty() {
-            return Err(RuntimeError::Internal(
-                "provider compaction summarizer returned empty summary text".to_owned(),
-            ));
-        }
-
-        let dropped_entries: Vec<u64> = req
-            .dropped_messages
-            .iter()
-            .map(|msg| msg.entry_id)
-            .collect();
-        let redacted_focus = req.focus.as_deref().map(|focus| self.redact_text(focus));
-        let structured_artifact = (req.mode == CompactionMode::Handoff).then(|| {
-            json!({
-                "kind": "provider_handoff_v1",
-                "mode": req.mode.as_str(),
-                "focus": redacted_focus,
-                "dropped_entry_ids": dropped_entries,
-                "summary_markdown": redacted_summary,
-            })
-        });
-
-        Ok(CompactionSummaryOutput {
-            summary_text: redacted_summary,
-            mode: req.mode,
-            structured_artifact,
-            usage: Some(turn_result.usage),
-        })
+        self.build_provider_summary_output(&req, &turn_result)
     }
+}
+
+const fn system_instruction_for_mode(mode: CompactionMode) -> &'static str {
+    match mode {
+        CompactionMode::Handoff => {
+            "You are an OMS session handoff summarizer. Produce a concise, high-signal continuation handoff brief in Markdown covering: Objective, Completed Work, Key Decisions, Active Files & Artifacts, Open Questions/Risks, and Immediate Next Steps. Preserve exact identifiers, paths, commands, and constraints."
+        }
+        CompactionMode::Soft | CompactionMode::LocalHandoff | CompactionMode::Shake => {
+            "You are an OMS transcript compaction summarizer. Summarize the earlier conversation span into a concise, accurate continuation brief preserving goals, decisions, modified files, tool outcomes, exact identifiers, and pending tasks."
+        }
+    }
+}
+
+fn build_default_provider_summary_output(
+    req: &CompactionSummaryRequest,
+    turn_result: &ProviderTurnResult,
+    redactor: Option<&StreamingLiteralRedactor>,
+) -> Result<CompactionSummaryOutput, RuntimeError> {
+    let redact = |text: &str| match redactor {
+        Some(red) => String::from_utf8_lossy(&red.redact_bytes(text.as_bytes())).into_owned(),
+        None => text.to_owned(),
+    };
+    let raw_summary = extract_text_from_blocks(&turn_result.assistant_content);
+    let redacted_summary = redact(raw_summary.trim());
+    if redacted_summary.trim().is_empty() {
+        return Err(RuntimeError::Internal(
+            "provider compaction summarizer returned empty summary text".to_owned(),
+        ));
+    }
+    let dropped_entries: Vec<u64> = req
+        .dropped_messages
+        .iter()
+        .map(|msg| msg.entry_id)
+        .collect();
+    let redacted_focus = req.focus.as_deref().map(redact);
+    let structured_artifact = (req.mode == CompactionMode::Handoff).then(|| {
+        json!({
+            "kind": "provider_handoff_v1",
+            "mode": req.mode.as_str(),
+            "focus": redacted_focus,
+            "dropped_entry_ids": dropped_entries,
+            "summary_markdown": redacted_summary,
+        })
+    });
+
+    Ok(CompactionSummaryOutput {
+        summary_text: redacted_summary,
+        mode: req.mode,
+        structured_artifact,
+        usage: Some(turn_result.usage),
+    })
 }
 
 /// Deterministic offline structured continuation JSON/Markdown summarizer for `/handoff --local`
@@ -536,7 +657,11 @@ impl CompactionSummarizer for LocalHandoffSummarizer {
     async fn summarize(
         &self,
         req: CompactionSummaryRequest,
+        cancel: CancelSignal,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
         if req.dropped_messages.is_empty() {
             return Err(RuntimeError::InvalidArgument(
                 "local handoff summarizer requires at least one dropped message".to_owned(),
@@ -546,43 +671,30 @@ impl CompactionSummarizer for LocalHandoffSummarizer {
     }
 }
 
-/// Detect provider context-length-exceeded / context-overflow errors so callers can trigger
-/// [`crate::SessionCoordinator::compact_on_overflow`] safely before retrying pre-delta.
-pub fn is_context_overflow_error(error: &SdkError) -> bool {
+/// Detect provider context-length-exceeded / context-overflow errors from structured
+/// [`SdkError::ProviderRejected`] metadata (`CS-85`).
+///
+/// Never scrapes arbitrary error strings (so rate-limit throttling phrases such as
+/// "Too many tokens, please wait" or "Request too large ... on tokens per min" are not
+/// misclassified as context overflows).
+pub const fn is_context_overflow_error(error: &SdkError) -> bool {
     match error {
+        SdkError::ProviderRejected {
+            context_overflow, ..
+        } => *context_overflow,
         SdkError::Cancelled(_)
         | SdkError::StaleEpoch(_)
         | SdkError::FenceConflict(_)
         | SdkError::CapabilityDenied(_)
         | SdkError::MemoryDeleted(_)
-        | SdkError::NotFound(_) => false,
-        SdkError::InvalidArgument(msg) | SdkError::Internal(msg) | SdkError::TimedOut(msg) => {
-            matches_overflow_text(msg)
-        }
-        SdkError::Wire(wire_err) | SdkError::ConnectionLost(wire_err) => {
-            matches_overflow_text(&wire_err.to_string())
-        }
-        SdkError::Contract(contract_err) => matches_overflow_text(&contract_err.to_string()),
+        | SdkError::NotFound(_)
+        | SdkError::InvalidArgument(_)
+        | SdkError::Internal(_)
+        | SdkError::TimedOut(_)
+        | SdkError::Wire(_)
+        | SdkError::ConnectionLost(_)
+        | SdkError::Contract(_) => false,
     }
-}
-
-fn matches_overflow_text(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    let indicators = [
-        "context_length_exceeded",
-        "maximum context length",
-        "context window exceeded",
-        "exceeds the context window",
-        "prompt is too long",
-        "input is too long",
-        "too many tokens",
-        "token limit exceeded",
-        "max_tokens_exceeded",
-        "request too large",
-        "context length limit",
-        "exceeds model context",
-    ];
-    indicators.iter().any(|needle| lower.contains(needle))
 }
 
 fn build_provider_summary_prompt(req: &CompactionSummaryRequest) -> String {
@@ -597,12 +709,12 @@ fn build_provider_summary_prompt(req: &CompactionSummaryRequest) -> String {
             req.mode.as_str()
         ),
     );
-    if req.target_token_budget > 0 {
+    if let SummaryTokenBudget::MaxTokens(tokens) = req.target_token_budget {
         push_line(
             &mut out,
             format_args!(
-                "Target summary length: stay comfortably under {} tokens.",
-                req.target_token_budget
+                "Target summary length: stay strictly under {} tokens.",
+                tokens.max(1)
             ),
         );
     }
@@ -761,27 +873,31 @@ pub(super) fn build_local_handoff_summary(
     }
 
     // Enforce tight token budget if requested (approx 4 bytes/token minus JSON envelope overhead).
-    if req.target_token_budget > 0 {
-        let max_text_bytes = usize::try_from(req.target_token_budget.saturating_mul(3))
-            .unwrap_or(usize::MAX)
-            .max(64);
-        if md.len() > max_text_bytes {
+    if let SummaryTokenBudget::MaxTokens(max_tokens) = req.target_token_budget {
+        let max_text_bytes = usize::try_from(max_tokens.saturating_mul(3)).unwrap_or(usize::MAX);
+        if max_tokens == 0 || md.len() > max_text_bytes {
             let mut compact = format!(
-                "Handoff entries {first_id}..={last_id} ({} msgs)",
+                "[compacted entries {first_id}..={last_id} ({} msgs)]",
                 req.dropped_messages.len()
             );
-            if let Some(focus) = &req.focus {
-                compact.push_str("; focus: ");
-                compact.push_str(&truncate_chars(focus.trim(), 48));
-            } else if let Some(goal) = user_goals.first() {
-                compact.push_str("; goal: ");
-                compact.push_str(&truncate_chars(goal, 48));
+            if max_text_bytes > compact.len() + 24 {
+                if let Some(focus) = &req.focus {
+                    compact.push_str("; focus: ");
+                    compact.push_str(&truncate_chars(focus.trim(), 48));
+                } else if let Some(goal) = user_goals.first() {
+                    compact.push_str("; goal: ");
+                    compact.push_str(&truncate_chars(goal, 48));
+                }
+                if !tool_list.is_empty() {
+                    compact.push_str("; tools: ");
+                    compact.push_str(&tool_list.join(","));
+                }
             }
-            if !tool_list.is_empty() {
-                compact.push_str("; tools: ");
-                compact.push_str(&tool_list.join(","));
-            }
-            md = truncate_utf8_bytes(&compact, max_text_bytes);
+            md = if max_text_bytes == 0 {
+                compact
+            } else {
+                truncate_utf8_bytes(&compact, max_text_bytes.max(1))
+            };
         }
     }
 
@@ -847,7 +963,7 @@ fn push_line(buf: &mut String, args: std::fmt::Arguments<'_>) {
     }
 }
 
-fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+pub(super) fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
