@@ -269,3 +269,203 @@ fn operational_runtime_profile_rejects_disabled_oms_runtime_fail_closed() {
         Err(ProfileBuildError::InvalidProfileSpec(_))
     ));
 }
+
+#[test]
+fn operational_runtime_custom_openai_fork_does_not_link_workspace_catalog_and_detects_catalog_conflict()
+ {
+    let root = oms_next_root();
+    let tmp = TempDir::new().unwrap();
+
+    // Create a minimal safe-Rust custom fork named `oms-provider-openai` outside the workspace path.
+    let fork_dir = tmp.path().join("custom-oms-provider-openai");
+    fs::create_dir_all(fork_dir.join("src")).unwrap();
+    fs::write(
+        fork_dir.join("Cargo.toml"),
+        "[package]\nname = \"oms-provider-openai\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        fork_dir.join("src/lib.rs"),
+        "#![forbid(unsafe_code)]\npub const CUSTOM_FORK: bool = true;\n",
+    )
+    .unwrap();
+    let fork_sha = compute_crate_tcb_digest(&fork_dir).unwrap();
+
+    let mut fork_profile = operational_profile("ops_custom_fork", "oms_ops_custom_fork");
+    fork_profile.providers.push(ProfileModuleSpec {
+        module_id: "oms/provider-openai-fork".to_owned(),
+        crate_name: Some("oms-provider-openai".to_owned()),
+        rust_constructor_expr: None,
+        registration_adapter: RegistrationAdapterKind::CrateLink,
+        source_path: fork_dir,
+        transport: ProfileTransport::TrustedStatic,
+        expected_tree_sha256: fork_sha.clone(),
+    });
+    let fork_opt_in = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "ops_custom_fork".to_owned(),
+        approved_by: "release-operator".to_owned(),
+        approved_modules: vec![TcbApprovalEntry {
+            profile_name: Some("ops_custom_fork".to_owned()),
+            module_id: "oms/provider-openai-fork".to_owned(),
+            crate_name: "oms-provider-openai".to_owned(),
+            approved_tree_sha256: fork_sha,
+            allow_build_script: false,
+            build_script_sha256: None,
+            allow_proc_macro: false,
+            allow_unsafe_in_tcb: false,
+            approved_constructor_expr: None,
+            justification: Some("approved custom openai fork".to_owned()),
+        }],
+    };
+    let out_fork = TempDir::new().unwrap();
+    let fork_report = assemble_operational_runtime_profile(
+        &fork_profile,
+        &fork_opt_in,
+        out_fork.path(),
+        &AssembleOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !fork_report
+            .manifest
+            .core_tcb_crates
+            .contains_key("oms-model-catalog"),
+        "workspace oms-model-catalog must NOT be linked when oms-provider-openai is a custom fork"
+    );
+    let fork_cargo = fs::read_to_string(&fork_report.assembled.cargo_toml_path).unwrap();
+    assert!(!fork_cargo.contains("oms-model-catalog"));
+
+    // Explicit custom-path `oms-model-catalog` alongside workspace `oms-provider-openai` must
+    // fail closed on conflicting dependency paths instead of silently overwriting.
+    let custom_catalog_dir = tmp.path().join("custom-oms-model-catalog");
+    fs::create_dir_all(custom_catalog_dir.join("src")).unwrap();
+    fs::write(
+        custom_catalog_dir.join("Cargo.toml"),
+        "[package]\nname = \"oms-model-catalog\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        custom_catalog_dir.join("src/lib.rs"),
+        "#![forbid(unsafe_code)]\npub const CUSTOM_CATALOG: bool = true;\n",
+    )
+    .unwrap();
+    let custom_catalog_sha = compute_crate_tcb_digest(&custom_catalog_dir).unwrap();
+    let ws_provider_dir = root.join("oms-provider-openai");
+    let ws_provider_sha = compute_crate_tcb_digest(&ws_provider_dir).unwrap();
+
+    let mut conflict_profile = operational_profile("ops_cat_conflict", "oms_ops_cat_conflict");
+    conflict_profile.providers.push(ProfileModuleSpec {
+        module_id: "oms/provider-openai".to_owned(),
+        crate_name: Some("oms-provider-openai".to_owned()),
+        rust_constructor_expr: None,
+        registration_adapter: RegistrationAdapterKind::ProviderTrait,
+        source_path: ws_provider_dir,
+        transport: ProfileTransport::TrustedStatic,
+        expected_tree_sha256: ws_provider_sha.clone(),
+    });
+    conflict_profile.middlewares.push(ProfileModuleSpec {
+        module_id: "oms/custom-catalog".to_owned(),
+        crate_name: Some("oms-model-catalog".to_owned()),
+        rust_constructor_expr: None,
+        registration_adapter: RegistrationAdapterKind::CrateLink,
+        source_path: custom_catalog_dir,
+        transport: ProfileTransport::TrustedStatic,
+        expected_tree_sha256: custom_catalog_sha.clone(),
+    });
+    let conflict_opt_in = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "ops_cat_conflict".to_owned(),
+        approved_by: "release-operator".to_owned(),
+        approved_modules: vec![
+            TcbApprovalEntry {
+                profile_name: Some("ops_cat_conflict".to_owned()),
+                module_id: "oms/provider-openai".to_owned(),
+                crate_name: "oms-provider-openai".to_owned(),
+                approved_tree_sha256: ws_provider_sha,
+                allow_build_script: false,
+                build_script_sha256: None,
+                allow_proc_macro: false,
+                allow_unsafe_in_tcb: false,
+                approved_constructor_expr: None,
+                justification: None,
+            },
+            TcbApprovalEntry {
+                profile_name: Some("ops_cat_conflict".to_owned()),
+                module_id: "oms/custom-catalog".to_owned(),
+                crate_name: "oms-model-catalog".to_owned(),
+                approved_tree_sha256: custom_catalog_sha,
+                allow_build_script: false,
+                build_script_sha256: None,
+                allow_proc_macro: false,
+                allow_unsafe_in_tcb: false,
+                approved_constructor_expr: None,
+                justification: None,
+            },
+        ],
+    };
+    let out_conflict = TempDir::new().unwrap();
+    let conflict_err = assemble_operational_runtime_profile(
+        &conflict_profile,
+        &conflict_opt_in,
+        out_conflict.path(),
+        &AssembleOptions::default(),
+    )
+    .expect_err("conflicting custom oms-model-catalog path must fail closed");
+    assert!(matches!(
+        conflict_err,
+        ProfileBuildError::InvalidProfileSpec(_)
+    ));
+}
+
+#[test]
+fn operational_runtime_compiles_binary_and_verifies_print_runtime_manifest_end_to_end() {
+    let profile = operational_profile("ops_e2e_compile", "oms_ops_e2e_compile");
+    let opt_in = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "ops_e2e_compile".to_owned(),
+        approved_by: "release-operator".to_owned(),
+        approved_modules: Vec::new(),
+    };
+    let signing_key = SigningKey::from_bytes(&[0x55u8; 32]);
+    let isolated_target_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/e2e-profile-build");
+    let out = TempDir::new().unwrap();
+
+    let report = assemble_operational_runtime_profile(
+        &profile,
+        &opt_in,
+        out.path(),
+        &AssembleOptions {
+            signing_key: Some(signing_key.clone()),
+            compile_binary: true,
+            release_mode: false,
+            cargo_target_dir: Some(isolated_target_dir),
+            cargo_bin: None,
+            rustc_bin: None,
+        },
+    )
+    .expect("OperationalRuntime compile_binary=true assembly + verification must succeed");
+
+    let binary_path = report
+        .assembled
+        .compiled_binary_path
+        .as_ref()
+        .expect("compiled binary path populated");
+    assert!(binary_path.is_file());
+
+    let manifest_out = std::process::Command::new(binary_path)
+        .arg("--print-runtime-manifest")
+        .output()
+        .expect("execute --print-runtime-manifest");
+    assert!(manifest_out.status.success());
+    let printed_manifest = OperationalRuntimeBuildManifest::from_json_str(
+        std::str::from_utf8(&manifest_out.stdout).unwrap(),
+    )
+    .unwrap();
+    printed_manifest
+        .verify(&report.assembled.attestation)
+        .unwrap();
+    assert_eq!(printed_manifest, report.manifest);
+    assert!(!printed_manifest.interactive_agent_loop);
+}

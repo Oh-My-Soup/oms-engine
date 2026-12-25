@@ -334,24 +334,50 @@ pub fn assemble_profile_bundle_with_kind(
         }
     }
 
-    // `oms-model-catalog` unconditionally depends on `oms-provider-openai`. Only link
-    // `oms-model-catalog` into `OperationalRuntime` when the operator explicitly declared and
-    // approved `oms-provider-openai` as a `TrustedStatic` module in `tcb-opt-in.toml`, so an
-    // unapproved provider crate is NEVER transitively pulled into the binary TCB.
+    // `oms-model-catalog` unconditionally depends on `../../../oms-provider-openai` relative to
+    // `oms-engine/crates/oms-model-catalog`. Only link workspace `oms-model-catalog` into
+    // `OperationalRuntime` when the operator explicitly declared and approved that exact workspace
+    // `oms-provider-openai` crate as `TrustedStatic` (never pulling in the workspace provider when
+    // a custom-path fork was approved, and never silently overwriting an explicit custom
+    // `oms-model-catalog` dependency path).
     if build_kind.is_operational_runtime()
         && static_tcb_crates
             .iter()
             .any(|rec| rec.crate_name == "oms-provider-openai")
     {
-        let (catalog_dir, catalog_sha) =
-            audit_core_tcb_crate(&engine_crates_dir, "oms-model-catalog")?;
-        core_tcb_crates.insert("oms-model-catalog".to_owned(), catalog_sha);
-        cargo_path_deps.insert("oms-model-catalog".to_owned(), catalog_dir);
-        logical_dep_coords.insert(
-            "oms-model-catalog".to_owned(),
-            "oms-engine/crates/oms-model-catalog".to_owned(),
-        );
-        linked_operational_crate_idents.push("oms_model_catalog".to_owned());
+        let workspace_catalog_candidate = engine_crates_dir.join("oms-model-catalog");
+        let expected_workspace_openai = canonicalize_rejecting_symlink(
+            &workspace_catalog_candidate.join("../../../oms-provider-openai"),
+        )
+        .ok();
+        let approved_openai_matches_workspace =
+            expected_workspace_openai
+                .as_ref()
+                .is_some_and(|expected_dir| {
+                    cargo_path_deps.get("oms-provider-openai") == Some(expected_dir)
+                });
+
+        if approved_openai_matches_workspace {
+            let (catalog_dir, catalog_sha) =
+                audit_core_tcb_crate(&engine_crates_dir, "oms-model-catalog")?;
+            if let Some(existing_dir) = cargo_path_deps.get("oms-model-catalog") {
+                if existing_dir != &catalog_dir {
+                    return Err(ProfileBuildError::InvalidProfileSpec(format!(
+                        "static crate `oms-model-catalog` resolves to conflicting paths `{}` and `{}`",
+                        existing_dir.display(),
+                        catalog_dir.display()
+                    )));
+                }
+            } else {
+                cargo_path_deps.insert("oms-model-catalog".to_owned(), catalog_dir);
+                logical_dep_coords.insert(
+                    "oms-model-catalog".to_owned(),
+                    "oms-engine/crates/oms-model-catalog".to_owned(),
+                );
+            }
+            core_tcb_crates.insert("oms-model-catalog".to_owned(), catalog_sha);
+            linked_operational_crate_idents.push("oms_model_catalog".to_owned());
+        }
     }
 
     if cargo_path_deps.contains_key(&profile.binary_name) {

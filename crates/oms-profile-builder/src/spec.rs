@@ -18,7 +18,8 @@ pub const PROFILE_SCHEMA_VERSION: &str = "0.1.0";
 /// Honest profile kind identifier emitted for linkage-probe & TCB attestation profile binaries.
 pub const PROFILE_KIND_LINKAGE_PROBE_ATTESTATION: &str = "linkage_probe_attestation";
 
-/// Profile kind identifier emitted for operational interactive runtime profile builds.
+/// Profile kind identifier emitted for operational runtime profile bundles (workspace Cargo
+/// profile spec, core crate linkage, and signed manifest; `interactive_agent_loop = false`).
 pub const PROFILE_KIND_OPERATIONAL_RUNTIME: &str = "operational_runtime";
 
 /// Maximum byte length for `profile_name` and `binary_name`.
@@ -38,13 +39,12 @@ pub enum ProfileKind {
     /// Linkage-probe and signed TCB attestation binary with declared runtime module inventory.
     #[default]
     LinkageProbeAttestation,
-    /// Operational interactive runtime profile build with workspace Cargo profile spec and
-    /// validated runtime build manifest.
+    /// Operational runtime profile bundle linking core runtime/storage/memory/daemon crates with
+    /// workspace Cargo profile spec and verified build manifest (`interactive_agent_loop = false`).
     OperationalRuntime,
 }
 
-/// Alias matching the Wave 2.0 `ProfileBuildKind` terminology while remaining 100% compatible
-/// with [`ProfileKind`].
+/// Type alias for [`ProfileKind`] used by operational runtime profile builders.
 pub type ProfileBuildKind = ProfileKind;
 
 impl ProfileKind {
@@ -56,7 +56,8 @@ impl ProfileKind {
         }
     }
 
-    /// Returns `true` only for operational interactive agent runtime builds (`false` for linkage-probe binaries).
+    /// Returns `true` for [`ProfileKind::OperationalRuntime`] profile bundles (`false` for
+    /// [`ProfileKind::LinkageProbeAttestation`] binaries).
     pub const fn is_operational_runtime(self) -> bool {
         matches!(self, Self::OperationalRuntime)
     }
