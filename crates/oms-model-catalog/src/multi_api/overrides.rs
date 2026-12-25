@@ -1,5 +1,6 @@
 //! Strict model field/override parsing and partial pricing merges for multi-API `models.yml`.
 
+use oms_provider_openai::ChatCompletionsCompat;
 use serde_json::{Map, Value};
 
 use crate::{
@@ -7,7 +8,18 @@ use crate::{
     discovery::{DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS, DEFAULT_CATALOG_MAX_OUTPUT_TOKENS},
     error::CatalogError,
     pricing::ModelPricing,
+    selection::apply_compat_overlay,
 };
+
+pub(super) fn validate_model_json_value(model_id: &str, value: &Value) -> Result<(), CatalogError> {
+    let model = parse_catalog_model_from_value("validation", model_id, value)?;
+    model.validate()?;
+    if let Some(compat_val) = value.as_object().and_then(|obj| obj.get("compat")) {
+        let _ = apply_compat_overlay(ChatCompletionsCompat::default(), compat_val)
+            .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
+    }
+    Ok(())
+}
 
 pub(super) fn parse_catalog_model_from_value(
     provider_id: &str,
@@ -65,14 +77,79 @@ pub(super) fn apply_model_override_value(
             "model entry or override in models.yml must be a mapping".to_owned(),
         ));
     };
-    if let Some(name) = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        name.clone_into(&mut model.display_name);
+
+    // Reject unknown keys fail-closed (`CS-33`, `CS-34`).
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "id" | "name"
+                | "api"
+                | "compat"
+                | "contextWindow"
+                | "context_window_tokens"
+                | "maxTokens"
+                | "max_output_tokens"
+                | "input"
+                | "text"
+                | "vision"
+                | "audio"
+                | "toolUse"
+                | "tool_use"
+                | "cachePersistence"
+                | "cache_persistence"
+                | "thinking"
+                | "thinkingEfforts"
+                | "defaultThinkingEffort"
+                | "reasoning"
+                | "aliases"
+                | "cost"
+                | "pricing"
+        ) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "unknown model field `{key}` in models.yml"
+            )));
+        }
     }
+
+    if let Some(id_val) = obj.get("id") {
+        let Some(id_str) = id_val.as_str().map(str::trim).filter(|val| !val.is_empty()) else {
+            return Err(CatalogError::InvalidArgument(
+                "model `id` must be a non-empty string".to_owned(),
+            ));
+        };
+        let _ = id_str;
+    }
+
+    if let Some(name_val) = obj.get("name") {
+        if !name_val.is_null() {
+            let Some(name) = name_val
+                .as_str()
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+            else {
+                return Err(CatalogError::InvalidArgument(
+                    "model `name` must be a non-empty string".to_owned(),
+                ));
+            };
+            name.clone_into(&mut model.display_name);
+        }
+    }
+
+    if let Some(api_val) = obj.get("api") {
+        if !api_val.is_null() {
+            let Some(api_str) = api_val
+                .as_str()
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+            else {
+                return Err(CatalogError::InvalidArgument(
+                    "model `api` must be a non-empty string".to_owned(),
+                ));
+            };
+            let _ = api_str;
+        }
+    }
+
     if let Some(ctx) = parse_positive_u64_field(obj, "contextWindow", "context_window_tokens")? {
         model.context_window_tokens = ctx;
     }
@@ -83,88 +160,139 @@ pub(super) fn apply_model_override_value(
     // Apply `input:` modality list first (clearing modalities not listed so `input: ["text"]`
     // cleanly disables `vision`/`audio` from a bundled base model).
     if let Some(inputs_val) = obj.get("input") {
-        let Some(inputs) = inputs_val.as_array() else {
-            return Err(CatalogError::InvalidArgument(
-                "`input` modality list must be a sequence of strings".to_owned(),
-            ));
-        };
-        let mut text = false;
-        let mut vision = false;
-        let mut audio = false;
-        for item in inputs {
-            let Some(modality) = item.as_str() else {
+        if !inputs_val.is_null() {
+            let Some(inputs) = inputs_val.as_array() else {
                 return Err(CatalogError::InvalidArgument(
-                    "`input` modality entries must be strings".to_owned(),
+                    "`input` modality list must be a sequence of strings".to_owned(),
                 ));
             };
-            match modality.trim().to_ascii_lowercase().as_str() {
-                "text" => text = true,
-                "image" | "vision" => vision = true,
-                "audio" => audio = true,
-                other => {
-                    return Err(CatalogError::InvalidArgument(format!(
-                        "unsupported `input` modality `{other}`"
-                    )));
+            let mut text = false;
+            let mut vision = false;
+            let mut audio = false;
+            for item in inputs {
+                let Some(modality) = item.as_str() else {
+                    return Err(CatalogError::InvalidArgument(
+                        "`input` modality entries must be strings".to_owned(),
+                    ));
+                };
+                match modality.trim().to_ascii_lowercase().as_str() {
+                    "text" => text = true,
+                    "image" | "vision" => vision = true,
+                    "audio" => audio = true,
+                    other => {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "unsupported `input` modality `{other}`"
+                        )));
+                    }
                 }
             }
+            model.capabilities.text = text;
+            model.capabilities.vision = vision;
+            model.capabilities.audio = audio;
         }
-        model.capabilities.text = text;
-        model.capabilities.vision = vision;
-        model.capabilities.audio = audio;
     }
 
-    if let Some(text) = obj.get("text").and_then(Value::as_bool) {
+    if let Some(text) = parse_strict_bool_field(obj, "text", None)? {
         model.capabilities.text = text;
     }
-    if let Some(vision) = obj.get("vision").and_then(Value::as_bool) {
+    if let Some(vision) = parse_strict_bool_field(obj, "vision", None)? {
         model.capabilities.vision = vision;
     }
-    if let Some(audio) = obj.get("audio").and_then(Value::as_bool) {
+    if let Some(audio) = parse_strict_bool_field(obj, "audio", None)? {
         model.capabilities.audio = audio;
     }
-    if let Some(tool_use) = obj
-        .get("toolUse")
-        .or_else(|| obj.get("tool_use"))
-        .and_then(Value::as_bool)
-    {
+    if let Some(tool_use) = parse_strict_bool_field(obj, "toolUse", Some("tool_use"))? {
         model.capabilities.tool_use = tool_use;
     }
-    if let Some(cache_persist) = obj
-        .get("cachePersistence")
-        .or_else(|| obj.get("cache_persistence"))
-        .and_then(Value::as_bool)
+    if let Some(cache_persist) =
+        parse_strict_bool_field(obj, "cachePersistence", Some("cache_persistence"))?
     {
         model.capabilities.cache_persistence = cache_persist;
     }
 
-    if let Some(efforts) = obj
-        .get("thinking")
-        .and_then(|val| val.get("efforts"))
-        .or_else(|| obj.get("thinkingEfforts"))
-        .and_then(Value::as_array)
-    {
-        model.thinking_efforts = efforts
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|effort| effort.trim().to_ascii_lowercase())
-            .filter(|effort| !effort.is_empty())
-            .collect();
+    let mut thinking_efforts_override: Option<Vec<String>> = None;
+    let mut thinking_default_override: Option<String> = None;
+
+    if let Some(thinking_val) = obj.get("thinking") {
+        if !thinking_val.is_null() {
+            let Some(thinking_obj) = thinking_val.as_object() else {
+                return Err(CatalogError::InvalidArgument(
+                    "model `thinking` field must be a mapping".to_owned(),
+                ));
+            };
+            for (tkey, tval) in thinking_obj {
+                match tkey.as_str() {
+                    "mode" => {
+                        if !tval.is_null() && tval.as_str().map(str::trim).is_none_or(str::is_empty)
+                        {
+                            return Err(CatalogError::InvalidArgument(
+                                "model `thinking.mode` must be a non-empty string".to_owned(),
+                            ));
+                        }
+                    }
+                    "efforts" => {
+                        if !tval.is_null() {
+                            thinking_efforts_override =
+                                Some(parse_string_list_lower("thinking.efforts", tval)?);
+                        }
+                    }
+                    "default" => {
+                        if !tval.is_null() {
+                            let Some(eff) =
+                                tval.as_str().map(str::trim).filter(|val| !val.is_empty())
+                            else {
+                                return Err(CatalogError::InvalidArgument(
+                                    "model `thinking.default` must be a non-empty string"
+                                        .to_owned(),
+                                ));
+                            };
+                            thinking_default_override = Some(eff.to_ascii_lowercase());
+                        }
+                    }
+                    unknown => {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "unknown model `thinking` field `{unknown}`"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(efforts_val) = obj.get("thinkingEfforts") {
+        if !efforts_val.is_null() {
+            thinking_efforts_override =
+                Some(parse_string_list_lower("thinkingEfforts", efforts_val)?);
+        }
+    }
+    if let Some(efforts) = thinking_efforts_override {
+        model.thinking_efforts = efforts;
         if !model.thinking_efforts.is_empty() {
             model.capabilities.reasoning = true;
         }
     }
-    if let Some(default_effort) = obj
-        .get("defaultThinkingEffort")
-        .or_else(|| obj.get("thinking").and_then(|val| val.get("default")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        model.default_thinking_effort = Some(default_effort.to_ascii_lowercase());
+
+    if let Some(default_val) = obj.get("defaultThinkingEffort") {
+        if !default_val.is_null() {
+            let Some(eff) = default_val
+                .as_str()
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+            else {
+                return Err(CatalogError::InvalidArgument(
+                    "model `defaultThinkingEffort` must be a non-empty string".to_owned(),
+                ));
+            };
+            thinking_default_override = Some(eff.to_ascii_lowercase());
+        }
     }
+    if let Some(default_effort) = thinking_default_override {
+        model.default_thinking_effort = Some(default_effort);
+    }
+
     // Apply explicit `reasoning` boolean AFTER `thinking.efforts` so `reasoning: false` always
     // disables thinking cleanly even on bundled models that previously declared `thinking_efforts`.
-    if let Some(reasoning) = obj.get("reasoning").and_then(Value::as_bool) {
+    if let Some(reasoning) = parse_strict_bool_field(obj, "reasoning", None)? {
         model.capabilities.reasoning = reasoning;
         if !reasoning {
             model.thinking_efforts.clear();
@@ -172,23 +300,74 @@ pub(super) fn apply_model_override_value(
         }
     }
 
-    if let Some(aliases) = obj.get("aliases").and_then(Value::as_array) {
-        model.aliases = aliases
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|alias| !alias.is_empty())
-            .map(str::to_owned)
-            .collect();
+    if let Some(aliases_val) = obj.get("aliases") {
+        if !aliases_val.is_null() {
+            let Some(arr) = aliases_val.as_array() else {
+                return Err(CatalogError::InvalidArgument(
+                    "model `aliases` must be a sequence of non-empty strings".to_owned(),
+                ));
+            };
+            let mut aliases = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(alias) = item.as_str().map(str::trim).filter(|val| !val.is_empty()) else {
+                    return Err(CatalogError::InvalidArgument(
+                        "model `aliases` entries must be non-empty strings".to_owned(),
+                    ));
+                };
+                aliases.push(alias.to_owned());
+            }
+            model.aliases = aliases;
+        }
     }
 
     if let Some(cost_val) = obj.get("cost") {
-        apply_pricing_override(&mut model.pricing, cost_val)?;
+        if !cost_val.is_null() {
+            apply_pricing_override(&mut model.pricing, cost_val)?;
+        }
     }
     if let Some(pricing_val) = obj.get("pricing") {
-        apply_pricing_override(&mut model.pricing, pricing_val)?;
+        if !pricing_val.is_null() {
+            apply_pricing_override(&mut model.pricing, pricing_val)?;
+        }
     }
     Ok(())
+}
+
+fn parse_strict_bool_field(
+    obj: &Map<String, Value>,
+    primary: &str,
+    alternate: Option<&str>,
+) -> Result<Option<bool>, CatalogError> {
+    let val = obj
+        .get(primary)
+        .or_else(|| alternate.and_then(|alt| obj.get(alt)));
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    val.as_bool().map(Some).ok_or_else(|| {
+        CatalogError::InvalidArgument(format!("model field `{primary}` must be a boolean"))
+    })
+}
+
+fn parse_string_list_lower(field: &str, value: &Value) -> Result<Vec<String>, CatalogError> {
+    let Some(arr) = value.as_array() else {
+        return Err(CatalogError::InvalidArgument(format!(
+            "model `{field}` must be a sequence of non-empty strings"
+        )));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(text) = item.as_str().map(str::trim).filter(|val| !val.is_empty()) else {
+            return Err(CatalogError::InvalidArgument(format!(
+                "model `{field}` entries must be non-empty strings"
+            )));
+        };
+        out.push(text.to_ascii_lowercase());
+    }
+    Ok(out)
 }
 
 /// Merge a partial or full `cost` / `pricing` override object onto `pricing` without wiping

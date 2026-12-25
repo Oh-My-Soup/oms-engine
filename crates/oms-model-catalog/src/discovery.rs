@@ -358,7 +358,7 @@ fn load_selected_model<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let merged_model = merge_model_override_json(model_val, provider_val, &model_id);
+    let merged_model = merge_model_override_json(model_val, provider_val, &model_id)?;
     let model_val = &merged_model;
 
     let display_name = model_val

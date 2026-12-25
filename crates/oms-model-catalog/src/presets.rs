@@ -112,7 +112,23 @@ impl ModelPresetRegistry {
     /// Parse presets strictly from JSON (`{"presets": [...]}`), rejecting unknown fields,
     /// oversized sequences, and duplicate preset names fail-closed (`CS-34`, `CS-37`).
     pub fn from_json_str(raw_json: &str) -> Result<Self, CatalogError> {
-        let doc: PresetFileDocument = serde_json::from_str(raw_json)?;
+        let stripped = raw_json.strip_prefix('\u{feff}').unwrap_or(raw_json);
+        let raw_val: serde_json::Value = serde_json::from_str(stripped)?;
+        if let Some(items) = raw_val
+            .as_object()
+            .and_then(|obj| obj.get("presets"))
+            .and_then(serde_json::Value::as_array)
+        {
+            if items.len() > MAX_MODEL_PRESETS {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "model preset registry limit ({MAX_MODEL_PRESETS}) exceeded"
+                )));
+            }
+            for item in items {
+                validate_preset_object_keys(item)?;
+            }
+        }
+        let doc: PresetFileDocument = serde_json::from_str(stripped)?;
         Self::from_unique_presets(doc.presets)
     }
 
@@ -120,10 +136,11 @@ impl ModelPresetRegistry {
     /// unknown top-level fields, inner `name` shadowing, duplicate keys/names, and oversized
     /// collections fail-closed (`CS-34`, `CS-37`).
     pub fn from_yaml_str(raw_yaml: &str) -> Result<Self, CatalogError> {
-        if raw_yaml.trim().is_empty() {
+        let stripped = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
+        if stripped.trim().is_empty() {
             return Ok(Self::new());
         }
-        let value = parse_yaml_to_json_unique_keys(raw_yaml)
+        let value = parse_yaml_to_json_unique_keys(stripped)
             .map_err(|error| CatalogError::InvalidArgument(error.to_string()))?;
         let Some(root_obj) = value.as_object() else {
             return Err(CatalogError::InvalidArgument(
@@ -152,6 +169,7 @@ impl ModelPresetRegistry {
                     )));
                 }
                 for item in items {
+                    validate_preset_object_keys(item)?;
                     let preset: ModelPreset = serde_json::from_value(item.clone())?;
                     registry.insert_unique_preset(preset)?;
                 }
@@ -163,6 +181,7 @@ impl ModelPresetRegistry {
                     )));
                 }
                 for (raw_name, item) in map {
+                    validate_preset_object_keys(item)?;
                     let mut obj = item.as_object().cloned().ok_or_else(|| {
                         CatalogError::InvalidArgument(format!(
                             "preset `{raw_name}` must be a mapping"
@@ -208,7 +227,8 @@ impl ModelPresetRegistry {
             ))
         })?;
 
-        let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+        let without_bom = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let trimmed = without_bom.trim_start();
         let has_json_ext = path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -217,9 +237,9 @@ impl ModelPresetRegistry {
 
         // Never swallow JSON validation errors into a YAML fallback (`CS-33`, `CS-34`).
         if has_json_ext || looks_like_json {
-            return Self::from_json_str(&raw);
+            return Self::from_json_str(without_bom);
         }
-        Self::from_yaml_str(&raw)
+        Self::from_yaml_str(without_bom)
     }
 
     /// Atomically persist all presets to a private (`0600`) JSON file, rejecting symlinks.
@@ -395,4 +415,23 @@ fn read_confined_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
         )));
     }
     Ok(read.bytes)
+}
+
+fn validate_preset_object_keys(value: &serde_json::Value) -> Result<(), CatalogError> {
+    let Some(obj) = value.as_object() else {
+        return Err(CatalogError::InvalidArgument(
+            "model preset entry must be a mapping".to_owned(),
+        ));
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "name" | "model" | "effort" | "service_tier" | "cache_retention"
+        ) {
+            return Err(CatalogError::InvalidArgument(format!(
+                "unknown field `{key}` in model preset entry"
+            )));
+        }
+    }
+    Ok(())
 }

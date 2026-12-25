@@ -620,3 +620,156 @@ presets:
     assert_eq!(loaded_ds.profile.model_id, "deepseek-reasoner");
     assert_eq!(loaded_ds.protected_secret.literal, b"sk-ds-env-0123456789");
 }
+
+#[test]
+fn base_url_normalization_query_rejection_ssrf_ranges_and_debug_redaction() {
+    // 1. Uppercase scheme/host must normalize so official codex endpoint detection works.
+    let uppercase_codex_yaml = r#"
+providers:
+  codex:
+    baseUrl: "HTTPS://CHATGPT.COM/backend-api"
+    apiKey: "sk-codex-0123456789"
+    models:
+      - id: gpt-5-codex
+"#;
+    let cat = ModelCatalog::parse_yaml(None, uppercase_codex_yaml).unwrap();
+    let entries = cat.catalog_models().unwrap();
+    assert_eq!(
+        entries[0].base_url.as_deref(),
+        Some("https://chatgpt.com/backend-api")
+    );
+    let loaded =
+        load_live_model_from_yaml_strs(None, uppercase_codex_yaml, Some("codex/gpt-5-codex"), None)
+            .unwrap();
+    assert_eq!(
+        loaded.profile.api_kind,
+        oms_provider_openai::OpenAiApiKind::CodexResponses
+    );
+
+    // 2. Query strings in baseUrl and extended IPv4/IPv6 SSRF ranges must fail closed.
+    for bad_url in [
+        "https://api.example.com/v1?api_key=sk-secret-query-9999",
+        "https://0.1.2.3/v1",
+        "https://0.127.0.0.1/v1",
+        "https://[::169.254.169.254]/v1",
+        "https://[::0.1.2.3]/v1",
+        "https://[64:ff9b::169.254.169.254]/v1",
+        "https://[64:ff9b::127.0.0.1]/v1",
+        "https://[64:ff9b:1::169.254.169.254]/v1",
+        "https://[::ffff:0:169.254.169.254]/v1",
+        "https://[2002:a9fe:a9fe::1]/v1",
+    ] {
+        let yaml = format!(
+            "providers:\n  custom:\n    baseUrl: \"{bad_url}\"\n    models:\n      - id: m1\n"
+        );
+        let parsed = ModelCatalog::parse_yaml(None, &yaml).unwrap();
+        assert!(
+            parsed.catalog_models().is_err(),
+            "expected baseUrl `{bad_url}` to be rejected"
+        );
+    }
+
+    // 3. Debug formatting of CustomCatalogEntry must redact URL query strings and credentials.
+    let entry_with_query = oms_model_catalog::CustomCatalogEntry {
+        provider_id: "custom".to_owned(),
+        api_kind: CatalogApiKind::OpenAiCompletions,
+        base_url: Some("https://user:pass@api.example.com/v1?api_key=sk-leaked-query".to_owned()),
+        model: oms_model_catalog::bundled_catalog()
+            .find_model("openai", "gpt-5.4")
+            .unwrap()
+            .clone(),
+        compat: None,
+        has_model_override: false,
+    };
+    let dbg = format!("{entry_with_query:?}");
+    assert!(
+        !dbg.contains("sk-leaked-query"),
+        "query secret leaked: {dbg}"
+    );
+    assert!(!dbg.contains("pass"), "password leaked: {dbg}");
+}
+
+#[test]
+fn strict_model_override_compat_and_preset_validation_rejects_unknown_and_mistyped_fields() {
+    // 1. Mistyped reasoning boolean ("false" string) must fail closed, not silently leave reasoning=true.
+    let bad_reasoning = r#"
+providers:
+  anthropic:
+    modelOverrides:
+      claude-sonnet-4-6:
+        reasoning: "false"
+"#;
+    assert!(
+        ModelCatalog::parse_yaml(None, bad_reasoning)
+            .unwrap()
+            .catalog_models()
+            .is_err()
+    );
+
+    // 2. Unknown field in model entry or modelOverrides must fail closed in both catalog_models and live loader.
+    let unknown_override_field = r#"
+providers:
+  own:
+    baseUrl: https://own.example/v1
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+    modelOverrides:
+      m1:
+        unrecognizedKey: 42
+"#;
+    assert!(
+        ModelCatalog::parse_yaml(None, unknown_override_field)
+            .unwrap()
+            .catalog_models()
+            .is_err()
+    );
+    assert!(
+        load_live_model_from_yaml_strs(None, unknown_override_field, Some("own/m1"), None).is_err()
+    );
+
+    // 3. Non-object compat and unknown/mistyped compat fields must fail closed.
+    for bad_compat in [
+        "compat: true",
+        "compat:\n          unknownCompatFlag: true",
+        "compat:\n          supportsDeveloperRole: \"no\"",
+    ] {
+        let yaml = format!(
+            "providers:\n  own:\n    baseUrl: https://own.example/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: m1\n        {bad_compat}\n"
+        );
+        assert!(
+            ModelCatalog::parse_yaml(None, &yaml)
+                .unwrap()
+                .catalog_models()
+                .is_err(),
+            "expected catalog_models to reject `{bad_compat}`"
+        );
+        assert!(
+            load_live_model_from_yaml_strs(None, &yaml, Some("own/m1"), None).is_err(),
+            "expected live loader to reject `{bad_compat}`"
+        );
+    }
+
+    // 4. UTF-8 BOM presets JSON file loads cleanly, and unknown fields inside preset entries fail closed.
+    let dir = tempfile::tempdir().unwrap();
+    let bom_json = dir.path().join("bom_presets.json");
+    std::fs::write(
+        &bom_json,
+        "\u{feff}{\"presets\":[{\"name\":\"fast\",\"model\":\"openai/gpt-5.4\"}]}",
+    )
+    .unwrap();
+    let loaded_bom = ModelPresetRegistry::load_from_file(&bom_json).unwrap();
+    assert!(loaded_bom.resolve_preset("fast").is_ok());
+
+    let unknown_preset_json =
+        r#"{"presets":[{"name":"fast","model":"openai/gpt-5.4","bogus":123}]}"#;
+    assert!(ModelPresetRegistry::from_json_str(unknown_preset_json).is_err());
+
+    let unknown_preset_yaml = r"
+presets:
+  fast:
+    model: openai/gpt-5.4
+    bogus: 123
+";
+    assert!(ModelPresetRegistry::from_yaml_str(unknown_preset_yaml).is_err());
+}

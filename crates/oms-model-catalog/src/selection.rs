@@ -302,47 +302,78 @@ pub(crate) fn apply_compat_overlay(
     mut compat: ChatCompletionsCompat,
     overlay: &Value,
 ) -> Result<ChatCompletionsCompat, OpenAiError> {
-    let Some(obj) = overlay.as_object() else {
+    if overlay.is_null() {
         return Ok(compat);
+    }
+    let Some(obj) = overlay.as_object() else {
+        return Err(OpenAiError::InvalidConfig(
+            "`compat` overlay must be a mapping".to_owned(),
+        ));
     };
 
-    if let Some(value) = obj.get("supportsDeveloperRole").and_then(Value::as_bool) {
-        compat.supports_developer_role = value;
-    }
-    if let Some(value) = obj.get("supportsReasoningEffort").and_then(Value::as_bool) {
-        compat = compat.with_supports_reasoning_effort(value);
-    }
-    if let Some(value) = obj.get("includeReasoningEffort").and_then(Value::as_bool) {
-        compat = compat.with_include_reasoning_effort(value);
-    }
-    if let Some(value) = obj.get("thinkingFormat").and_then(Value::as_str) {
-        let trimmed = value.trim();
-        compat.thinking_format = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        };
-    }
-    if let Some(value) = obj
-        .get("qwenTemplateReasoningEffort")
-        .and_then(Value::as_bool)
-    {
-        compat.qwen_template_reasoning_effort = value;
-    }
-    if let Some(value) = obj.get("qwenPreserveThinking").and_then(Value::as_bool) {
-        compat.qwen_preserve_thinking = value;
-    }
-    if let Some(value) = obj.get("stripThinkingHistory").and_then(Value::as_bool) {
-        compat.strip_thinking_history = value;
-    }
-    if let Some(value) = obj.get("supportsStore").and_then(Value::as_bool) {
-        compat.supports_store = value;
-    }
-    if let Some(value) = obj.get("maxTokensField").and_then(Value::as_str) {
-        compat.max_tokens_field = MaxTokensField::from_str(value)?;
+    for (key, value) in obj {
+        match key.as_str() {
+            "supportsDeveloperRole" => {
+                compat.supports_developer_role = parse_compat_bool(key, value)?;
+            }
+            "supportsReasoningEffort" => {
+                compat = compat.with_supports_reasoning_effort(parse_compat_bool(key, value)?);
+            }
+            "includeReasoningEffort" => {
+                compat = compat.with_include_reasoning_effort(parse_compat_bool(key, value)?);
+            }
+            "thinkingFormat" => {
+                if value.is_null() {
+                    compat.thinking_format = None;
+                } else {
+                    let Some(raw) = value.as_str() else {
+                        return Err(OpenAiError::InvalidConfig(
+                            "compat field `thinkingFormat` must be a string or null".to_owned(),
+                        ));
+                    };
+                    let trimmed = raw.trim();
+                    compat.thinking_format = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    };
+                }
+            }
+            "qwenTemplateReasoningEffort" => {
+                compat.qwen_template_reasoning_effort = parse_compat_bool(key, value)?;
+            }
+            "qwenPreserveThinking" => {
+                compat.qwen_preserve_thinking = parse_compat_bool(key, value)?;
+            }
+            "stripThinkingHistory" => {
+                compat.strip_thinking_history = parse_compat_bool(key, value)?;
+            }
+            "supportsStore" => {
+                compat.supports_store = parse_compat_bool(key, value)?;
+            }
+            "maxTokensField" => {
+                let Some(raw) = value.as_str() else {
+                    return Err(OpenAiError::InvalidConfig(
+                        "compat field `maxTokensField` must be a string".to_owned(),
+                    ));
+                };
+                compat.max_tokens_field = MaxTokensField::from_str(raw)?;
+            }
+            unknown => {
+                return Err(OpenAiError::InvalidConfig(format!(
+                    "unknown `compat` field `{unknown}`"
+                )));
+            }
+        }
     }
 
     Ok(compat)
+}
+
+fn parse_compat_bool(field: &str, value: &Value) -> Result<bool, OpenAiError> {
+    value.as_bool().ok_or_else(|| {
+        OpenAiError::InvalidConfig(format!("compat field `{field}` must be a boolean"))
+    })
 }
 
 #[cfg(test)]
