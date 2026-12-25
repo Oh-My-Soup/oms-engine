@@ -5,8 +5,9 @@ use std::{fmt, sync::Arc};
 
 use oms_contracts::{ProviderAccountAffinity, RedirectPolicy, SecretHandleId};
 use oms_provider_openai::{
-    AnyOpenAiProvider, ChatCompletionsCompat, OpenAiApiKind, OpenAiChatCompletionsConfig,
-    OpenAiChatCompletionsProvider, OpenAiError, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    AnyOpenAiProvider, ChatCompletionsCompat, CodexResponsesConfig, CodexResponsesProvider,
+    OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiError,
+    OpenAiResponsesConfig, OpenAiResponsesProvider,
 };
 use oms_sdk::{EpochProvider, HttpCredentialBroker};
 use oms_security_runtime::{
@@ -108,8 +109,24 @@ impl ResolvedLiveModelProfile {
         Ok(cfg)
     }
 
-    /// Instantiate the matching [`AnyOpenAiProvider`] (`Responses` or `ChatCompletions`)
-    /// over a caller-supplied [`HttpCredentialBroker`].
+    /// Build a validated [`CodexResponsesConfig`] from this resolved profile.
+    pub fn to_codex_responses_config(&self) -> Result<CodexResponsesConfig, OpenAiError> {
+        let mut cfg = CodexResponsesConfig::new(
+            self.model_id.clone(),
+            self.account_affinity()?,
+            self.secret_handle.clone(),
+        )
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+        cfg.endpoint_url.clone_from(&self.endpoint_url);
+        if !self.thinking_effort.trim().is_empty() {
+            cfg = cfg.with_reasoning_effort(self.thinking_effort.trim());
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Instantiate the matching [`AnyOpenAiProvider`] (`Responses`, `ChatCompletions`, or
+    /// `CodexResponses`) over a caller-supplied [`HttpCredentialBroker`].
     pub fn build_provider(
         &self,
         http_broker: Arc<dyn HttpCredentialBroker>,
@@ -124,6 +141,11 @@ impl ResolvedLiveModelProfile {
                 let cfg = self.to_responses_config()?;
                 let provider = OpenAiResponsesProvider::new(cfg, http_broker)?;
                 Ok(AnyOpenAiProvider::Responses(provider))
+            }
+            OpenAiApiKind::CodexResponses => {
+                let cfg = self.to_codex_responses_config()?;
+                let provider = CodexResponsesProvider::new(cfg, http_broker)?;
+                Ok(AnyOpenAiProvider::CodexResponses(provider))
             }
         }
     }
@@ -187,6 +209,12 @@ impl LoadedLiveModelProfile {
                 let provider =
                     OpenAiResponsesProvider::new(cfg, broker)?.with_epoch_provider(epoch_provider);
                 Ok(AnyOpenAiProvider::Responses(provider))
+            }
+            OpenAiApiKind::CodexResponses => {
+                let cfg = self.profile.to_codex_responses_config()?;
+                let provider =
+                    CodexResponsesProvider::new(cfg, broker)?.with_epoch_provider(epoch_provider);
+                Ok(AnyOpenAiProvider::CodexResponses(provider))
             }
         }
     }

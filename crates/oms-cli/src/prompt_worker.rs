@@ -182,7 +182,8 @@ mod tests {
             None,
             None,
         )
-        .unwrap();
+        .unwrap()
+        .into_arc_provider();
         let config = |engine_id: u64| {
             SessionCoordinatorConfig::new(
                 EngineId::new(engine_id),
