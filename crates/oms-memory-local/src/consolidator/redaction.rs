@@ -338,6 +338,44 @@ enum QuoteStyle {
     EscapedDouble,
 }
 
+const MAX_QUOTED_KEY_BYTES: usize = 128;
+
+const fn is_quoted_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/')
+}
+
+const fn is_sensitive_prefix_boundary(prev: u8, first: u8, second: Option<u8>) -> bool {
+    !prev.is_ascii_alphanumeric()
+        || ((prev.is_ascii_lowercase() || prev.is_ascii_digit()) && first.is_ascii_uppercase())
+        || (prev.is_ascii_uppercase()
+            && first.is_ascii_uppercase()
+            && matches!(second, Some(byte) if byte.is_ascii_lowercase()))
+}
+
+fn match_sensitive_key_suffix(raw_key: &str) -> Option<&'static str> {
+    let raw_bytes = raw_key.as_bytes();
+    for &key in SENSITIVE_ASSIGNMENT_KEYS {
+        if raw_key.len() < key.len() {
+            continue;
+        }
+        let prefix_len = raw_key.len().saturating_sub(key.len());
+        let suffix = raw_key.get(prefix_len..)?;
+        if !suffix.eq_ignore_ascii_case(key) {
+            continue;
+        }
+        if prefix_len == 0 {
+            return Some(key);
+        }
+        let prev = raw_bytes.get(prefix_len.saturating_sub(1)).copied()?;
+        let first = suffix.as_bytes().first().copied()?;
+        let second = suffix.as_bytes().get(1).copied();
+        if is_sensitive_prefix_boundary(prev, first, second) {
+            return Some(key);
+        }
+    }
+    None
+}
+
 fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usize, usize)> {
     let key_quote = if text.starts_with("\\\"") {
         Some(QuoteStyle::EscapedDouble)
@@ -355,98 +393,113 @@ fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usiz
         None => 0,
     };
     let key_slice = text.get(key_offset..)?;
-    let first_key_byte = key_slice.as_bytes().first().copied()?;
 
-    // If unquoted, require boundary before key (allowing `_`, `-`, and camelCase lowercase ->
-    // uppercase transitions so `OPENAI_API_KEY=...`, `dbPassword=...`, and `my-token=...` match
-    // cleanly while mid-word substrings do not).
-    if key_quote.is_none() {
-        if let Some(prev) = prev_byte {
-            let is_camel_boundary =
-                prev.is_ascii_lowercase() && first_key_byte.is_ascii_uppercase();
-            if prev.is_ascii_alphanumeric() && !is_camel_boundary {
+    let (matched_key, mut consumed) =
+        if let Some(style) = key_quote {
+            let key_len = key_slice
+                .bytes()
+                .take(MAX_QUOTED_KEY_BYTES.saturating_add(1))
+                .take_while(|&byte| is_quoted_key_byte(byte))
+                .count();
+            if key_len == 0 || key_len > MAX_QUOTED_KEY_BYTES {
                 return None;
             }
-        }
-    }
-
-    let lower_prefix_cap = 40.min(key_slice.len());
-    let cut = key_slice.floor_char_boundary(lower_prefix_cap);
-    let head_lower = key_slice.get(..cut)?.to_ascii_lowercase();
-
-    for &key in SENSITIVE_ASSIGNMENT_KEYS {
-        if !head_lower.starts_with(key) {
-            continue;
-        }
-        let mut consumed = key_offset.saturating_add(key.len());
-
-        match key_quote {
-            Some(QuoteStyle::EscapedDouble) => {
-                if !text.get(consumed..)?.starts_with("\\\"") {
+            let raw_key = key_slice.get(..key_len)?;
+            let close_pos = key_offset.saturating_add(key_len);
+            let after_close = match style {
+                QuoteStyle::EscapedDouble => {
+                    if !text.get(close_pos..)?.starts_with("\\\"") {
+                        return None;
+                    }
+                    close_pos.saturating_add(2)
+                }
+                QuoteStyle::Single(q_byte) => {
+                    if text.as_bytes().get(close_pos).copied() != Some(q_byte) {
+                        return None;
+                    }
+                    close_pos.saturating_add(1)
+                }
+            };
+            let matched = match_sensitive_key_suffix(raw_key)?;
+            (matched, after_close)
+        } else {
+            let first_key_byte = key_slice.as_bytes().first().copied()?;
+            // If unquoted, require boundary before key (allowing `_`, `-`, and camelCase transitions
+            // so `OPENAI_API_KEY=...`, `dbPassword=...`, and `my-token=...` match cleanly while
+            // mid-word substrings do not).
+            if let Some(prev) = prev_byte {
+                let second = key_slice.as_bytes().get(1).copied();
+                if !is_sensitive_prefix_boundary(prev, first_key_byte, second) {
+                    return None;
+                }
+            }
+            let mut found = None;
+            for &key in SENSITIVE_ASSIGNMENT_KEYS {
+                if key_slice.len() < key.len() {
                     continue;
                 }
-                consumed = consumed.saturating_add(2);
-            }
-            Some(QuoteStyle::Single(q_byte)) => {
-                if text.as_bytes().get(consumed).copied() != Some(q_byte) {
+                let Some(candidate) = key_slice.get(..key.len()) else {
+                    continue;
+                };
+                if !candidate.eq_ignore_ascii_case(key) {
                     continue;
                 }
-                consumed = consumed.saturating_add(1);
-            }
-            None => {
-                if text.as_bytes().get(consumed).is_some_and(|next| {
+                if text.as_bytes().get(key.len()).is_some_and(|next| {
                     next.is_ascii_alphanumeric() || *next == b'_' || *next == b'-'
                 }) {
                     continue;
                 }
+                found = Some((key, key.len()));
+                break;
             }
-        }
-
-        let after_key = text.get(consumed..)?;
-        let trimmed_ws = after_key.trim_start_matches([' ', '\t']);
-        consumed = consumed.saturating_add(after_key.len().saturating_sub(trimmed_ws.len()));
-
-        let sep = trimmed_ws.as_bytes().first().copied()?;
-        if sep != b'=' && sep != b':' {
-            continue;
-        }
-        consumed = consumed.saturating_add(1);
-
-        let after_sep = text.get(consumed..)?;
-        let trimmed_val_ws = after_sep.trim_start_matches([' ', '\t']);
-        consumed = consumed.saturating_add(after_sep.len().saturating_sub(trimmed_val_ws.len()));
-
-        let val_quote = match text.get(consumed..) {
-            Some(rest) if rest.starts_with("\\\"") => {
-                consumed = consumed.saturating_add(2);
-                Some(QuoteStyle::EscapedDouble)
-            }
-            Some(rest) if rest.starts_with('"') => {
-                consumed = consumed.saturating_add(1);
-                Some(QuoteStyle::Single(b'"'))
-            }
-            Some(rest) if rest.starts_with('\'') => {
-                consumed = consumed.saturating_add(1);
-                Some(QuoteStyle::Single(b'\''))
-            }
-            _ => None,
+            found?
         };
-        let val_start = text.get(consumed..)?;
-        if val_start.starts_with(MEMORY_REDACTION_SENTINEL) {
-            return None;
-        }
 
-        let is_auth_header = matches!(key, "authorization" | "proxy-authorization");
-        let val_len = match val_quote {
-            Some(style) => take_quoted_len(val_start, style),
-            None if is_auth_header => take_auth_header_value_len(val_start),
-            None => take_unquoted_assignment_len(val_start),
-        };
-        if val_len >= 4 {
-            return Some((consumed, val_len));
-        }
+    let after_key = text.get(consumed..)?;
+    let trimmed_ws = after_key.trim_start_matches([' ', '\t']);
+    consumed = consumed.saturating_add(after_key.len().saturating_sub(trimmed_ws.len()));
+
+    let sep = trimmed_ws.as_bytes().first().copied()?;
+    if sep != b'=' && sep != b':' {
+        return None;
     }
-    None
+    consumed = consumed.saturating_add(1);
+
+    let after_sep = text.get(consumed..)?;
+    let trimmed_val_ws = after_sep.trim_start_matches([' ', '\t']);
+    consumed = consumed.saturating_add(after_sep.len().saturating_sub(trimmed_val_ws.len()));
+
+    let val_quote = match text.get(consumed..) {
+        Some(rest) if rest.starts_with("\\\"") => {
+            consumed = consumed.saturating_add(2);
+            Some(QuoteStyle::EscapedDouble)
+        }
+        Some(rest) if rest.starts_with('"') => {
+            consumed = consumed.saturating_add(1);
+            Some(QuoteStyle::Single(b'"'))
+        }
+        Some(rest) if rest.starts_with('\'') => {
+            consumed = consumed.saturating_add(1);
+            Some(QuoteStyle::Single(b'\''))
+        }
+        _ => None,
+    };
+    let val_start = text.get(consumed..)?;
+    if val_start.starts_with(MEMORY_REDACTION_SENTINEL) {
+        return None;
+    }
+
+    let is_auth_header = matches!(matched_key, "authorization" | "proxy-authorization");
+    let val_len = match val_quote {
+        Some(style) => take_quoted_len(val_start, style),
+        None if is_auth_header => take_auth_header_value_len(val_start),
+        None => take_unquoted_assignment_len(val_start),
+    };
+    if val_len >= 4 {
+        Some((consumed, val_len))
+    } else {
+        None
+    }
 }
 
 fn take_quoted_len(text: &str, style: QuoteStyle) -> usize {

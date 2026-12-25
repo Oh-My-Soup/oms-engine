@@ -1031,3 +1031,53 @@ async fn migrated_rollouts_backfill_session_erasure_avoids_rollout_livelock_chec
         assert!(matches!(err, SdkError::CapabilityDenied(_)), "{err:?}");
     }
 }
+
+#[test]
+fn memory_secret_redactor_scrubs_quoted_and_escaped_json_prefixed_secret_keys() {
+    let redactor = MemorySecretRedactor::default();
+    let payload = concat!(
+        "{\"openai_api_key\": \"live_secret_9999\"}\n",
+        "{\"db_password\": \"MyPassword1234\"}\n",
+        "{\"service_token\": \"tok_secret_8888\"}\n",
+        "{\"userApiKey\": \"live_secret_9999\"}\n",
+        "{\"dbPassword\": \"MyPassword1234\"}\n",
+        r#"{\"userApiKey\": \"live_secret_9999\"}"#,
+        "\n",
+        r#"{\"openai_api_key\": \"live_secret_9999\"}"#,
+        "\n",
+        "{'my_secret': 'val_secret_7777'}\n",
+        "{\"service-api-key\": \"hyphen_secret_6666\"}\n",
+        "{\"token_count\": \"12345\", \"password_hint\": \"fluffy_dog\"}",
+    );
+
+    let (clean, hits) = redactor.redact(payload);
+    assert!(hits >= 9, "expected >= 9 redactions, got {hits}:\n{clean}");
+    for secret in [
+        "live_secret_9999",
+        "MyPassword1234",
+        "tok_secret_8888",
+        "val_secret_7777",
+        "hyphen_secret_6666",
+    ] {
+        assert!(
+            !clean.contains(secret),
+            "prefixed quoted/escaped JSON secret `{secret}` leaked:\n{clean}"
+        );
+    }
+    assert!(clean.contains("\"openai_api_key\": \"[REDACTED]\""));
+    assert!(clean.contains("\"db_password\": \"[REDACTED]\""));
+    assert!(clean.contains("\"service_token\": \"[REDACTED]\""));
+    assert!(clean.contains("\"userApiKey\": \"[REDACTED]\""));
+    assert!(clean.contains("\"dbPassword\": \"[REDACTED]\""));
+    assert!(clean.contains(r#"\"userApiKey\": \"[REDACTED]\""#));
+    assert!(clean.contains(r#"\"openai_api_key\": \"[REDACTED]\""#));
+    assert!(clean.contains("'my_secret': '[REDACTED]'"));
+    assert!(clean.contains("\"service-api-key\": \"[REDACTED]\""));
+    assert!(clean.contains("\"token_count\": \"12345\""));
+    assert!(clean.contains("\"password_hint\": \"fluffy_dog\""));
+
+    // Second pass must be a clean no-op (idempotent).
+    let (clean_again, second_hits) = redactor.redact(&clean);
+    assert_eq!(clean_again, clean);
+    assert_eq!(second_hits, 0);
+}
