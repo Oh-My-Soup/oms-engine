@@ -13,7 +13,7 @@ use oms_compaction_kernel::{
 };
 use oms_contracts::{
     CanonicalMessage, CompactionMode, ContentBlock, ContentDigest, EffectLifecycleState,
-    EngineEvent, JournalEntry, MessageRole, ProviderRequestPlan, TokenUsage,
+    MessageRole, ProviderRequestPlan, TokenUsage,
 };
 use oms_kernel::{
     EntryKind, FencedWriteGuard, KernelError, LeaseState, MoveState as KernelMoveState,
@@ -24,8 +24,8 @@ use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::{Value, json};
 
 use super::{
-    events::publish_event,
     session::{SessionCoordinator, now_unix_ms},
+    turn::accumulate_usage,
 };
 use crate::{
     error::RuntimeError,
@@ -40,9 +40,7 @@ mod summarizer;
 mod summary_fit;
 
 pub(in crate::coordinator) use dispatch::COMPACTION_SUMMARY_KIND;
-use epoch::{
-    EPOCH_ENTRY_ID_FIELD, EPOCH_KIND, PROJECTION_FIELD, describe_projection, rebuild_projection,
-};
+use epoch::{EPOCH_ENTRY_ID_FIELD, EPOCH_KIND, PROJECTION_FIELD, describe_projection};
 use staging::{
     StagedMessages, compute_protected_flags, estimate_message_tokens, exchange_group_ids,
     protect_provider_spans, stage_messages,
@@ -90,6 +88,22 @@ struct Compacted {
     summary_text: Option<String>,
     structured_artifact: Option<Value>,
     usage: Option<TokenUsage>,
+}
+
+/// The result of a compaction that leaves the history as it is.
+fn unchanged_history(mode: CompactionMode, tokens: u64, messages: usize) -> CompactionResult {
+    CompactionResult {
+        before_tokens: tokens,
+        after_tokens: tokens,
+        messages_before: messages,
+        messages_after: messages,
+        stage_applied: ShakeStage::Stage0None.rank(),
+        continuation_invalidated: false,
+        mode,
+        summary_text: None,
+        structured_artifact: None,
+        usage: None,
+    }
 }
 
 impl SessionCoordinator {
@@ -140,46 +154,48 @@ impl SessionCoordinator {
     /// Cooperative-cancellable variant of [`Self::compact_session_with_options`].
     pub async fn compact_session_with_options_cancellable(
         &mut self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
-        self.compact_session_with_options_cancellable_override(request, cancel, false)
+        self.apply_manual_policy(&mut request);
+        self.compact_with_configured_summarizer(request, cancel)
             .await
     }
 
-    pub(super) async fn compact_session_with_options_cancellable_override(
+    /// A caller can only force a compaction below the hysteresis budget if the policy allows it.
+    fn apply_manual_policy(&self, request: &mut CompactionRequest) {
+        request.force_below_hysteresis &= self.compaction_policy.allow_manual_below_hysteresis;
+    }
+
+    pub(super) async fn compact_with_configured_summarizer(
         &mut self,
         request: CompactionRequest,
         cancel: CancelSignal,
-        allow_below_hysteresis_override: bool,
     ) -> Result<CompactionResult, RuntimeError> {
         let local = LocalHandoffSummarizer;
         let configured = self.compaction_summarizer.clone();
         match (request.mode, configured) {
             (CompactionMode::LocalHandoff, _) | (_, None) => {
-                self.compact_session_with_backend_cancellable_override(
+                self.compact_session_with_backend_cancellable(
                     request,
                     SummarizerBackend::Local(&local),
                     cancel,
-                    allow_below_hysteresis_override,
                 )
                 .await
             }
             (_, Some(ConfiguredCompactionSummarizer::Local(summarizer))) => {
-                self.compact_session_with_backend_cancellable_override(
+                self.compact_session_with_backend_cancellable(
                     request,
                     SummarizerBackend::Local(summarizer.as_ref()),
                     cancel,
-                    allow_below_hysteresis_override,
                 )
                 .await
             }
             (_, Some(ConfiguredCompactionSummarizer::Provider(strategy))) => {
-                self.compact_session_with_backend_cancellable_override(
+                self.compact_session_with_backend_cancellable(
                     request,
                     SummarizerBackend::Provider(strategy.as_ref()),
                     cancel,
-                    allow_below_hysteresis_override,
                 )
                 .await
             }
@@ -199,15 +215,15 @@ impl SessionCoordinator {
     /// Cooperative-cancellable variant of [`Self::compact_session_with_summarizer`].
     pub async fn compact_session_with_summarizer_cancellable(
         &mut self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         summarizer: &dyn CompactionSummarizer,
         cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
-        self.compact_session_with_backend_cancellable_override(
+        self.apply_manual_policy(&mut request);
+        self.compact_session_with_backend_cancellable(
             request,
             SummarizerBackend::Local(summarizer),
             cancel,
-            false,
         )
         .await
     }
@@ -215,25 +231,24 @@ impl SessionCoordinator {
     /// Execute compaction using an explicit caller-supplied [`ProviderCompactionStrategy`].
     pub async fn compact_session_with_provider_strategy_cancellable(
         &mut self,
-        request: CompactionRequest,
+        mut request: CompactionRequest,
         strategy: &dyn ProviderCompactionStrategy,
         cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
-        self.compact_session_with_backend_cancellable_override(
+        self.apply_manual_policy(&mut request);
+        self.compact_session_with_backend_cancellable(
             request,
             SummarizerBackend::Provider(strategy),
             cancel,
-            false,
         )
         .await
     }
 
-    async fn compact_session_with_backend_cancellable_override(
+    async fn compact_session_with_backend_cancellable(
         &mut self,
         mut request: CompactionRequest,
         summarizer: SummarizerBackend<'_>,
         cancel: CancelSignal,
-        allow_below_hysteresis_override: bool,
     ) -> Result<CompactionResult, RuntimeError> {
         if request.mode.is_remote() {
             return Err(RuntimeError::InvalidArgument(
@@ -257,18 +272,7 @@ impl SessionCoordinator {
         let messages_before = source_messages.len();
 
         if source_messages.is_empty() {
-            return Ok(CompactionResult {
-                before_tokens: 0,
-                after_tokens: 0,
-                messages_before: 0,
-                messages_after: 0,
-                stage_applied: ShakeStage::Stage0None.rank(),
-                continuation_invalidated: false,
-                mode: request.mode,
-                summary_text: None,
-                structured_artifact: None,
-                usage: None,
-            });
+            return Ok(unchanged_history(request.mode, 0, 0));
         }
 
         // Identify atomic `ToolCall <-> ToolResult` exchange groups, the protected tail and what
@@ -297,8 +301,6 @@ impl SessionCoordinator {
         })?;
 
         let force_summarize = request.force_below_hysteresis
-            && (self.compaction_policy.allow_manual_below_hysteresis
-                || allow_below_hysteresis_override)
             && matches!(
                 request.mode,
                 CompactionMode::Soft | CompactionMode::Handoff | CompactionMode::LocalHandoff
@@ -306,18 +308,11 @@ impl SessionCoordinator {
 
         // Already within the 80% ceiling and not forced to summarize/handoff -> clean no-op.
         if !force_summarize && fits_hysteresis_budget(before_tokens, context_limit_tokens) {
-            return Ok(CompactionResult {
+            return Ok(unchanged_history(
+                request.mode,
                 before_tokens,
-                after_tokens: before_tokens,
                 messages_before,
-                messages_after: messages_before,
-                stage_applied: ShakeStage::Stage0None.rank(),
-                continuation_invalidated: false,
-                mode: request.mode,
-                summary_text: None,
-                structured_artifact: None,
-                usage: None,
-            });
+            ));
         }
 
         let compacted = if force_summarize {
@@ -341,6 +336,15 @@ impl SessionCoordinator {
             )
             .await?
         };
+
+        // An epoch that changes nothing would only drop the continuation of the provider.
+        if matches!(compacted.stage, ShakeStage::Stage0None) {
+            return Ok(unchanged_history(
+                request.mode,
+                before_tokens,
+                messages_before,
+            ));
+        }
 
         self.commit_compaction_epoch(
             &source_messages,
@@ -376,15 +380,28 @@ impl SessionCoordinator {
                 ShakeStage::Stage1PruneOldToolOutputs => (staged.stage1.clone(), None),
                 ShakeStage::Stage2FoldThinkingTraces => (staged.stage2.clone(), None),
                 ShakeStage::Stage3SummarizeMiddleSpan => {
-                    self.build_stage3_middle_span_projection(
-                        &staged.stage2,
-                        &staged.items,
-                        request,
-                        before_tokens,
-                        summarizer,
-                        cancel,
-                    )
-                    .await?
+                    let projection = self
+                        .build_stage3_middle_span_projection(
+                            &staged.stage2,
+                            &staged.items,
+                            request,
+                            before_tokens,
+                            summarizer,
+                            cancel,
+                        )
+                        .await;
+                    // This stage keeps more than the protected messages, so the next one can still
+                    // find room for a summary.
+                    if matches!(
+                        projection,
+                        Err(RuntimeError::Kernel(
+                            KernelError::CompactionBudgetInfeasible
+                        ))
+                    ) {
+                        stage = ShakeStage::Stage4AggressiveTailOnly;
+                        continue;
+                    }
+                    projection?
                 }
                 ShakeStage::Stage4AggressiveTailOnly => {
                     self.build_stage4_tail_only_projection(
@@ -728,7 +745,7 @@ impl SessionCoordinator {
                 )?;
                 let timeout = self.compaction_policy.summary_timeout;
                 let mut cancel_wait = cancel.clone();
-                tokio::select! {
+                let output = tokio::select! {
                     biased;
                     () = cancel_wait.cancelled() => return Err(RuntimeError::Cancelled),
                     () = tokio::time::sleep(timeout) => {
@@ -738,7 +755,11 @@ impl SessionCoordinator {
                         ))));
                     }
                     res = local.summarize(summary_req, cancel.clone()) => res?,
+                };
+                if let Some(usage) = output.usage {
+                    accumulate_usage(&mut self.summary_usage, usage);
                 }
+                output
             }
         };
         output.summary_text = self.redact_str(&output.summary_text);
@@ -891,53 +912,6 @@ impl SessionCoordinator {
             structured_artifact: compacted.structured_artifact,
             usage: compacted.usage,
         })
-    }
-
-    /// Use the projection of the latest compaction epoch again, if its entry in the transcript
-    /// comes after `known_entry_id`. `journal` is the journal as it was stored, and the transcript
-    /// must already have every recovered message.
-    pub(super) fn restore_compaction_epoch(
-        &mut self,
-        journal: &[JournalEntry],
-        known_entry_id: u64,
-    ) {
-        let latest = journal
-            .iter()
-            .filter(|entry| {
-                let payload = &entry.payload_json;
-                let epoch_entry_id = payload.get(EPOCH_ENTRY_ID_FIELD).and_then(Value::as_u64);
-                // Older builds stored neither the entry nor the projection.
-                entry.branch_id == self.branch_id
-                    && payload.get("kind").and_then(Value::as_str) == Some(EPOCH_KIND)
-                    && payload.get(PROJECTION_FIELD).is_some()
-                    && epoch_entry_id.is_some_and(|entry_id| entry_id > known_entry_id)
-            })
-            .max_by_key(|entry| entry.journal_seq);
-        let Some(entry) = latest else {
-            return;
-        };
-        match rebuild_projection(&entry.payload_json, &self.transcript) {
-            Some(projection) => {
-                // Re-redact every restored projection message (including inline summary messages
-                // deserialized from `execution_journal`) so imported or pre-rotation secrets never
-                // bypass `StreamingLiteralRedactor` on recovery or reconciliation.
-                let redacted = projection
-                    .into_iter()
-                    .map(|mut message| {
-                        message.content = self.redact_content_blocks(message.content);
-                        message
-                    })
-                    .collect();
-                self.active_compacted_transcript = Some(redacted);
-            }
-            None => publish_event(
-                &self.event_tx,
-                EngineEvent::Warning {
-                    code: "COMPACTION_EPOCH_UNREADABLE".to_owned(),
-                    message: "the last compaction of this session does not fit its transcript, so the full history is used".to_owned(),
-                },
-            ),
-        }
     }
 
     pub(super) fn compaction_constraints_plan(

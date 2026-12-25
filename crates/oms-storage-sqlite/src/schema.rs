@@ -603,10 +603,14 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
         )
         .map_err(sqlite_err)?;
 
-        // Backfill deterministic UUIDs for any legacy sessions missing `session_uuid`.
+        // Backfill deterministic UUIDs for any legacy sessions missing `session_uuid`. An aborted
+        // inbound move has given its UUID up, and another session can have it now.
         let missing_uuids: Vec<i64> = {
             let mut stmt = conn
-                .prepare("SELECT session_id FROM sessions WHERE session_uuid IS NULL")
+                .prepare(
+                    "SELECT session_id FROM sessions
+                     WHERE session_uuid IS NULL AND move_state <> 'AbortedInbound'",
+                )
                 .map_err(sqlite_err)?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, i64>(0))

@@ -6,10 +6,11 @@
 
 use std::collections::HashMap;
 
-use oms_contracts::CanonicalMessage;
+use oms_contracts::{CanonicalMessage, EngineEvent, JournalEntry};
 use serde_json::{Value, json};
 
 use super::staging::{compact_stage1_prune_tool_outputs, compact_stage2_fold_reasoning};
+use crate::coordinator::{events::publish_event, session::SessionCoordinator};
 
 pub(super) const EPOCH_KIND: &str = "compaction_epoch";
 pub(super) const PROJECTION_FIELD: &str = "projection";
@@ -82,6 +83,55 @@ fn by_entry_id(transcript: &[CanonicalMessage]) -> HashMap<u64, &CanonicalMessag
         .iter()
         .map(|message| (message.entry_id, message))
         .collect()
+}
+
+impl SessionCoordinator {
+    /// Use the projection of the latest compaction epoch again, if its entry in the transcript
+    /// comes after `known_entry_id`. `journal` is the journal as it was stored, and the transcript
+    /// must already have every recovered message.
+    pub(in crate::coordinator) fn restore_compaction_epoch(
+        &mut self,
+        journal: &[JournalEntry],
+        known_entry_id: u64,
+    ) {
+        let latest = journal
+            .iter()
+            .filter(|entry| {
+                let payload = &entry.payload_json;
+                let epoch_entry_id = payload.get(EPOCH_ENTRY_ID_FIELD).and_then(Value::as_u64);
+                // Older builds stored neither the entry nor the projection.
+                entry.branch_id == self.branch_id
+                    && payload.get("kind").and_then(Value::as_str) == Some(EPOCH_KIND)
+                    && payload.get(PROJECTION_FIELD).is_some()
+                    && epoch_entry_id.is_some_and(|entry_id| entry_id > known_entry_id)
+            })
+            .max_by_key(|entry| entry.journal_seq);
+        let Some(entry) = latest else {
+            return;
+        };
+        match rebuild_projection(&entry.payload_json, &self.transcript) {
+            Some(projection) => {
+                // Re-redact every restored projection message (including inline summary messages
+                // deserialized from `execution_journal`) so imported or pre-rotation secrets never
+                // bypass `StreamingLiteralRedactor` on recovery or reconciliation.
+                let redacted = projection
+                    .into_iter()
+                    .map(|mut message| {
+                        message.content = self.redact_content_blocks(message.content);
+                        message
+                    })
+                    .collect();
+                self.active_compacted_transcript = Some(redacted);
+            }
+            None => publish_event(
+                &self.event_tx,
+                EngineEvent::Warning {
+                    code: "COMPACTION_EPOCH_UNREADABLE".to_owned(),
+                    message: "the last compaction of this session does not fit its transcript, so the full history is used".to_owned(),
+                },
+            ),
+        }
+    }
 }
 
 #[cfg(test)]

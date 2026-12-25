@@ -183,17 +183,12 @@ impl SqliteSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
-        let changed = tx
-            .execute(
-                "UPDATE sessions SET pinned = ?1 WHERE session_id = ?2",
-                params![i64::from(pinned), sid_i64],
-            )
-            .map_err(sqlite_err)?;
-        if changed == 0 {
-            return Err(SdkError::NotFound(format!(
-                "session {session_id} not found"
-            )));
-        }
+        ensure_session_mutable_tx(&tx, *session_id)?;
+        tx.execute(
+            "UPDATE sessions SET pinned = ?1 WHERE session_id = ?2",
+            params![i64::from(pinned), sid_i64],
+        )
+        .map_err(sqlite_err)?;
         tx.commit().map_err(sqlite_err)?;
         Ok(())
     }
@@ -223,26 +218,21 @@ impl SqliteSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
-        let changed = tx
-            .execute(
-                "UPDATE sessions SET session_uuid = ?1 WHERE session_id = ?2",
-                params![&normalized, sid_i64],
-            )
-            .map_err(|err| match &err {
-                rusqlite::Error::SqliteFailure(code, _)
-                    if code.code == rusqlite::ErrorCode::ConstraintViolation =>
-                {
-                    SdkError::FenceConflict(format!(
-                        "session UUID `{normalized}` is already assigned to another session"
-                    ))
-                }
-                _ => sqlite_err(err),
-            })?;
-        if changed == 0 {
-            return Err(SdkError::NotFound(format!(
-                "session {session_id} not found"
-            )));
-        }
+        ensure_session_mutable_tx(&tx, *session_id)?;
+        tx.execute(
+            "UPDATE sessions SET session_uuid = ?1 WHERE session_id = ?2",
+            params![&normalized, sid_i64],
+        )
+        .map_err(|err| match &err {
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                SdkError::FenceConflict(format!(
+                    "session UUID `{normalized}` is already assigned to another session"
+                ))
+            }
+            _ => sqlite_err(err),
+        })?;
         tx.commit().map_err(sqlite_err)?;
         Ok(normalized)
     }
@@ -392,24 +382,23 @@ impl SqliteSessionStore {
         session_id: &SessionId,
         branch_id: &BranchId,
     ) -> Result<Vec<CanonicalMessage>, SdkError> {
-        let cutoff = self
-            .latest_reset_boundary(session_id, branch_id)?
-            .map_or(0, |boundary| boundary.after_entry_id);
         let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
-        let cutoff_i64 = u64_to_i64(cutoff, "after_entry_id")?;
         let conn = self.lock_conn()?;
+        // One statement, so that no other connection can add a boundary between two reads.
         let mut stmt = conn
             .prepare(
                 "SELECT message_json FROM canonical_transcript
-                 WHERE session_id = ?1 AND branch_id = ?2 AND entry_id > ?3
+                 WHERE session_id = ?1 AND branch_id = ?2 AND entry_id > COALESCE(
+                     (SELECT after_entry_id FROM context_reset_boundaries
+                      WHERE session_id = ?1 AND branch_id = ?2
+                      ORDER BY seq DESC LIMIT 1),
+                     0)
                  ORDER BY entry_id ASC, seq ASC",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
-            .query_map(params![sid_i64, bid_i64, cutoff_i64], |row| {
-                row.get::<_, String>(0)
-            })
+            .query_map(params![sid_i64, bid_i64], |row| row.get::<_, String>(0))
             .map_err(sqlite_err)?;
         let mut messages = Vec::new();
         for row in rows {
@@ -600,6 +589,26 @@ impl SqliteSessionStore {
         tx.commit().map_err(sqlite_err)?;
         Ok((deleted > 0, new_rev))
     }
+}
+
+/// Refuse to change a session whose state is part of a move. Its metadata is in the digest of the
+/// move, so a destination could not finish a move that is already decided.
+fn ensure_session_mutable_tx(tx: &Transaction<'_>, session_id: SessionId) -> Result<(), SdkError> {
+    let move_state: String = tx
+        .query_row(
+            "SELECT move_state FROM sessions WHERE session_id = ?1",
+            params![u64_to_i64(session_id.as_u64(), "session_id")?],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
+    if !MoveState::from_db_str(&move_state)?.permits_mutation() {
+        return Err(SdkError::FenceConflict(format!(
+            "cannot change session {session_id} while its move_state is {move_state}"
+        )));
+    }
+    Ok(())
 }
 
 /// Fail closed if `session_id` was previously deleted and recorded in `deleted_sessions`.

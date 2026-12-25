@@ -13,7 +13,7 @@ use oms_contracts::{
     AuthorizationDomain, BatchId, BranchId, CanonicalMessage, CapabilitySpec, Continuation,
     EffectId, EffectLifecycleState, EngineEvent, EngineId, ExecutionContextScope, JournalEntry,
     LeaseEpoch, LogicalCallId, MessageRole, ModelRequestOptions, ReplayAttachment, RunId,
-    SessionHeader, SessionId, StorageFence, TurnId,
+    SessionHeader, SessionId, StorageFence, TokenUsage, TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator, KernelError,
@@ -124,6 +124,8 @@ pub struct SessionCoordinator {
     pub(super) host_caps: Arc<dyn HostCapProxy>,
     pub(super) compaction_policy: CompactionPolicyConfig,
     pub(super) compaction_summarizer: Option<ConfiguredCompactionSummarizer>,
+    /// Billed by compaction summaries since the latest turn started, also by those that failed.
+    pub(super) summary_usage: TokenUsage,
     pub(super) handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
     pub(super) retry_fallback_chain: RetryFallbackChain,
     pub(super) turn_recovery_policy: TurnRecoveryPolicy,

@@ -17,8 +17,8 @@ use oms_sdk::{
     HostFsStatRequest, HostFsWriteRequest, SdkError,
 };
 use oms_security_runtime::{
-    ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, DEFAULT_WORKSPACE_HANDLE, LiveEpochFence,
-    RootRegistrationPolicy,
+    ConfinedFsCapBroker, DEFAULT_GREP_MAX_FILE_BYTES, DEFAULT_MAX_WRITE_BYTES,
+    DEFAULT_WORKSPACE_HANDLE, LiveEpochFence, MAX_GREP_TOTAL_BYTES, RootRegistrationPolicy,
 };
 
 #[tokio::test]
@@ -312,7 +312,7 @@ async fn fs_grep_strictly_enforces_root_max_read_bytes_and_default_grep_cap() {
     // clamp to `DEFAULT_GREP_MAX_FILE_BYTES` (1 MiB) so callers cannot scan huge files across 5,000 entries!
     let huge_dir = base.path().join("huge-ws");
     fs::create_dir_all(&huge_dir).unwrap();
-    let mut big_payload = vec![b'x'; oms_security_runtime::DEFAULT_GREP_MAX_FILE_BYTES + 128];
+    let mut big_payload = vec![b'x'; DEFAULT_GREP_MAX_FILE_BYTES + 128];
     big_payload.extend_from_slice(b"needle\n");
     fs::write(huge_dir.join("big.txt"), &big_payload).unwrap();
     let huge_policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home)
@@ -482,6 +482,63 @@ fn a_dangling_oms_link_protects_its_target_before_that_exists() {
         "{refused:?}"
     );
     broker.register_extra_dirs(&[project], &policy).unwrap();
+}
+
+/// Unix follows a link with a slash behind it instead of reading it.
+#[test]
+fn dangling_links_with_a_trailing_slash_protect_their_target() {
+    let base = tempfile::tempdir().unwrap();
+    let home = base.path().join("home");
+    let vault = base.path().join("vault");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    let second = base.path().join("second");
+    let first = base.path().join("first");
+    if !link_dir(&vault.join("oms"), &second) || !link_dir(&second.join(""), &first) {
+        return;
+    }
+
+    for link in [second, first] {
+        let policy = RootRegistrationPolicy::with_protected_home_dir(&home)
+            .with_protected_data_dir(link.join(""));
+        let refused = ConfinedFsCapBroker::new(LiveEpochFence::initial())
+            .register_extra_dirs(std::slice::from_ref(&vault), &policy);
+        assert!(
+            matches!(refused, Err(SdkError::CapabilityDenied(_))),
+            "{}: {refused:?}",
+            link.display()
+        );
+    }
+}
+
+/// A writable root could replace the link, and OMS would then use another directory.
+#[test]
+fn a_root_must_not_contain_a_link_to_a_protected_directory() {
+    let base = tempfile::tempdir().unwrap();
+    let home = base.path().join("home");
+    let vault = base.path().join("vault");
+    let config = base.path().join("config");
+    let outer = base.path().join("outer");
+    for dir in [&home, &vault.join("oms"), &config, &outer] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    if !link_dir(&vault.join("oms"), &config.join("oms"))
+        || !link_dir(&config, &outer.join("config"))
+    {
+        return;
+    }
+
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&home)
+        .with_protected_data_dir(outer.join("config").join("oms"));
+    let broker = ConfinedFsCapBroker::new(LiveEpochFence::initial());
+    for root in [vault, config, outer] {
+        let refused = broker.register_extra_dirs(std::slice::from_ref(&root), &policy);
+        assert!(
+            matches!(refused, Err(SdkError::CapabilityDenied(_))),
+            "{}: {refused:?}",
+            root.display()
+        );
+    }
 }
 
 #[tokio::test]
@@ -875,4 +932,46 @@ async fn fs_grep_marks_multibyte_utf8_line_truncated_even_when_slice_is_shorter_
     assert_eq!(resp.matches[2].line_number, 3);
     assert_eq!(resp.matches[2].line_text.len(), 2_048);
     assert!(!resp.matches[2].line_truncated);
+}
+
+/// Every file is one byte below the limit for one file, so the total limit is reached within the
+/// last one.
+#[tokio::test]
+async fn fs_grep_stops_before_a_file_that_exceeds_the_total_limit() {
+    let base = tempfile::tempdir().unwrap();
+    let fake_home = base.path().join("home");
+    let workspace = base.path().join("ws");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    let file_bytes = u64::try_from(DEFAULT_GREP_MAX_FILE_BYTES).unwrap() - 1;
+    let fitting_files = MAX_GREP_TOTAL_BYTES / file_bytes;
+    for index in 0..=fitting_files {
+        let file = fs::File::create(workspace.join(format!("{index}.bin"))).unwrap();
+        file.set_len(file_bytes).unwrap();
+    }
+
+    let epochs = LiveEpochFence::initial();
+    let broker = ConfinedFsCapBroker::new(epochs.clone());
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&fake_home)
+        .with_read_list_limits(DEFAULT_GREP_MAX_FILE_BYTES, 64);
+    let root_handle = broker.register_workspace_root(&workspace, &policy).unwrap();
+    let live = epochs.current();
+    let found = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle,
+            relative_path: RelativeResourcePath::root(),
+            pattern: "needle".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: None,
+            max_matches: 16,
+            max_file_bytes: None,
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.files_scanned, fitting_files);
+    assert!(found.truncated);
 }

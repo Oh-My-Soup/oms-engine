@@ -1074,6 +1074,78 @@ async fn no_summary_is_bought_if_the_protected_messages_leave_no_room_for_it() {
     assert_eq!(summary_provider.seen_plans().len(), 0);
 }
 
+/// A session of four short messages, of which only the last one is protected.
+async fn short_session(session_id: u64) -> SessionCoordinator {
+    let provider = ScriptedProvider::new("short-session");
+    provider.push_text("one");
+    provider.push_text("two");
+    let mut coord = SessionCoordinator::builder(
+        base_config(session_id),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        provider as Arc<dyn Provider>,
+    )
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("alpha").await.unwrap();
+    coord.run_turn("beta").await.unwrap();
+    coord
+}
+
+/// A handoff drops everything that is not protected. If that fits, the last stage of a normal
+/// compaction fits too, so the stage before it must not end the compaction.
+#[tokio::test]
+async fn a_compaction_goes_on_to_the_last_stage_if_the_one_before_does_not_fit() {
+    let mut handoff = short_session(42).await;
+    let mut tightest_limit = 1;
+    while handoff
+        .compact_session_with_options(CompactionRequest::local_handoff(tightest_limit))
+        .await
+        .is_err()
+    {
+        tightest_limit += 1;
+        assert!(tightest_limit < 1_000, "a handoff must fit at some point");
+    }
+
+    let compacted = short_session(43)
+        .await
+        .compact_session_with_options(CompactionRequest::soft(tightest_limit))
+        .await
+        .unwrap();
+    assert_eq!(compacted.stage_applied, 4);
+    assert_eq!(compacted.messages_after, 2);
+}
+
+#[tokio::test]
+async fn a_handoff_without_anything_to_drop_stores_no_epoch() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new("nothing-to-drop");
+    provider.push_error_pre_delta(SdkError::Internal("offline".to_owned()));
+    let mut coord = SessionCoordinator::builder(
+        base_config(44),
+        store.clone(),
+        provider as Arc<dyn Provider>,
+    )
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("only message").await.unwrap_err();
+
+    let unchanged = coord
+        .compact_session_with_options(CompactionRequest::local_handoff(50_000))
+        .await
+        .unwrap();
+    assert_eq!(unchanged.stage_applied, 0);
+    assert!(!unchanged.continuation_invalidated);
+    assert_eq!(coord.transcript().len(), 1);
+    let journal = store.load_journal(SessionId::new(44)).await.unwrap();
+    assert!(
+        journal
+            .iter()
+            .all(|entry| entry.payload_json["kind"] != json!("compaction_epoch"))
+    );
+}
+
 #[tokio::test]
 async fn provider_compaction_summary_journals_frozen_plan_fresh_ids_and_accounts_usage() {
     let store = SqliteSessionStore::open_in_memory().unwrap();
@@ -1120,7 +1192,8 @@ async fn provider_compaction_summary_journals_frozen_plan_fresh_ids_and_accounts
             "summary-fast-model",
             Arc::clone(&summary_provider) as Arc<dyn Provider>,
         )),
-        None,
+        // A blank override is none, so the model of the target stays.
+        Some(" ".to_owned()),
     )
     .with_compaction_policy(policy)
     .unwrap()
@@ -1446,6 +1519,10 @@ async fn empty_provider_compaction_summary_records_failure_usage_and_unblocks_re
         turn2.final_text,
         "main turn succeeds despite failed pre-turn compaction"
     );
+    // The provider bills the useless summary too.
+    assert_eq!(turn2.usage.input_tokens, 120 + 91);
+    assert_eq!(turn2.usage.output_tokens, 40 + 4);
+    assert_eq!(turn2.usage.cached_input_tokens, 12);
 
     // 1. Journal MUST have NO open `DispatchCommitted` left in `load_pending_dispatches`!
     let pending = store.load_pending_dispatches(SessionId::new(21)).unwrap();
@@ -1787,4 +1864,87 @@ async fn checkpoints_can_be_moved_and_deleted_after_rewind() {
     assert!(!coord.delete_checkpoint("alpha").await.unwrap());
     let recreated = coord.create_checkpoint("alpha").await.unwrap();
     assert_eq!(recreated.entry_id, tip_entry);
+}
+
+/// A session with two answered prompts, and `hook` before every compaction.
+async fn session_with_hook(
+    session_id: u64,
+    policy: CompactionPolicyConfig,
+    hook: Arc<dyn HandoffCompactionHook>,
+) -> SessionCoordinator {
+    let provider = ScriptedProvider::new("session-with-hook");
+    provider.push_text("one");
+    provider.push_text("two");
+    let mut coord = SessionCoordinator::builder(
+        base_config(session_id),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        provider as Arc<dyn Provider>,
+    )
+    .with_compaction_policy(policy)
+    .unwrap()
+    .with_handoff_compaction_hook(hook)
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("alpha").await.unwrap();
+    coord.run_turn("beta").await.unwrap();
+    coord
+}
+
+#[tokio::test]
+async fn a_dropped_overflow_recovery_does_not_allow_manual_compaction() {
+    let policy = CompactionPolicyConfig {
+        allow_manual_below_hysteresis: false,
+        ..CompactionPolicyConfig::default()
+    };
+    let mut coord = session_with_hook(50, policy, Arc::new(HangingCompactionHook)).await;
+
+    let recovery = coord.compact_on_overflow(50_000, None);
+    tokio::time::timeout(Duration::from_millis(25), recovery)
+        .await
+        .expect_err("the hook never answers");
+
+    // A compaction that the policy allows would hang in the hook as well.
+    let manual = coord.compact_session_with_options(CompactionRequest::local_handoff(50_000));
+    let refused = tokio::time::timeout(Duration::from_secs(5), manual)
+        .await
+        .expect("the policy forbids this compaction")
+        .unwrap();
+    assert_eq!(refused.stage_applied, 0);
+}
+
+#[tokio::test]
+async fn a_blank_local_summary_is_replaced_by_one_that_names_the_dropped_messages() {
+    let hook = Arc::new(TestCompactionHook {
+        decision: HandoffCompactionDecision::Accept,
+        seen_modes: Mutex::new(Vec::new()),
+    });
+    let mut coord = session_with_hook(51, CompactionPolicyConfig::default(), hook).await;
+    let blank = OversizedSummarizer {
+        summary: " \n ".to_owned(),
+        seen_budgets: Mutex::new(Vec::new()),
+    };
+
+    let compacted = coord
+        .compact_session_with_summarizer(CompactionRequest::handoff(50_000), &blank)
+        .await
+        .unwrap();
+    assert_eq!(blank.seen_budgets.lock().unwrap().len(), 1);
+    assert_ne!(compacted.summary_text.unwrap().trim(), "");
+    let projection = coord.active_compacted_transcript().unwrap();
+    assert!(
+        matches!(&projection[0].content[0], ContentBlock::Text { text } if !text.trim().is_empty()),
+        "{projection:?}"
+    );
+}
+
+#[test]
+fn a_low_threshold_ratio_that_is_valid_is_used_as_it_is() {
+    let policy = CompactionPolicyConfig {
+        threshold_ratio: 0.01,
+        reserve_tokens: 0,
+        ..CompactionPolicyConfig::default()
+    };
+    policy.validate().unwrap();
+    assert_eq!(policy.effective_trigger_tokens(100_000), 1_000);
 }

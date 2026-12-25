@@ -60,11 +60,13 @@ pub(super) fn split_openrouter_upstream_pin(
         return Ok((raw, None));
     }
 
-    // Preserve Vertex revision suffixes (`@default` or `@YYYYMMDD`) for canonical/aliased Vertex
-    // providers (`vertex/`, `google-vertex/`, `vertex-ai/`, `vertexai/`) and bare Vertex model IDs
-    // (unless the selector explicitly carries an OpenRouter route suffix such as `:nitro`).
-    let is_vertex_revision_tag = upstream.eq_ignore_ascii_case("default")
-        || (upstream.len() == 8 && upstream.bytes().all(|byte| byte.is_ascii_digit()));
+    // Preserve Vertex revision suffixes (`@default` or `@YYYYMMDD`, optionally followed by a
+    // thinking effort such as `:high`) for canonical/aliased Vertex providers (`vertex/`,
+    // `google-vertex/`, `vertex-ai/`, `vertexai/`) and bare Vertex model IDs (unless the selector
+    // explicitly carries an OpenRouter route suffix such as `:nitro`).
+    let (revision, _effort) = split_thinking_suffix(upstream);
+    let is_vertex_revision_tag = revision.eq_ignore_ascii_case("default")
+        || (revision.len() == 8 && revision.bytes().all(|byte| byte.is_ascii_digit()));
     if is_vertex_revision_tag {
         let is_vertex_context = match trimmed_before.split_once('/') {
             Some((prov_raw, _)) => normalize_provider_id(prov_raw) == "vertex",
@@ -257,7 +259,7 @@ pub(super) fn matches_any_pattern(patterns: &[String], model: &CatalogModel) -> 
 
 /// Normalize dotted numeric revisions (`4.6` -> `4-6`) so `claude-sonnet-4.6` matches
 /// `claude-sonnet-4-6`.
-fn revision_spelling_key(input: &str) -> String {
+pub(crate) fn revision_spelling_key(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     for (idx, &byte) in bytes.iter().enumerate() {

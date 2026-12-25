@@ -11,7 +11,9 @@ use std::{
 };
 
 use oms_platform_user::private;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use crate::{
     bundled::{CatalogModel, bundled_catalog_fingerprint, normalize_provider_id},
@@ -26,7 +28,10 @@ pub const MAX_CACHED_MODELS_PER_PROVIDER: usize = 2_048;
 
 const META_KEY_BUNDLED_FINGERPRINT: &str = "bundled_catalog_fingerprint";
 const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// How long to wait for a database that another connection has locked.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause between two attempts to switch a locked database to WAL mode.
 const BUSY_PAUSE: Duration = Duration::from_millis(5);
 
 /// SQLite-backed `models.db` cache for dynamically discovered provider models.
@@ -215,12 +220,9 @@ impl ModelCacheDb {
         }
 
         let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_err)?;
-        if stored_fingerprint(&tx)?.as_deref() != Some(self.bundled_fingerprint.as_str()) {
+        let Some(tx) = self.begin_if_current(&mut conn, TransactionBehavior::Immediate)? else {
             return Ok(());
-        }
+        };
 
         tx.execute(
             "DELETE FROM discovered_models WHERE provider_id = ?1",
@@ -269,12 +271,12 @@ impl ModelCacheDb {
             ));
         }
 
-        let conn = self.lock_conn()?;
-        if stored_fingerprint(&conn)?.as_deref() != Some(self.bundled_fingerprint.as_str()) {
+        let mut conn = self.lock_conn()?;
+        let Some(tx) = self.begin_if_current(&mut conn, TransactionBehavior::Deferred)? else {
             return Ok(None);
-        }
+        };
 
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
                 "SELECT model_json, fetched_at_unix_ms, ttl_ms
                  FROM discovered_models
@@ -313,32 +315,22 @@ impl ModelCacheDb {
     }
 
     /// Delete cached discovery entries for one provider. Returns deleted row count.
+    ///
+    /// Like the other deletions, this leaves the rows of a build with another bundled catalog.
     pub fn invalidate_provider(&self, provider_id: &str) -> Result<usize, CatalogError> {
         let canonical = normalize_provider_id(provider_id);
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM discovered_models WHERE provider_id = ?1",
-            params![canonical],
-        )
-        .map_err(sqlite_err)
+        self.delete_rows("provider_id = ?1", params![canonical])
     }
 
     /// Delete all cached discovery entries across every provider. Returns deleted row count.
     pub fn invalidate_all(&self) -> Result<usize, CatalogError> {
-        let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM discovered_models", [])
-            .map_err(sqlite_err)
+        self.delete_rows("TRUE", params![])
     }
 
     /// Remove all expired rows at `now_unix_ms`. Returns deleted row count.
     pub fn prune_expired(&self, now_unix_ms: u64) -> Result<usize, CatalogError> {
         let now_i64 = u64_to_i64(now_unix_ms, "now_unix_ms")?;
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM discovered_models WHERE fetched_at_unix_ms + ttl_ms <= ?1",
-            params![now_i64],
-        )
-        .map_err(sqlite_err)
+        self.delete_rows("fetched_at_unix_ms + ttl_ms <= ?1", params![now_i64])
     }
 
     /// List canonical provider IDs that have at least one unexpired cached entry at `now_unix_ms`.
@@ -347,12 +339,12 @@ impl ModelCacheDb {
     /// bundled catalog fingerprint no longer matches [`Self::bundled_fingerprint`].
     pub fn list_cached_providers(&self, now_unix_ms: u64) -> Result<Vec<String>, CatalogError> {
         let now_i64 = u64_to_i64(now_unix_ms, "now_unix_ms")?;
-        let conn = self.lock_conn()?;
-        if stored_fingerprint(&conn)?.as_deref() != Some(self.bundled_fingerprint.as_str()) {
+        let mut conn = self.lock_conn()?;
+        let Some(tx) = self.begin_if_current(&mut conn, TransactionBehavior::Deferred)? else {
             return Ok(Vec::new());
-        }
+        };
 
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
                 "SELECT DISTINCT provider_id
                  FROM discovered_models
@@ -366,11 +358,68 @@ impl ModelCacheDb {
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
+    fn delete_rows(
+        &self,
+        condition: &'static str,
+        values: &[&dyn rusqlite::ToSql],
+    ) -> Result<usize, CatalogError> {
+        let mut conn = self.lock_conn()?;
+        let Some(tx) = self.begin_if_current(&mut conn, TransactionBehavior::Immediate)? else {
+            return Ok(0);
+        };
+        let deleted = tx
+            .execute(
+                &format!("DELETE FROM discovered_models WHERE {condition}"),
+                values,
+            )
+            .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(deleted)
+    }
+
+    /// Begin a transaction, or return `None` if a build with another bundled catalog has taken over
+    /// the file. The check is part of the transaction, so the file cannot change hands after it.
+    fn begin_if_current<'conn>(
+        &self,
+        conn: &'conn mut Connection,
+        behavior: TransactionBehavior,
+    ) -> Result<Option<Transaction<'conn>>, CatalogError> {
+        let tx = conn
+            .transaction_with_behavior(behavior)
+            .map_err(sqlite_err)?;
+        let is_current =
+            stored_fingerprint(&tx)?.as_deref() == Some(self.bundled_fingerprint.as_str());
+        Ok(is_current.then_some(tx))
+    }
+
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CatalogError> {
         self.conn
             .lock()
             .map_err(|_| CatalogError::CacheDb("model cache mutex poisoned".to_owned()))
     }
+}
+
+/// Switch the database to WAL mode.
+///
+/// SQLite does not use its busy timeout for this switch. It fails at once while another connection
+/// does the same or closes, so wait here.
+fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
+    let start = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
+            Err(error) if is_locked(&error) && start.elapsed() < BUSY_TIMEOUT => {
+                thread::sleep(BUSY_PAUSE);
+            }
+            switched => return switched,
+        }
+    }
+}
+
+fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 fn stored_fingerprint(conn: &Connection) -> Result<Option<String>, CatalogError> {
@@ -498,24 +547,6 @@ fn validate_cache_path_and_sidecars(raw_path: &Path) -> Result<PathBuf, CatalogE
     Ok(inspect_path)
 }
 
-fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
-    let start = Instant::now();
-    loop {
-        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
-            Err(error) if is_locked(&error) && start.elapsed() < BUSY_TIMEOUT => {
-                thread::sleep(BUSY_PAUSE);
-            }
-            switched => return switched,
-        }
-    }
-}
-
-fn is_locked(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    )
-}
 fn u64_to_i64(value: u64, field: &str) -> Result<i64, CatalogError> {
     i64::try_from(value).map_err(|_| {
         CatalogError::InvalidArgument(format!("field `{field}` value {value} exceeds i64::MAX"))

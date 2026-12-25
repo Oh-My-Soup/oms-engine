@@ -180,10 +180,12 @@ impl SqliteSessionStore {
         let conn = self
             .lock_conn()
             .map_err(|err| SessionRefError::Storage(err.to_string()))?;
+        // An aborted inbound move leaves a row that has no UUID and cannot be opened.
         let mut stmt = conn
             .prepare(
                 "SELECT session_id, session_uuid, title
                  FROM sessions
+                 WHERE move_state <> 'AbortedInbound'
                  ORDER BY session_id ASC",
             )
             .map_err(|err| SessionRefError::Storage(err.to_string()))?;

@@ -157,10 +157,11 @@ impl SessionCoordinator {
             focus: focus.map(str::to_owned),
             force_below_hysteresis: true,
         };
-        // Even if manual below-hysteresis is disabled, overflow recovery must be able to shrink
-        // without mutating `self.compaction_policy` across `.await` points (cancel-safe).
+        // Not the entry point for callers, because overflow recovery must be able to shrink even if
+        // the policy forbids manual compaction below hysteresis (without mutating
+        // `self.compaction_policy` across `.await` points, keeping cancellation safe).
         match self
-            .compact_session_with_options_cancellable_override(req.clone(), cancel.clone(), true)
+            .compact_with_configured_summarizer(req.clone(), cancel.clone())
             .await
         {
             Ok(result) => Ok(result),
@@ -171,8 +172,7 @@ impl SessionCoordinator {
                 // infeasible for protected spans (never retry cancellation, hook vetoes, or
                 // lease/epoch errors).
                 req.context_limit_tokens = context_limit_tokens;
-                self.compact_session_with_options_cancellable_override(req, cancel, true)
-                    .await
+                self.compact_with_configured_summarizer(req, cancel).await
             }
             Err(err) => Err(err),
         }

@@ -272,7 +272,7 @@ impl CompactionPolicyConfig {
             return 0;
         }
         let ratio = if self.threshold_ratio.is_finite() {
-            self.threshold_ratio.clamp(0.05, 1.0)
+            self.threshold_ratio.clamp(0.0, 1.0)
         } else {
             DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO
         };

@@ -140,8 +140,8 @@ impl SqliteSessionStore {
         if effective_limit == 0 {
             return Ok(Vec::new());
         }
-        let needle_lower = trimmed.to_lowercase();
-
+        // `LOWER` of SQLite only knows ASCII letters, so the texts are compared here.
+        let needle = trimmed.to_lowercase();
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
@@ -150,30 +150,15 @@ impl SqliteSessionStore {
                  ORDER BY created_at DESC, id DESC",
             )
             .map_err(sqlite_err)?;
-        let rows = stmt.query_map([], read_prompt_row).map_err(sqlite_err)?;
-
-        // Bundled SQLite `LOWER()`/`LIKE` fold ASCII only (no ICU); perform symmetric Unicode
-        // lowercase substring matching in Rust over the bounded `prompt_history` table.
-        let mut matched = Vec::new();
-        for row in rows {
-            let (id_i64, sid_opt, prompt_text, created_i64) = row.map_err(sqlite_err)?;
-            if !prompt_text.to_lowercase().contains(&needle_lower) {
-                continue;
-            }
-            let session_id = sid_opt
-                .map(|val| i64_to_u64(val, "session_id").map(SessionId::new))
-                .transpose()?;
-            matched.push(PromptHistoryEntry {
-                id: i64_to_u64(id_i64, "id")?,
-                session_id,
-                prompt_text,
-                created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
-            });
-            if matched.len() >= effective_limit {
-                break;
-            }
-        }
-        Ok(matched)
+        let hits = stmt
+            .query_map([], read_prompt_row)
+            .map_err(sqlite_err)?
+            .filter(|row| match row {
+                Ok((_, _, prompt_text, _)) => prompt_text.to_lowercase().contains(&needle),
+                Err(_) => true,
+            })
+            .take(effective_limit);
+        collect_prompt_rows(hits)
     }
 }
 

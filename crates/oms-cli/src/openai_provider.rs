@@ -70,9 +70,10 @@ pub(crate) fn apply_catalog_overrides(
     endpoint_override: Option<&str>,
     api_override: Option<OpenAiApiKind>,
 ) -> CliResult<()> {
-    let explicit_endpoint = endpoint_override
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let explicit_endpoint = endpoint_override.map(str::trim);
+    if explicit_endpoint == Some("") {
+        return Err("--endpoint must not be empty".to_owned());
+    }
 
     let effective_api = match api_override {
         Some(api) => {
@@ -88,10 +89,6 @@ pub(crate) fn apply_catalog_overrides(
         }
         None => explicit_endpoint.and_then(OpenAiApiKind::from_endpoint),
     };
-    if let Some(api) = effective_api {
-        loaded.profile.api_kind = api;
-    }
-
     if explicit_endpoint.is_none() && api_override.is_none() {
         return Ok(());
     }
@@ -109,7 +106,8 @@ pub(crate) fn apply_catalog_overrides(
             .to_owned()
     };
 
-    let resolved_url = loaded.profile.api_kind.resolve_endpoint(&base_candidate);
+    let target_api = effective_api.unwrap_or(loaded.profile.api_kind);
+    let resolved_url = target_api.resolve_endpoint(&base_candidate);
 
     if resolved_url != loaded.profile.endpoint_url {
         loaded.retarget_endpoint(&resolved_url).map_err(|error| {
@@ -119,6 +117,7 @@ pub(crate) fn apply_catalog_overrides(
             )
         })?;
     }
+    loaded.profile.api_kind = target_api;
 
     Ok(())
 }
@@ -260,6 +259,25 @@ mod tests {
             CapabilitySpec::SecretUse { secret_handle, .. }
                 if *secret_handle == loaded.profile.secret_handle
         )));
+    }
+
+    #[test]
+    fn a_refused_endpoint_override_leaves_the_profile_unchanged() {
+        let mut loaded = load_live_model_from_yaml_strs(
+            Some("modelRoles:\n  default: local/mock\n"),
+            "providers:\n  local:\n    baseUrl: \"http://127.0.0.1:1/v1\"\n    api: openai-completions\n    apiKey: \"sk-override-test\"\n    models:\n      - id: mock\n",
+            None,
+            None,
+        )
+        .unwrap();
+        let endpoint_url = loaded.profile.endpoint_url.clone();
+
+        for refused in ["", "  ", "not a url"] {
+            apply_catalog_overrides(&mut loaded, Some(refused), Some(OpenAiApiKind::Responses))
+                .expect_err(refused);
+            assert_eq!(loaded.profile.api_kind, OpenAiApiKind::ChatCompletions);
+            assert_eq!(loaded.profile.endpoint_url, endpoint_url);
+        }
     }
 
     #[test]
