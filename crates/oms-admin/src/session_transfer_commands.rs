@@ -152,23 +152,26 @@ pub async fn inspect_session_leases(
         None => None,
     };
 
-    let now = now_unix_ms();
     let mut entries = Vec::with_capacity(target_ids.len());
     for session_id in target_ids {
         let stored = stored_rows
             .iter()
             .find(|row| row.session_id == session_id)
             .cloned();
-        let daemon_rec = match daemon_client.as_mut() {
-            Some(client) => client.inspect_lease(session_id).await.map_err(|error| {
-                format!("failed to inspect daemon lease for session {session_id}: {error}")
-            })?,
-            None => None,
+        let (daemon_rec, server_now) = match daemon_client.as_mut() {
+            Some(client) => client
+                .inspect_lease_with_server_time(session_id)
+                .await
+                .map_err(|error| {
+                    format!("failed to inspect daemon lease for session {session_id}: {error}")
+                })?,
+            None => (None, None),
         };
+        let eval_now = server_now.unwrap_or_else(now_unix_ms);
         let (daemon_held, daemon_holder_pid, daemon_lease_epoch, daemon_move_state) =
             match daemon_rec {
                 Some(rec) => {
-                    let held = rec.is_held_and_valid(now);
+                    let held = rec.is_held_and_valid(eval_now);
                     (
                         held,
                         if held {

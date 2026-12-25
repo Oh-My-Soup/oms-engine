@@ -12,6 +12,7 @@ mod runner;
 
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
@@ -19,6 +20,7 @@ use std::{
 
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::{sync::watch, task::JoinHandle};
 
 pub use self::log_buffer::RotatingLogBuffer;
@@ -341,7 +343,7 @@ impl ProcUnitSupervisor {
         let log_dir = spec.log_dir.clone().or_else(|| {
             self.default_log_root
                 .as_ref()
-                .map(|root| root.join(&spec.unit_id))
+                .map(|root| root.join(unit_log_dir_name(&spec.unit_id)))
         });
         let logs = RotatingLogBuffer::new(log_dir, MAX_UNIT_LOG_BYTES)?;
 
@@ -512,6 +514,54 @@ fn evict_oldest_completed_units(
     for (_, unit_id) in completed.into_iter().take(to_remove) {
         units.remove(&unit_id);
     }
+}
+
+/// Compute a deterministic, case-insensitive-filesystem-safe log directory name for `unit_id`.
+///
+/// Pure lowercase non-reserved IDs map to themselves (`"api"` -> `"api"`). Any ID containing
+/// uppercase ASCII, a trailing dot, or a Windows reserved device name receives a `+<sha256_prefix>`
+/// suffix (`+` is disallowed in `unit_id`, so distinct-case units such as `"Api"` and `"api"` can
+/// never collide on APFS or NTFS).
+pub(crate) fn unit_log_dir_name(unit_id: &str) -> String {
+    let has_uppercase = unit_id.bytes().any(|byte| byte.is_ascii_uppercase());
+    let ends_with_dot = unit_id.ends_with('.');
+    let stem = unit_id.split('.').next().unwrap_or(unit_id);
+    let is_windows_reserved = matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    );
+    if !has_uppercase && !ends_with_dot && !is_windows_reserved {
+        return unit_id.to_owned();
+    }
+    let digest = Sha256::digest(unit_id.as_bytes());
+    let mut suffix = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _written = write!(suffix, "{byte:02x}");
+    }
+    let lower_trimmed = unit_id.to_ascii_lowercase();
+    let safe_prefix = lower_trimmed.trim_end_matches('.');
+    format!("{safe_prefix}+{suffix}")
 }
 
 fn validate_unit_id(unit_id: &str) -> Result<(), DaemonError> {

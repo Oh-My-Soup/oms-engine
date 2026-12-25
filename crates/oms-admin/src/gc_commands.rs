@@ -46,11 +46,11 @@ pub async fn run_gc_with_daemon(
                 sock.display()
             )
         })?;
-        let leases = client
-            .list_leases()
+        let (leases, server_now) = client
+            .list_leases_with_server_time()
             .await
             .map_err(|error| format!("failed to query daemon leases for GC: {error}"))?;
-        let now = now_unix_ms();
+        let now = effective_lease_eval_time(server_now, now_unix_ms());
         for lease in leases {
             if lease.is_held_and_valid(now) || lease.move_state == DaemonMoveState::Frozen {
                 effective.active_leased_sessions.insert(lease.session_id);
@@ -94,10 +94,54 @@ fn emit_gc_report(report: &GarbageCollectReport, json_output: bool) -> AdminResu
     Ok(())
 }
 
+pub(crate) const fn effective_lease_eval_time(
+    server_now_unix_ms: Option<u64>,
+    local_now_unix_ms: u64,
+) -> u64 {
+    match server_now_unix_ms {
+        Some(server_now) => server_now,
+        None => local_now_unix_ms,
+    }
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{EngineId, LeaseEpoch, SessionId};
+    use oms_daemon::{LeaseHolder, SessionLeaseRecord};
+
+    use super::*;
+
+    #[test]
+    fn daemon_server_clock_takes_precedence_over_skewed_local_wall_clock() {
+        let skewed_server_now = 1_000_000u64;
+        let local_wall_now = skewed_server_now.saturating_add(600_000);
+        let record = SessionLeaseRecord {
+            lease_key: "session:1".to_owned(),
+            session_id: SessionId::new(1),
+            holder: Some(LeaseHolder {
+                engine_id: EngineId::new(1),
+                pid: 99,
+                started_at_unix_ms: skewed_server_now,
+            }),
+            lease_epoch: LeaseEpoch::new(1),
+            expires_at_unix_ms: skewed_server_now.saturating_add(60_000),
+            move_state: DaemonMoveState::Active,
+            freeze_tx_id: None,
+        };
+        assert!(!record.is_held_and_valid(local_wall_now));
+        let eval_now = effective_lease_eval_time(Some(skewed_server_now), local_wall_now);
+        assert!(record.is_held_and_valid(eval_now));
+        assert_eq!(
+            effective_lease_eval_time(None, local_wall_now),
+            local_wall_now
+        );
+    }
 }

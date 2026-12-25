@@ -162,6 +162,8 @@ pub enum DaemonResponse {
     },
     LeaseInspected {
         record: Option<SessionLeaseRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_now_unix_ms: Option<u64>,
     },
     MoveStateUpdated {
         session_id: SessionId,
@@ -184,6 +186,8 @@ pub enum DaemonResponse {
     AuthRefreshed(RedactedCredentialEntry),
     LeasesListed {
         records: Vec<SessionLeaseRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_now_unix_ms: Option<u64>,
     },
     ProcUnitStatus(ProcUnitSnapshot),
     ProcUnitsListed {

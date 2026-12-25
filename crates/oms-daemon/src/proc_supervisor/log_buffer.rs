@@ -381,6 +381,11 @@ impl RotatingLogBuffer {
         self.last_disk_error.as_deref()
     }
 
+    /// Release any open disk log file handle once a supervised unit has settled cleanly.
+    pub(crate) fn close_disk_handle(&mut self) {
+        self.current_file = None;
+    }
+
     fn write_to_rotating_file(&mut self, line: &str) -> Result<(), DaemonError> {
         if self.current_file.is_none() {
             if let Some(dir) = self.log_dir.as_deref() {

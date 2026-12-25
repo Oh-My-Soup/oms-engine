@@ -1,6 +1,10 @@
 //! Project-scope workspace relocation command (`oms mv`).
 
-use std::{fs, io::ErrorKind, path::Path};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use oms_memory_local::LocalMemorySystem;
 use oms_storage_sqlite::{SqliteSessionStore, canonicalize_project_root};
@@ -57,14 +61,17 @@ pub fn move_project(
     let new_canon = canonicalize_project_root(new_raw)
         .map_err(|error| format!("invalid destination project path `{new_raw}`: {error}"))?;
 
+    let old_inspect = normalize_for_lstat(old_root);
+    let new_inspect = normalize_for_lstat(new_root);
+
     if !virtual_only {
-        let src_meta = fs::symlink_metadata(old_root).map_err(|error| {
+        let src_meta = fs::symlink_metadata(&old_inspect).map_err(|error| {
             format!(
                 "source directory `{}` not found: {error}",
                 old_root.display()
             )
         })?;
-        if src_meta.file_type().is_symlink() {
+        if src_meta.file_type().is_symlink() || fs::read_link(&old_inspect).is_ok() {
             return Err(format!(
                 "refusing to move symlinked source directory `{}`",
                 old_root.display()
@@ -76,7 +83,7 @@ pub fn move_project(
                 old_root.display()
             ));
         }
-        match fs::symlink_metadata(new_root) {
+        match fs::symlink_metadata(&new_inspect) {
             Ok(_) => {
                 return Err(format!(
                     "destination path `{}` already exists",
@@ -91,15 +98,19 @@ pub fn move_project(
                 ));
             }
         }
-        if let Some(dest_parent) = new_root.parent() {
+        if let Some(dest_parent) = new_inspect.parent() {
             if !dest_parent.as_os_str().is_empty() {
-                let parent_meta = fs::symlink_metadata(dest_parent).map_err(|error| {
+                let parent_inspect = normalize_for_lstat(dest_parent);
+                let parent_meta = fs::symlink_metadata(&parent_inspect).map_err(|error| {
                     format!(
                         "destination parent directory `{}` not found: {error}",
                         dest_parent.display()
                     )
                 })?;
-                if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                if parent_meta.file_type().is_symlink()
+                    || fs::read_link(&parent_inspect).is_ok()
+                    || !parent_meta.is_dir()
+                {
                     return Err(format!(
                         "destination parent `{}` is not a regular directory",
                         dest_parent.display()
@@ -123,7 +134,7 @@ pub fn move_project(
 
     let mut filesystem_moved = false;
     if !virtual_only {
-        oms_platform_user::rename(old_root, new_root).map_err(|error| {
+        oms_platform_user::rename(&old_inspect, &new_inspect).map_err(|error| {
             format!(
                 "failed to move directory `{}` to `{}`: {error}",
                 old_root.display(),
@@ -136,7 +147,7 @@ pub fn move_project(
     let session_report = match store.move_project_scope(&old_canon, &new_canon, virtual_only) {
         Ok(report) => report,
         Err(error) => {
-            let rollback_note = rollback_filesystem(filesystem_moved, new_root, old_root);
+            let rollback_note = rollback_filesystem(filesystem_moved, &new_inspect, &old_inspect);
             return Err(format!(
                 "failed to relocate session project scope: {error}{rollback_note}"
             ));
@@ -152,7 +163,11 @@ pub fn move_project(
                     notes.push_str("; session scope rollback failed: ");
                     notes.push_str(&rb_err.to_string());
                 }
-                notes.push_str(&rollback_filesystem(filesystem_moved, new_root, old_root));
+                notes.push_str(&rollback_filesystem(
+                    filesystem_moved,
+                    &new_inspect,
+                    &old_inspect,
+                ));
                 return Err(format!(
                     "failed to relocate memory project scope: {error}{notes}"
                 ));
@@ -221,6 +236,17 @@ fn open_optional_memory_db_nofollow(memory_db: &Path) -> AdminResult<Option<Loca
                 .map_err(|error| format!("failed to open `{}`: {error}", memory_db.display()))?;
             Ok(Some(memory))
         }
+    }
+}
+
+/// Strip trailing path separators and `.` segments so POSIX `lstat(2)` (`fs::symlink_metadata`)
+/// inspects the symlink entry itself instead of dereferencing through `/path/link/` or `/path/link/.`.
+fn normalize_for_lstat(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        normalized
     }
 }
 

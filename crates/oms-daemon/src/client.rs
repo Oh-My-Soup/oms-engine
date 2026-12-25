@@ -236,11 +236,24 @@ impl DaemonClient {
         &mut self,
         session_id: SessionId,
     ) -> Result<Option<SessionLeaseRecord>, DaemonError> {
+        let (record, _server_now) = self.inspect_lease_with_server_time(session_id).await?;
+        Ok(record)
+    }
+
+    /// Inspect a session lease alongside the daemon's authoritative lease-clock timestamp
+    /// (`server_now_unix_ms`) so callers evaluate validity in the daemon's exact clock domain.
+    pub async fn inspect_lease_with_server_time(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<(Option<SessionLeaseRecord>, Option<u64>), DaemonError> {
         match self
             .call(&DaemonRequest::LeaseInspect { session_id })
             .await?
         {
-            DaemonResponse::LeaseInspected { record } => Ok(record),
+            DaemonResponse::LeaseInspected {
+                record,
+                server_now_unix_ms,
+            } => Ok((record, server_now_unix_ms)),
             DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
             other => Err(DaemonError::MalformedFrame(format!(
                 "unexpected response to LeaseInspect: {other:?}"
@@ -412,8 +425,20 @@ impl DaemonClient {
     }
 
     pub async fn list_leases(&mut self) -> Result<Vec<SessionLeaseRecord>, DaemonError> {
+        let (records, _server_now) = self.list_leases_with_server_time().await?;
+        Ok(records)
+    }
+
+    /// List all session leases alongside the daemon's authoritative lease-clock timestamp
+    /// (`server_now_unix_ms`) so callers evaluate validity in the daemon's exact clock domain.
+    pub async fn list_leases_with_server_time(
+        &mut self,
+    ) -> Result<(Vec<SessionLeaseRecord>, Option<u64>), DaemonError> {
         match self.call(&DaemonRequest::LeaseList).await? {
-            DaemonResponse::LeasesListed { records } => Ok(records),
+            DaemonResponse::LeasesListed {
+                records,
+                server_now_unix_ms,
+            } => Ok((records, server_now_unix_ms)),
             DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
             other => Err(DaemonError::MalformedFrame(format!(
                 "unexpected response to LeaseList: {other:?}"

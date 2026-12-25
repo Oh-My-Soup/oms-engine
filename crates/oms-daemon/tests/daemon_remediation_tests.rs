@@ -1,0 +1,376 @@
+//! Regression tests for `oms-daemon` auth reason scrubbing, post-I/O cooldown anchoring,
+//! idle-exit lease/grace lifecycle, TCP readiness probe stop races, and case-insensitive log
+//! directory isolation.
+
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "test code"
+)]
+
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use oms_contracts::{EngineId, SessionId};
+use oms_daemon::{
+    AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DaemonClient, DaemonError,
+    DaemonServer, DaemonServices, LeaseHolder, ProcUnitSpec, ProcUnitStatus, ProcUnitSupervisor,
+    ReadinessProbe, RefreshOutcome, RefreshRequest, StoredCredentialInput,
+    proc_supervisor::UnitRestartPolicy,
+};
+use serde_json::json;
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn auth_broker_scrubs_truncated_escaped_pem_and_nested_quoted_secrets_in_errors_and_snapshots()
+ {
+    struct EchoingRefresher {
+        mode: &'static str,
+    }
+
+    #[async_trait]
+    impl CredentialRefresher for EchoingRefresher {
+        async fn refresh(&self, _req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
+            let reason = match self.mode {
+                "truncated_pem" => {
+                    r#"{"dpop_private_key":"-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9"}"#
+                }
+                "escaped_json" => {
+                    r#"upstream: "{\"refresh_token\":\"rt-rotated-secret-999\",\"client_secret\":\"cs-secret-888\"}""#
+                }
+                "single_quoted" => {
+                    "upstream: {'refresh_token': 'rt-single-quoted-777', 'password': 'ab\\'PASS_SINGLE_555'}"
+                }
+                _ => "unknown",
+            };
+            if self.mode == "escaped_json" {
+                Err(DaemonError::RefreshFailed(reason.to_owned()))
+            } else {
+                Ok(RefreshOutcome::Cooldown {
+                    retry_after_ms: 30_000,
+                    reason: reason.to_owned(),
+                })
+            }
+        }
+    }
+
+    let pem_key = "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC9\n-----END PRIVATE KEY-----";
+
+    for (mode, forbidden) in [
+        ("truncated_pem", vec!["MIIEvAIBADAN", "PRIVATE KEY-----"]),
+        (
+            "escaped_json",
+            vec!["rt-rotated-secret-999", "cs-secret-888"],
+        ),
+        (
+            "single_quoted",
+            vec!["rt-single-quoted-777", "PASS_SINGLE_555"],
+        ),
+    ] {
+        let broker = AuthBrokerService::new(Arc::new(EchoingRefresher { mode }));
+        broker
+            .upsert_credential(StoredCredentialInput {
+                credential_id: "acct-1".to_owned(),
+                provider: "oauth-test".to_owned(),
+                account_label: Some("user".to_owned()),
+                access_token: Some("at-initial-secret".to_owned()),
+                expires_at_unix_ms: Some(1_000),
+                refresh_token: Some("rt-initial-secret".to_owned()),
+                client_secret: Some("cs-initial-secret".to_owned()),
+                dpop_private_key: Some(pem_key.to_owned()),
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+
+        let err = broker.request_refresh("acct-1", 5_000).await.unwrap_err();
+        let err_text = err.to_string();
+        for secret in &forbidden {
+            assert!(
+                !err_text.contains(secret),
+                "mode `{mode}` leaked `{secret}` in RefreshFailed error: {err_text}"
+            );
+        }
+
+        let AuthSnapshotResponse::Snapshot(snap) = broker.snapshot(None, 5_000).await else {
+            panic!("expected full snapshot");
+        };
+        if let Some(reason) = snap.credentials[0].block_reason.as_deref() {
+            for secret in &forbidden {
+                assert!(
+                    !reason.contains(secret),
+                    "mode `{mode}` leaked `{secret}` in AuthSnapshot.block_reason: {reason}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn request_refresh_anchors_cooldown_to_post_io_completion_time() {
+    struct SlowRateLimitedRefresher;
+
+    #[async_trait]
+    impl CredentialRefresher for SlowRateLimitedRefresher {
+        async fn refresh(&self, _req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(RefreshOutcome::Cooldown {
+                retry_after_ms: 60,
+                reason: "429 too many requests".to_owned(),
+            })
+        }
+    }
+
+    let broker = AuthBrokerService::new(Arc::new(SlowRateLimitedRefresher));
+    broker
+        .upsert_credential(StoredCredentialInput {
+            credential_id: "acct-rate".to_owned(),
+            provider: "openai".to_owned(),
+            account_label: None,
+            access_token: None,
+            expires_at_unix_ms: None,
+            refresh_token: Some("rt-secret-0001".to_owned()),
+            client_secret: None,
+            dpop_private_key: None,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let start_ts = 1_000_000u64;
+    let started = Instant::now();
+    let res = broker.request_refresh("acct-rate", start_ts).await;
+    assert!(matches!(res, Err(DaemonError::RefreshFailed(_))));
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    assert!(elapsed_ms >= 100, "refresher should have delayed >=100ms");
+
+    let check_ts = start_ts.saturating_add(elapsed_ms);
+    let AuthSnapshotResponse::Snapshot(snap) = broker.snapshot(None, check_ts).await else {
+        panic!("expected full snapshot");
+    };
+    let entry = &snap.credentials[0];
+    assert!(
+        entry.is_blocked,
+        "cooldown must remain active at completion time {check_ts}, got {entry:?}"
+    );
+    assert!(
+        entry
+            .blocked_until_unix_ms
+            .is_some_and(|until| until > check_ts),
+        "blocked_until_unix_ms must be anchored after I/O completion: {entry:?}"
+    );
+}
+
+#[tokio::test]
+async fn idle_exit_stays_alive_while_unexpired_session_lease_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("idle-lease.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn_with_idle_timeout(Some(Duration::from_millis(80)));
+
+    let session_id = SessionId::new(901);
+    let engine_id = EngineId::new(11);
+    let lease = {
+        let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+        client
+            .claim_lease(
+                session_id,
+                LeaseHolder {
+                    engine_id,
+                    pid: std::process::id(),
+                    started_at_unix_ms: 1,
+                },
+                60_000,
+            )
+            .await
+            .unwrap()
+    };
+
+    // Wait well past the 80ms idle timeout with zero open client connections while lease is valid.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+    let pid = client.ping().await.unwrap();
+    assert_eq!(pid, std::process::id());
+
+    // Releasing the lease allows the idle timeout to shut down the daemon cleanly.
+    client
+        .release_lease(session_id, engine_id, lease.lease_epoch)
+        .await
+        .unwrap();
+    drop(client);
+
+    tokio::time::timeout(Duration::from_secs(2), handle.wait_closed())
+        .await
+        .expect("daemon should exit after active lease is released and idle timeout elapses");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn idle_exit_grants_full_idle_timeout_after_long_lived_unit_finishes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("idle-unit-grace.sock");
+    let idle_timeout = Duration::from_millis(200);
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn_with_idle_timeout(Some(idle_timeout));
+
+    // Launch a unit lasting ~260ms (> idle_timeout) and disconnect immediately.
+    {
+        let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+        client
+            .start_unit(ProcUnitSpec {
+                unit_id: "short-job".to_owned(),
+                scope_label: None,
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "echo job-output; sleep 0.26".to_owned()],
+                cwd: None,
+                env: BTreeMap::new(),
+                log_dir: None,
+                readiness: ReadinessProbe::None,
+                restart_policy: UnitRestartPolicy::Never,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Wait for unit to finish (~300ms) plus ~60ms post-exit grace (< 200ms idle_timeout).
+    tokio::time::sleep(Duration::from_millis(340)).await;
+
+    // Daemon must still be alive so operators can inspect the completed unit's status & logs.
+    let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+    let snap = client
+        .inspect_unit("short-job")
+        .await
+        .unwrap()
+        .expect("unit snapshot must remain queryable during post-exit idle grace");
+    assert_eq!(snap.status, ProcUnitStatus::Stopped);
+    let logs = client.unit_logs("short-job", 20, None).await.unwrap();
+    assert!(logs.iter().any(|line| line.contains("job-output")));
+    drop(client);
+
+    tokio::time::timeout(Duration::from_secs(2), handle.wait_closed())
+        .await
+        .expect("daemon should shut down after post-exit idle timeout expires");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_or_timed_out_tcp_probe_unit_never_flips_ready_true() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_loop = tokio::spawn(async move {
+        loop {
+            if listener.accept().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let supervisor = ProcUnitSupervisor::new();
+    for round in 0..25u32 {
+        let unit_id = format!("tcp-race-{round}");
+        supervisor
+            .start_unit(ProcUnitSpec {
+                unit_id: unit_id.clone(),
+                scope_label: None,
+                program: "/bin/sleep".to_owned(),
+                args: vec!["30".to_owned()],
+                cwd: None,
+                env: BTreeMap::new(),
+                log_dir: None,
+                readiness: ReadinessProbe::TcpPort {
+                    host: "127.0.0.1".to_owned(),
+                    port,
+                    timeout_ms: 5_000,
+                },
+                restart_policy: UnitRestartPolicy::Never,
+            })
+            .unwrap();
+
+        // Race `stop_unit` immediately against the live accepting TCP probe task.
+        let stopped = supervisor.stop_unit(&unit_id).await.unwrap();
+        assert_eq!(stopped.status, ProcUnitStatus::Stopped);
+        assert!(
+            !stopped.ready,
+            "round {round}: stopped unit must never report ready == true: {stopped:?}"
+        );
+        // Yield briefly to confirm no detached probe task mutates the snapshot after stop returns.
+        tokio::task::yield_now().await;
+        let inspected = supervisor.inspect_unit(&unit_id).unwrap();
+        assert_eq!(inspected.status, ProcUnitStatus::Stopped);
+        assert!(
+            !inspected.ready,
+            "round {round}: post-stop inspect must never observe ready == true: {inspected:?}"
+        );
+    }
+
+    accept_loop.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mixed_case_unit_ids_use_isolated_log_directories_without_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_root = tmp.path().join("logs");
+    let supervisor = ProcUnitSupervisor::with_log_root(&log_root);
+
+    for (unit_id, marker) in [("Api", "FROM_UPPER_API"), ("api", "FROM_LOWER_API")] {
+        supervisor
+            .start_unit(ProcUnitSpec {
+                unit_id: unit_id.to_owned(),
+                scope_label: None,
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), format!("echo {marker}")],
+                cwd: None,
+                env: BTreeMap::new(),
+                log_dir: None,
+                readiness: ReadinessProbe::None,
+                restart_policy: UnitRestartPolicy::Never,
+            })
+            .unwrap();
+    }
+
+    for unit_id in ["Api", "api"] {
+        let mut settled = false;
+        for _ in 0..80 {
+            if let Some(snap) = supervisor.inspect_unit(unit_id) {
+                if snap.status == ProcUnitStatus::Stopped {
+                    settled = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(settled, "unit `{unit_id}` should settle");
+    }
+
+    let mut dir_names: Vec<String> = std::fs::read_dir(&log_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    dir_names.sort();
+    assert_eq!(
+        dir_names.len(),
+        2,
+        "mixed-case unit IDs must allocate two distinct log directories: {dir_names:?}"
+    );
+    assert_ne!(
+        dir_names[0].to_ascii_lowercase(),
+        dir_names[1].to_ascii_lowercase(),
+        "log directory names must remain distinct even on case-insensitive filesystems: {dir_names:?}"
+    );
+
+    let lower_log = std::fs::read_to_string(log_root.join("api").join("output.log")).unwrap();
+    assert!(lower_log.contains("FROM_LOWER_API"));
+    assert!(
+        !lower_log.contains("FROM_UPPER_API"),
+        "lowercase unit log must not interleave uppercase unit output: {lower_log}"
+    );
+}

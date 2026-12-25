@@ -233,24 +233,6 @@ pub(crate) async fn supervise_unit_loop(
             _ => None,
         };
 
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let event = tokio::select! {
-            biased;
-            () = wait_stop_signal(&mut stop_rx) => RunEvent::Stopped,
-            () = wait_readiness_deadline(probe_timeout_ms, ready_rx) => {
-                RunEvent::ReadinessTimedOut(probe_timeout_ms.unwrap_or(0))
-            }
-            () = wait_leader_exit(child_pid) => {
-                // Signal the process group / Job Object BEFORE reaping the leader so any
-                // surviving grandchildren are killed while the leader's PID/PGID cannot be
-                // reused and the leader's original exit status is preserved.
-                let _killed_tree = tree.start_kill();
-                let code = tree.wait().await.ok().and_then(|status| status.code());
-                RunEvent::Exited(code)
-            }
-        };
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let event = tokio::select! {
             biased;
             () = wait_stop_signal(&mut stop_rx) => RunEvent::Stopped,
@@ -264,6 +246,7 @@ pub(crate) async fn supervise_unit_loop(
 
         if let Some(probe) = tcp_probe_task {
             probe.abort();
+            let _joined = probe.await;
         }
 
         match event {
@@ -295,6 +278,16 @@ pub(crate) async fn supervise_unit_loop(
                 return;
             }
             RunEvent::Exited(exit_code) => {
+                // Terminate any grandchildren still in the exited leader's process group before
+                // draining pipes so orphaned background helpers cannot linger or block log EOF.
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup of any surviving grandchildren in the exited process group"
+                    )]
+                    let _ = oms_confinement::kill_process_group(pid);
+                }
                 drain_or_abort_readers(stdout_task, stderr_task).await;
                 if *stop_rx.borrow() {
                     mark_unit_stopped(&state, exit_code);
@@ -432,13 +425,14 @@ fn record_log_line(
     guard.snapshot.log_bytes_written = guard.logs.total_bytes_written();
     guard.snapshot.updated_at_unix_ms = now_unix_ms();
     if let Some(pattern) = ready_regex {
-        if !guard.ready_regex_matched && pattern.is_match(line) {
+        if guard.snapshot.status == ProcUnitStatus::Starting
+            && !guard.ready_regex_matched
+            && pattern.is_match(line)
+        {
             guard.ready_regex_matched = true;
             if guard.ready_port_matched {
                 guard.snapshot.ready = true;
-                if guard.snapshot.status == ProcUnitStatus::Starting {
-                    guard.snapshot.status = ProcUnitStatus::Ready;
-                }
+                guard.snapshot.status = ProcUnitStatus::Ready;
                 let _sent = ready_tx.send(true);
             }
         }
@@ -460,13 +454,14 @@ fn spawn_tcp_probe(
             }
             if let Ok(Ok(_stream)) = timeout(Duration::from_millis(200), target.connect()).await {
                 let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.snapshot.status != ProcUnitStatus::Starting {
+                    return;
+                }
                 guard.ready_port_matched = true;
                 guard.snapshot.updated_at_unix_ms = now_unix_ms();
                 if guard.ready_regex_matched {
                     guard.snapshot.ready = true;
-                    if guard.snapshot.status == ProcUnitStatus::Starting {
-                        guard.snapshot.status = ProcUnitStatus::Ready;
-                    }
+                    guard.snapshot.status = ProcUnitStatus::Ready;
                     let _sent = ready_tx.send(true);
                 }
                 return;
@@ -478,16 +473,6 @@ fn spawn_tcp_probe(
             }
         }
     })
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-async fn wait_leader_exit(child_pid: Option<u32>) {
-    let Some(pid) = child_pid else {
-        return;
-    };
-    while oms_confinement::process_is_running(pid) {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
 }
 
 async fn wait_stop_signal(stop_rx: &mut watch::Receiver<bool>) {
@@ -532,6 +517,7 @@ fn mark_unit_stopped(state: &Arc<Mutex<UnitRuntimeState>>, exit_code: Option<i32
     guard.snapshot.ready = false;
     guard.snapshot.exit_code = exit_code;
     guard.snapshot.updated_at_unix_ms = now_unix_ms();
+    guard.logs.close_disk_handle();
 }
 
 fn mark_unit_failed(state: &Arc<Mutex<UnitRuntimeState>>, exit_code: Option<i32>, reason: String) {
@@ -542,4 +528,5 @@ fn mark_unit_failed(state: &Arc<Mutex<UnitRuntimeState>>, exit_code: Option<i32>
     guard.snapshot.exit_code = exit_code;
     guard.snapshot.last_error = Some(reason);
     guard.snapshot.updated_at_unix_ms = now_unix_ms();
+    guard.logs.close_disk_handle();
 }

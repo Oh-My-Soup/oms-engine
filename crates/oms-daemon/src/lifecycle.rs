@@ -531,12 +531,30 @@ impl IdleExitController {
 
     /// Spawn a background watchdog that triggers `shutdown_tx.send(true)` once idle timeout
     /// elapses with zero active connections, zero live supervised units, zero active named
-    /// mutexes, and zero frozen session leases.
+    /// mutexes, zero active unexpired session leases, and zero frozen session leases.
     pub fn spawn_watchdog(
         self: &Arc<Self>,
         leases: Arc<SessionLeaseService>,
         live_units_fn: Arc<dyn Fn() -> usize + Send + Sync>,
         active_mutexes_fn: Arc<dyn Fn() -> usize + Send + Sync>,
+        shutdown_tx: watch::Sender<bool>,
+    ) -> JoinHandle<()> {
+        self.spawn_watchdog_with_clock(
+            leases,
+            live_units_fn,
+            active_mutexes_fn,
+            Arc::new(now_unix_ms),
+            shutdown_tx,
+        )
+    }
+
+    /// Spawn the idle watchdog using an explicit clock source matching [`crate::server::DaemonServer`].
+    pub(crate) fn spawn_watchdog_with_clock(
+        self: &Arc<Self>,
+        leases: Arc<SessionLeaseService>,
+        live_units_fn: Arc<dyn Fn() -> usize + Send + Sync>,
+        active_mutexes_fn: Arc<dyn Fn() -> usize + Send + Sync>,
+        now_unix_ms_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
         shutdown_tx: watch::Sender<bool>,
     ) -> JoinHandle<()> {
         let controller = Arc::clone(self);
@@ -559,9 +577,16 @@ impl IdleExitController {
                     }
                     () = tokio::time::sleep(check_interval) => {
                         let live_units = live_units_fn();
-                        let has_frozen = leases.has_frozen_sessions();
+                        let now = now_unix_ms_fn();
+                        let has_leases =
+                            leases.has_frozen_sessions() || leases.has_active_leases(now);
                         let active_mutexes = active_mutexes_fn();
-                        if controller.should_exit(live_units, has_frozen, active_mutexes) {
+                        if live_units > 0 || has_leases || active_mutexes > 0 {
+                            // Keep `last_activity` fresh while background units, leases, or
+                            // mutexes remain active so the full `idle_timeout` grace window
+                            // applies once they settle.
+                            controller.record_activity();
+                        } else if controller.should_exit(0, false, 0) {
                             let _sent = shutdown_tx.send(true);
                             break;
                         }

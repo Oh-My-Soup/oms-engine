@@ -512,6 +512,13 @@ impl SessionLeaseService {
             .any(|record| record.move_state == MoveState::Frozen)
     }
 
+    /// Returns `true` if any tracked session currently has an unexpired active lease at `now_unix_ms`.
+    pub fn has_active_leases(&self, now_unix_ms: u64) -> bool {
+        self.lock()
+            .values()
+            .any(|record| record.is_held_and_valid(now_unix_ms))
+    }
+
     /// Gate daemon self-upgrade: blocks while ANY session is in [`MoveState::Frozen`]!
     pub fn check_self_upgrade_allowed(&self) -> Result<(), DaemonError> {
         let guard = self.lock();

@@ -4,7 +4,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -229,10 +229,13 @@ impl DaemonServer {
         let idle_watchdog = idle_controller.as_ref().map(|controller| {
             let proc_units = Arc::clone(&services.proc_units);
             let mutexes = Arc::clone(&services.mutexes);
-            controller.spawn_watchdog(
+            let mutex_clock = clock.clone();
+            let lease_clock = clock.clone();
+            controller.spawn_watchdog_with_clock(
                 Arc::clone(&services.leases),
                 Arc::new(move || proc_units.live_unit_count()),
-                Arc::new(move || mutexes.active_count(clock.now_unix_ms())),
+                Arc::new(move || mutexes.active_count(mutex_clock.now_unix_ms())),
+                Arc::new(move || lease_clock.now_unix_ms()),
                 shutdown_tx.clone(),
             )
         });
@@ -255,9 +258,19 @@ impl DaemonServer {
                                 // Enter idle guard synchronously BEFORE spawning so an accepted
                                 // client cannot race against the idle watchdog.
                                 let idle_guard = idle_controller.clone().map(ConnectionIdleGuard::open);
+                                let conn_idle = idle_controller.clone();
+                                let conn_clock = clock.clone();
                                 conn_tasks.spawn(async move {
                                     let _idle_guard = idle_guard;
-                                    handle_connection(stream, conn_id, svc, conn_shutdown, clock).await;
+                                    handle_connection(
+                                        stream,
+                                        conn_id,
+                                        svc,
+                                        conn_shutdown,
+                                        conn_clock,
+                                        conn_idle,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(error) => {
@@ -354,28 +367,46 @@ enum DispatchOutcome {
     Disconnected,
 }
 
-/// Unix time that is read once and then only moves forward with the uptime of the daemon, so that
-/// a change of the system clock neither ends a lease early nor revives an expired one.
+/// Monotonic wall-clock-resynchronized Unix millisecond clock for daemon leases and mutexes.
 ///
-/// It can stand still while the computer sleeps. Only leases use it: a provider counts the
-/// lifetime of a token and a cooldown in real time, so credentials need the system clock.
-#[derive(Clone, Copy)]
+/// Advances by at least monotonic uptime (`Instant::elapsed`) so a backward system-clock step can
+/// never revive an expired lease or extend a held one, while catching up to real wall time
+/// (`SystemTime::now()`) whenever the host wakes from sleep/suspend so persisted `daemon.sqlite`
+/// expiry timestamps remain valid across daemon restarts and external admin queries.
+#[derive(Clone)]
 struct SteadyClock {
-    started: Instant,
-    started_unix_ms: u64,
+    anchor: Arc<Mutex<ClockAnchor>>,
+}
+
+#[derive(Clone, Copy)]
+struct ClockAnchor {
+    instant: Instant,
+    unix_ms: u64,
 }
 
 impl SteadyClock {
     fn start() -> Self {
+        Self::with_initial(Instant::now(), now_unix_ms())
+    }
+
+    fn with_initial(instant: Instant, unix_ms: u64) -> Self {
         Self {
-            started: Instant::now(),
-            started_unix_ms: now_unix_ms(),
+            anchor: Arc::new(Mutex::new(ClockAnchor { instant, unix_ms })),
         }
     }
 
-    fn now_unix_ms(self) -> u64 {
-        self.started_unix_ms
-            .saturating_add(whole_millis(self.started.elapsed()))
+    fn now_unix_ms(&self) -> u64 {
+        self.now_unix_ms_at(now_unix_ms(), Instant::now())
+    }
+
+    fn now_unix_ms_at(&self, wall_now_ms: u64, now_instant: Instant) -> u64 {
+        let mut guard = self.anchor.lock().unwrap_or_else(PoisonError::into_inner);
+        let elapsed_ms = whole_millis(now_instant.saturating_duration_since(guard.instant));
+        let monotonic_ms = guard.unix_ms.saturating_add(elapsed_ms);
+        let effective = wall_now_ms.max(monotonic_ms);
+        guard.instant = now_instant;
+        guard.unix_ms = effective;
+        effective
     }
 }
 
@@ -403,6 +434,7 @@ async fn handle_connection(
     services: DaemonServices,
     mut shutdown_rx: watch::Receiver<bool>,
     clock: SteadyClock,
+    idle_controller: Option<Arc<IdleExitController>>,
 ) {
     let _slot_guard = ConnectionSlotGuard {
         conn_id,
@@ -478,13 +510,16 @@ async fn handle_connection(
 
         let response = match decode_json_frame(&raw_payload) {
             Ok(request) => {
+                if let Some(controller) = &idle_controller {
+                    controller.record_activity();
+                }
                 match dispatch_request(
                     request,
                     conn_id,
                     &services,
                     &mut shutdown_rx,
                     &disconnect_rx,
-                    clock,
+                    &clock,
                 )
                 .await
                 {
@@ -515,7 +550,7 @@ async fn dispatch_request(
     services: &DaemonServices,
     shutdown_rx: &mut watch::Receiver<bool>,
     disconnect_rx: &watch::Receiver<bool>,
-    clock: SteadyClock,
+    clock: &SteadyClock,
 ) -> DispatchOutcome {
     let now = clock.now_unix_ms();
     let res: Result<DaemonResponse, DaemonError> = match req {
@@ -572,6 +607,7 @@ async fn dispatch_request(
             }),
         DaemonRequest::LeaseInspect { session_id } => Ok(DaemonResponse::LeaseInspected {
             record: services.leases.inspect(session_id),
+            server_now_unix_ms: Some(now),
         }),
         DaemonRequest::LeaseValidateMutation {
             session_id,
@@ -641,6 +677,7 @@ async fn dispatch_request(
             .map(DaemonResponse::AuthRefreshed),
         DaemonRequest::LeaseList => Ok(DaemonResponse::LeasesListed {
             records: services.leases.list_leases(),
+            server_now_unix_ms: Some(now),
         }),
         DaemonRequest::ProcStart { spec } => services
             .proc_units
@@ -767,10 +804,7 @@ mod tests {
             .await
             .unwrap();
         let before = now_unix_ms();
-        let clock = SteadyClock {
-            started: Instant::now(),
-            started_unix_ms: before.saturating_sub(SLEPT_MS),
-        };
+        let clock = SteadyClock::with_initial(Instant::now(), before.saturating_sub(SLEPT_MS));
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (_disconnect_tx, disconnect_rx) = watch::channel(false);
         let block = DaemonRequest::AuthBlockAccount {
@@ -778,12 +812,20 @@ mod tests {
             cooldown_ms: COOLDOWN_MS,
             reason: "rate limit".to_owned(),
         };
-        dispatch_request(block, 1, &services, &mut shutdown_rx, &disconnect_rx, clock).await;
+        dispatch_request(
+            block,
+            1,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+            &clock,
+        )
+        .await;
         let read = DaemonRequest::AuthSnapshot {
             if_none_match_etag: None,
         };
         let answer =
-            dispatch_request(read, 1, &services, &mut shutdown_rx, &disconnect_rx, clock).await;
+            dispatch_request(read, 1, &services, &mut shutdown_rx, &disconnect_rx, &clock).await;
 
         let DispatchOutcome::Reply(DaemonResponse::AuthSnapshot(AuthSnapshotResponse::Snapshot(
             snapshot,
@@ -794,5 +836,141 @@ mod tests {
         assert!(snapshot.server_now_ms >= before);
         let blocked_until = snapshot.credentials[0].blocked_until_unix_ms;
         assert!(blocked_until.is_some_and(|until| until >= before + COOLDOWN_MS));
+    }
+
+    #[tokio::test]
+    async fn leases_and_mutexes_resync_after_host_sleep_survive_restart_and_resist_clock_rollback()
+    {
+        use oms_contracts::{EngineId, SessionId};
+
+        use crate::{
+            coordination::MutexRegistry,
+            leases::{LeaseHolder, SessionLeaseService},
+            state_store::DaemonStateStore,
+        };
+
+        const SLEPT_MS: u64 = 10 * 60 * 1_000;
+        const TTL_MS: u64 = 60_000;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("daemon.sqlite");
+        let store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
+        let services =
+            DaemonServices::for_user_persistent(Arc::clone(&store), Arc::new(UnavailableRefresher))
+                .unwrap();
+
+        let before = now_unix_ms();
+        let clock = SteadyClock::with_initial(Instant::now(), before.saturating_sub(SLEPT_MS));
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+
+        let session_id = SessionId::new(77);
+        let holder = LeaseHolder {
+            engine_id: EngineId::new(1),
+            pid: std::process::id(),
+            started_at_unix_ms: before,
+        };
+
+        let lease_reply = dispatch_request(
+            DaemonRequest::LeaseClaim {
+                session_id,
+                holder,
+                ttl_ms: TTL_MS,
+            },
+            1,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+            &clock,
+        )
+        .await;
+        let DispatchOutcome::Reply(DaemonResponse::LeaseGranted(lease)) = lease_reply else {
+            panic!("expected LeaseGranted");
+        };
+        assert!(
+            lease.expires_at_unix_ms >= before.saturating_add(TTL_MS),
+            "claimed lease after host sleep must use resynchronized wall time: {lease:?}"
+        );
+
+        let mutex_reply = dispatch_request(
+            DaemonRequest::MutexAcquire {
+                name: "build-lock".to_owned(),
+                holder_id: "holder-a".to_owned(),
+                ttl_ms: TTL_MS,
+            },
+            1,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+            &clock,
+        )
+        .await;
+        let DispatchOutcome::Reply(DaemonResponse::MutexGranted(mutex_rec)) = mutex_reply else {
+            panic!("expected MutexGranted");
+        };
+        assert!(
+            mutex_rec.expires_at_unix_ms >= before.saturating_add(TTL_MS),
+            "acquired mutex after host sleep must use resynchronized wall time: {mutex_rec:?}"
+        );
+
+        // LeaseList and LeaseInspect must return `server_now_unix_ms` in the daemon clock domain.
+        let list_reply = dispatch_request(
+            DaemonRequest::LeaseList,
+            1,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+            &clock,
+        )
+        .await;
+        let DispatchOutcome::Reply(DaemonResponse::LeasesListed {
+            records,
+            server_now_unix_ms,
+        }) = list_reply
+        else {
+            panic!("expected LeasesListed");
+        };
+        assert_eq!(records.len(), 1);
+        let srv_now = server_now_unix_ms.expect("LeasesListed must include server_now_unix_ms");
+        assert!(records[0].is_held_and_valid(srv_now));
+
+        // Restart daemon on the same `daemon.sqlite` with a fresh `SteadyClock::start()`:
+        // hydrated live lease and mutex must remain valid and block competing holders.
+        drop(services);
+        drop(store);
+        let restarted_store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
+        let restarted_leases =
+            SessionLeaseService::with_state_store(Arc::clone(&restarted_store), LeaseEpoch::new(1))
+                .unwrap();
+        let restarted_mutexes = MutexRegistry::with_state_store(restarted_store).unwrap();
+        let restart_now = now_unix_ms();
+
+        let conflict_lease = restarted_leases.claim(
+            session_id,
+            LeaseHolder {
+                engine_id: EngineId::new(2),
+                pid: std::process::id(),
+                started_at_unix_ms: restart_now,
+            },
+            TTL_MS,
+            restart_now,
+        );
+        assert!(
+            matches!(conflict_lease, Err(DaemonError::LeaseConflict(_))),
+            "competing holder must be blocked by hydrated live lease after restart: {conflict_lease:?}"
+        );
+
+        let conflict_mutex =
+            restarted_mutexes.acquire("build-lock", "holder-b", TTL_MS, restart_now);
+        assert!(
+            matches!(conflict_mutex, Err(DaemonError::MutexConflict(_))),
+            "competing holder must be blocked by hydrated live mutex after restart: {conflict_mutex:?}"
+        );
+
+        // Backward wall-clock step must never move `SteadyClock` backward or revive expired leases.
+        let t0 = Instant::now();
+        let monotonic_clock = SteadyClock::with_initial(t0, 500_000);
+        let after_rollback = monotonic_clock.now_unix_ms_at(100_000, t0 + Duration::from_secs(5));
+        assert_eq!(after_rollback, 505_000);
     }
 }
