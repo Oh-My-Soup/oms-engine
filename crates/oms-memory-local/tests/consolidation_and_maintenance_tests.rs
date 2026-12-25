@@ -614,27 +614,26 @@ async fn move_project_scope_preserves_erasures_handles_collisions_and_drains_pas
 #[tokio::test]
 async fn project_move_canonicalizes_symlink_and_relative_paths_and_clears_deleted_marker_over_active_notes()
  {
-    let tmp = LocalTempDir::new("oms-mem-test");
-    let real_old = tmp.path().join("real-old");
-    fs::create_dir_all(&real_old).unwrap();
-    let canonical_old = oms_platform_user::canonicalize(&real_old).unwrap();
-    let canonical_old_str = canonical_old.to_str().unwrap().to_owned();
-    let canonical_new = canonical_old.parent().unwrap().join("nonexistent-new");
-    let canonical_new_str = canonical_new.to_str().unwrap().to_owned();
-
     let memory = LocalMemorySystem::open_in_memory().unwrap();
-    let old_scope = ExecutionContextScope::Project {
-        project_fingerprint: ContentDigest::sha256_of(canonical_old_str.as_bytes()),
-        label: Some(canonical_old_str.clone()),
-    };
-    let new_scope = ExecutionContextScope::Project {
-        project_fingerprint: ContentDigest::sha256_of(canonical_new_str.as_bytes()),
-        label: Some(canonical_new_str.clone()),
-    };
 
     // 1. Canonicalization parity across symlinks and `..` segments.
     #[cfg(unix)]
     {
+        let tmp = LocalTempDir::new("oms-mem-test");
+        let real_old = tmp.path().join("real-old");
+        fs::create_dir_all(&real_old).unwrap();
+        let canonical_old = oms_platform_user::canonicalize(&real_old).unwrap();
+        let canonical_old_str = canonical_old.to_str().unwrap().to_owned();
+        let canonical_new = canonical_old.parent().unwrap().join("nonexistent-new");
+        let canonical_new_str = canonical_new.to_str().unwrap().to_owned();
+        let old_scope = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(canonical_old_str.as_bytes()),
+            label: Some(canonical_old_str.clone()),
+        };
+        let new_scope = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(canonical_new_str.as_bytes()),
+            label: Some(canonical_new_str.clone()),
+        };
         let symlink_old = tmp.path().join("link-old");
         std::os::unix::fs::symlink(&real_old, &symlink_old).unwrap();
         let target_via_dotdot = format!(
