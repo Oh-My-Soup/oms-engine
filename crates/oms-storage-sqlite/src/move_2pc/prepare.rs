@@ -36,6 +36,7 @@ use crate::{
         MoveState, context_blob_scope, i64_to_u64, session_blob_scope, sqlite_err, u64_to_i64,
         validate_session_uuid,
     },
+    session_rows::MAX_IMPORTED_ROW_NUMBER,
     store::{
         SqliteSessionStore, ensure_session_not_deleted_for_move_in_tx, persist_verified_blob_tx,
         verify_blob_persisted_tx,
@@ -477,6 +478,18 @@ fn prepare_dest_move_in_inner(
             "session_id and active_branch_id must be >= 1".to_owned(),
         ));
     }
+
+    for (field, id) in [
+        ("session_id", session_id.as_u64()),
+        ("lease_holder", bundle.header.lease_holder.as_u64()),
+    ] {
+        if id > MAX_IMPORTED_ROW_NUMBER.unsigned_abs() {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "{field} {id} is too large, because new IDs are higher than all existing ones"
+            )));
+        }
+    }
+
     if let Some(ref uuid) = bundle.session_uuid {
         let normalized = validate_session_uuid(uuid)?;
         if normalized != *uuid {

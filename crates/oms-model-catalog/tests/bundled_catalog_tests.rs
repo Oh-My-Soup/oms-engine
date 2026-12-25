@@ -9,7 +9,11 @@
     reason = "test code"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Barrier,
+    thread,
+};
 
 use oms_contracts::{ModelRole, ModelRoleSlug, TokenUsage};
 use oms_model_catalog::{
@@ -172,7 +176,7 @@ fn model_cache_db_enforces_ttl_and_auto_invalidates_on_fingerprint_change() {
 }
 
 #[test]
-fn an_older_build_neither_lists_nor_overwrites_the_cache_of_a_newer_one() {
+fn an_older_build_neither_lists_nor_changes_the_cache_of_a_newer_one() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("models.db");
     let models = bundled_catalog().models_for_provider("openai");
@@ -191,8 +195,30 @@ fn an_older_build_neither_lists_nor_overwrites_the_cache_of_a_newer_one() {
     newer
         .put_provider_models("openai", &models, 1_000, None)
         .unwrap();
-    assert_eq!(newer.list_cached_providers(1_001).unwrap(), ["openai"]);
     assert_eq!(older.list_cached_providers(1_001).unwrap(), [] as [&str; 0]);
+    assert_eq!(older.invalidate_provider("openai").unwrap(), 0);
+    assert_eq!(older.prune_expired(u64::from(u32::MAX)).unwrap(), 0);
+    assert_eq!(older.invalidate_all().unwrap(), 0);
+    assert_eq!(newer.list_cached_providers(1_001).unwrap(), ["openai"]);
+    assert_eq!(newer.invalidate_all().unwrap(), models.len());
+}
+
+/// SQLite does not wait for other connections when it switches a new database to WAL mode.
+#[test]
+fn a_new_cache_can_be_opened_many_times_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = Barrier::new(8);
+    for round in 0..50 {
+        let path = dir.path().join(format!("{round}.db"));
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    ModelCacheDb::open(&path, DEFAULT_MODEL_CACHE_TTL_MS).unwrap();
+                });
+            }
+        });
+    }
 }
 
 #[test]

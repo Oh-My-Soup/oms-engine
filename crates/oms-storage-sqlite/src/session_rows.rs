@@ -20,9 +20,9 @@ use crate::{
     transcript_arena::{TranscriptArenaRow, collect_message_blob_refs},
 };
 
-/// Highest transcript `seq` and session ID that an import takes over. SQLite and `oms` give new
-/// rows higher numbers than all existing ones, so a file with a number near `i64::MAX` would leave
-/// none for the other sessions of the database.
+/// Highest transcript `seq`, session ID and lease holder that an import or a move takes over.
+/// SQLite and `oms` give out higher numbers than all existing ones, so a file with a number near
+/// `i64::MAX` would leave none for the rest of the database.
 pub(crate) const MAX_IMPORTED_ROW_NUMBER: i64 = i64::MAX / 2;
 
 /// Writes the transcript rows of one session into `canonical_transcript`.
