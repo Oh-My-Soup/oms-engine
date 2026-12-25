@@ -5,9 +5,8 @@ use std::sync::Arc;
 use oms_contracts::{CredentialScope, SecretHandleId};
 use oms_provider_openai::{ChatCompletionsCompat, OpenAiApiKind, OpenAiError, PROVIDER_MODULE_ID};
 use oms_security_runtime::{
-    BrokerSecretEntry, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, MIN_REDACTED_KEY_BYTES,
-    ProtectedSecret, ScopedHttpCredentialBroker, StreamingLiteralRedactor, account_tag,
-    canonical_origin,
+    BrokerSecretEntry, LiveEpochFence, ProtectedSecret, ScopedHttpCredentialBroker,
+    StreamingLiteralRedactor, account_tag, canonical_origin,
 };
 use serde_json::Value;
 use url::Url;
@@ -121,16 +120,9 @@ pub(crate) fn register_brokered_profile(
         api_key.as_bytes().to_vec(),
         b"[REDACTED]".to_vec(),
     );
-    let max_pattern_bytes = DEFAULT_MAX_PATTERN_BYTES.max(api_key.len());
-    let redaction_rules = if api_key.len() < MIN_REDACTED_KEY_BYTES {
-        Vec::new()
-    } else {
-        vec![protected_secret.clone()]
-    };
-    let redactor =
-        StreamingLiteralRedactor::new(redaction_rules, max_pattern_bytes).map_err(|error| {
-            OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {error}"))
-        })?;
+    let redactor = StreamingLiteralRedactor::with_default_limit(Vec::new()).map_err(|error| {
+        OpenAiError::InvalidConfig(format!("failed to construct secret redactor: {error}"))
+    })?;
 
     let profile = ResolvedLiveModelProfile {
         provider_id: meta.provider_id,
@@ -147,7 +139,11 @@ pub(crate) fn register_brokered_profile(
     };
 
     let fence = epochs.unwrap_or_default();
-    let broker = ScopedHttpCredentialBroker::new(fence.clone())?.with_redactor(redactor.clone());
+    let broker = ScopedHttpCredentialBroker::new(fence.clone())?
+        .with_redactor(redactor.clone())
+        .map_err(|error| {
+            OpenAiError::InvalidConfig(format!("failed to attach secret redactor: {error}"))
+        })?;
     broker.register_secret(bound_secret_entry(
         &profile,
         &profile.endpoint_url,

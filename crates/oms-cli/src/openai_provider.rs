@@ -2,32 +2,66 @@
 
 use std::sync::Arc;
 
-use oms_contracts::{CapabilitySpec, NetworkProtocol, RedirectPolicy, SecretHandleId, SessionId};
+use oms_contracts::{
+    BlobRef, CapabilitySpec, NetworkProtocol, RedirectPolicy, SecretHandleId, SessionId,
+};
 use oms_model_catalog::LoadedLiveModelProfile;
 use oms_provider_openai::{
-    AnyOpenAiProvider, OpenAiApiKind, OpenAiChatCompletionsProvider, OpenAiResponsesProvider,
-    ThinkingCallback, resolve_chat_completions_endpoint, resolve_responses_endpoint,
+    AnyOpenAiProvider, CodexResponsesProvider, OpenAiApiKind, OpenAiChatCompletionsProvider,
+    OpenAiResponsesProvider, ThinkingCallback,
 };
+use oms_provider_support::media::{ImagePayloadLookup, ImagePayloadResolver};
 use oms_runtime::{SqliteContributionResolver, SqliteReplayPayloadStore};
-use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker, Provider};
+use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker};
 use oms_security_runtime::{LiveEpochFence, canonical_origin};
-use oms_storage_sqlite::SqliteSessionStore;
+use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 use url::Url;
+
+/// Session-scoped image blob resolver loading multimodal `ImageRef` bytes from
+/// [`SqliteSessionStore`] under `session_blob_scope(session_id)`.
+struct SessionImageBlobAdapter {
+    store: SqliteSessionStore,
+    session_id: SessionId,
+}
+
+impl ImagePayloadResolver for SessionImageBlobAdapter {
+    fn resolve_image_bytes(
+        &self,
+        blob_ref: &BlobRef,
+        _media_type: &str,
+        max_bytes: usize,
+    ) -> ImagePayloadLookup {
+        let scope = session_blob_scope(self.session_id);
+        match self.store.load_blob_scoped(blob_ref, &scope) {
+            Ok(bytes) if bytes.len() > max_bytes => ImagePayloadLookup::TooLarge {
+                byte_len: bytes.len(),
+            },
+            Ok(bytes) => ImagePayloadLookup::Found(bytes),
+            Err(_) => ImagePayloadLookup::Missing,
+        }
+    }
+}
+
+pub(crate) fn session_image_resolver(
+    store: &SqliteSessionStore,
+    session_id: SessionId,
+) -> Arc<dyn ImagePayloadResolver> {
+    Arc::new(SessionImageBlobAdapter {
+        store: store.clone(),
+        session_id,
+    })
+}
 
 use crate::CliResult;
 
 pub(crate) fn parse_cli_api_flag(raw: &str) -> CliResult<Option<OpenAiApiKind>> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => Ok(None),
-        "responses" | "openai-responses" | "openai-codex-responses" => {
-            Ok(Some(OpenAiApiKind::Responses))
-        }
-        "chat-completions" | "openai-completions" | "openai-chat-completions" => {
-            Ok(Some(OpenAiApiKind::ChatCompletions))
-        }
-        other => Err(format!(
-            "unsupported --api `{other}` (expected `auto`, `responses`, or `chat-completions`)"
-        )),
+        _ => raw.parse::<OpenAiApiKind>().map(Some).map_err(|_| {
+            format!(
+                "unsupported --api `{raw}` (expected `auto`, `responses`, `codex-responses`, or `chat-completions`)"
+            )
+        }),
     }
 }
 
@@ -36,32 +70,45 @@ pub(crate) fn apply_catalog_overrides(
     endpoint_override: Option<&str>,
     api_override: Option<OpenAiApiKind>,
 ) -> CliResult<()> {
-    if let Some(api) = api_override {
+    let explicit_endpoint = endpoint_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let effective_api = match api_override {
+        Some(api) => {
+            let switches_codex_family = (loaded.profile.api_kind == OpenAiApiKind::CodexResponses)
+                != (api == OpenAiApiKind::CodexResponses);
+            if switches_codex_family && explicit_endpoint.is_none() {
+                return Err(format!(
+                    "cannot switch catalog profile from `{}` to `{api}` without an explicit `--endpoint`; add `--endpoint <url>` because Codex and standard OpenAI APIs use different hosts and credentials",
+                    loaded.profile.api_kind
+                ));
+            }
+            Some(api)
+        }
+        None => explicit_endpoint.and_then(OpenAiApiKind::from_endpoint),
+    };
+    if let Some(api) = effective_api {
         loaded.profile.api_kind = api;
     }
 
-    if endpoint_override.is_none() && api_override.is_none() {
+    if explicit_endpoint.is_none() && api_override.is_none() {
         return Ok(());
     }
 
-    let base_candidate = if let Some(explicit) = endpoint_override
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    let base_candidate = if let Some(explicit) = explicit_endpoint {
         explicit.to_owned()
     } else {
         let trimmed = loaded.profile.endpoint_url.trim().trim_end_matches('/');
         trimmed
             .strip_suffix("/chat/completions")
+            .or_else(|| trimmed.strip_suffix("/codex/responses"))
             .or_else(|| trimmed.strip_suffix("/responses"))
             .unwrap_or(trimmed)
             .to_owned()
     };
 
-    let resolved_url = match loaded.profile.api_kind {
-        OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&base_candidate),
-        OpenAiApiKind::Responses => resolve_responses_endpoint(&base_candidate),
-    };
+    let resolved_url = loaded.profile.api_kind.resolve_endpoint(&base_candidate);
 
     if resolved_url != loaded.profile.endpoint_url {
         loaded.retarget_endpoint(&resolved_url).map_err(|error| {
@@ -107,12 +154,13 @@ pub(crate) fn build_any_openai_provider_from_loaded(
     session_id: SessionId,
     thinking_cb: Option<ThinkingCallback>,
     instructions_override: Option<String>,
-) -> CliResult<Arc<dyn Provider>> {
+) -> CliResult<AnyOpenAiProvider> {
     let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs);
     let replay_store = Arc::new(
         SqliteReplayPayloadStore::new(session_store.clone(), session_id)
             .with_redactor(loaded.redactor.clone()),
     );
+    let image_resolver = session_image_resolver(&session_store, session_id);
     let contrib_resolver: Arc<dyn ContributionResolver> = Arc::new(
         SqliteContributionResolver::new(session_store, session_id, Some(loaded.redactor.clone())),
     );
@@ -149,8 +197,21 @@ pub(crate) fn build_any_openai_provider_from_loaded(
                 .with_replay_store(replay_store);
             AnyOpenAiProvider::Responses(responses_provider)
         }
+        OpenAiApiKind::CodexResponses => {
+            let mut cfg = loaded
+                .profile
+                .to_codex_responses_config()
+                .map_err(|error| format!("invalid Codex Responses catalog config: {error}"))?;
+            cfg.instructions_override = instructions_override;
+            let codex_provider = CodexResponsesProvider::new(cfg, broker)
+                .map_err(|error| format!("failed to construct CodexResponsesProvider: {error}"))?
+                .with_epoch_provider(epoch_provider)
+                .with_contribution_resolver(contrib_resolver)
+                .with_replay_store(replay_store);
+            AnyOpenAiProvider::CodexResponses(codex_provider)
+        }
     };
-    Ok(any_provider.into_arc_provider())
+    Ok(any_provider.with_image_resolver(image_resolver))
 }
 
 #[cfg(test)]
@@ -187,5 +248,115 @@ mod tests {
             CapabilitySpec::SecretUse { secret_handle, .. }
                 if *secret_handle == loaded.profile.secret_handle
         )));
+    }
+
+    #[test]
+    fn parse_cli_api_flag_and_catalog_overrides_handle_codex_responses() {
+        assert_eq!(parse_cli_api_flag("auto").unwrap(), None);
+        assert_eq!(
+            parse_cli_api_flag("responses").unwrap(),
+            Some(OpenAiApiKind::Responses)
+        );
+        assert_eq!(
+            parse_cli_api_flag("openai-responses").unwrap(),
+            Some(OpenAiApiKind::Responses)
+        );
+        assert_eq!(
+            parse_cli_api_flag("codex-responses").unwrap(),
+            Some(OpenAiApiKind::CodexResponses)
+        );
+        assert_eq!(
+            parse_cli_api_flag("openai-codex-responses").unwrap(),
+            Some(OpenAiApiKind::CodexResponses)
+        );
+        let invalid = parse_cli_api_flag("bogus").unwrap_err();
+        assert!(invalid.contains("codex-responses"), "{invalid}");
+
+        let mut loaded = load_live_model_from_yaml_strs(
+            Some("modelRoles:\n  default: codex/gpt-5.4:high\n"),
+            "providers:\n  codex:\n    baseUrl: \"https://chatgpt.com/backend-api\"\n    api: openai-codex-responses\n    apiKey: \"oauth-codex-token-0123456789\"\n    models:\n      - id: gpt-5.4\n        reasoning: true\n",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::CodexResponses);
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+
+        apply_catalog_overrides(
+            &mut loaded,
+            Some("https://proxy.example.com/backend-api"),
+            Some(OpenAiApiKind::CodexResponses),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://proxy.example.com/backend-api/codex/responses"
+        );
+
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let provider = build_any_openai_provider_from_loaded(
+            &loaded,
+            loaded.epochs.clone(),
+            store,
+            SessionId::initial(),
+            None,
+            Some("Be concise.".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(provider.api_kind(), OpenAiApiKind::CodexResponses);
+        assert_eq!(
+            provider.endpoint_url(),
+            "https://proxy.example.com/backend-api/codex/responses"
+        );
+
+        let missing_endpoint_err =
+            apply_catalog_overrides(&mut loaded, None, Some(OpenAiApiKind::Responses)).unwrap_err();
+        assert!(
+            missing_endpoint_err.contains("--endpoint"),
+            "{missing_endpoint_err}"
+        );
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::CodexResponses);
+
+        apply_catalog_overrides(
+            &mut loaded,
+            Some("https://api.openai.com/v1"),
+            Some(OpenAiApiKind::Responses),
+        )
+        .unwrap();
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::Responses);
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://api.openai.com/v1/responses"
+        );
+
+        let reverse_err =
+            apply_catalog_overrides(&mut loaded, None, Some(OpenAiApiKind::CodexResponses))
+                .unwrap_err();
+        assert!(reverse_err.contains("--endpoint"), "{reverse_err}");
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::Responses);
+
+        // Explicit `--endpoint` without `--api` infers dialect when the URL names one.
+        apply_catalog_overrides(&mut loaded, Some("https://chatgpt.com/backend-api"), None)
+            .unwrap();
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::CodexResponses);
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+
+        apply_catalog_overrides(
+            &mut loaded,
+            Some("https://api.openai.com/v1/responses"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::Responses);
+        assert_eq!(
+            loaded.profile.endpoint_url,
+            "https://api.openai.com/v1/responses"
+        );
     }
 }

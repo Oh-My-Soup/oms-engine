@@ -8,7 +8,10 @@ use reqwest::Method;
 use url::Url;
 
 use super::origins::{parse_canonical_origin, path_matches_prefixes, validate_path_prefixes};
-use crate::{credential_bounds::CredentialBounds, redactor::ProtectedSecret};
+use crate::{
+    credential_bounds::CredentialBounds,
+    redactor::{MIN_REDACTED_KEY_BYTES, ProtectedSecret},
+};
 
 /// Registered broker secret entry binding an opaque [`SecretHandleId`] to its raw secret value
 /// and authorized destination origins / path prefixes.
@@ -140,6 +143,17 @@ impl BrokerSecretEntry {
                 b"[REDACTED]".as_slice(),
             )
         })
+    }
+
+    /// Rule suitable for automatic protection in an attached [`crate::StreamingLiteralRedactor`].
+    ///
+    /// Placeholder secrets shorter than [`MIN_REDACTED_KEY_BYTES`] remain scrubbed from broker
+    /// diagnostics via [`Self::redaction_rule`], but are not installed into shared streaming
+    /// redactors where short literals such as `"local"` would garble ordinary text.
+    pub(super) fn stream_redaction_rule(&self) -> Option<ProtectedSecret> {
+        (self.secret_value.len() >= MIN_REDACTED_KEY_BYTES)
+            .then(|| self.redaction_rule())
+            .flatten()
     }
 }
 

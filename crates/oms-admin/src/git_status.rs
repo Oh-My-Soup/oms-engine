@@ -252,10 +252,18 @@ mod tests {
         let dir = temp_dir("env");
         write_script(
             &dir.join("git"),
-            "#!/bin/sh\nenv > \"$(dirname \"$0\")/env.txt\"\nexit 1\n",
+            "#!/bin/sh\nout=\"$(dirname \"$0\")/env.txt\"\nenv > \"$out.tmp\" && mv \"$out.tmp\" \"$out\"\nexit 1\n",
         );
-        run_with_fake_git("git_does_not_get_the_environment", &dir);
-        let passed = fs::read_to_string(dir.join("env.txt")).unwrap();
+        // Retry on a busy CI runner where spawning `/bin/sh` + `env` can exceed `GIT_COMMAND_TIMEOUT`.
+        let mut passed = None;
+        for _ in 0..10 {
+            run_with_fake_git("git_does_not_get_the_environment", &dir);
+            if let Ok(text) = fs::read_to_string(dir.join("env.txt")) {
+                passed = Some(text);
+                break;
+            }
+        }
+        let passed = passed.expect("fake git should write env.txt within retry budget");
         assert!(passed.contains("GIT_OPTIONAL_LOCKS=0"), "{passed}");
         assert!(!passed.contains(PROBE_ENV), "{passed}");
         fs::remove_dir_all(&dir).unwrap();

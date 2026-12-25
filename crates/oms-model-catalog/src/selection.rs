@@ -173,25 +173,9 @@ pub(crate) fn parse_api_kind(
     base_url: &str,
 ) -> Result<OpenAiApiKind, OpenAiError> {
     match api_str {
-        Some("openai-completions" | "openai-chat-completions" | "chat-completions") => {
-            Ok(OpenAiApiKind::ChatCompletions)
-        }
-        Some("openai-responses" | "openai-codex-responses" | "responses") => {
-            Ok(OpenAiApiKind::Responses)
-        }
-        Some(other) => Err(OpenAiError::InvalidConfig(format!(
-            "unsupported OpenAI catalog `api` value `{other}`; expected `openai-completions` or `openai-responses`"
-        ))),
+        Some(raw) => raw.parse::<OpenAiApiKind>(),
         None => {
-            if base_url
-                .trim()
-                .trim_end_matches('/')
-                .ends_with("/responses")
-            {
-                Ok(OpenAiApiKind::Responses)
-            } else {
-                Ok(OpenAiApiKind::ChatCompletions)
-            }
+            Ok(OpenAiApiKind::from_endpoint(base_url).unwrap_or(OpenAiApiKind::ChatCompletions))
         }
     }
 }
@@ -241,4 +225,53 @@ pub(crate) fn apply_compat_overlay(
     }
 
     Ok(compat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_api_kind_maps_explicit_and_inferred_codex_responses() {
+        assert_eq!(
+            parse_api_kind(Some("openai-codex-responses"), "https://example.com").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(Some("codex-responses"), "https://example.com").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(Some("Codex-Responses"), "https://example.com").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(Some("openai-responses"), "https://example.com").unwrap(),
+            OpenAiApiKind::Responses
+        );
+        assert_eq!(
+            parse_api_kind(None, "https://chatgpt.com/backend-api").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(None, "https://chatgpt.com/backend-api/codex/responses").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(None, "http://127.0.0.1:8080/codex/responses").unwrap(),
+            OpenAiApiKind::CodexResponses
+        );
+        assert_eq!(
+            parse_api_kind(None, "https://api.openai.com/v1/responses").unwrap(),
+            OpenAiApiKind::Responses
+        );
+        assert_eq!(
+            parse_api_kind(None, "https://api.openai.com/v1").unwrap(),
+            OpenAiApiKind::ChatCompletions
+        );
+        let err = parse_api_kind(Some("unknown-dialect"), "https://example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("openai-codex-responses"), "{err}");
+    }
 }
