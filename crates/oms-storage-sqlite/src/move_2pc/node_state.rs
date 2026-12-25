@@ -23,6 +23,7 @@ type NodeMoveMetaRow = (
     i64,
     String,
     Option<String>,
+    Option<String>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,7 @@ pub(super) struct NodeMoveMeta {
     pub(super) snapshot_digest: PayloadDigest256,
     pub(super) snapshot_digest_hex: String,
     pub(super) blob_scope_grants: Option<BlobScopeGrants>,
+    pub(super) coordinator_id: Option<String>,
 }
 
 pub(super) struct NodeMoveMetaWrite<'a> {
@@ -71,6 +73,33 @@ pub(super) struct NodeMoveMetaWrite<'a> {
     pub(super) snapshot_revision: u64,
     pub(super) snapshot_digest_hex: &'a str,
     pub(super) blob_scope_grants: Option<&'a BlobScopeGrants>,
+    pub(super) coordinator_id: Option<&'a str>,
+}
+
+/// Return whether a recorded participant `coordinator_id` is compatible with an expected
+/// coordinator identity. Legacy or standalone uncoordinated rows (`None`) match conservatively.
+pub(super) fn coordinator_ids_compatible(recorded: Option<&str>, expected: Option<&str>) -> bool {
+    match (recorded, expected) {
+        (Some(rec), Some(exp)) => rec == exp,
+        _ => true,
+    }
+}
+
+/// Bind `coordinator_id` onto an existing `session_move_node_state` row that was prepared without
+/// a coordinator identity (e.g., via standalone `prepare_source_move_out` / `prepare_dest_move_in`).
+pub(super) fn bind_node_meta_coordinator_if_missing_tx(
+    tx: &Transaction<'_>,
+    session_id_i64: i64,
+    coordinator_id: &str,
+) -> Result<(), SdkError> {
+    tx.execute(
+        "UPDATE session_move_node_state
+         SET coordinator_id = ?1
+         WHERE session_id = ?2 AND coordinator_id IS NULL",
+        params![coordinator_id, session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +120,7 @@ pub(super) fn load_node_move_meta_conn(
 ) -> Result<Option<NodeMoveMeta>, SessionMoveError> {
     let row: Option<NodeMoveMetaRow> = conn
         .query_row(
-            "SELECT local_node_id, role, active_tx_id, peer_node_id, snapshot_revision, snapshot_digest_hex, blob_scopes_json
+            "SELECT local_node_id, role, active_tx_id, peer_node_id, snapshot_revision, snapshot_digest_hex, blob_scopes_json, coordinator_id
              FROM session_move_node_state WHERE session_id = ?1",
             params![session_id_i64],
             |row| {
@@ -103,14 +132,23 @@ pub(super) fn load_node_move_meta_conn(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             },
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some((local_i64, role_str, active_tx_opt, peer_opt, rev_i64, digest_hex, blob_scopes_json)) =
-        row
+    let Some((
+        local_i64,
+        role_str,
+        active_tx_opt,
+        peer_opt,
+        rev_i64,
+        digest_hex,
+        blob_scopes_json,
+        coordinator_id,
+    )) = row
     else {
         return Ok(None);
     };
@@ -133,6 +171,7 @@ pub(super) fn load_node_move_meta_conn(
             })
         })
         .transpose()?;
+    let coordinator_id = coordinator_id.filter(|id| !id.is_empty());
 
     Ok(Some(NodeMoveMeta {
         local_node_id: i64_to_u64(local_i64, "local_node_id")?,
@@ -143,12 +182,14 @@ pub(super) fn load_node_move_meta_conn(
         snapshot_digest: PayloadDigest256::new(digest_bytes),
         snapshot_digest_hex: digest_hex,
         blob_scope_grants,
+        coordinator_id,
     }))
 }
 
 pub(super) fn find_node_meta_by_active_tx(
     store: &SqliteSessionStore,
     tx_id: u64,
+    coordinator_id: &str,
 ) -> Result<Option<(SessionId, NodeMoveMeta)>, SessionMoveError> {
     let tx_id_i64 = u64_to_i64(tx_id, "tx_id")?;
     let conn = store.lock_conn()?;
@@ -156,8 +197,9 @@ pub(super) fn find_node_meta_by_active_tx(
         .query_row(
             "SELECT session_id FROM session_move_node_state
              WHERE active_tx_id = ?1
+               AND (coordinator_id = ?2 OR coordinator_id IS NULL)
              ORDER BY session_id ASC LIMIT 1",
-            params![tx_id_i64],
+            params![tx_id_i64, coordinator_id],
             |row| row.get(0),
         )
         .optional()
@@ -199,8 +241,8 @@ pub(super) fn upsert_node_move_meta_tx(
     tx.execute(
         "INSERT INTO session_move_node_state (
             session_id, local_node_id, role, active_tx_id, peer_node_id,
-            snapshot_revision, snapshot_digest_hex, updated_at, blob_scopes_json
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            snapshot_revision, snapshot_digest_hex, updated_at, blob_scopes_json, coordinator_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(session_id) DO UPDATE SET
             local_node_id = excluded.local_node_id,
             role = excluded.role,
@@ -209,7 +251,8 @@ pub(super) fn upsert_node_move_meta_tx(
             snapshot_revision = excluded.snapshot_revision,
             snapshot_digest_hex = excluded.snapshot_digest_hex,
             updated_at = excluded.updated_at,
-            blob_scopes_json = excluded.blob_scopes_json",
+            blob_scopes_json = excluded.blob_scopes_json,
+            coordinator_id = excluded.coordinator_id",
         params![
             meta.session_id_i64,
             local_i64,
@@ -219,7 +262,8 @@ pub(super) fn upsert_node_move_meta_tx(
             rev_i64,
             meta.snapshot_digest_hex,
             now_i64,
-            blob_scopes_json
+            blob_scopes_json,
+            meta.coordinator_id
         ],
     )
     .map_err(sqlite_err)?;
@@ -243,21 +287,24 @@ impl RecordedTxOutcome {
     }
 }
 
-/// Record a terminal 2PC transaction outcome for `(session_id, tx_id)` on this participant node.
+/// Record a terminal 2PC transaction outcome for `(session_id, coordinator_id, tx_id)` on this
+/// participant node.
 pub(super) fn record_node_tx_outcome_tx(
     tx: &Transaction<'_>,
     session_id: SessionId,
+    coordinator_id: &str,
     tx_id: MoveTxId,
     outcome: RecordedTxOutcome,
 ) -> Result<(), SdkError> {
     tx.execute(
-        "INSERT INTO session_move_tx_history (session_id, tx_id, outcome, recorded_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(session_id, tx_id) DO UPDATE SET
+        "INSERT INTO session_move_tx_history (session_id, coordinator_id, tx_id, outcome, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(session_id, coordinator_id, tx_id) DO UPDATE SET
             outcome = excluded.outcome,
             recorded_at = excluded.recorded_at",
         params![
             u64_to_i64(session_id.as_u64(), "session_id")?,
+            coordinator_id,
             u64_to_i64(tx_id.as_u64(), "tx_id")?,
             outcome.as_str(),
             u64_to_i64(now_unix_ms(), "recorded_at")?,
@@ -268,45 +315,69 @@ pub(super) fn record_node_tx_outcome_tx(
 }
 
 /// Reject `tx_id` on this participant node if it already reached a terminal outcome or was
-/// superseded by a committed/moved-out transaction with `max_tx_id >= tx_id`.
+/// superseded by a committed/moved-out transaction with `max_tx_id >= tx_id` within the same
+/// coordinator (or any legacy row with an empty `coordinator_id`).
+///
+/// When `coordinator_id` is `None` (standalone uncoordinated `prepare_dest_move_in`), checks all
+/// recorded history rows for `session_id` to fail closed against delayed replays.
 pub(super) fn check_tx_not_completed_or_superseded_conn(
     conn: &Connection,
     session_id: SessionId,
     tx_id: MoveTxId,
+    coordinator_id: Option<&str>,
 ) -> Result<(), SessionMoveError> {
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let tx_id_i64 = u64_to_i64(tx_id.as_u64(), "tx_id")?;
-    let existing_outcome: Option<String> = conn
-        .query_row(
-            "SELECT outcome FROM session_move_tx_history
-             WHERE session_id = ?1 AND tx_id = ?2",
-            params![session_id_i64, tx_id_i64],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sqlite_err)?;
-    if let Some(outcome) = existing_outcome {
-        return match outcome.as_str() {
-            "Aborted" => Err(SessionMoveError::AbortAlreadyDecided {
-                tx_id: tx_id.as_u64(),
-            }),
-            "Committed" | "MovedOut" => Err(SessionMoveError::CommitAlreadyDecided {
-                tx_id: tx_id.as_u64(),
-            }),
-            other => Err(SessionMoveError::Storage(SdkError::Internal(format!(
-                "corrupt outcome in session_move_tx_history: `{other}`"
-            )))),
-        };
-    }
 
-    let max_committed_opt: Option<i64> = conn
-        .query_row(
-            "SELECT MAX(tx_id) FROM session_move_tx_history
-             WHERE session_id = ?1 AND outcome IN ('Committed', 'MovedOut')",
-            params![session_id_i64],
-            |row| row.get(0),
-        )
-        .map_err(sqlite_err)?;
+    let (outcomes, max_committed_opt) = if let Some(cid) = coordinator_id {
+        let mut stmt = conn
+            .prepare(
+                "SELECT outcome FROM session_move_tx_history
+                 WHERE session_id = ?1 AND tx_id = ?2
+                   AND (coordinator_id = ?3 OR coordinator_id = '')",
+            )
+            .map_err(sqlite_err)?;
+        let outcomes: Vec<String> = stmt
+            .query_map(params![session_id_i64, tx_id_i64, cid], |row| row.get(0))
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
+        let max_committed_opt: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(tx_id) FROM session_move_tx_history
+                 WHERE session_id = ?1
+                   AND (coordinator_id = ?2 OR coordinator_id = '')
+                   AND outcome IN ('Committed', 'MovedOut')",
+                params![session_id_i64, cid],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        (outcomes, max_committed_opt)
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT outcome FROM session_move_tx_history
+                 WHERE session_id = ?1 AND tx_id = ?2",
+            )
+            .map_err(sqlite_err)?;
+        let outcomes: Vec<String> = stmt
+            .query_map(params![session_id_i64, tx_id_i64], |row| row.get(0))
+            .map_err(sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_err)?;
+        let max_committed_opt: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(tx_id) FROM session_move_tx_history
+                 WHERE session_id = ?1 AND outcome IN ('Committed', 'MovedOut')",
+                params![session_id_i64],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        (outcomes, max_committed_opt)
+    };
+
+    classify_recorded_outcomes(&outcomes, tx_id)?;
+
     if let Some(max_committed_i64) = max_committed_opt {
         let max_committed = MoveTxId::new(i64_to_u64(max_committed_i64, "tx_id")?);
         if tx_id.as_u64() <= max_committed.as_u64() {
@@ -316,6 +387,36 @@ pub(super) fn check_tx_not_completed_or_superseded_conn(
         }
     }
 
+    Ok(())
+}
+
+fn classify_recorded_outcomes(
+    outcomes: &[String],
+    tx_id: MoveTxId,
+) -> Result<(), SessionMoveError> {
+    let mut saw_commit = false;
+    let mut saw_abort = false;
+    for outcome in outcomes {
+        match outcome.as_str() {
+            "Committed" | "MovedOut" => saw_commit = true,
+            "Aborted" => saw_abort = true,
+            other => {
+                return Err(SessionMoveError::Storage(SdkError::Internal(format!(
+                    "corrupt outcome in session_move_tx_history: `{other}`"
+                ))));
+            }
+        }
+    }
+    if saw_commit {
+        return Err(SessionMoveError::CommitAlreadyDecided {
+            tx_id: tx_id.as_u64(),
+        });
+    }
+    if saw_abort {
+        return Err(SessionMoveError::AbortAlreadyDecided {
+            tx_id: tx_id.as_u64(),
+        });
+    }
     Ok(())
 }
 
