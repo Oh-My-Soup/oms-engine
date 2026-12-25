@@ -299,7 +299,9 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             peer_node_id        INTEGER CHECK (peer_node_id IS NULL OR peer_node_id >= 1),
             snapshot_revision   INTEGER NOT NULL CHECK (snapshot_revision >= 0),
             snapshot_digest_hex TEXT NOT NULL CHECK (length(snapshot_digest_hex) = 64),
-            updated_at          INTEGER NOT NULL
+            updated_at          INTEGER NOT NULL,
+            blob_scopes_json    TEXT,
+            coordinator_id      TEXT
         );
 
         -- 8. Provider replay attachments of completed exchanges (RFC-0001 §4.4 Slot 1).
@@ -323,14 +325,17 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             next_value      INTEGER NOT NULL CHECK (next_value >= 1)
         );
 
-        -- 10. Monotonic per-session completed 2PC transaction history so delayed/replayed
-        --     moves can never overwrite a subsequent MovedOut or AbortedInbound tombstone.
+        -- 10. Monotonic per-session, per-coordinator completed 2PC transaction history so
+        --     delayed/replayed moves from the same coordinator can never overwrite a subsequent
+        --     MovedOut or AbortedInbound tombstone, while independent coordinators keep their own
+        --     tx_id sequences.
         CREATE TABLE IF NOT EXISTS session_move_tx_history (
             session_id      INTEGER NOT NULL CHECK (session_id >= 1),
+            coordinator_id  TEXT NOT NULL DEFAULT '',
             tx_id           INTEGER NOT NULL CHECK (tx_id >= 1),
             outcome         TEXT NOT NULL CHECK (outcome IN ('Committed', 'Aborted', 'MovedOut')),
             recorded_at     INTEGER NOT NULL,
-            PRIMARY KEY (session_id, tx_id)
+            PRIMARY KEY (session_id, coordinator_id, tx_id)
         );
 
         -- 11. Branch provenance metadata for entry-level branching and summary branches.
@@ -412,6 +417,8 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
         let receipt_cols = table_columns(conn, "injection_receipts")?;
         let blob_scope_cols = table_columns(conn, "blob_scopes")?;
         let outbox_cols = table_columns(conn, "retention_outbox")?;
+        let move_state_cols = table_columns(conn, "session_move_node_state")?;
+        let tx_history_cols = table_columns(conn, "session_move_tx_history")?;
         let session_migrations: &[(&str, &str)] = &[
             (
                 "move_tx_id",
@@ -503,6 +510,36 @@ fn run_idempotent_migrations(conn: &Connection) -> Result<(), SdkError> {
         if !outbox_cols.contains("scope_json") {
             conn.execute_batch("ALTER TABLE retention_outbox ADD COLUMN scope_json TEXT;")
                 .map_err(sqlite_err)?;
+        }
+        if !move_state_cols.contains("blob_scopes_json") {
+            conn.execute_batch(
+                "ALTER TABLE session_move_node_state ADD COLUMN blob_scopes_json TEXT;",
+            )
+            .map_err(sqlite_err)?;
+        }
+        if !move_state_cols.contains("coordinator_id") {
+            conn.execute_batch(
+                "ALTER TABLE session_move_node_state ADD COLUMN coordinator_id TEXT;",
+            )
+            .map_err(sqlite_err)?;
+        }
+        if !tx_history_cols.contains("coordinator_id") {
+            conn.execute_batch(
+                "CREATE TABLE session_move_tx_history_v2 (
+                     session_id      INTEGER NOT NULL CHECK (session_id >= 1),
+                     coordinator_id  TEXT NOT NULL DEFAULT '',
+                     tx_id           INTEGER NOT NULL CHECK (tx_id >= 1),
+                     outcome         TEXT NOT NULL CHECK (outcome IN ('Committed', 'Aborted', 'MovedOut')),
+                     recorded_at     INTEGER NOT NULL,
+                     PRIMARY KEY (session_id, coordinator_id, tx_id)
+                 );
+                 INSERT INTO session_move_tx_history_v2 (session_id, coordinator_id, tx_id, outcome, recorded_at)
+                     SELECT session_id, '', tx_id, outcome, recorded_at
+                     FROM session_move_tx_history;
+                 DROP TABLE session_move_tx_history;
+                 ALTER TABLE session_move_tx_history_v2 RENAME TO session_move_tx_history;",
+            )
+            .map_err(sqlite_err)?;
         }
         // Records of older versions belong to the scope that their session still has. An older
         // version can write more of them later, so this runs at every start.

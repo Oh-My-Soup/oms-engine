@@ -22,10 +22,10 @@ use oms_contracts::{
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
     CoordinatorDecision, MoveKernelError, MoveRecoveryOutcome, MoveState, MoveTxId, NodeId,
-    SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator, abort_two_phase_move,
-    blob_ref_for_digest, commit_dest_move_in, execute_two_phase_session_move,
-    finalize_source_moved_out, prepare_dest_move_in, prepare_source_move_out,
-    recover_two_phase_session_move, session_blob_scope,
+    SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator, UNSCOPED_BLOB_SCOPE,
+    abort_two_phase_move, blob_ref_for_digest, commit_dest_move_in, context_blob_scope,
+    execute_two_phase_session_move, finalize_source_moved_out, prepare_dest_move_in,
+    prepare_source_move_out, recover_two_phase_session_move, session_blob_scope,
 };
 use semver::Version;
 
@@ -1953,7 +1953,7 @@ async fn cross_session_blob_scope_writes_do_not_brick_committed_move_and_ctx_sco
 
     // 1. Prepare and abort tx_1 when a blob is stored under the session's `ctx_scope`:
     //    abort must purge `scope:session:<id>:branch:<bid>` so it never leaks on dest.
-    let ctx_scope = oms_storage_sqlite::context_blob_scope(&ExecutionContextScope::Session {
+    let ctx_scope = context_blob_scope(&ExecutionContextScope::Session {
         session_id: sid,
         branch_id: bid,
     });
@@ -2007,7 +2007,7 @@ async fn cross_session_blob_scope_writes_do_not_brick_committed_move_and_ctx_sco
     dest.store_blob(&artifact_digest, &artifact_bytes)
         .await
         .unwrap();
-    let global_scope = oms_storage_sqlite::context_blob_scope(&ExecutionContextScope::UserGlobal);
+    let global_scope = context_blob_scope(&ExecutionContextScope::UserGlobal);
     dest.store_blob_scoped(&global_scope, &artifact_digest, &artifact_bytes)
         .unwrap();
 
@@ -2277,4 +2277,653 @@ async fn execute_two_phase_session_move_rolls_forward_unfinished_commit() {
         assert_eq!(node2.move_state(sid).unwrap(), MoveState::MovedOut);
         assert_eq!(node3.move_state(sid).unwrap(), MoveState::Active);
     }
+}
+
+#[tokio::test]
+async fn mutated_bundle_blob_scopes_are_rejected_by_digest_and_prepare() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(940);
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+
+    let seeded = seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+    let sess_scope = session_blob_scope(sid);
+    let ctx_scope = context_blob_scope(&ExecutionContextScope::Session {
+        session_id: sid,
+        branch_id: bid,
+    });
+    let ctx_only_bytes = b"session-context-only-payload";
+    let ctx_only_digest = ContentDigest::sha256_of(ctx_only_bytes);
+    let ctx_only_ref = source
+        .store_blob_scoped(&ctx_scope, &ctx_only_digest, ctx_only_bytes)
+        .unwrap();
+
+    let tx_id = MoveTxId::new(9401);
+    let prep =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prep).unwrap();
+
+    // Case 1: Adding `unscoped` to a session-scoped blob must invalidate the digest and fail
+    // closed before staging or persisting any escalated `unscoped` grant.
+    let mut added_unscoped = prep.bundle.clone();
+    let artifact_blob = added_unscoped
+        .blobs
+        .iter_mut()
+        .find(|blob| blob.blob_ref == seeded.artifact_blob_ref)
+        .expect("artifact blob present in bundle");
+    assert_eq!(artifact_blob.scopes, vec![sess_scope.clone()]);
+    artifact_blob.scopes.push(UNSCOPED_BLOB_SCOPE.to_owned());
+    assert_ne!(
+        added_unscoped.compute_canonical_digest().unwrap(),
+        prep.snapshot_digest(),
+        "adding unscoped to a blob must change the canonical snapshot digest"
+    );
+    let err = prepare_dest_move_in(&dest, tx_id, &added_unscoped)
+        .expect_err("adding unscoped to prepared bundle must be rejected");
+    assert!(
+        matches!(err, SessionMoveError::DigestMismatch { .. }),
+        "expected DigestMismatch, got {err:?}"
+    );
+    assert!(matches!(dest.move_state(sid), Err(SdkError::NotFound(_))));
+    assert!(matches!(
+        dest.load_blob(&seeded.artifact_blob_ref).await,
+        Err(SdkError::NotFound(_))
+    ));
+
+    // Case 2: Swapping a session-scoped blob to `unscoped` or `ctx_scope` must be rejected.
+    for swapped_scope in [UNSCOPED_BLOB_SCOPE, ctx_scope.as_str()] {
+        let mut swapped_bundle = prep.bundle.clone();
+        let target = swapped_bundle
+            .blobs
+            .iter_mut()
+            .find(|blob| blob.blob_ref == seeded.artifact_blob_ref)
+            .expect("artifact blob present");
+        target.scopes = vec![swapped_scope.to_owned()];
+        assert_ne!(
+            swapped_bundle.compute_canonical_digest().unwrap(),
+            prep.snapshot_digest(),
+            "swapping artifact blob scope to `{swapped_scope}` must change the canonical digest"
+        );
+        let swap_err = prepare_dest_move_in(&dest, tx_id, &swapped_bundle)
+            .expect_err("swapping blob scope must be rejected");
+        assert!(
+            matches!(swap_err, SessionMoveError::DigestMismatch { .. }),
+            "expected DigestMismatch for swap to `{swapped_scope}`, got {swap_err:?}"
+        );
+        assert!(matches!(dest.move_state(sid), Err(SdkError::NotFound(_))));
+    }
+
+    // Case 3: Swapping a `ctx_scope`-only blob to `sess_scope`, or an `unscoped` retention blob
+    // to `sess_scope`, must likewise change the digest and fail closed.
+    let mut swapped_ctx = prep.bundle.clone();
+    swapped_ctx
+        .blobs
+        .iter_mut()
+        .find(|blob| blob.blob_ref == ctx_only_ref)
+        .expect("ctx_only blob present")
+        .scopes = vec![sess_scope.clone()];
+    assert_ne!(
+        swapped_ctx.compute_canonical_digest().unwrap(),
+        prep.snapshot_digest()
+    );
+    assert!(matches!(
+        prepare_dest_move_in(&dest, tx_id, &swapped_ctx),
+        Err(SessionMoveError::DigestMismatch { .. })
+    ));
+
+    let mut swapped_unscoped = prep.bundle.clone();
+    swapped_unscoped
+        .blobs
+        .iter_mut()
+        .find(|blob| blob.blob_ref == seeded.retention_payload_ref)
+        .expect("retention payload blob present")
+        .scopes = vec![sess_scope.clone()];
+    assert_ne!(
+        swapped_unscoped.compute_canonical_digest().unwrap(),
+        prep.snapshot_digest()
+    );
+    assert!(matches!(
+        prepare_dest_move_in(&dest, tx_id, &swapped_unscoped),
+        Err(SessionMoveError::DigestMismatch { .. })
+    ));
+
+    // Case 4: Duplicating a blob entry in `bundle.blobs` to sneak in `unscoped` must be rejected.
+    let mut duplicated_blob = prep.bundle.clone();
+    let mut extra_copy = duplicated_blob
+        .blobs
+        .iter()
+        .find(|blob| blob.blob_ref == seeded.artifact_blob_ref)
+        .expect("artifact blob present")
+        .clone();
+    extra_copy.scopes = vec![UNSCOPED_BLOB_SCOPE.to_owned()];
+    duplicated_blob.blobs.push(extra_copy);
+    assert!(matches!(
+        prepare_dest_move_in(&dest, tx_id, &duplicated_blob),
+        Err(SessionMoveError::InvalidBundle(_))
+    ));
+    assert!(matches!(dest.move_state(sid), Err(SdkError::NotFound(_))));
+
+    // Case 5: Even if an attacker also forges `bundle.snapshot_digest` after adding `unscoped`,
+    // `coordinator.record_commit_decision` rejects the forged destination against the source.
+    let mut forged_unscoped = added_unscoped.clone();
+    let forged_digest = forged_unscoped.compute_canonical_digest().unwrap();
+    forged_unscoped.snapshot_digest_bytes = *forged_digest.as_bytes();
+    forged_unscoped.snapshot_digest_hex = hex::encode(forged_digest.as_bytes());
+    let forged_dest = SqliteSessionStore::open_in_memory().unwrap();
+    prepare_dest_move_in(&forged_dest, tx_id, &forged_unscoped)
+        .expect("forged self-consistent bundle stages only as locked PreparedInbound");
+    let coord_err = coordinator
+        .record_commit_decision(&source, &forged_dest, tx_id, sid, writer_dst)
+        .expect_err("coordinator must reject forged scope escalation against frozen source");
+    assert!(
+        matches!(coord_err, SessionMoveError::DigestMismatch { .. }),
+        "expected DigestMismatch at coordinator, got {coord_err:?}"
+    );
+
+    // Case 6: Staging the authentic bundle succeeds, retrying with mutated scopes fails closed,
+    // and after commit the session-scoped artifact blob remains inaccessible via `load_blob`.
+    prepare_dest_move_in(&dest, tx_id, &prep.bundle).unwrap();
+    let retry_err = prepare_dest_move_in(&dest, tx_id, &added_unscoped)
+        .expect_err("idempotent prepare_dest retry with mutated scopes must fail closed");
+    assert!(
+        matches!(retry_err, SessionMoveError::DigestMismatch { .. }),
+        "expected DigestMismatch on retry, got {retry_err:?}"
+    );
+    coordinator
+        .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+        .unwrap();
+    commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_dst).unwrap();
+    finalize_source_moved_out(&coordinator, &source, &dest, tx_id, sid).unwrap();
+    assert_eq!(
+        dest.load_blob_scoped(&seeded.artifact_blob_ref, &sess_scope)
+            .unwrap(),
+        seeded.artifact_bytes
+    );
+    assert!(matches!(
+        dest.load_blob(&seeded.artifact_blob_ref).await,
+        Err(SdkError::CapabilityDenied(_))
+    ));
+}
+
+#[tokio::test]
+async fn ambient_destination_and_source_blob_scopes_are_excluded_during_move_recomputation() {
+    let bid = BranchId::new(1);
+    let writer_src = EngineId::new(11);
+    let writer_dst = EngineId::new(22);
+
+    // Scenario A: Destination already holds identical bytes under `unscoped` BEFORE
+    // `prepare_dest_move_in` runs for a strictly session-scoped source blob.
+    {
+        let source = SqliteSessionStore::open_in_memory().unwrap();
+        let dest = SqliteSessionStore::open_in_memory().unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        let sid = SessionId::new(950);
+        let seeded = seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+        let artifact_digest = ContentDigest::sha256_of(&seeded.artifact_bytes);
+
+        // Pre-existing unrelated session on dest wrote identical bytes under `unscoped`.
+        dest.store_blob(&artifact_digest, &seeded.artifact_bytes)
+            .await
+            .unwrap();
+
+        let tx_id = MoveTxId::new(9501);
+        let prep =
+            prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep).unwrap();
+        prepare_dest_move_in(&dest, tx_id, &prep.bundle)
+            .expect("pre-existing ambient unscoped blob on dest must not break staging");
+        prepare_dest_move_in(&dest, tx_id, &prep.bundle)
+            .expect("idempotent prepare_dest retry must remain unaffected by ambient unscoped");
+        coordinator
+            .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+            .expect("coordinator check must exclude ambient destination-only unscoped");
+        commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_dst)
+            .expect("commit_dest must exclude ambient destination-only unscoped");
+        finalize_source_moved_out(&coordinator, &source, &dest, tx_id, sid).unwrap();
+        assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+        assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+    }
+
+    // Scenario B: Session uses a shared `UserGlobal` context scope while storing its own blob
+    // exclusively in `session:<sid>`. Ambient writes to `scope:user_global` and `unscoped` on
+    // BOTH source (post-freeze) and dest (pre-prepare and post-commit-decision) must not break
+    // the move, while mutating the bundle to add `scope:user_global` is still rejected.
+    {
+        let source = SqliteSessionStore::open_in_memory().unwrap();
+        let dest = SqliteSessionStore::open_in_memory().unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        let sid = SessionId::new(951);
+        let global_scope = context_blob_scope(&ExecutionContextScope::UserGlobal);
+
+        let mut header = sample_header(sid, bid, writer_src, LeaseEpoch::new(1));
+        header.context_scope = ExecutionContextScope::UserGlobal;
+        source
+            .create_session(header, writer_src, LeaseEpoch::new(1))
+            .unwrap();
+
+        let private_bytes = b"session-private-blob-under-global-context";
+        let private_digest = ContentDigest::sha256_of(private_bytes);
+        let private_ref = source
+            .store_blob_scoped(&session_blob_scope(sid), &private_digest, private_bytes)
+            .unwrap();
+
+        let tx_id = MoveTxId::new(9502);
+        let prep =
+            prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep).unwrap();
+
+        // Ambient writes on frozen source by unrelated sessions must not alter idempotent retry
+        // or source live digest recomputation.
+        source
+            .store_blob_scoped(&global_scope, &private_digest, private_bytes)
+            .unwrap();
+        source
+            .store_blob(&private_digest, private_bytes)
+            .await
+            .unwrap();
+        let retried_src =
+            prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2))
+                .expect("ambient source writes after freeze must not break idempotent retry");
+        assert_eq!(retried_src.snapshot_digest(), prep.snapshot_digest());
+
+        // Mutating the prepared bundle to grant the shared `scope:user_global` MUST still fail!
+        let mut escalated = prep.bundle.clone();
+        escalated
+            .blobs
+            .iter_mut()
+            .find(|blob| blob.blob_ref == private_ref)
+            .expect("private blob present")
+            .scopes
+            .push(global_scope.clone());
+        assert!(matches!(
+            prepare_dest_move_in(&dest, tx_id, &escalated),
+            Err(SessionMoveError::DigestMismatch { .. })
+        ));
+
+        // Pre-existing ambient `scope:user_global` on dest must be excluded during staging.
+        dest.store_blob_scoped(&global_scope, &private_digest, private_bytes)
+            .unwrap();
+        prepare_dest_move_in(&dest, tx_id, &prep.bundle)
+            .expect("ambient shared context scope on dest must not break prepare_dest");
+        coordinator
+            .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+            .expect("coordinator commit decision must ignore ambient source and dest scopes");
+
+        // Post-commit-decision ambient `unscoped` write on dest must not brick roll-forward.
+        dest.store_blob(&private_digest, private_bytes)
+            .await
+            .unwrap();
+        commit_dest_move_in(&coordinator, &dest, tx_id, sid, writer_dst)
+            .expect("commit_dest must roll forward despite ambient unscoped write");
+        finalize_source_moved_out(&coordinator, &source, &dest, tx_id, sid).unwrap();
+        assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+        assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+    }
+
+    // Scenario C: Deleting a staged session-owned scope row on dest while an ambient `unscoped`
+    // row exists for the same bytes must still be detected as a DigestMismatch at commit.
+    {
+        let cluster = Temp2pcCluster::new("tamper_dest_scope_delete");
+        let source = SqliteSessionStore::open(&cluster.source_path).unwrap();
+        let dest = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+        let coordinator = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+        let sid = SessionId::new(952);
+
+        let seeded = seed_rich_session(&source, sid, bid, writer_src, LeaseEpoch::new(1)).await;
+        let artifact_digest = ContentDigest::sha256_of(&seeded.artifact_bytes);
+
+        let tx_id = MoveTxId::new(9503);
+        let prep =
+            prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+        coordinator.register_pending_move(&prep).unwrap();
+        prepare_dest_move_in(&dest, tx_id, &prep.bundle).unwrap();
+
+        // Add ambient `unscoped` row, then tamper with dest by removing the session-owned grant.
+        dest.store_blob(&artifact_digest, &seeded.artifact_bytes)
+            .await
+            .unwrap();
+        {
+            let raw = rusqlite::Connection::open(&cluster.dest_path).unwrap();
+            raw.execute(
+                "DELETE FROM blob_scopes WHERE blob_ref = ?1 AND session_scope = ?2",
+                rusqlite::params![seeded.artifact_blob_ref.as_str(), session_blob_scope(sid)],
+            )
+            .unwrap();
+        }
+
+        let err = coordinator
+            .record_commit_decision(&source, &dest, tx_id, sid, writer_dst)
+            .expect_err("deleting a staged session scope must fail closed even if unscoped exists");
+        assert!(
+            matches!(err, SessionMoveError::DigestMismatch { .. }),
+            "expected DigestMismatch, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fresh_coordinator_database_moves_session_back_at_tx_one_without_freezing_source() {
+    let cluster = Temp2pcCluster::new("multi_coordinator_roundtrip");
+    let coord2_path = cluster.dir.join("coordinator2.sqlite");
+    let node_a = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let node_b = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coord1 = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    let sid = SessionId::new(960);
+    let other_sid = SessionId::new(969);
+    let bid = BranchId::new(1);
+    let writer_a = EngineId::new(11);
+    let writer_b = EngineId::new(22);
+
+    seed_rich_session(&node_a, sid, bid, writer_a, LeaseEpoch::new(1)).await;
+
+    // Advance coordinator 1's transaction counter so the session move A -> B uses tx_id = 5.
+    for expected in 1..=4 {
+        let reserved = coord1
+            .reserve_next_move_tx(other_sid, NodeId::new(1), NodeId::new(2))
+            .unwrap();
+        assert_eq!(reserved, MoveTxId::new(expected));
+    }
+    let tx_5 = coord1
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    assert_eq!(tx_5, MoveTxId::new(5));
+
+    let hop1 = execute_two_phase_session_move(
+        &coord1,
+        &node_a,
+        &node_b,
+        tx_5,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_b,
+    )
+    .expect("initial move A -> B with coordinator 1 at tx 5 must succeed");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+
+    // Advance state on node_b before moving back with a brand-new coordinator database.
+    let dest_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_b,
+        expected_rev: hop1.committed_revision,
+        expected_lease_epoch: hop1.dest_active_epoch,
+    };
+    node_b
+        .update_title(&dest_fence, "updated on node B")
+        .unwrap();
+
+    // Open a fresh coordinator database (starts at tx_id = 1) and move B -> A immediately.
+    let coord2 = TwoPhaseMoveCoordinator::open(&coord2_path).unwrap();
+    let coord2_tx_1 = coord2
+        .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(1))
+        .unwrap();
+    assert_eq!(coord2_tx_1, MoveTxId::new(1));
+
+    let hop2 = execute_two_phase_session_move(
+        &coord2,
+        &node_b,
+        &node_a,
+        coord2_tx_1,
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        writer_a,
+    )
+    .expect("first move B -> A with fresh coordinator 2 at tx 1 must succeed");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::MovedOut);
+
+    let return_fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: writer_a,
+        expected_rev: hop2.committed_revision,
+        expected_lease_epoch: hop2.dest_active_epoch,
+    };
+    node_a
+        .update_title(&return_fence, "returned to node A")
+        .unwrap();
+
+    // Reopen coordinator 1 from disk: its persistent coordinator_id still rejects stale tx <= 5
+    // without freezing node_a, while allocating tx 6 moves A -> B cleanly.
+    drop(coord1);
+    let coord1_reopened = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+    for stale_tx in [MoveTxId::new(3), MoveTxId::new(5)] {
+        let err = execute_two_phase_session_move(
+            &coord1_reopened,
+            &node_a,
+            &node_b,
+            stale_tx,
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            writer_b,
+        )
+        .expect_err("reopened coordinator 1 must still reject its own superseded tx_id");
+        assert!(
+            matches!(err, SessionMoveError::CommitAlreadyDecided { .. }),
+            "expected CommitAlreadyDecided, got {err:?}"
+        );
+        assert_eq!(
+            node_a.move_state(sid).unwrap(),
+            MoveState::Active,
+            "rejecting stale tx must leave source Active"
+        );
+    }
+
+    let coord1_tx_6 = coord1_reopened
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    assert_eq!(coord1_tx_6, MoveTxId::new(6));
+    execute_two_phase_session_move(
+        &coord1_reopened,
+        &node_a,
+        &node_b,
+        coord1_tx_6,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_b,
+    )
+    .expect("reopened coordinator 1 move A -> B at tx 6 must succeed");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+
+    // Coordinator 2 still rejects replaying its own completed tx_id = 1.
+    let replay_err = execute_two_phase_session_move(
+        &coord2,
+        &node_b,
+        &node_a,
+        coord2_tx_1,
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        writer_a,
+    )
+    .expect_err("coordinator 2 must reject replaying its own tx 1");
+    assert!(
+        matches!(replay_err, SessionMoveError::CommitAlreadyDecided { .. }),
+        "expected CommitAlreadyDecided, got {replay_err:?}"
+    );
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+}
+
+#[tokio::test]
+async fn aborted_tx_on_first_coordinator_does_not_block_tx_one_on_fresh_coordinator() {
+    let node_a = SqliteSessionStore::open_in_memory().unwrap();
+    let node_b = SqliteSessionStore::open_in_memory().unwrap();
+    let coord1 = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let coord2 = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+
+    let sid = SessionId::new(961);
+    let bid = BranchId::new(1);
+    let writer_a = EngineId::new(11);
+    let writer_b = EngineId::new(22);
+
+    seed_rich_session(&node_a, sid, bid, writer_a, LeaseEpoch::new(1)).await;
+
+    // Coordinator 1 prepares both participants at tx 1 and then aborts.
+    let tx_1 = coord1
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    assert_eq!(tx_1, MoveTxId::new(1));
+    let prep = prepare_source_move_out(&node_a, tx_1, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coord1.register_pending_move(&prep).unwrap();
+    prepare_dest_move_in(&node_b, tx_1, &prep.bundle).unwrap();
+    abort_two_phase_move(&coord1, &node_a, &node_b, tx_1, writer_a).unwrap();
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::AbortedInbound);
+
+    // Coordinator 1 still rejects retrying its aborted tx 1.
+    let retry_err = execute_two_phase_session_move(
+        &coord1,
+        &node_a,
+        &node_b,
+        tx_1,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_b,
+    )
+    .expect_err("coordinator 1 must reject retrying aborted tx 1");
+    assert!(
+        matches!(retry_err, SessionMoveError::AbortAlreadyDecided { .. }),
+        "expected AbortAlreadyDecided, got {retry_err:?}"
+    );
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+
+    // Fresh coordinator 2 starts at tx 1 and succeeds cleanly without leaving node_a frozen.
+    let coord2_tx_1 = coord2
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    assert_eq!(coord2_tx_1, MoveTxId::new(1));
+    execute_two_phase_session_move(
+        &coord2,
+        &node_a,
+        &node_b,
+        coord2_tx_1,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer_b,
+    )
+    .expect("fresh coordinator 2 must succeed at tx 1 despite coordinator 1's aborted tx 1");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+}
+
+#[tokio::test]
+async fn legacy_tx_history_without_coordinator_id_migrates_and_preserves_replay_fence() {
+    let cluster = Temp2pcCluster::new("legacy_tx_history_migration");
+    let sid = SessionId::new(962);
+    let bid = BranchId::new(1);
+    let writer_a = EngineId::new(11);
+    let writer_b = EngineId::new(22);
+
+    // Seed a session on node_a and move it to node_b at tx 5, then downgrade node_a's tables to
+    // the legacy schema without `coordinator_id` columns.
+    {
+        let node_a = SqliteSessionStore::open(&cluster.source_path).unwrap();
+        let node_b = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+        let coord1 = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+        seed_rich_session(&node_a, sid, bid, writer_a, LeaseEpoch::new(1)).await;
+        execute_two_phase_session_move(
+            &coord1,
+            &node_a,
+            &node_b,
+            MoveTxId::new(5),
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            writer_b,
+        )
+        .unwrap();
+    }
+
+    {
+        let raw = rusqlite::Connection::open(&cluster.source_path).unwrap();
+        raw.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE session_move_tx_history_legacy (
+                 session_id      INTEGER NOT NULL CHECK (session_id >= 1),
+                 tx_id           INTEGER NOT NULL CHECK (tx_id >= 1),
+                 outcome         TEXT NOT NULL CHECK (outcome IN ('Committed', 'Aborted', 'MovedOut')),
+                 recorded_at     INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, tx_id)
+             );
+             INSERT INTO session_move_tx_history_legacy (session_id, tx_id, outcome, recorded_at)
+                 SELECT session_id, tx_id, outcome, recorded_at FROM session_move_tx_history;
+             DROP TABLE session_move_tx_history;
+             ALTER TABLE session_move_tx_history_legacy RENAME TO session_move_tx_history;
+
+             CREATE TABLE session_move_node_state_legacy (
+                 session_id          INTEGER PRIMARY KEY,
+                 local_node_id       INTEGER NOT NULL CHECK (local_node_id >= 1),
+                 role                TEXT NOT NULL CHECK (role IN ('Source', 'Destination')),
+                 active_tx_id        INTEGER CHECK (active_tx_id IS NULL OR active_tx_id >= 1),
+                 peer_node_id        INTEGER CHECK (peer_node_id IS NULL OR peer_node_id >= 1),
+                 snapshot_revision   INTEGER NOT NULL CHECK (snapshot_revision >= 0),
+                 snapshot_digest_hex TEXT NOT NULL CHECK (length(snapshot_digest_hex) = 64),
+                 updated_at          INTEGER NOT NULL,
+                 blob_scopes_json    TEXT
+             );
+             INSERT INTO session_move_node_state_legacy
+                 SELECT session_id, local_node_id, role, active_tx_id, peer_node_id,
+                        snapshot_revision, snapshot_digest_hex, updated_at, blob_scopes_json
+                 FROM session_move_node_state;
+             DROP TABLE session_move_node_state;
+             ALTER TABLE session_move_node_state_legacy RENAME TO session_move_node_state;
+             COMMIT;",
+        )
+        .unwrap();
+    }
+
+    // Reopen migrated node_a + node_b: a stale tx_id <= 5 is blocked conservatively by the
+    // migrated legacy row (coordinator_id = ''), while tx_id = 6 succeeds cleanly.
+    let node_a = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let node_b = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let coord = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+
+    let prep_stale = prepare_source_move_out(
+        &node_b,
+        MoveTxId::new(3),
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+    )
+    .unwrap();
+    let stale_err = prepare_dest_move_in(&node_a, MoveTxId::new(3), &prep_stale.bundle)
+        .expect_err("legacy history row must continue to reject tx_id <= 5");
+    assert!(
+        matches!(
+            stale_err,
+            SessionMoveError::CommitAlreadyDecided { tx_id: 3 }
+        ),
+        "expected CommitAlreadyDecided(3), got {stale_err:?}"
+    );
+    abort_two_phase_move(&coord, &node_b, &node_a, MoveTxId::new(3), writer_b).unwrap();
+
+    let tx_6 = coord
+        .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(1))
+        .unwrap();
+    assert_eq!(tx_6, MoveTxId::new(6));
+    execute_two_phase_session_move(
+        &coord,
+        &node_b,
+        &node_a,
+        tx_6,
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        writer_a,
+    )
+    .expect("higher tx_id = 6 after legacy migration must succeed");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::MovedOut);
 }
