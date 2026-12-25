@@ -10,6 +10,9 @@ use crate::trust::PackagedModuleArtifact;
 /// Entrypoint path inside every quarantined legacy marketplace OMS v2 `.tar.gz` package.
 pub(crate) const QUARANTINE_BUNDLE_ENTRYPOINT: &str = "assets/quarantine-bundle.json";
 
+/// Negotiated tool interface feature marking a quarantined legacy marketplace bundle.
+pub(crate) const QUARANTINE_BUNDLE_FEATURE: &str = "quarantined-legacy-marketplace";
+
 /// Detected legacy marketplace or plugin package format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

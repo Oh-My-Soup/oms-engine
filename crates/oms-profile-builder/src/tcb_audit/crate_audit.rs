@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     build_scripts::inspect_build_scripts,
     cargo_manifest::{
-        detect_proc_macro, extract_manifest_target_paths, resolve_crate_root_rel_path,
-        resolve_workspace_version,
+        detect_proc_macro, extract_manifest_target_paths, resolve_crate_edition,
+        resolve_crate_root_rel_path, resolve_workspace_version,
     },
     macro_rules_check::find_macro_built_directive,
     rust_lexer::{Token, has_word, tokenize},
@@ -254,6 +254,7 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         _ => "0.1.0".to_owned(),
     };
 
+    let crate_edition = resolve_crate_edition(&cargo_doc);
     let is_proc_macro = detect_proc_macro(&cargo_doc);
     let mut merkle_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     merkle_files.insert("Cargo.toml".to_owned(), cargo_toml_bytes);
@@ -334,7 +335,7 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
                 "cannot audit Rust source/include file `{rel}` in crate `{crate_name}`: {reason}"
             ))
         };
-        let tokens = tokenize(src).map_err(refuse)?;
+        let tokens = tokenize(src, crate_edition).map_err(refuse)?;
         if crate_root_rel.as_deref() == Some(rel.as_str()) {
             forbids_unsafe = contains_crate_forbid_unsafe(&tokens);
         }
@@ -459,5 +460,180 @@ crate-type = ["proc-macro"]
         );
         assert!(audit.is_proc_macro);
         assert!(audit.forbids_unsafe);
+    }
+
+    #[test]
+    fn raw_lifetime_string_desync_cannot_hide_unsafe_or_path_escape() {
+        for payload in [
+            r##"#![forbid(unsafe_code)]
+const _: &str = stringify!('r#r#"a");
+#[path = "../../outside.rs"]
+mod outside;
+pub fn hidden() { unsafe {} } // "#);
+"##,
+            r#"#![forbid(unsafe_code)]
+const _: &str = stringify!('r#r"\"");
+pub fn hidden() { unsafe {} } // ");
+"#,
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let root = tmp.path().join("desync-crate");
+            fs::create_dir_all(root.join("src")).expect("mkdir src");
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"desync-crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .expect("write Cargo.toml");
+            fs::write(root.join("src/lib.rs"), payload).expect("write lib.rs");
+
+            let outcome = audit_crate_tcb(&root);
+            assert!(
+                outcome.is_err(),
+                "ambiguous raw-lifetime payload must fail closed, got {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_lifetime_cannot_hide_target_module_or_audit_tokens() {
+        for payload in [
+            "#![forbid(unsafe_code)]\nmacro_rules! load { ($l:lifetime #$m:ident) => { pub mod $m; }; }\nload!('r#target);\n",
+            "#![forbid(unsafe_code)]\nmacro_rules! load { ($l:lifetime #$m:ident) => { pub mod $m; }; }\nload!('r#TARGET);\n",
+            "#![forbid(unsafe_code)]\nmacro_rules! allow_lint { ($l:lifetime #$k:ident) => { #[allow($k)] pub fn f() {} }; }\nallow_lint!('r#unsafe_code);\n",
+            "#![forbid(unsafe_code)]\nmacro_rules! feat { ($l:lifetime #$f:ident) => { const _: &str = stringify!($f); }; }\nfeat!('r#concat_idents);\n",
+            "#![forbid(unsafe_code)]\nmacro_rules! non_ascii { ($l:lifetime #$n:ident) => { pub fn $n() {} }; }\nnon_ascii!('r#caf\u{e9});\n",
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let root = tmp.path().join("ed2018-raw-lifetime-crate");
+            fs::create_dir_all(root.join("target")).expect("mkdir target");
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"ed2018-raw-lifetime-crate\"\nversion = \"0.1.0\"\nedition = \"2018\"\n\n[lib]\npath = \"lib.rs\"\n",
+            )
+            .expect("write Cargo.toml");
+            fs::write(root.join("lib.rs"), payload).expect("write lib.rs");
+            fs::write(
+                root.join("target/mod.rs"),
+                "pub unsafe fn unaudited_payload() {}\n",
+            )
+            .expect("write target/mod.rs");
+
+            let outcome = audit_crate_tcb(&root);
+            assert!(
+                outcome.is_err(),
+                "edition-ambiguous raw-lifetime payload must fail closed, got {outcome:?} for:\n{payload}"
+            );
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().join("ed2021-valid-raw-lifetime");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"ed2021-valid-raw-lifetime\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(
+            root.join("src/lib.rs"),
+            "#![forbid(unsafe_code)]\npub fn id<'r#type>(x: &'r#type str) -> &'r#type str { x }\n",
+        )
+        .expect("write lib.rs");
+
+        let audit = audit_crate_tcb(&root).expect("benign edition 2021 raw lifetime must audit");
+        assert!(audit.is_strictly_safe_rust());
+    }
+
+    #[test]
+    fn pre_2021_editions_reject_macro_hiding_via_raw_lifetimes() {
+        let hidden_macro_call = concat!(
+            "#![forbid(unsafe_code)]\n",
+            "macro_rules! load { ($m:ident) => { pub mod $m; }; }\n",
+            "helper::rest!('r#load!{target});\n",
+        );
+
+        for manifest in [
+            // Explicit edition 2018
+            "[package]\nname = \"hidden-ed2018\"\nversion = \"0.1.0\"\nedition = \"2018\"\n\n[lib]\npath = \"lib.rs\"\n",
+            // Explicit edition 2015
+            "[package]\nname = \"hidden-ed2015\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\n[lib]\npath = \"lib.rs\"\n",
+            // Omitted edition defaults to edition 2015
+            "[package]\nname = \"hidden-default\"\nversion = \"0.1.0\"\n\n[lib]\npath = \"lib.rs\"\n",
+            // Package declares 2021, but [lib] overrides edition to 2018
+            "[package]\nname = \"hidden-lib-2018\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"lib.rs\"\nedition = \"2018\"\n",
+        ] {
+            let tmp = TempDir::new().expect("tempdir");
+            let root = tmp.path().join("crate");
+            fs::create_dir_all(root.join("target")).expect("mkdir target");
+            fs::write(root.join("Cargo.toml"), manifest).expect("write Cargo.toml");
+            fs::write(root.join("lib.rs"), hidden_macro_call).expect("write lib.rs");
+            fs::write(
+                root.join("target/mod.rs"),
+                "pub unsafe fn unaudited_payload() {}\n",
+            )
+            .expect("write target/mod.rs");
+
+            let outcome = audit_crate_tcb(&root);
+            assert!(
+                outcome.is_err(),
+                "pre-2021 crate must reject raw-lifetime macro hiding, got {outcome:?} for:\n{manifest}"
+            );
+        }
+
+        // Workspace-inherited `edition.workspace = true` always fails closed for raw lifetimes
+        // (Cargo's `[workspace].exclude` can cause a different ancestor workspace to apply); only
+        // an explicit `[package].edition` >= 2021 in the crate's own manifest accepts them.
+        for workspace_edition in ["2018", "2021", "2024"] {
+            let tmp = TempDir::new().expect("tempdir");
+            let ws_root = tmp.path().join("ws");
+            let crate_dir = ws_root.join("crates/member");
+            fs::create_dir_all(crate_dir.join("src")).expect("mkdir src");
+            fs::write(
+                ws_root.join("Cargo.toml"),
+                format!(
+                    "[workspace]\nmembers = [\"crates/member\"]\n[workspace.package]\nedition = \"{workspace_edition}\"\n"
+                ),
+            )
+            .expect("write workspace Cargo.toml");
+            fs::write(
+                crate_dir.join("Cargo.toml"),
+                "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+            )
+            .expect("write member Cargo.toml");
+            fs::write(
+                crate_dir.join("src/lib.rs"),
+                "#![forbid(unsafe_code)]\npub fn id<'r#type>(x: &'r#type str) -> &'r#type str { x }\n",
+            )
+            .expect("write lib.rs");
+
+            let outcome = audit_crate_tcb(&crate_dir);
+            assert!(
+                outcome.is_err(),
+                "workspace-inherited edition {workspace_edition} must fail closed for raw lifetimes, got {outcome:?}"
+            );
+        }
+
+        for explicit_edition in ["2021", "2024"] {
+            let tmp = TempDir::new().expect("tempdir");
+            let crate_dir = tmp.path().join("explicit");
+            fs::create_dir_all(crate_dir.join("src")).expect("mkdir src");
+            fs::write(
+                crate_dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"explicit\"\nversion = \"0.1.0\"\nedition = \"{explicit_edition}\"\n"
+                ),
+            )
+            .expect("write explicit Cargo.toml");
+            fs::write(
+                crate_dir.join("src/lib.rs"),
+                "#![forbid(unsafe_code)]\npub fn id<'r#type>(x: &'r#type str) -> &'r#type str { x }\n",
+            )
+            .expect("write lib.rs");
+
+            let outcome = audit_crate_tcb(&crate_dir);
+            assert!(
+                outcome.is_ok(),
+                "explicit edition {explicit_edition} should accept valid raw lifetimes, got {outcome:?}"
+            );
+        }
     }
 }

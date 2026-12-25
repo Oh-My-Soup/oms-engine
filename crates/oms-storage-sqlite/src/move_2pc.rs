@@ -42,6 +42,7 @@ mod abort;
 mod bundle;
 mod commit;
 mod coordinator;
+mod coordinator_schema;
 mod error;
 mod kernel_view;
 mod node_state;

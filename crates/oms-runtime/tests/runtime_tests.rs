@@ -4147,3 +4147,358 @@ async fn pending_provider_outcome_is_recovered_and_any_store_module_loads() {
     tool_host.shutdown_all().await.unwrap();
     let _ = store_mgr.remove_all_managed_data();
 }
+
+#[tokio::test]
+async fn load_active_from_store_any_refuses_quarantined_bundles_and_tool_mismatches() {
+    use oms_contracts::TargetTriple;
+    use oms_runtime::WasmComponentConfig;
+    use oms_store::{LegacyPluginFormat, QuarantinedBundleDocument};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_repo_dir = tmp.path().join("signed_store");
+    let data_root = tmp.path().join("oms_data");
+    let grant_db_path = tmp.path().join("host_grants").join("grants.sqlite");
+    let project_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    // 1. Valid quarantined marketplace bundle installs cleanly but MUST NOT load as WASM.
+    let bundle_doc = QuarantinedBundleDocument {
+        schema_version: 1,
+        source_format: LegacyPluginFormat::OhMySoupPlugin,
+        legacy_plugin_name: "demo-quarantine".to_owned(),
+        marketplace_name: None,
+        module_id: "demo-quarantine".to_owned(),
+        publisher_id: "oms-dev".to_owned(),
+        version: Version::new(0, 1, 0),
+        trust_class: TrustClass::ConfinedComponent,
+        skills: Vec::new(),
+        commands: Vec::new(),
+        rules: Vec::new(),
+        prompts: Vec::new(),
+        mcp_servers: Vec::new(),
+        bundled_helper_files: Vec::new(),
+    };
+    let bundle_bytes = serde_json::to_vec_pretty(&bundle_doc).unwrap();
+    let quarantine_manifest = ModuleManifest {
+        manifest_schema_version: Version::new(0, 1, 0),
+        module_id: ModuleId::new("demo-quarantine").unwrap(),
+        publisher_id: PublisherId::new("oms-dev").unwrap(),
+        module_package_version: Version::new(0, 1, 0),
+        rust_sdk_version: None,
+        target_triple: TargetTriple::new("wasm32-wasip2").unwrap(),
+        transport: ModuleTransport::WasmComponent,
+        trust_class: TrustClass::ConfinedComponent,
+        entrypoint: Some(RelativeResourcePath::parse("assets/quarantine-bundle.json").unwrap()),
+        description: "quarantined bundle".to_owned(),
+        interfaces: vec![InterfaceDeclaration {
+            slot: ContractSlot::Tool,
+            version_range: VersionReq::parse("^0.1.0").unwrap(),
+            protocol_range: None,
+            capabilities: Vec::new(),
+            negotiated_features: vec!["quarantined-legacy-marketplace".to_owned()],
+        }],
+        verification_claim: None,
+    };
+
+    // 2. Real WASM component installed legitimately, then its active pointer discovered_tools is
+    //    cleared to simulate an audit-vs-runtime tool discrepancy.
+    let wasm_host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oms-wasm-host");
+    let wasm_target_dir = wasm_host_dir.join("target/guest-tool-build");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = std::process::Command::new(cargo)
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .arg("--manifest-path")
+        .arg(wasm_host_dir.join("tests/guest-tool/Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&wasm_target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .expect("build guest wasm component");
+    assert!(build.status.success());
+    let wasm_bytes =
+        std::fs::read(wasm_target_dir.join("wasm32-wasip2/release/oms_wasm_guest_tool.wasm"))
+            .unwrap();
+    let wasm_manifest = ModuleManifest {
+        manifest_schema_version: Version::new(0, 1, 0),
+        module_id: ModuleId::new("real-wasm-comp").unwrap(),
+        publisher_id: PublisherId::new("oms-dev").unwrap(),
+        module_package_version: Version::new(0, 1, 0),
+        rust_sdk_version: None,
+        target_triple: TargetTriple::new("wasm32-wasip2").unwrap(),
+        transport: ModuleTransport::WasmComponent,
+        trust_class: TrustClass::ConfinedComponent,
+        entrypoint: Some(RelativeResourcePath::parse("bin/tool.wasm").unwrap()),
+        description: "real wasm component".to_owned(),
+        interfaces: vec![InterfaceDeclaration {
+            slot: ContractSlot::Tool,
+            version_range: VersionReq::parse("^0.1.0").unwrap(),
+            protocol_range: None,
+            capabilities: Vec::new(),
+            negotiated_features: Vec::new(),
+        }],
+        verification_claim: None,
+    };
+
+    let q_pkg = package_module_tar_gz(&quarantine_manifest, &bundle_bytes, &[]).unwrap();
+    let w_pkg = package_module_tar_gz(&wasm_manifest, &wasm_bytes, &[]).unwrap();
+    let trust_root_id = StoreTrustRootId::new("local-root").unwrap();
+    let q_target =
+        write_packaged_artifact_to_store(&store_repo_dir, &trust_root_id, &q_pkg).unwrap();
+    let w_target =
+        write_packaged_artifact_to_store(&store_repo_dir, &trust_root_id, &w_pkg).unwrap();
+    let keypair = StoreKeypair::generate();
+    let (trusted_root, _, _) = sign_local_store(
+        &store_repo_dir,
+        trust_root_id,
+        &keypair,
+        vec![q_target.clone(), w_target.clone()],
+        1_750_000_000,
+    )
+    .unwrap();
+
+    let grant_store = HostGrantStore::open(&grant_db_path).unwrap();
+    let context = project_context_scope(&project_dir);
+    let policy_epoch = PolicyEpoch::initial();
+    grant_store
+        .grant(
+            &q_target.module_identity(),
+            &context,
+            Vec::new(),
+            policy_epoch,
+            None,
+        )
+        .unwrap();
+    grant_store
+        .grant(
+            &w_target.module_identity(),
+            &context,
+            Vec::new(),
+            policy_epoch,
+            None,
+        )
+        .unwrap();
+
+    let store_mgr = StoreManager::new(data_root, grant_store);
+    let q_installed = store_mgr
+        .install_from_local_store(
+            &trusted_root,
+            "demo-quarantine",
+            Some("0.1.0"),
+            &context,
+            policy_epoch,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_installed.discovered_tools, [] as [ToolDescriptor; 0]);
+    let w_installed = store_mgr
+        .install_from_local_store(
+            &trusted_root,
+            "real-wasm-comp",
+            Some("0.1.0"),
+            &context,
+            policy_epoch,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_ne!(w_installed.discovered_tools, [] as [ToolDescriptor; 0]);
+
+    let epochs = LiveEpochFence::initial();
+    let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs));
+    let mut tool_host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let domain = AuthorizationDomain::new("domain-quarantine-check").unwrap();
+
+    // Quarantined bundle MUST be refused as an executable WASM component.
+    let q_err = tool_host
+        .load_active_from_store_any(
+            &store_mgr,
+            "demo-quarantine",
+            &context,
+            policy_epoch,
+            &domain,
+            Arc::clone(&fs_broker),
+            WasmComponentConfig::default(),
+            &mut registry,
+        )
+        .await
+        .expect_err("quarantined bundle must not load as an executable WASM component");
+    assert!(
+        matches!(
+            q_err,
+            RuntimeError::Store(StoreError::UnsupportedTrustClass { .. })
+        ),
+        "expected UnsupportedTrustClass, got {q_err:?}"
+    );
+    assert!(registry.is_empty());
+
+    // Tampering ActiveModulePointer.discovered_tools to [] MUST be rejected on runtime load.
+    let pointer_path = store_mgr.active_pointer_path("real-wasm-comp", &context);
+    let mut pointer: oms_store::ActiveModulePointer =
+        serde_json::from_slice(&std::fs::read(&pointer_path).unwrap()).unwrap();
+    pointer.discovered_tools.clear();
+    std::fs::write(&pointer_path, serde_json::to_vec_pretty(&pointer).unwrap()).unwrap();
+
+    let w_err = tool_host
+        .load_active_from_store_any(
+            &store_mgr,
+            "real-wasm-comp",
+            &context,
+            policy_epoch,
+            &domain,
+            fs_broker,
+            WasmComponentConfig::default(),
+            &mut registry,
+        )
+        .await
+        .expect_err("WASM component whose runtime tools disagree with VerifyReport must fail");
+    assert!(
+        matches!(
+            w_err,
+            RuntimeError::Store(StoreError::TamperDetected { .. })
+        ),
+        "expected TamperDetected, got {w_err:?}"
+    );
+    assert!(registry.is_empty());
+
+    tool_host.shutdown_all().await.unwrap();
+    let _ = store_mgr.remove_all_managed_data();
+}
+
+#[tokio::test]
+async fn untrusted_root_handle_argument_cannot_forge_cross_root_capability() {
+    use oms_runtime::WasmComponentConfig;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let docs_dir = tmp.path().join("docs");
+    let secrets_dir = tmp.path().join("secrets");
+    std::fs::create_dir_all(&docs_dir).unwrap();
+    std::fs::create_dir_all(&secrets_dir).unwrap();
+    std::fs::write(docs_dir.join("public.txt"), "public-doc").unwrap();
+    std::fs::write(secrets_dir.join("key.txt"), "TOP-SECRET-KEY").unwrap();
+
+    let epochs = LiveEpochFence::initial();
+    let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
+    fs_broker.register_root(
+        BrokeredRoot::open_default(ResourceHandleId::new("docs").unwrap(), &docs_dir).unwrap(),
+    );
+    fs_broker.register_root(
+        BrokeredRoot::open_default(ResourceHandleId::new("secrets").unwrap(), &secrets_dir)
+            .unwrap(),
+    );
+
+    let wasm_host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oms-wasm-host");
+    let wasm_target_dir = wasm_host_dir.join("target/guest-tool-build");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = std::process::Command::new(cargo)
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .arg("--manifest-path")
+        .arg(wasm_host_dir.join("tests/guest-tool/Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&wasm_target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .expect("build guest wasm component");
+    assert!(build.status.success());
+    let wasm_bytes =
+        std::fs::read(wasm_target_dir.join("wasm32-wasip2/release/oms_wasm_guest_tool.wasm"))
+            .unwrap();
+
+    let tool_host = ToolHost::new();
+    let mut registry = ToolRegistry::new();
+    let docs_cap = CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new("docs").unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: false,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    };
+    tool_host
+        .load_wasm_component_with_caps(
+            &wasm_bytes,
+            WasmComponentConfig::default(),
+            &mut registry,
+            |_| vec![docs_cap.clone()],
+        )
+        .await
+        .unwrap();
+
+    let provider = Arc::new(ScriptedProvider::new(vec![
+        make_tool_call_turn(
+            "resp_forge_1",
+            vec![
+                ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(1),
+                    provider_call_id: Some(ProviderCallId::new("call_forge").unwrap()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "wasm_read_file".to_owned(),
+                    arguments_json: json!({
+                        "root_handle": "secrets",
+                        "rel_path": "key.txt"
+                    }),
+                },
+                ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(2),
+                    provider_call_id: Some(ProviderCallId::new("call_legit").unwrap()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "wasm_read_file".to_owned(),
+                    arguments_json: json!({
+                        "root_handle": "docs",
+                        "rel_path": "public.txt"
+                    }),
+                },
+            ],
+        ),
+        make_text_turn("resp_forge_2", "done"),
+    ]));
+
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(9950),
+        BranchId::new(1),
+        "gpt-5",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, SqliteSessionStore::open_in_memory().unwrap(), provider)
+            .with_epochs(epochs)
+            .with_host_caps(fs_broker)
+            .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
+            .with_tools(registry)
+            .create_session()
+            .await
+            .unwrap();
+
+    let summary = coord.run_turn("read files").await.unwrap();
+    assert_eq!(summary.tool_results.len(), 2);
+
+    // Call 1 targeting undeclared root_handle "secrets" MUST be denied, NEVER reading key.txt!
+    assert!(
+        matches!(
+            &summary.tool_results[0].outcome,
+            ToolOutcome::Denied { reason, .. } if reason.contains("capability denied")
+        ),
+        "cross-root forgery via untrusted root_handle must be denied, got {:?}",
+        summary.tool_results[0].outcome
+    );
+
+    // Call 2 targeting authorized root_handle "docs" MUST still succeed!
+    match &summary.tool_results[1].outcome {
+        ToolOutcome::Completed { output } => {
+            assert_eq!(
+                output.content_blocks,
+                vec![ContentBlock::Text {
+                    text: "public-doc".to_owned(),
+                }]
+            );
+        }
+        other => panic!("authorized docs read must succeed, got {other:?}"),
+    }
+}

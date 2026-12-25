@@ -1,7 +1,7 @@
 //! Verifies, starts and stops confined tools.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::Arc,
@@ -9,8 +9,8 @@ use std::{
 
 use oms_confinement::ConfinementPolicy;
 use oms_contracts::{
-    ArtifactDigest, AuthorizationDomain, CapabilitySpec, ExecutionContextScope, ModuleIdentity,
-    ModuleInstanceId, ModuleTransport, PolicyEpoch, ResourceHandleId, TrustClass,
+    ArtifactDigest, AuthorizationDomain, CapabilitySpec, ExecutionContextScope, ModuleId,
+    ModuleIdentity, ModuleInstanceId, ModuleTransport, PolicyEpoch, ResourceHandleId, TrustClass,
 };
 use oms_sdk::{HostCapProxy, Tool};
 use oms_security_runtime::ConfinedFsCapBroker;
@@ -66,6 +66,23 @@ struct DomainProcessKey {
     authorization_domain: String,
 }
 
+/// Underlying broker or proxy bound to a confined process, kept alive alongside the process so
+/// pointer identity comparison is free of address reuse (ABA).
+enum BrokerIdentity {
+    FsBroker(Arc<ConfinedFsCapBroker>),
+    Proxy(Arc<dyn HostCapProxy>),
+}
+
+impl BrokerIdentity {
+    fn same_broker(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::FsBroker(left), Self::FsBroker(right)) => Arc::ptr_eq(left, right),
+            (Self::Proxy(left), Self::Proxy(right)) => Arc::ptr_eq(left, right),
+            (Self::FsBroker(_), Self::Proxy(_)) | (Self::Proxy(_), Self::FsBroker(_)) => false,
+        }
+    }
+}
+
 /// A module binary to start for one authorization domain.
 struct ConfinedModule {
     entrypoint_path: PathBuf,
@@ -73,11 +90,13 @@ struct ConfinedModule {
     authorization_domain: AuthorizationDomain,
     grant: Arc<ModuleGrant>,
     host_caps: Arc<dyn HostCapProxy>,
+    broker: BrokerIdentity,
 }
 
 /// A running process and how it was started.
 struct SupervisedProcess {
     handle: Arc<ConfinedRpcToolHandle>,
+    broker: BrokerIdentity,
     policy: ConfinementPolicy,
     args: Vec<OsString>,
 }
@@ -267,9 +286,9 @@ impl ToolHost {
     /// system (`oms-confinement`) with `configure_policy` applied to the default-deny
     /// [`ConfinementPolicy`] (`allow_network = false`, `allow_subprocess = false`).
     ///
-    /// A running process is reused only for the same module, artifact digest and authorization
-    /// domain, and only if its grant, policy and arguments are the same. If one of the latter
-    /// differs, the running process is stopped and replaced.
+    /// A running process is reused only for the same module identity and authorization domain,
+    /// and only if its grant scope, host capability proxy, policy and arguments are the same. If
+    /// any of those differs, the running process is stopped and replaced.
     ///
     /// The binary runs without a host grant: calls of tools that need a capability are denied.
     #[expect(
@@ -291,12 +310,14 @@ impl ToolHost {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let broker = BrokerIdentity::Proxy(Arc::clone(&host_caps));
         let module = ConfinedModule {
             entrypoint_path: entrypoint_path.to_path_buf(),
             identity,
             authorization_domain: auth_domain.clone(),
             grant: Arc::new(ModuleGrant::nothing()),
             host_caps,
+            broker,
         };
         self.start_or_reuse(module, configure_policy, args, registry)
             .await
@@ -333,7 +354,9 @@ impl ToolHost {
         if let Some(existing) = self.processes.get(&pool_key) {
             let handle = Arc::clone(&existing.handle);
             if handle.stop_reason().is_none()
-                && handle.grant().capabilities() == module.grant.capabilities()
+                && handle.module_identity() == &module.identity
+                && handle.grant().same_scope(&module.grant)
+                && existing.broker.same_broker(&module.broker)
                 && existing.policy == policy
                 && existing.args == args
                 && handle.is_alive().await
@@ -372,6 +395,7 @@ impl ToolHost {
             pool_key,
             SupervisedProcess {
                 handle: Arc::clone(&handle),
+                broker: module.broker,
                 policy,
                 args,
             },
@@ -425,6 +449,7 @@ impl ToolHost {
         registry: &mut ToolRegistry,
     ) -> Result<LoadedStoreModule, RuntimeError> {
         let report = store.verify_installed_at_epoch(module_id, context, policy_epoch)?;
+        let is_quarantined_bundle = report.is_quarantined_bundle();
         let record = authorized_grant(report.grant_check, &report.identity)?;
         registry.watch_grants(store.grant_store().clone());
 
@@ -449,6 +474,15 @@ impl ToolHost {
                 Ok(LoadedStoreModule::ConfinedNative(handle))
             }
             (TrustClass::ConfinedComponent, ModuleTransport::WasmComponent) => {
+                if is_quarantined_bundle || store.is_quarantined_bundle(&report.identity)? {
+                    return Err(RuntimeError::Store(StoreError::UnsupportedTrustClass {
+                        trust_class: report.trust_class,
+                        reason: format!(
+                            "module '{}' is a quarantined marketplace data bundle and cannot be loaded as an executable WebAssembly component",
+                            report.identity.module_id
+                        ),
+                    }));
+                }
                 let wasm_bytes = std::fs::read(&report.entrypoint_path).map_err(|err| {
                     RuntimeError::WasmHost(WasmHostError::Io(format!(
                         "failed to read verified wasm component '{}': {err}",
@@ -464,6 +498,16 @@ impl ToolHost {
                 let tools = host
                     .load_tools_with_caps(|_| grant.capabilities().to_vec())
                     .await?;
+                let runtime_tool_ids: Vec<String> =
+                    tools.iter().map(|tool| tool.descriptor().tool_id).collect();
+                verify_runtime_wasm_tools(
+                    &report.identity.module_id,
+                    report
+                        .discovered_tools
+                        .iter()
+                        .map(|tool| tool.tool_id.as_str()),
+                    runtime_tool_ids.iter().map(String::as_str),
+                )?;
                 let registered: Vec<Arc<WasmComponentTool>> =
                     tools.into_iter().map(Arc::new).collect();
                 registry.register_wasm_batch(
@@ -501,6 +545,46 @@ impl ToolHost {
         shutdown_all_collect_first_error(handles, |handle| async move { handle.shutdown().await })
             .await
     }
+}
+
+/// Verify that runtime WebAssembly tool IDs contain no duplicates and exactly match the
+/// verified install-time tool set.
+fn verify_runtime_wasm_tools<'a>(
+    module_id: &ModuleId,
+    expected: impl IntoIterator<Item = &'a str>,
+    runtime: impl IntoIterator<Item = &'a str>,
+) -> Result<(), StoreError> {
+    let mut expected_tool_ids: BTreeSet<&'a str> = BTreeSet::new();
+    for tool_id in expected {
+        if !expected_tool_ids.insert(tool_id) {
+            return Err(StoreError::TamperDetected {
+                module_id: module_id.as_str().to_owned(),
+                reason: format!(
+                    "verified install-time WebAssembly component tools contain duplicate tool_id '{tool_id}'"
+                ),
+            });
+        }
+    }
+    let mut runtime_tool_ids: BTreeSet<&'a str> = BTreeSet::new();
+    for tool_id in runtime {
+        if !runtime_tool_ids.insert(tool_id) {
+            return Err(StoreError::TamperDetected {
+                module_id: module_id.as_str().to_owned(),
+                reason: format!(
+                    "runtime WebAssembly component reported duplicate tool_id '{tool_id}'"
+                ),
+            });
+        }
+    }
+    if runtime_tool_ids != expected_tool_ids {
+        return Err(StoreError::TamperDetected {
+            module_id: module_id.as_str().to_owned(),
+            reason: format!(
+                "runtime WebAssembly component tools {runtime_tool_ids:?} disagree with verified install-time tools {expected_tool_ids:?}"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// The grant that authorizes the module, or the error that says why there is none.
@@ -541,11 +625,13 @@ fn granted_module(
         host_workspace(&fs_broker)?,
     ));
     let epochs = fs_broker.epochs().clone();
+    let broker = BrokerIdentity::FsBroker(Arc::clone(&fs_broker));
     Ok(ConfinedModule {
         entrypoint_path,
         identity,
         authorization_domain: auth_domain.clone(),
         host_caps: Arc::new(GrantedHostCaps::new(fs_broker, epochs, Arc::clone(&grant))),
+        broker,
         grant,
     })
 }
@@ -614,6 +700,55 @@ mod tests {
         assert!(
             err.to_string().contains("handle-1-failed"),
             "expected first error 'handle-1-failed', got: {err}"
+        );
+    }
+
+    #[test]
+    fn runtime_wasm_tool_verification_rejects_duplicate_tool_ids() {
+        let module_id = ModuleId::new("demo/comp").expect("valid test module id");
+
+        verify_runtime_wasm_tools(&module_id, ["alpha", "beta"], ["beta", "alpha"])
+            .expect("matching unique runtime tool sets must pass");
+
+        let dup_runtime = verify_runtime_wasm_tools(&module_id, ["foo"], ["foo", "foo"])
+            .expect_err("duplicate runtime tool IDs must fail closed");
+        assert!(
+            matches!(
+                dup_runtime,
+                StoreError::TamperDetected {
+                    module_id: ref reported_module_id,
+                    ref reason,
+                } if reported_module_id == module_id.as_str()
+                    && reason.contains("duplicate tool_id 'foo'")
+            ),
+            "expected TamperDetected for duplicate runtime tool ID, got {dup_runtime:?}"
+        );
+
+        let dup_expected = verify_runtime_wasm_tools(&module_id, ["foo", "foo"], ["foo"])
+            .expect_err("duplicate install-time tool IDs must fail closed");
+        assert!(
+            matches!(
+                dup_expected,
+                StoreError::TamperDetected {
+                    module_id: ref reported_module_id,
+                    ref reason,
+                } if reported_module_id == module_id.as_str()
+                    && reason.contains("duplicate tool_id 'foo'")
+            ),
+            "expected TamperDetected for duplicate install-time tool ID, got {dup_expected:?}"
+        );
+
+        let mismatch = verify_runtime_wasm_tools(&module_id, ["foo"], ["bar"])
+            .expect_err("mismatched runtime tool IDs must fail closed");
+        assert!(
+            matches!(
+                mismatch,
+                StoreError::TamperDetected {
+                    module_id: ref reported_module_id,
+                    ..
+                } if reported_module_id == module_id.as_str()
+            ),
+            "expected TamperDetected for mismatched tools, got {mismatch:?}"
         );
     }
 }

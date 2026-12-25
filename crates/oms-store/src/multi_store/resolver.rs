@@ -10,6 +10,7 @@ use super::{
     configured_store::{ConfiguredStore, ConfiguredStoreBackend, StoreTier},
     kernel_projection::{
         build_kernel_grant_request, context_to_kernel_digest, project_host_grants_for_candidate,
+        store_cap_flags_from_specs,
     },
     scope_config::{ProjectShadowingConfig, UserScopeConfig},
 };
@@ -282,14 +283,22 @@ impl MultiStoreResolver {
                 ))
             })?;
 
-        let version_str = resolved.target.version.to_string();
+        let requested_flags = store_cap_flags_from_specs(&resolved.target.requested_capabilities);
+        if requested_flags.to_bitmask() & !resolved.effective_caps.to_bitmask() != 0 {
+            return Err(StoreError::ShadowingDenied {
+                module_id: module_id.to_owned(),
+                reason: ScopeDenyReason::InsufficientCapabilities,
+                detail: "resolved target requested capabilities exceed resolved policy ceiling"
+                    .to_owned(),
+            });
+        }
+
         let installed = match &store.backend {
             ConfiguredStoreBackend::LocalSigned(root) => {
                 store_manager
-                    .install_from_local_store(
+                    .install_pinned_local_target(
                         root,
-                        module_id,
-                        Some(&version_str),
+                        &resolved.target,
                         active_context,
                         policy_epoch,
                         false,
@@ -301,11 +310,10 @@ impl MultiStoreResolver {
                 state_store,
             } => {
                 store_manager
-                    .install_from_tuf_remote_at(
+                    .install_pinned_tuf_target_at(
                         config,
                         state_store,
-                        module_id,
-                        Some(&version_str),
+                        &resolved.target,
                         active_context,
                         policy_epoch,
                         false,
@@ -320,6 +328,15 @@ impl MultiStoreResolver {
                 ));
             }
         };
+
+        let expected_identity = resolved.target.module_identity();
+        if installed.identity != expected_identity {
+            return Err(StoreError::DigestMismatch {
+                subject: format!("installed module identity for '{module_id}'"),
+                expected: expected_identity.artifact_digest.as_hex().to_owned(),
+                actual: installed.identity.artifact_digest.as_hex().to_owned(),
+            });
+        }
 
         Ok((resolved, installed))
     }

@@ -189,12 +189,11 @@ pub(super) fn build_committed_machine_view(
         Some(MoveState::MovedOut) => NodeMoveMode::MovedOut,
         _ => NodeMoveMode::PreparingMove,
     };
-    let dst_active = dst_obs
-        .is_some_and(|observed| observed.move_state == MoveState::Active && observed.lease_valid);
-    let dst_mode = if dst_active || src_mode == NodeMoveMode::MovedOut {
-        NodeMoveMode::Active
-    } else {
-        NodeMoveMode::PreparedInbound
+    let dst_mode = match dst_obs.map(|observed| (observed.move_state, observed.lease_valid)) {
+        Some((MoveState::Active, true)) => NodeMoveMode::Active,
+        Some((MoveState::PreparedInbound, _)) => NodeMoveMode::PreparedInbound,
+        _ if src_mode == NodeMoveMode::MovedOut => NodeMoveMode::Active,
+        _ => NodeMoveMode::PreparedInbound,
     };
 
     Move2pcMachine {

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use oms_contracts::{ArtifactDigest, ContentDigest, ExecutionContextScope};
+use oms_contracts::{ArtifactDigest, ContentDigest, ExecutionContextScope, ModuleIdentity};
 use oms_platform_user::TEMP_FILE_PREFIX;
 
 use super::{integrity::load_json_no_symlink, records::ActiveModulePointer};
@@ -13,6 +13,7 @@ use crate::{
     durable_files::remove_tree_best_effort,
     error::StoreError,
     grants::{HostGrantStore, execution_context_key},
+    marketplace::QUARANTINE_BUNDLE_ENTRYPOINT,
     tuf::TufStateStore,
 };
 
@@ -90,6 +91,14 @@ impl StoreManager {
     pub(super) fn entrypoint_path(&self, pointer: &ActiveModulePointer) -> PathBuf {
         self.generation_dir(&pointer.identity.artifact_digest)
             .join(pointer.entrypoint_rel_path.as_str())
+    }
+
+    /// Returns `true` if the installed receipt for `identity` marks it as a declarative
+    /// quarantined legacy marketplace bundle rather than an executable module.
+    pub fn is_quarantined_bundle(&self, identity: &ModuleIdentity) -> Result<bool, StoreError> {
+        let receipt = self.load_receipt(identity)?;
+        Ok(receipt.is_quarantined_bundle
+            || receipt.target.entrypoint_rel_path.as_str() == QUARANTINE_BUNDLE_ENTRYPOINT)
     }
 
     /// Load the active module pointer for `(module_id, context)` if installed and activated.

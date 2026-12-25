@@ -1623,3 +1623,32 @@ fn revoking_a_module_ends_its_grants_and_advances_the_epoch() {
     );
     assert_eq!(store.current_capability_epoch().unwrap(), epoch_after);
 }
+
+#[tokio::test]
+async fn spoofed_quarantine_bundle_entrypoint_with_wasm_binary_fails_install() {
+    let wasm_bytes = guest_component_bytes();
+    for with_feature in [false, true] {
+        let env = ManagedTestEnv::new();
+        let mut manifest =
+            build_test_manifest("spoofed-quarantine-wasm", "oms-dev", "0.1.0", Vec::new());
+        manifest.trust_class = TrustClass::ConfinedComponent;
+        manifest.transport = ModuleTransport::WasmComponent;
+        manifest.target_triple = TargetTriple::new("wasm32-wasip2").unwrap();
+        manifest.rust_sdk_version = None;
+        manifest.entrypoint =
+            Some(RelativeResourcePath::parse("assets/quarantine-bundle.json").unwrap());
+        if with_feature {
+            manifest.interfaces[0]
+                .negotiated_features
+                .push("quarantined-legacy-marketplace".to_owned());
+        }
+
+        let err = grant_and_install(&env, &manifest, &wasm_bytes)
+            .await
+            .expect_err("WASM binary disguised at assets/quarantine-bundle.json must fail install");
+        assert!(
+            matches!(err, StoreError::ConfinementHandshakeFailed(_)),
+            "expected ConfinementHandshakeFailed for spoofed quarantine bundle (with_feature={with_feature}), got {err:?}"
+        );
+    }
+}

@@ -193,6 +193,12 @@ impl SessionCoordinator {
             }
         }
 
+        if call.unmatched_argument_root {
+            return PolicyDecision::Deny {
+                reason: DenyReason::CapabilityDenied,
+            };
+        }
+
         combined
     }
 
@@ -215,12 +221,14 @@ impl SessionCoordinator {
 
 /// Whether the call can use files, and its module cannot report which ones.
 fn uses_unreported_files(registered: &RegisteredTool, call: &ResolvedCall) -> bool {
-    let sandbox = match &registered.backend {
+    let sandbox_uses_files = match &registered.backend {
         ToolBackend::TrustedStatic(_) => return false,
-        ToolBackend::ConfinedRpc(handle) => handle.sandbox_severity(),
-        ToolBackend::ConfinedWasm(_) => ApprovalSeverity::Low,
+        ToolBackend::ConfinedRpc(handle) => {
+            handle.sandbox_has_fs_access() || handle.sandbox_severity() > ApprovalSeverity::Low
+        }
+        ToolBackend::ConfinedWasm(_) => false,
     };
-    sandbox > ApprovalSeverity::Low
+    sandbox_uses_files
         || call.capabilities.iter().any(|capability| {
             matches!(
                 capability,
@@ -280,6 +288,9 @@ pub(super) struct ResolvedCall {
     subpaths: Vec<RelativeResourcePath>,
     /// The needed capabilities, limited by the host grant as far as it covers them.
     pub(super) capabilities: Vec<CapabilitySpec>,
+    /// Whether `arguments["root_handle"]` named a root not authorized by any required filesystem
+    /// capability.
+    unmatched_argument_root: bool,
 }
 
 impl ResolvedCall {
@@ -288,10 +299,8 @@ impl ResolvedCall {
         grant: Option<&ModuleGrant>,
         arguments: &Value,
     ) -> Self {
-        let argument_root = arguments
-            .get("root_handle")
-            .and_then(Value::as_str)
-            .and_then(|raw| ResourceHandleId::new(raw).ok());
+        let raw_argument_root = arguments.get("root_handle").and_then(Value::as_str);
+        let argument_root = raw_argument_root.and_then(|raw| ResourceHandleId::new(raw).ok());
         let path = arguments
             .get("path")
             .or_else(|| arguments.get("rel_path"))
@@ -301,7 +310,7 @@ impl ResolvedCall {
         let mut subpaths = Vec::new();
         let mut handles = Vec::new();
         let mut capabilities = Vec::with_capacity(required.len());
-        for mut capability in required {
+        for capability in required {
             if let CapabilitySpec::FsRead {
                 root_handle,
                 subpath,
@@ -311,11 +320,8 @@ impl ResolvedCall {
                 root_handle,
                 subpath,
                 ..
-            } = &mut capability
+            } = &capability
             {
-                if let Some(root) = &argument_root {
-                    root_handle.clone_from(root);
-                }
                 handles.push(root_handle.clone());
                 if let Some(subpath) = subpath {
                     subpaths.push(subpath.clone());
@@ -324,6 +330,20 @@ impl ResolvedCall {
             let limited = grant.and_then(|grant| grant.limit(&capability));
             capabilities.push(limited.unwrap_or(capability));
         }
+
+        let unmatched_argument_root = match (raw_argument_root, &argument_root) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(_), Some(root)) => !capabilities.iter().any(|capability| {
+                matches!(
+                    capability,
+                    CapabilitySpec::FsRead { root_handle, .. }
+                        | CapabilitySpec::FsWrite { root_handle, .. }
+                        if root_handle == root
+                )
+            }),
+        };
+
         handles.extend(argument_root);
         handles.sort();
         handles.dedup();
@@ -333,6 +353,50 @@ impl ResolvedCall {
             path,
             subpaths,
             capabilities,
+            unmatched_argument_root,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::FsConstraints;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn resolved_call_keeps_declared_root_handle_immutable_on_mismatched_argument() {
+        let required = vec![CapabilitySpec::FsRead {
+            root_handle: ResourceHandleId::new("public").unwrap(),
+            subpath: None,
+            constraints: FsConstraints::default(),
+        }];
+        let mismatched = ResolvedCall::new(
+            required.clone(),
+            None,
+            &json!({ "root_handle": "private", "rel_path": "secret.txt" }),
+        );
+        assert_eq!(
+            mismatched.capabilities, required,
+            "untrusted root_handle argument must NEVER overwrite declared FsRead root_handle"
+        );
+        assert!(mismatched.unmatched_argument_root);
+
+        let invalid = ResolvedCall::new(
+            required.clone(),
+            None,
+            &json!({ "root_handle": "", "rel_path": "secret.txt" }),
+        );
+        assert_eq!(invalid.capabilities, required);
+        assert!(invalid.unmatched_argument_root);
+
+        let matched = ResolvedCall::new(
+            required.clone(),
+            None,
+            &json!({ "root_handle": "public", "rel_path": "ok.txt" }),
+        );
+        assert_eq!(matched.capabilities, required);
+        assert!(!matched.unmatched_argument_root);
     }
 }

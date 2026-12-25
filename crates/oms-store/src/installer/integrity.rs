@@ -12,7 +12,9 @@ use super::{
     publication::check_host_versions,
     records::{ActiveModulePointer, GenerationReceipt, LockfileAuditEntry, VerifyReport},
 };
-use crate::{error::StoreError, lockfile::ProjectLockfile};
+use crate::{
+    error::StoreError, lockfile::ProjectLockfile, marketplace::QUARANTINE_BUNDLE_ENTRYPOINT,
+};
 
 /// Maximum directory entries listed per directory when auditing an extracted generation.
 const MAX_GENERATION_DIR_ENTRIES: usize = 8192;
@@ -78,6 +80,16 @@ impl StoreManager {
                 subject: format!("manifest digest in active pointer for '{module_id}'"),
                 expected: receipt.target.manifest_sha256.as_hex().to_owned(),
                 actual: pointer.manifest_sha256.as_hex().to_owned(),
+            });
+        }
+        if (receipt.is_quarantined_bundle
+            || receipt.target.entrypoint_rel_path.as_str() == QUARANTINE_BUNDLE_ENTRYPOINT)
+            && (!receipt.discovered_tools.is_empty() || !pointer.discovered_tools.is_empty())
+        {
+            return Err(StoreError::TamperDetected {
+                module_id: module_id.to_owned(),
+                reason: "quarantined marketplace bundle must not declare executable tools"
+                    .to_owned(),
             });
         }
 

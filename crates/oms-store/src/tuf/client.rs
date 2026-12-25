@@ -20,6 +20,7 @@ use crate::{
     archive_limits::{MAX_ARCHIVE_BYTES, extract_limits},
     error::StoreError,
     http_download::{self, ARCHIVE_DOWNLOAD_TIMEOUT, with_causes},
+    trust::{SignedTargetEntry, find_pinned_target},
 };
 
 /// Maximum sequential `N -> N+1` root rotations processed in a single sync cycle.
@@ -79,14 +80,34 @@ impl TufRemoteClient {
     ) -> Result<VerifiedTufTargetArtifact, StoreError> {
         // This also checks and records `targets.json` BEFORE resolving or downloading potentially
         // large `.tar.gz` archives, so rollbacks & weak quorums fail closed immediately.
-        let mut chain = self.fetch_and_verify_metadata_chain(now_unix_secs).await?;
-        let now_unix_secs = chain.checked_at_unix_secs;
-
+        let chain = self.fetch_and_verify_metadata_chain(now_unix_secs).await?;
         let target = chain
             .signed_targets
             .signed
             .resolve_target(module_id, version, target_triple)?
             .clone();
+        self.fetch_and_verify_selected_target(chain, target).await
+    }
+
+    /// Run the full TUF update + artifact download + digest + `ArchiveBudget` verification
+    /// pipeline pinned to the exact previously resolved [`SignedTargetEntry`].
+    pub(crate) async fn fetch_and_verify_pinned_target_at(
+        &self,
+        expected_target: &SignedTargetEntry,
+        now_unix_secs: u64,
+    ) -> Result<VerifiedTufTargetArtifact, StoreError> {
+        let chain = self.fetch_and_verify_metadata_chain(now_unix_secs).await?;
+        let target =
+            find_pinned_target(&chain.signed_targets.signed.targets, expected_target)?.clone();
+        self.fetch_and_verify_selected_target(chain, target).await
+    }
+
+    async fn fetch_and_verify_selected_target(
+        &self,
+        mut chain: VerifiedMetadataChain,
+        target: SignedTargetEntry,
+    ) -> Result<VerifiedTufTargetArtifact, StoreError> {
+        let now_unix_secs = chain.checked_at_unix_secs;
 
         // Validate relative archive path via `oms-store-kernel` prior to download.
         let _ = validate_relative_path_with_kernel(target.archive_rel_path.as_str(), &[])?;

@@ -92,6 +92,39 @@ pub(crate) fn newest_target_for<'a>(
         .max_by_key(|target| (&target.version, &target.target_triple == host))
 }
 
+/// Find the exact [`SignedTargetEntry`] matching `expected` across every signed field
+/// (`ModuleIdentity`, `manifest_sha256`, `archive_rel_path`, `entrypoint_rel_path`, `trust_class`,
+/// and `requested_capabilities`).
+///
+/// Fails closed with [`StoreError::DigestMismatch`] when the catalog carries a different entry for
+/// the same `(module_id, version)`, or [`StoreError::TargetNotFound`] if the target disappeared.
+pub(crate) fn find_pinned_target<'a>(
+    targets: &'a [SignedTargetEntry],
+    expected: &SignedTargetEntry,
+) -> Result<&'a SignedTargetEntry, StoreError> {
+    if let Some(exact) = targets.iter().find(|entry| *entry == expected) {
+        return Ok(exact);
+    }
+    if let Some(other) = targets
+        .iter()
+        .find(|entry| entry.module_id == expected.module_id && entry.version == expected.version)
+    {
+        return Err(StoreError::DigestMismatch {
+            subject: format!(
+                "pinned target '{}' ({} {})",
+                expected.module_id, expected.version, expected.target_triple
+            ),
+            expected: expected.artifact_digest.as_hex().to_owned(),
+            actual: other.artifact_digest.as_hex().to_owned(),
+        });
+    }
+    Err(StoreError::TargetNotFound {
+        module_id: expected.module_id.as_str().to_owned(),
+        version: Some(expected.version.to_string()),
+        target_triple: expected.target_triple.as_str().to_owned(),
+    })
+}
+
 /// Signed local store index (`store-index.json`) authenticated by detached `store-index.sig`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreIndex {

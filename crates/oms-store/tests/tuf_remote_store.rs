@@ -1638,3 +1638,433 @@ async fn a_sync_records_versions_and_the_time() {
     assert_eq!(state.trusted_time_unix_secs, BASE_TIME + 200);
     server.shutdown().await;
 }
+
+/// Build the guest component of `oms-wasm-host` for `wasm32-wasip2`.
+fn guest_component_bytes() -> Vec<u8> {
+    let wasm_host = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oms-wasm-host");
+    let target_dir = wasm_host.join("target/guest-tool-build");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = std::process::Command::new(cargo)
+        .args(["build", "--release", "--target", "wasm32-wasip2"])
+        .arg("--manifest-path")
+        .arg(wasm_host.join("tests/guest-tool/Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .output()
+        .expect("run cargo for guest component");
+    assert!(
+        output.status.success(),
+        "guest component build failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::read(target_dir.join("wasm32-wasip2/release/oms_wasm_guest_tool.wasm"))
+        .expect("read guest component")
+}
+
+/// Loopback HTTP server that serves `first_dir` until `targets.json` has been fetched once,
+/// then switches to `second_dir` to deterministically reproduce a TUF metadata update between
+/// resolution and installation.
+struct SwitchingTufHttpServer {
+    base_url: String,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SwitchingTufHttpServer {
+    async fn start(first_dir: PathBuf, second_dir: PathBuf) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind switching loopback TcpListener");
+        let addr = listener.local_addr().expect("local_addr");
+        let base_url = format!("http://{addr}/");
+        let targets_hits = Arc::new(AtomicUsize::new(0));
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+
+        let join_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let Ok((mut socket, _)) = accept_res else {
+                            break;
+                        };
+                        let d1 = first_dir.clone();
+                        let d2 = second_dir.clone();
+                        let hits = Arc::clone(&targets_hits);
+                        tokio::spawn(async move {
+                            let mut buf = Vec::with_capacity(2048);
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                let Ok(n) = socket.read(&mut chunk).await else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16 * 1024 {
+                                    break;
+                                }
+                            }
+                            let req_text = String::from_utf8_lossy(&buf);
+                            let raw_target = req_text
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let rel_path = raw_target
+                                .split('?')
+                                .next()
+                                .unwrap_or("/")
+                                .trim_start_matches('/');
+                            let switched = if rel_path == "targets.json" {
+                                hits.fetch_add(1, Ordering::SeqCst) >= 1
+                            } else {
+                                hits.load(Ordering::SeqCst) >= 1
+                            };
+                            let dir = if switched { &d2 } else { &d1 };
+                            let served_bytes = ConfinedRoot::open(dir).ok().and_then(|confined| {
+                                if rel_path.is_empty() {
+                                    return None;
+                                }
+                                confined
+                                    .read_file_bounded(rel_path, 64 * 1024 * 1024)
+                                    .ok()
+                                    .filter(|read| !read.truncated)
+                                    .map(|read| read.bytes)
+                            });
+                            if let Some(body) = served_bytes {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = socket.write_all(header.as_bytes()).await;
+                                let _ = socket.write_all(&body).await;
+                            } else {
+                                let header =
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                let _ = socket.write_all(header.as_bytes()).await;
+                            }
+                            let _ = socket.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            base_url,
+            shutdown_tx: Some(shutdown_tx),
+            join_handle: Some(join_handle),
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn install_resolved_module_pins_exact_resolved_target_across_tuf_update() {
+    let wasm_bytes = guest_component_bytes();
+    let native_bytes = test_tool_binary_bytes();
+    let readonly_caps = vec![sample_fs_read_cap()];
+    let readwrite_caps = vec![
+        sample_fs_read_cap(),
+        CapabilitySpec::FsWrite {
+            root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+            subpath: None,
+            max_write_bytes: Some(1024 * 1024),
+        },
+    ];
+    let readonly_policy = store_cap_flags_from_specs(&readonly_caps);
+
+    let wasm_manifest = ModuleManifest {
+        manifest_schema_version: semver::Version::parse(MANIFEST_SCHEMA_VERSION).unwrap(),
+        module_id: ModuleId::new("oms-store-test-tool").unwrap(),
+        publisher_id: PublisherId::new("oms-official").unwrap(),
+        module_package_version: semver::Version::new(0, 1, 0),
+        rust_sdk_version: None,
+        target_triple: oms_contracts::TargetTriple::new("wasm32-wasip2").unwrap(),
+        transport: ModuleTransport::WasmComponent,
+        trust_class: TrustClass::ConfinedComponent,
+        entrypoint: Some(RelativeResourcePath::parse("bin/tool.wasm").unwrap()),
+        description: "portable wasm component".to_owned(),
+        interfaces: vec![InterfaceDeclaration {
+            slot: ContractSlot::Tool,
+            version_range: semver::VersionReq::parse("^0.1").unwrap(),
+            protocol_range: None,
+            capabilities: readonly_caps.clone(),
+            negotiated_features: Vec::new(),
+        }],
+        verification_claim: None,
+    };
+    let native_manifest = ModuleManifest {
+        manifest_schema_version: semver::Version::parse(MANIFEST_SCHEMA_VERSION).unwrap(),
+        module_id: ModuleId::new("oms-store-test-tool").unwrap(),
+        publisher_id: PublisherId::new("oms-official").unwrap(),
+        module_package_version: semver::Version::new(0, 1, 0),
+        rust_sdk_version: Some(semver::Version::parse(RUST_SDK_VERSION).unwrap()),
+        target_triple: current_target_triple(),
+        transport: ModuleTransport::NativeRpcStdio,
+        trust_class: TrustClass::ConfinedNative,
+        entrypoint: Some(RelativeResourcePath::parse("bin/oms-store-test-tool").unwrap()),
+        description: "host-native privileged binary".to_owned(),
+        interfaces: vec![InterfaceDeclaration {
+            slot: ContractSlot::Tool,
+            version_range: semver::VersionReq::parse("^0.1").unwrap(),
+            protocol_range: Some(semver::VersionReq::parse("^0.1").unwrap()),
+            capabilities: readwrite_caps.clone(),
+            negotiated_features: Vec::new(),
+        }],
+        verification_claim: None,
+    };
+
+    let low_pkg = package_module_tar_gz(&wasm_manifest, &wasm_bytes, &[]).unwrap();
+    let high_pkg = package_module_tar_gz(&native_manifest, &native_bytes, &[]).unwrap();
+
+    // Case A: targets.json v2 adds host-native D_high alongside wasm32-wasip2 D_low at 1.0.0.
+    // Pinned install must install D_low (the resolved policy-compliant target), never D_high.
+    {
+        let env = TufTestEnv::new();
+        let trust_root_id = StoreTrustRootId::new("toctou-add-high").unwrap();
+        let key = TufSigningKey::generate(1);
+        let repo_v1 = env.root_path().join("repo-v1");
+        let repo_v2 = env.root_path().join("repo-v2");
+        fs::create_dir_all(&repo_v1).unwrap();
+        fs::create_dir_all(&repo_v2).unwrap();
+
+        let pub_v1 = TufRepositoryPublisher::new(&repo_v1, trust_root_id.clone()).unwrap();
+        let root_signed = pub_v1
+            .publish_initial_root(1, key_map(&[&key]), &[&key], BASE_TIME + 10_000)
+            .unwrap();
+        let low_target = pub_v1.add_packaged_artifact(&low_pkg).unwrap();
+        pub_v1
+            .publish_metadata(
+                1,
+                1,
+                1,
+                vec![low_target.clone()],
+                &[&key],
+                BASE_TIME + 9_000,
+            )
+            .unwrap();
+
+        let pub_v2 = TufRepositoryPublisher::new(&repo_v2, trust_root_id.clone()).unwrap();
+        pub_v2
+            .publish_initial_root(1, key_map(&[&key]), &[&key], BASE_TIME + 10_000)
+            .unwrap();
+        let low_target_v2 = pub_v2.add_packaged_artifact(&low_pkg).unwrap();
+        let high_target_v2 = pub_v2.add_packaged_artifact(&high_pkg).unwrap();
+        assert_eq!(low_target, low_target_v2);
+        pub_v2
+            .publish_metadata(
+                2,
+                2,
+                2,
+                vec![low_target_v2, high_target_v2.clone()],
+                &[&key],
+                BASE_TIME + 9_000,
+            )
+            .unwrap();
+
+        let project_ctx = project_context_scope(env.root_path().join("proj-a"));
+        let policy_epoch = PolicyEpoch::initial();
+        // Both targets have valid grants in HostGrantStore, but project_allowed_policy only allows FsRead!
+        env.manager
+            .grant_store()
+            .grant(
+                &low_target.module_identity(),
+                &project_ctx,
+                readonly_caps.clone(),
+                policy_epoch,
+                None,
+            )
+            .unwrap();
+        env.manager
+            .grant_store()
+            .grant(
+                &high_target_v2.module_identity(),
+                &project_ctx,
+                readwrite_caps.clone(),
+                policy_epoch,
+                None,
+            )
+            .unwrap();
+
+        let server = SwitchingTufHttpServer::start(repo_v1, repo_v2).await;
+        let bootstrap =
+            TufBootstrapRoot::from_signed_root(trust_root_id.clone(), root_signed, BASE_TIME)
+                .unwrap();
+        let tuf_cfg =
+            TufRemoteStoreConfig::new(trust_root_id, &server.base_url, bootstrap).unwrap();
+        let resolver = MultiStoreResolver::new(env.manager.grant_store().clone()).with_store(
+            ConfiguredStore::official_tuf("official", tuf_cfg, env.tuf_state.clone()),
+        );
+
+        let project_cfg = ProjectShadowingConfig {
+            state: oms_store::ProjectModuleState::Enabled,
+            pinned_store_alias: Some("official".to_owned()),
+            pinned_version: Some("0.1.0".to_owned()),
+            project_allowed_policy: readonly_policy,
+            candidate_policy_caps: readonly_policy,
+            allow_attenuated_fallback_on_disable: false,
+        };
+        let user_cfg = UserScopeConfig {
+            pinned_store_alias: None,
+            pinned_version: None,
+            allowed_policy_caps: readonly_policy,
+        };
+
+        let (admitted, installed) = resolver
+            .install_resolved_module_at(
+                &env.manager,
+                "oms-store-test-tool",
+                &project_ctx,
+                policy_epoch,
+                &project_cfg,
+                &user_cfg,
+                BASE_TIME + 10,
+            )
+            .await
+            .expect("pinned install of resolved D_low must succeed");
+        assert_eq!(
+            admitted.target.module_identity(),
+            low_target.module_identity()
+        );
+        assert_eq!(
+            installed.identity,
+            admitted.target.module_identity(),
+            "installed artifact MUST match resolved D_low, never switch to host-native D_high"
+        );
+        assert_eq!(installed.requested_capabilities, readonly_caps);
+        server.shutdown().await;
+    }
+
+    // Case B: targets.json v2 replaces D_low with D_high at 1.0.0.
+    // Pinned install must fail closed and never install/activate D_high.
+    {
+        let env = TufTestEnv::new();
+        let trust_root_id = StoreTrustRootId::new("toctou-swap-high").unwrap();
+        let key = TufSigningKey::generate(1);
+        let repo_v1 = env.root_path().join("repo-v1");
+        let repo_v2 = env.root_path().join("repo-v2");
+        fs::create_dir_all(&repo_v1).unwrap();
+        fs::create_dir_all(&repo_v2).unwrap();
+
+        let pub_v1 = TufRepositoryPublisher::new(&repo_v1, trust_root_id.clone()).unwrap();
+        let root_signed = pub_v1
+            .publish_initial_root(1, key_map(&[&key]), &[&key], BASE_TIME + 10_000)
+            .unwrap();
+        let low_target = pub_v1.add_packaged_artifact(&low_pkg).unwrap();
+        pub_v1
+            .publish_metadata(
+                1,
+                1,
+                1,
+                vec![low_target.clone()],
+                &[&key],
+                BASE_TIME + 9_000,
+            )
+            .unwrap();
+
+        let pub_v2 = TufRepositoryPublisher::new(&repo_v2, trust_root_id.clone()).unwrap();
+        pub_v2
+            .publish_initial_root(1, key_map(&[&key]), &[&key], BASE_TIME + 10_000)
+            .unwrap();
+        let high_target = pub_v2.add_packaged_artifact(&high_pkg).unwrap();
+        pub_v2
+            .publish_metadata(
+                2,
+                2,
+                2,
+                vec![high_target.clone()],
+                &[&key],
+                BASE_TIME + 9_000,
+            )
+            .unwrap();
+
+        let project_ctx = project_context_scope(env.root_path().join("proj-b"));
+        let policy_epoch = PolicyEpoch::initial();
+        env.manager
+            .grant_store()
+            .grant(
+                &low_target.module_identity(),
+                &project_ctx,
+                readonly_caps,
+                policy_epoch,
+                None,
+            )
+            .unwrap();
+        env.manager
+            .grant_store()
+            .grant(
+                &high_target.module_identity(),
+                &project_ctx,
+                readwrite_caps,
+                policy_epoch,
+                None,
+            )
+            .unwrap();
+
+        let server = SwitchingTufHttpServer::start(repo_v1, repo_v2).await;
+        let bootstrap =
+            TufBootstrapRoot::from_signed_root(trust_root_id.clone(), root_signed, BASE_TIME)
+                .unwrap();
+        let tuf_cfg =
+            TufRemoteStoreConfig::new(trust_root_id, &server.base_url, bootstrap).unwrap();
+        let resolver = MultiStoreResolver::new(env.manager.grant_store().clone()).with_store(
+            ConfiguredStore::official_tuf("official", tuf_cfg, env.tuf_state.clone()),
+        );
+
+        let project_cfg = ProjectShadowingConfig {
+            state: oms_store::ProjectModuleState::Enabled,
+            pinned_store_alias: Some("official".to_owned()),
+            pinned_version: Some("0.1.0".to_owned()),
+            project_allowed_policy: readonly_policy,
+            candidate_policy_caps: readonly_policy,
+            allow_attenuated_fallback_on_disable: false,
+        };
+        let user_cfg = UserScopeConfig {
+            pinned_store_alias: None,
+            pinned_version: None,
+            allowed_policy_caps: readonly_policy,
+        };
+
+        let err = resolver
+            .install_resolved_module_at(
+                &env.manager,
+                "oms-store-test-tool",
+                &project_ctx,
+                policy_epoch,
+                &project_cfg,
+                &user_cfg,
+                BASE_TIME + 10,
+            )
+            .await
+            .expect_err("swapping resolved target for disallowed D_high must fail closed");
+        assert!(
+            matches!(
+                err,
+                StoreError::DigestMismatch { .. } | StoreError::TargetNotFound { .. }
+            ),
+            "expected DigestMismatch or TargetNotFound, got {err:?}"
+        );
+        assert!(
+            matches!(
+                env.manager
+                    .active_module("oms-store-test-tool", &project_ctx),
+                Err(StoreError::ModuleNotInstalled { .. })
+            ),
+            "disallowed target must never be activated"
+        );
+        server.shutdown().await;
+    }
+}

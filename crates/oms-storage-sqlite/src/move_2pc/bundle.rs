@@ -1,6 +1,6 @@
 //! The session snapshot that a move carries between nodes, and its digest.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oms_contracts::{
     BlobRef, BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt,
@@ -33,7 +33,7 @@ pub(super) enum SnapshotVersion {
     V1,
     /// Does not cover replay attachments, ID counters and the scopes of retention records.
     V2,
-    /// Covers every field of the bundle.
+    /// Covers every field of the bundle, including each blob's intrinsic scope grants.
     V3,
 }
 
@@ -42,6 +42,21 @@ impl SnapshotVersion {
     pub(super) const CURRENT: Self = Self::V3;
     /// Versions that only serve to recognize moves that an older build started.
     pub(super) const OUTDATED: [Self; 2] = [Self::V1, Self::V2];
+}
+
+/// Per-blob intrinsic scope grants carried by a frozen source snapshot or staged destination bundle.
+pub(super) type BlobScopeGrants = BTreeMap<String, BTreeSet<String>>;
+
+/// Extract canonical deduplicated per-blob scope grants from a bundle's blobs.
+pub(super) fn blob_scope_grants_from_blobs(blobs: &[SessionMoveBlob]) -> BlobScopeGrants {
+    let mut grants = BlobScopeGrants::new();
+    for blob in blobs {
+        let scopes = grants.entry(blob.blob_ref.as_str().to_owned()).or_default();
+        for scope in &blob.scopes {
+            scopes.insert(scope.clone());
+        }
+    }
+    grants
 }
 
 /// Content-addressed scoped blob carried inside a [`SessionMoveBundle`].
@@ -368,7 +383,10 @@ pub(super) fn compute_canonical_snapshot_digest(
         );
     }
 
-    // 6. Content-addressed scoped blobs (sorted by `blob_ref`, hashing both metadata and raw bytes).
+    // 6. Content-addressed scoped blobs (sorted by `blob_ref`, hashing metadata, intrinsic scope
+    //    grants, and raw bytes). Ambient cross-session `blob_scopes` rows added by unrelated
+    //    sessions are filtered out when recomputing from staged/frozen SQLite state, so mutating a
+    //    bundle's carried scopes always invalidates the digest.
     let mut sorted_blobs: Vec<&SessionMoveBlob> = blobs.iter().collect();
     sorted_blobs.sort_by(|left, right| left.blob_ref.as_str().cmp(right.blob_ref.as_str()));
     hash_u64(&mut hasher, sorted_blobs.len() as u64);

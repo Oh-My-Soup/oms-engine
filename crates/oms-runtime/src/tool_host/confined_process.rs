@@ -49,6 +49,8 @@ pub struct ConfinedRpcToolHandle {
     pub(super) stderr: Arc<StderrTail>,
     /// Severity of what the sandbox lets the process do without asking the host.
     pub(super) sandbox_severity: ApprovalSeverity,
+    /// Whether the OS sandbox directly exposes any read-only, read-write, or executable paths.
+    pub(super) sandbox_has_fs_access: bool,
 }
 
 #[expect(
@@ -108,6 +110,11 @@ impl ConfinedRpcToolHandle {
     /// Severity of what the sandbox lets the process do without asking the host.
     pub(crate) fn sandbox_severity(&self) -> ApprovalSeverity {
         self.sandbox_severity
+    }
+
+    /// Whether the OS sandbox directly exposes any filesystem paths to the process.
+    pub(crate) fn sandbox_has_fs_access(&self) -> bool {
+        self.sandbox_has_fs_access
     }
 
     /// Non-blocking check whether the confined subprocess is still alive.

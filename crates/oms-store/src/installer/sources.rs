@@ -10,8 +10,13 @@ use crate::{
     archive_limits::{MAX_ARCHIVE_BYTES, extract_limits},
     error::StoreError,
     oci::{OciArtifactRef, OciAuthAnchor, OciStoreClient},
-    trust::{StoreConfig, TrustedStoreRoot, current_target_triple},
-    tuf::{TufRemoteClient, TufRemoteStoreConfig, TufStateStore, validate_archive_with_kernel},
+    trust::{
+        SignedTargetEntry, StoreConfig, TrustedStoreRoot, current_target_triple, find_pinned_target,
+    },
+    tuf::{
+        TufRemoteClient, TufRemoteStoreConfig, TufStateStore, VerifiedTufTargetArtifact,
+        validate_archive_with_kernel,
+    },
 };
 
 impl StoreManager {
@@ -35,13 +40,56 @@ impl StoreManager {
         allow_ungranted_install_without_activation: bool,
         now_unix_secs: u64,
     ) -> Result<InstalledModule, StoreError> {
-        // ── Step 1: Full Verus-verified TUF update chain + bounded download + digest + ArchiveBudget ──
         let host_target = current_target_triple();
         let client = TufRemoteClient::new(config.clone(), tuf_state.clone())?;
-
         let verified_artifact = client
             .fetch_and_verify_target_at(module_id, version, &host_target, now_unix_secs)
             .await?;
+        self.install_verified_tuf_artifact(
+            verified_artifact,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+        )
+        .await
+    }
+
+    /// Install and activate the exact previously resolved [`SignedTargetEntry`] from a TUF remote
+    /// store, refusing any TOCTOU substitution of target triple, digest, or capabilities.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors install_from_tuf_remote_at with an exact pinned target"
+    )]
+    pub(crate) async fn install_pinned_tuf_target_at(
+        &self,
+        config: &TufRemoteStoreConfig,
+        tuf_state: &TufStateStore,
+        expected_target: &SignedTargetEntry,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+        now_unix_secs: u64,
+    ) -> Result<InstalledModule, StoreError> {
+        let client = TufRemoteClient::new(config.clone(), tuf_state.clone())?;
+        let verified_artifact = client
+            .fetch_and_verify_pinned_target_at(expected_target, now_unix_secs)
+            .await?;
+        self.install_verified_tuf_artifact(
+            verified_artifact,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+        )
+        .await
+    }
+
+    async fn install_verified_tuf_artifact(
+        &self,
+        verified_artifact: VerifiedTufTargetArtifact,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+    ) -> Result<InstalledModule, StoreError> {
         let target = verified_artifact.target;
 
         // ── Step 2: Trust-class & transport admission check ──
@@ -182,6 +230,46 @@ impl StoreManager {
             .resolve_target(module_id, version, &host_target)?
             .clone();
 
+        self.install_selected_local_target(
+            root,
+            target,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+        )
+        .await
+    }
+
+    /// Install and activate the exact previously resolved [`SignedTargetEntry`] from a local
+    /// signed store, refusing any TOCTOU substitution of target triple, digest, or capabilities.
+    pub(crate) async fn install_pinned_local_target(
+        &self,
+        root: &TrustedStoreRoot,
+        expected_target: &SignedTargetEntry,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+    ) -> Result<InstalledModule, StoreError> {
+        let verified_index = root.load_verified_index()?;
+        let target = find_pinned_target(&verified_index.index.targets, expected_target)?.clone();
+        self.install_selected_local_target(
+            root,
+            target,
+            context,
+            policy_epoch,
+            allow_ungranted_install_without_activation,
+        )
+        .await
+    }
+
+    async fn install_selected_local_target(
+        &self,
+        root: &TrustedStoreRoot,
+        target: SignedTargetEntry,
+        context: &ExecutionContextScope,
+        policy_epoch: PolicyEpoch,
+        allow_ungranted_install_without_activation: bool,
+    ) -> Result<InstalledModule, StoreError> {
         enforce_store_trust_and_transport(target.trust_class, target.transport)?;
 
         let identity = target.module_identity();

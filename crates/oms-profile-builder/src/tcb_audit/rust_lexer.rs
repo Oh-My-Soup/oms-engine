@@ -1,5 +1,17 @@
 //! Rust tokenizer with the literal and comment boundaries of rustc.
 
+/// Rust edition used when lexing source for TCB auditing.
+///
+/// Raw lifetimes (`'r#ident`) were introduced in Rust edition 2021. On earlier editions rustc
+/// splits `'r#ident` into `'r`, `#`, and `ident`, which could hide macro calls or directives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RustEdition {
+    /// Edition 2015, edition 2018, or any edition that cannot be confirmed to be 2021 or later.
+    Before2021,
+    /// Edition 2021 or later (`2021`, `2024`, ...).
+    Edition2021OrLater,
+}
+
 /// One token of Rust source. The tokenizer drops whitespace and comments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Token<'src> {
@@ -16,7 +28,7 @@ pub(super) enum Token<'src> {
 /// Split Rust source into tokens with the same literal and comment boundaries as rustc.
 ///
 /// Source that rustc could split differently is an error, because code could hide in the difference.
-pub(super) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, &'static str> {
+pub(super) fn tokenize(src: &str, edition: RustEdition) -> Result<Vec<Token<'_>>, &'static str> {
     let mut rest = skip_shebang(src)?;
     let mut tokens = Vec::new();
     loop {
@@ -24,7 +36,7 @@ pub(super) fn tokenize(src: &str) -> Result<Vec<Token<'_>>, &'static str> {
         if rest.is_empty() {
             return Ok(tokens);
         }
-        let (token, after) = next_token(rest)?;
+        let (token, after) = next_token(rest, edition)?;
         tokens.push(token);
         rest = after;
     }
@@ -87,7 +99,7 @@ fn skip_block_comment(mut body: &str) -> Result<&str, &'static str> {
 }
 
 /// Read the token at the start of `rest`, which must not be empty or start with trivia.
-fn next_token(rest: &str) -> Result<(Token<'_>, &str), &'static str> {
+fn next_token(rest: &str, edition: RustEdition) -> Result<(Token<'_>, &str), &'static str> {
     let word = word_prefix(rest);
     let after = rest.get(word.len()..).unwrap_or_default();
     if starts_with_digit(word) {
@@ -111,6 +123,11 @@ fn next_token(rest: &str) -> Result<(Token<'_>, &str), &'static str> {
             if let Some(end) = skip_char_literal(tail) {
                 return Ok(with_suffix(Token::Opaque, end));
             }
+            if word.is_empty() {
+                if let Some(after_raw) = tail.strip_prefix("r#") {
+                    return raw_lifetime_token(after_raw, edition);
+                }
+            }
             let lifetime = word_prefix(tail);
             let end = tail.get(lifetime.len()..).unwrap_or_default();
             if word == "b" || lifetime.is_empty() || end.starts_with('\'') {
@@ -127,6 +144,33 @@ fn next_token(rest: &str) -> Result<(Token<'_>, &str), &'static str> {
             after,
         )),
     }
+}
+
+/// Read a raw lifetime `'r#<ident>` (Edition 2021+), refusing every raw lifetime on earlier
+/// editions where rustc splits `'r#ident` into `'r`, `#`, and `ident`.
+fn raw_lifetime_token(
+    after_raw: &str,
+    edition: RustEdition,
+) -> Result<(Token<'_>, &str), &'static str> {
+    if edition == RustEdition::Before2021 {
+        return Err("raw lifetimes require Rust edition 2021 or later");
+    }
+    let name = word_prefix(after_raw);
+    if name.is_empty() || starts_with_digit(name) {
+        return Err("malformed raw lifetime");
+    }
+    let end = after_raw.get(name.len()..).unwrap_or_default();
+    if end.starts_with('\'') {
+        return Err("malformed character literal");
+    }
+    // Reject non-ASCII identifiers (where `word_prefix` does not validate Unicode XID_Continue
+    // boundaries) and string/character prefixes placed directly after `'r#...` with no separator.
+    if !name.is_ascii()
+        || (matches!(name, "r" | "br" | "cr" | "b" | "c") && end.starts_with(['"', '#', '\'']))
+    {
+        return Err("ambiguous raw lifetime");
+    }
+    Ok((Token::Opaque, end))
 }
 
 /// Read a raw identifier, or a raw string whose `prefix` is `r`, `br` or `cr`.
@@ -354,7 +398,8 @@ mod tests {
             "/* /* \" */ */",
         ] {
             let source = format!("m!({literal}); fn f() {{ unsafe {{}} }} // \" '");
-            let tokens = tokenize(&source).expect("tokenize literal");
+            let tokens =
+                tokenize(&source, RustEdition::Edition2021OrLater).expect("tokenize literal");
             assert!(contains_unsafe_keyword_token(&tokens), "{literal}");
         }
     }
@@ -363,11 +408,13 @@ mod tests {
     fn first_line_cannot_hide_the_code_after_it() {
         for first_line in ["#!/usr/bin/env \"", "\u{feff}#!/usr/bin/env r#\"", "#! '"] {
             let source = format!("{first_line}\nunsafe {{}}\n");
-            let tokens = tokenize(&source).expect("tokenize shebang source");
+            let tokens = tokenize(&source, RustEdition::Edition2021OrLater)
+                .expect("tokenize shebang source");
             assert!(contains_unsafe_keyword_token(&tokens), "{first_line}");
         }
         assert!(contains_crate_forbid_unsafe(
-            &tokenize("#!\n[forbid(unsafe_code)]").expect("tokenize attribute")
+            &tokenize("#!\n[forbid(unsafe_code)]", RustEdition::Edition2021OrLater)
+                .expect("tokenize attribute")
         ));
     }
 
@@ -383,9 +430,68 @@ mod tests {
             r#"cr"\""#,
             "#!/* c */[forbid(unsafe_code)]",
             "---\n\"\n---\n",
+            "'r#",
+            "'r#\"",
+            "'r##",
+            "'r#1",
+            "b'r#type",
+            "'r#type'x'",
+            r#"m!('r#r"\""); unsafe {} // ""#,
+            r##"m!('r#r#"a"); unsafe {} // "#"##,
+            r#"m!('r#br"\""); unsafe {} // ""#,
+            r#"m!('r#cr"\""); unsafe {} // ""#,
+            r#"m!('r#b"a"); unsafe {}"#,
+            r#"m!('r#c"a"); unsafe {}"#,
+            "m!('r#b'a'); unsafe {}",
+            "m!('r#caf\u{e9});",
         ] {
-            assert!(tokenize(source).is_err(), "{source}");
+            for edition in [RustEdition::Before2021, RustEdition::Edition2021OrLater] {
+                assert!(tokenize(source, edition).is_err(), "{edition:?} {source}");
+            }
         }
+
+        // Before edition 2021, every raw lifetime splits into `'r`, `#`, and an arbitrary ident
+        // (including crate-local macro names), so every raw lifetime must be refused.
+        for source in [
+            "fn f<'r#type>(input: &'r#type str) -> &'r#type str { input }",
+            "helper::rest!('r#load!{target});",
+            "m!('r#unsafe);",
+            "m!('r#unsafe_code);",
+            "m!('r#target);",
+            "m!('r#TARGET);",
+            "m!('r#concat_idents);",
+            "m!('r#decl_macro);",
+            "m!('r#macro_attr);",
+            "m!('r#macro_derive);",
+            "m!('r#macro_metavar_expr);",
+            "m!('r#macro_metavar_expr_concat);",
+        ] {
+            assert!(
+                tokenize(source, RustEdition::Before2021).is_err(),
+                "pre-2021 edition must reject raw lifetime in `{source}`"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_lifetimes_preserve_following_tokens_and_directives() {
+        let source = r#"
+#![forbid(unsafe_code)]
+#[path = "sub.rs"]
+pub fn with_raw_lifetime<'r#type, 'r#async>(input: &'r#type str) -> &'r#type str {
+    let _ = unsafe { input };
+    input
+}
+"#;
+        assert!(tokenize(source, RustEdition::Before2021).is_err());
+        let tokens = tokenize(source, RustEdition::Edition2021OrLater)
+            .expect("tokenize valid raw lifetimes");
+        assert!(contains_crate_forbid_unsafe(&tokens));
+        assert!(contains_unsafe_keyword_token(&tokens));
+        let directives =
+            crate::tcb_audit::source_directives::extract_include_and_path_directives(&tokens)
+                .expect("extract directives after raw lifetimes");
+        assert_eq!(directives, vec!["sub.rs"]);
     }
 
     #[test]
