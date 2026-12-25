@@ -254,7 +254,7 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         _ => "0.1.0".to_owned(),
     };
 
-    let crate_edition = resolve_crate_edition(crate_dir, &cargo_doc);
+    let crate_edition = resolve_crate_edition(&cargo_doc);
     let is_proc_macro = detect_proc_macro(&cargo_doc);
     let mut merkle_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     merkle_files.insert("Cargo.toml".to_owned(), cargo_toml_bytes);
@@ -579,9 +579,10 @@ pub fn hidden() { unsafe {} } // ");
             );
         }
 
-        // Workspace-inherited edition 2018 rejects raw lifetimes; workspace-inherited 2021 and
-        // explicit 2024 accept valid raw lifetimes.
-        for (workspace_edition, expect_ok) in [("2018", false), ("2021", true), ("2024", true)] {
+        // Workspace-inherited `edition.workspace = true` always fails closed for raw lifetimes
+        // (Cargo's `[workspace].exclude` can cause a different ancestor workspace to apply); only
+        // an explicit `[package].edition` >= 2021 in the crate's own manifest accepts them.
+        for workspace_edition in ["2018", "2021", "2024"] {
             let tmp = TempDir::new().expect("tempdir");
             let ws_root = tmp.path().join("ws");
             let crate_dir = ws_root.join("crates/member");
@@ -605,10 +606,33 @@ pub fn hidden() { unsafe {} } // ");
             .expect("write lib.rs");
 
             let outcome = audit_crate_tcb(&crate_dir);
-            assert_eq!(
+            assert!(
+                outcome.is_err(),
+                "workspace-inherited edition {workspace_edition} must fail closed for raw lifetimes, got {outcome:?}"
+            );
+        }
+
+        for explicit_edition in ["2021", "2024"] {
+            let tmp = TempDir::new().expect("tempdir");
+            let crate_dir = tmp.path().join("explicit");
+            fs::create_dir_all(crate_dir.join("src")).expect("mkdir src");
+            fs::write(
+                crate_dir.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"explicit\"\nversion = \"0.1.0\"\nedition = \"{explicit_edition}\"\n"
+                ),
+            )
+            .expect("write explicit Cargo.toml");
+            fs::write(
+                crate_dir.join("src/lib.rs"),
+                "#![forbid(unsafe_code)]\npub fn id<'r#type>(x: &'r#type str) -> &'r#type str { x }\n",
+            )
+            .expect("write lib.rs");
+
+            let outcome = audit_crate_tcb(&crate_dir);
+            assert!(
                 outcome.is_ok(),
-                expect_ok,
-                "workspace edition {workspace_edition}: got {outcome:?}"
+                "explicit edition {explicit_edition} should accept valid raw lifetimes, got {outcome:?}"
             );
         }
     }
