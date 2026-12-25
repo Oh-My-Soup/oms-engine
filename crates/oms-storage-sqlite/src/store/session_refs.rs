@@ -59,7 +59,7 @@ impl SqliteSessionStore {
         }
 
         let candidates = self.load_all_ref_candidates()?;
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = trimmed.to_lowercase();
 
         // Tier 1: Exact UUID match.
         if let Some(exact_uuid) = candidates

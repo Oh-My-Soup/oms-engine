@@ -11,10 +11,9 @@ use oms_kernel::KernelError;
 use oms_sdk::CancelSignal;
 
 use super::{
-    CompactionRequest, CompactionSummarizer, CompactionSummaryOutput, CompactionSummaryRequest,
-    SummaryTokenBudget,
+    CompactionRequest, CompactionSummaryOutput, CompactionSummaryRequest, SummaryTokenBudget,
     staging::estimate_message_tokens,
-    summarizer::{build_local_handoff_summary, truncate_utf8_bytes},
+    summarizer::{SummarizerBackend, build_local_handoff_summary, truncate_utf8_bytes},
 };
 use crate::{
     coordinator::session::{SessionCoordinator, now_unix_ms},
@@ -32,7 +31,7 @@ impl SessionCoordinator {
         retained: Vec<CanonicalMessage>,
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
         cancel: &CancelSignal,
     ) -> Result<(Vec<CanonicalMessage>, Option<CompactionSummaryOutput>), RuntimeError> {
         let Some(first_dropped) = dropped.first() else {

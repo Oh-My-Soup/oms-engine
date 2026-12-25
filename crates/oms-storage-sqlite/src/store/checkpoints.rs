@@ -186,4 +186,184 @@ impl SqliteSessionStore {
         }
         Ok(checkpoints)
     }
+
+    /// Delete a durable named checkpoint on `(fence.session_id, fence.branch_id)` under atomic
+    /// fenced CAS, returning `(deleted, new_revision)`.
+    pub fn delete_checkpoint(
+        &self,
+        fence: &StorageFence,
+        name: &str,
+    ) -> Result<(bool, u64), SdkError> {
+        self.delete_checkpoint_inner(fence, name, None)
+    }
+
+    /// Atomically delete a durable named checkpoint AND append `journal_entry` under a single
+    /// fenced CAS transaction, returning `(deleted, new_revision)`.
+    pub fn delete_checkpoint_with_journal(
+        &self,
+        fence: &StorageFence,
+        name: &str,
+        journal_entry: JournalEntry,
+    ) -> Result<(bool, u64), SdkError> {
+        if journal_entry.session_id != fence.session_id
+            || journal_entry.branch_id != fence.branch_id
+        {
+            return Err(SdkError::InvalidArgument(format!(
+                "journal entry ({}, {}) does not match storage fence ({}, {})",
+                journal_entry.session_id,
+                journal_entry.branch_id,
+                fence.session_id,
+                fence.branch_id
+            )));
+        }
+        self.delete_checkpoint_inner(fence, name, Some(journal_entry))
+    }
+
+    fn delete_checkpoint_inner(
+        &self,
+        fence: &StorageFence,
+        name: &str,
+        journal_entry: Option<JournalEntry>,
+    ) -> Result<(bool, u64), SdkError> {
+        let validated_name = validate_bounded_text("checkpoint name", name)?;
+        let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
+        let removed = tx
+            .execute(
+                "DELETE FROM session_checkpoints
+                 WHERE session_id = ?1 AND branch_id = ?2 AND name = ?3",
+                params![sid_i64, bid_i64, &validated_name],
+            )
+            .map_err(sqlite_err)?;
+        if removed > 0 {
+            if let Some(entry) = journal_entry {
+                insert_journal_entry_tx(&tx, entry)?;
+            }
+        }
+        tx.commit().map_err(sqlite_err)?;
+        Ok((removed > 0, new_rev))
+    }
+
+    /// Move an existing named checkpoint on `(fence.session_id, fence.branch_id)` to a new
+    /// canonical `entry_id` under atomic fenced CAS, returning `(checkpoint, new_revision)`.
+    ///
+    /// Fails closed with [`SdkError::NotFound`] if either the checkpoint name or `entry_id` does
+    /// not exist on `(fence.session_id, fence.branch_id)`.
+    pub fn move_checkpoint(
+        &self,
+        fence: &StorageFence,
+        name: &str,
+        entry_id: u64,
+    ) -> Result<(StoredCheckpoint, u64), SdkError> {
+        self.move_checkpoint_inner(fence, name, entry_id, None)
+    }
+
+    /// Atomically move an existing named checkpoint to `entry_id` AND append `journal_entry`
+    /// under a single fenced CAS transaction, returning `(checkpoint, new_revision)`.
+    pub fn move_checkpoint_with_journal(
+        &self,
+        fence: &StorageFence,
+        name: &str,
+        entry_id: u64,
+        journal_entry: JournalEntry,
+    ) -> Result<(StoredCheckpoint, u64), SdkError> {
+        if journal_entry.session_id != fence.session_id
+            || journal_entry.branch_id != fence.branch_id
+        {
+            return Err(SdkError::InvalidArgument(format!(
+                "journal entry ({}, {}) does not match storage fence ({}, {})",
+                journal_entry.session_id,
+                journal_entry.branch_id,
+                fence.session_id,
+                fence.branch_id
+            )));
+        }
+        self.move_checkpoint_inner(fence, name, entry_id, Some(journal_entry))
+    }
+
+    fn move_checkpoint_inner(
+        &self,
+        fence: &StorageFence,
+        name: &str,
+        entry_id: u64,
+        journal_entry: Option<JournalEntry>,
+    ) -> Result<(StoredCheckpoint, u64), SdkError> {
+        if entry_id == 0 {
+            return Err(SdkError::InvalidArgument(
+                "entry_id must be >= 1".to_owned(),
+            ));
+        }
+        let validated_name = validate_bounded_text("checkpoint name", name)?;
+        let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
+        let bid_i64 = u64_to_i64(fence.branch_id.as_u64(), "branch_id")?;
+        let entry_i64 = u64_to_i64(entry_id, "entry_id")?;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        let new_rev = check_and_bump_fence_tx(&tx, fence, true)?;
+
+        let entry_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM canonical_transcript
+                 WHERE session_id = ?1 AND branch_id = ?2 AND entry_id = ?3",
+                params![sid_i64, bid_i64, entry_i64],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if entry_exists.is_none() {
+            return Err(SdkError::NotFound(format!(
+                "entry {entry_id} not found on branch {} of session {}",
+                fence.branch_id, fence.session_id
+            )));
+        }
+
+        let created_at = now_unix_ms();
+        let updated = tx
+            .execute(
+                "UPDATE session_checkpoints
+                 SET entry_id = ?4, created_at = ?5
+                 WHERE session_id = ?1 AND branch_id = ?2 AND name = ?3",
+                params![
+                    sid_i64,
+                    bid_i64,
+                    &validated_name,
+                    entry_i64,
+                    u64_to_i64(created_at, "created_at")?
+                ],
+            )
+            .map_err(sqlite_err)?;
+        if updated == 0 {
+            return Err(SdkError::NotFound(format!(
+                "checkpoint `{validated_name}` not found on branch {} of session {}",
+                fence.branch_id, fence.session_id
+            )));
+        }
+
+        if let Some(entry) = journal_entry {
+            insert_journal_entry_tx(&tx, entry)?;
+        }
+
+        tx.commit().map_err(sqlite_err)?;
+        Ok((
+            StoredCheckpoint {
+                session_id: fence.session_id,
+                branch_id: fence.branch_id,
+                name: validated_name,
+                entry_id,
+                created_at_unix_ms: created_at,
+            },
+            new_rev,
+        ))
+    }
 }

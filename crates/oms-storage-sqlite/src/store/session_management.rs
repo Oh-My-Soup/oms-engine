@@ -119,13 +119,15 @@ impl SqliteSessionStore {
 
         let tombstone_uuid =
             session_uuid_opt.unwrap_or_else(|| deterministic_session_uuid(*session_id));
+        let was_moved_out = i64::from(move_state == MoveState::MovedOut);
         tx.execute(
-            "INSERT OR REPLACE INTO deleted_sessions (session_id, session_uuid, deleted_at)
-             VALUES (?1, ?2, ?3)",
+            "INSERT OR REPLACE INTO deleted_sessions (session_id, session_uuid, deleted_at, was_moved_out)
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 sid_i64,
                 tombstone_uuid,
-                u64_to_i64(now_unix_ms(), "deleted_at")?
+                u64_to_i64(now_unix_ms(), "deleted_at")?,
+                was_moved_out
             ],
         )
         .map_err(sqlite_err)?;
@@ -607,6 +609,31 @@ pub(crate) fn ensure_session_not_deleted_tx(
         .optional()
         .map_err(sqlite_err)?;
     if deleted.is_some() {
+        return Err(SdkError::FenceConflict(format!(
+            "session {session_id} was previously deleted and its ID cannot be reused"
+        )));
+    }
+    Ok(())
+}
+
+/// Fail closed for an inbound 2PC move if `session_id` was locally deleted while NOT in
+/// `MovedOut`. If the deleted row had `was_moved_out == 1`, a newer move returning the session
+/// back to this node is permitted (delayed prepares of the older move are already blocked by
+/// `session_move_tx_history`).
+pub(crate) fn ensure_session_not_deleted_for_move_in_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+) -> Result<(), SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let was_moved_out: Option<i64> = tx
+        .query_row(
+            "SELECT was_moved_out FROM deleted_sessions WHERE session_id = ?1",
+            params![session_id_i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    if was_moved_out == Some(0) {
         return Err(SdkError::FenceConflict(format!(
             "session {session_id} was previously deleted and its ID cannot be reused"
         )));

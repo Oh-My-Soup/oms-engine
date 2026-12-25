@@ -1430,4 +1430,73 @@ async fn delete_session_records_tombstone_preserves_move_history_and_never_reuse
         Err(SessionMoveError::Storage(SdkError::FenceConflict(_)))
     ));
     assert!(dest.allocate_session_id().unwrap().as_u64() >= 89);
+
+    // Deleting a `MovedOut` stub on `source` MUST still allow a newer move returning that session
+    // back to `source`, while still blocking local `create_session` reuse and old tx replays!
+    let return_sid = create_test_session(&source, 91);
+    append_text_entry(
+        &source,
+        return_sid,
+        MAIN_BRANCH,
+        1,
+        MessageRole::User,
+        "roundtrip",
+    )
+    .await;
+    let tx_out = coordinator
+        .reserve_next_move_tx(return_sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        tx_out,
+        return_sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        EngineId::new(22),
+    )
+    .unwrap();
+    source.delete_session(&return_sid).unwrap();
+
+    // Local `create_session` for `return_sid` on `source` is still refused while absent.
+    assert!(matches!(
+        source.create_session(
+            SessionHeader {
+                session_id: return_sid,
+                active_branch_id: MAIN_BRANCH,
+                revision: 0,
+                lease_holder: EngineId::new(1),
+                lease_epoch: LeaseEpoch::new(1),
+                context_scope: ExecutionContextScope::UserGlobal,
+                schema_version: Version::new(0, 1, 0),
+                created_at_unix_ms: 1,
+                updated_at_unix_ms: 1,
+            },
+            EngineId::new(1),
+            LeaseEpoch::new(1),
+        ),
+        Err(SdkError::FenceConflict(_))
+    ));
+
+    // Moving `return_sid` back from `dest` to `source` under a newer tx succeeds!
+    let tx_back = coordinator
+        .reserve_next_move_tx(return_sid, NodeId::new(2), NodeId::new(1))
+        .unwrap();
+    execute_two_phase_session_move(
+        &coordinator,
+        &dest,
+        &source,
+        tx_back,
+        return_sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        EngineId::new(11),
+    )
+    .unwrap();
+    let returned = source
+        .load_transcript(return_sid, MAIN_BRANCH)
+        .await
+        .unwrap();
+    assert_eq!(returned.len(), 1);
 }

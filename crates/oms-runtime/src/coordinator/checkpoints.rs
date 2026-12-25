@@ -5,7 +5,6 @@ use oms_contracts::{
     BranchId, EffectLifecycleState, EngineEvent, ExecutionContextScope, SessionId,
 };
 use oms_kernel::KernelError;
-use oms_memory_local::PromptPlanner;
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::ResetBoundary;
 use serde_json::json;
@@ -91,39 +90,102 @@ impl SessionCoordinator {
         )?;
 
         let validated_for_store = validated.clone();
-        let session_id = self.session_id;
-        let branch_id = self.branch_id;
-        let fence = self.storage_fence();
-        let store = self.store.clone();
-        self.needs_reconciliation = true;
-        let (stored_checkpoint, new_rev) = match tokio::task::spawn_blocking(move || {
-            store.create_checkpoint_with_journal(
-                &fence,
-                &validated_for_store,
-                entry_id,
-                journal_entry,
-            )
-        })
-        .await
-        .map_err(|err| RuntimeError::Internal(format!("checkpoint create task failed: {err}")))
-        {
-            Ok(Ok(res)) => res,
-            Ok(Err(sdk_err)) => {
-                if !matches!(sdk_err, SdkError::Internal(_)) {
-                    self.needs_reconciliation = false;
-                }
-                return Err(RuntimeError::from(sdk_err));
-            }
-            Err(err) => return Err(err),
-        };
-        self.observed_rev = new_rev;
-        self.needs_reconciliation = false;
+        let stored_checkpoint = self
+            .change_session(move |store, fence| {
+                store.create_checkpoint_with_journal(
+                    fence,
+                    &validated_for_store,
+                    entry_id,
+                    journal_entry,
+                )
+            })
+            .await?;
 
         Ok(CheckpointRecord {
             name: validated,
-            session_id,
-            branch_id,
-            entry_id,
+            session_id: stored_checkpoint.session_id,
+            branch_id: stored_checkpoint.branch_id,
+            entry_id: stored_checkpoint.entry_id,
+            created_at_unix_ms: stored_checkpoint.created_at_unix_ms,
+        })
+    }
+
+    /// Delete a durable named checkpoint on the active branch. Returns `true` if a checkpoint
+    /// with `name` existed and was removed.
+    pub async fn delete_checkpoint(&mut self, name: &str) -> Result<bool, RuntimeError> {
+        self.reconcile_interrupted_run().await?;
+        let redacted_name = self.redact_str(name);
+        let validated = validate_checkpoint_name(&redacted_name)?;
+        let turn_id = self
+            .transcript
+            .last()
+            .map_or(self.next_turn_id, |msg| msg.turn_id);
+        let journal_entry = self.make_journal_entry(
+            turn_id,
+            None,
+            None,
+            EffectLifecycleState::Recorded,
+            json!({
+                "kind": "checkpoint_deleted",
+                "checkpoint_name": validated,
+            }),
+        )?;
+        self.change_session(move |store, fence| {
+            store.delete_checkpoint_with_journal(fence, &validated, journal_entry)
+        })
+        .await
+    }
+
+    /// Move an existing named checkpoint on the active branch to `entry_id`.
+    pub async fn move_checkpoint(
+        &mut self,
+        name: &str,
+        entry_id: u64,
+    ) -> Result<CheckpointRecord, RuntimeError> {
+        self.reconcile_interrupted_run().await?;
+        let redacted_name = self.redact_str(name);
+        let validated = validate_checkpoint_name(&redacted_name)?;
+        if !self.transcript.iter().any(|msg| msg.entry_id == entry_id) {
+            return Err(RuntimeError::Sdk(SdkError::NotFound(format!(
+                "transcript entry {entry_id} not found on branch {}",
+                self.branch_id.as_u64()
+            ))));
+        }
+
+        let turn_id = self
+            .transcript
+            .iter()
+            .find(|msg| msg.entry_id == entry_id)
+            .map_or(self.next_turn_id, |msg| msg.turn_id);
+        let journal_entry = self.make_journal_entry(
+            turn_id,
+            None,
+            None,
+            EffectLifecycleState::Recorded,
+            json!({
+                "kind": "checkpoint_moved",
+                "checkpoint_name": validated,
+                "entry_id": entry_id,
+            }),
+        )?;
+
+        let validated_for_store = validated.clone();
+        let stored_checkpoint = self
+            .change_session(move |store, fence| {
+                store.move_checkpoint_with_journal(
+                    fence,
+                    &validated_for_store,
+                    entry_id,
+                    journal_entry,
+                )
+            })
+            .await?;
+
+        Ok(CheckpointRecord {
+            name: validated,
+            session_id: stored_checkpoint.session_id,
+            branch_id: stored_checkpoint.branch_id,
+            entry_id: stored_checkpoint.entry_id,
             created_at_unix_ms: stored_checkpoint.created_at_unix_ms,
         })
     }
@@ -186,27 +248,18 @@ impl SessionCoordinator {
         let previous_branch_id = self.branch_id;
         let trigger = reason.map_or_else(|| "rewind".to_owned(), |raw| self.redact_str(raw));
 
-        let store = self.store.clone();
-        let fence = self.storage_fence();
-        self.needs_reconciliation = true;
-        let (new_branch_id, rev_after_branch) = tokio::task::spawn_blocking(move || {
-            store.branch_from_entry(&fence, entry_id, Some(&trigger))
-        })
-        .await
-        .map_err(|err| RuntimeError::Internal(format!("rewind branch task failed: {err}")))??;
-        self.observed_rev = rev_after_branch;
+        let new_branch_id = self
+            .change_session(move |store, fence| {
+                store.branch_from_entry(fence, entry_id, Some(&trigger))
+            })
+            .await?;
 
-        let mut activate_fence = self.storage_fence();
-        activate_fence.branch_id = new_branch_id;
-        let store = self.store.clone();
-        let rev_after_activate =
-            tokio::task::spawn_blocking(move || store.activate_branch(&activate_fence))
-                .await
-                .map_err(|err| {
-                    RuntimeError::Internal(format!("rewind activate task failed: {err}"))
-                })??;
-        self.observed_rev = rev_after_activate;
-        self.needs_reconciliation = false;
+        self.change_session(move |store, fence| {
+            let mut activate_fence = fence.clone();
+            activate_fence.branch_id = new_branch_id;
+            Ok(((), store.activate_branch(&activate_fence)?))
+        })
+        .await?;
 
         // Switch coordinator state cleanly onto `new_branch_id` and reload its canonical prefix.
         self.branch_id = new_branch_id;
@@ -256,13 +309,7 @@ impl SessionCoordinator {
             .latest_reset_boundary(&self.session_id, &new_branch_id)?
             .map_or(0, |boundary| boundary.after_entry_id);
         self.restore_compaction_epoch(&journal, self.context_reset_after_entry_id);
-
-        let mut cfg = self.planner.config().clone();
-        cfg.cache_epoch = cfg
-            .cache_epoch
-            .checked_add(1)
-            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
-        self.planner = PromptPlanner::new(cfg);
+        self.bump_planner_cache_epoch()?;
 
         publish_event(
             &self.event_tx,
@@ -285,39 +332,17 @@ impl SessionCoordinator {
     /// Insert a durable in-place context-reset boundary (`/clear`) on the active branch without
     /// destroying prior canonical audit rows, clearing the active provider context window.
     pub async fn clear_context(&mut self, reason: &str) -> Result<ResetBoundary, RuntimeError> {
-        self.reconcile_interrupted_run().await?;
         let redacted_reason = self.redact_str(reason);
-        let fence = self.storage_fence();
-        let store = self.store.clone();
-        self.needs_reconciliation = true;
-        let (boundary, new_rev) = match tokio::task::spawn_blocking(move || {
-            store.insert_reset_boundary(&fence, &redacted_reason)
-        })
-        .await
-        .map_err(|err| RuntimeError::Internal(format!("clear_context task failed: {err}")))
-        {
-            Ok(Ok(res)) => res,
-            Ok(Err(sdk_err)) => {
-                if !matches!(sdk_err, SdkError::Internal(_)) {
-                    self.needs_reconciliation = false;
-                }
-                return Err(RuntimeError::from(sdk_err));
-            }
-            Err(err) => return Err(err),
-        };
-        self.observed_rev = new_rev;
-        self.needs_reconciliation = false;
+        let boundary = self
+            .change_session(move |store, fence| {
+                store.insert_reset_boundary(fence, &redacted_reason)
+            })
+            .await?;
 
         self.context_reset_after_entry_id = boundary.after_entry_id;
         self.active_compacted_transcript = None;
         self.continuation = None;
-
-        let mut cfg = self.planner.config().clone();
-        cfg.cache_epoch = cfg
-            .cache_epoch
-            .checked_add(1)
-            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
-        self.planner = PromptPlanner::new(cfg);
+        self.bump_planner_cache_epoch()?;
 
         // Emit a lightweight audit warning/notification without fabricating transcript rows.
         publish_event(

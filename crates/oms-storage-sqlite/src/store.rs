@@ -51,6 +51,7 @@ pub use checkpoints::StoredCheckpoint;
 pub(crate) use database_file::{harden_sqlite_db_files, prepare_private_sqlite_path};
 pub use effect_step::{EffectStepCommit, ReceiptDeliveryUpdate};
 pub use exchange_commit::GroupedExchangeCommit;
+pub use exchange_cut::assign_atomic_exchange_groups;
 pub use fork::{SessionForkDetails, SessionForkLineage};
 pub use id_counters::SessionIdCounters;
 pub(crate) use id_counters::{
@@ -69,9 +70,11 @@ pub(crate) use replay_attachments::{
     insert_replay_attachment_tx, load_replay_attachment_rows_conn,
 };
 pub use retention::ScopedRetentionRecord;
-pub(crate) use session_management::ensure_session_not_deleted_tx;
 pub use session_management::{
     DeletedSessionReport, EntryLabel, MAX_SESSION_LABEL_BYTES, ResetBoundary,
+};
+pub(crate) use session_management::{
+    ensure_session_not_deleted_for_move_in_tx, ensure_session_not_deleted_tx,
 };
 pub use session_refs::{SessionRefCandidate, SessionRefError};
 pub use session_summaries::{BranchSummary, SessionSummary};

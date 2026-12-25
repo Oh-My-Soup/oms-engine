@@ -598,3 +598,166 @@ async fn symlinked_oms_state_dir_and_targeted_hidden_missing_and_unreadable_sear
         );
     }
 }
+
+#[tokio::test]
+async fn system_home_protection_refuses_all_shared_and_program_oms_data_and_config_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let policy = RootRegistrationPolicy::with_system_home_protection().unwrap();
+    // Verify the system policy explicitly covers all 3 canonical directory names (`oms`,
+    // `oms-v2`, `oms-next`) under every resolved config_home/data_home base.
+    for base in [
+        oms_platform_user::config_home(),
+        oms_platform_user::data_home(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for dir_name in oms_platform_user::oms_dir_names() {
+            let expected = base.join(dir_name);
+            assert!(
+                policy.protected_data_dirs.contains(&expected),
+                "system policy must protect `{}`",
+                expected.display()
+            );
+        }
+    }
+
+    // Exercise actual refusal of `oms`, `oms-v2`, and `oms-next` under synthetic XDG homes.
+    let home = tmp.path().join("home");
+    let config_home = home.join(".config");
+    let data_home = home.join(".local/share");
+    let mut synthetic_policy = RootRegistrationPolicy::with_protected_home_dir(&home);
+    for base in [&config_home, &data_home] {
+        for dir_name in oms_platform_user::oms_dir_names() {
+            let dir = base.join(dir_name);
+            fs::create_dir_all(&dir).unwrap();
+            synthetic_policy = synthetic_policy.with_protected_data_dir(&dir);
+        }
+    }
+
+    let broker = ConfinedFsCapBroker::new(LiveEpochFence::initial());
+    for base in [&config_home, &data_home] {
+        for dir_name in oms_platform_user::oms_dir_names() {
+            let candidate = base.join(dir_name);
+            let err = broker
+                .register_workspace_root(&candidate, &synthetic_policy)
+                .unwrap_err();
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "registering protected OMS dir `{}` must be denied, got {err:?}",
+                candidate.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fs_grep_counts_oversized_files_ignores_gitignore_warnings_handles_unicode_and_long_lines()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+
+    // Invalid .gitignore rule must NOT inflate `skipped_entries` (no file was skipped!).
+    fs::write(ws.join(".gitignore"), "[unclosed-bracket\n").unwrap();
+    // Oversized file (128 bytes when max_file_bytes = 64).
+    fs::write(ws.join("big.txt"), format!("needle {}\n", "x".repeat(120))).unwrap();
+    // Unicode case-insensitive line where lowercase length differs (İ U+0130 is 2 bytes;
+    // `to_lowercase()` expands it to `i\u{0307}` = 3 bytes, which previously shifted `column`!).
+    let unicode_line = "İ_prefix_NEEDLE_suffix";
+    fs::write(ws.join("unicode.txt"), format!("{unicode_line}\n")).unwrap();
+    // Match past byte 2,048 on a single long line must slice around the match!
+    let long_prefix = "a".repeat(2_500);
+    let long_line = format!("{long_prefix}FAR_NEEDLE_END");
+    fs::write(ws.join("long.txt"), format!("{long_line}\n")).unwrap();
+
+    let fence = LiveEpochFence::initial();
+    let broker = ConfinedFsCapBroker::new(fence.clone());
+    let policy = RootRegistrationPolicy::with_protected_home_dir(&home);
+    let ws_handle = broker.register_workspace_root(&ws, &policy).unwrap();
+    let live = fence.current();
+
+    // 1. Single-file grep against an oversized file reports `skipped_entries == 1`!
+    let single_big = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::parse("big.txt").unwrap(),
+            pattern: "needle".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: None,
+            max_matches: 16,
+            max_file_bytes: Some(64),
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(single_big.files_scanned, 0);
+    assert_eq!(single_big.skipped_entries, 1);
+
+    // 2. Directory grep skips `big.txt` (1), ignores `.gitignore` invalid-rule warning (0),
+    //    and reports exact byte column in `unicode.txt`!
+    let walk_unicode = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle: ws_handle.clone(),
+            relative_path: RelativeResourcePath::root(),
+            pattern: "needle".to_owned(),
+            regex: false,
+            case_insensitive: true,
+            path_glob: Some("*.txt".to_owned()),
+            max_matches: 16,
+            max_file_bytes: Some(64),
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    // Both `big.txt` (128 bytes) and `long.txt` (>2500 bytes) exceeded 64 bytes -> skipped == 2.
+    assert_eq!(walk_unicode.skipped_entries, 2);
+    assert_eq!(walk_unicode.matches.len(), 1);
+    let hit = &walk_unicode.matches[0];
+    assert_eq!(hit.relative_path.as_str(), "unicode.txt");
+    let expected_col = unicode_line.find("NEEDLE").unwrap();
+    assert_eq!(hit.column, Some(u32::try_from(expected_col).unwrap()));
+    assert!(
+        hit.line_text
+            .get(expected_col..)
+            .unwrap()
+            .starts_with("NEEDLE")
+    );
+
+    // 3. Long line (>2048 bytes before match) slices around the match with valid adjusted column!
+    let long_resp = broker
+        .fs_grep(HostFsGrepRequest {
+            root_handle: ws_handle,
+            relative_path: RelativeResourcePath::parse("long.txt").unwrap(),
+            pattern: "FAR_NEEDLE_END".to_owned(),
+            regex: false,
+            case_insensitive: false,
+            path_glob: None,
+            max_matches: 16,
+            max_file_bytes: Some(8_192),
+            lease_epoch: live.lease_epoch,
+            policy_epoch: live.policy_epoch,
+            capability_epoch: live.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(long_resp.matches.len(), 1);
+    let long_hit = &long_resp.matches[0];
+    let col = long_hit.column.unwrap() as usize;
+    assert!(
+        long_hit
+            .line_text
+            .get(col..)
+            .unwrap()
+            .starts_with("FAR_NEEDLE_END"),
+        "long line slice must contain the match at `column`: col={col}, text={}",
+        long_hit.line_text
+    );
+}

@@ -39,9 +39,9 @@ use oms_runtime::{
     AutoApproveTrustedChannel, CompactionPolicyConfig, CompactionRequest, CompactionSummarizer,
     CompactionSummaryOutput, CompactionSummaryRequest, FallbackTarget, HandoffCompactionContext,
     HandoffCompactionDecision, HandoffCompactionHook, LocalHandoffSummarizer,
-    ProviderCompactionSummarizer, RetryDelayMode, RetryFallbackChain, RuntimeError,
-    SessionCoordinator, SessionCoordinatorConfig, SummaryTokenBudget, ToolRegistry,
-    is_context_overflow_error, is_retryable_provider_error, seal_envelope,
+    ProviderCompactionSummarizer, RetryFallbackChain, RuntimeError, SessionCoordinator,
+    SessionCoordinatorConfig, SummaryTokenBudget, ToolRegistry, is_context_overflow_error,
+    is_fallback_eligible_provider_error, is_retryable_provider_error, seal_envelope,
 };
 use oms_sdk::{CancelSignal, Provider, SdkError, SessionStore, Tool, ToolExecutionContext};
 use oms_security_runtime::{ProtectedSecret, StreamingLiteralRedactor};
@@ -287,12 +287,9 @@ async fn provider_compaction_summarizer_and_handoff_hook_redact_and_enforce_veto
     });
 
     let summarizer = Arc::new(
-        ProviderCompactionSummarizer::new(
-            Arc::clone(&summary_provider) as Arc<dyn Provider>,
-            base_config(1).authorization_domain,
-        )
-        .with_model_override("summary-model")
-        .with_redactor(redactor.clone()),
+        ProviderCompactionSummarizer::new(Arc::clone(&summary_provider) as Arc<dyn Provider>)
+            .with_model_override("summary-model")
+            .with_redactor(redactor.clone()),
     );
 
     let mut coord = SessionCoordinator::builder(
@@ -301,7 +298,7 @@ async fn provider_compaction_summarizer_and_handoff_hook_redact_and_enforce_veto
         Arc::clone(&main_provider) as Arc<dyn Provider>,
     )
     .with_redactor(redactor)
-    .with_compaction_summarizer(summarizer)
+    .with_provider_compaction_strategy(summarizer)
     .with_handoff_compaction_hook(Arc::clone(&hook) as Arc<dyn HandoffCompactionHook>)
     .create_session()
     .await
@@ -521,13 +518,16 @@ async fn retry_controller_and_fallback_chain_retry_pre_delta_and_refuse_retry_af
         SdkError::TimedOut("mid-stream disconnect".to_owned()),
     );
 
-    let chain = RetryFallbackChain::new(RetryPolicy::default().with_max_attempts(2))
-        .with_fallback(FallbackTarget::new(
-            "fallback-model-v2",
-            Arc::clone(&fallback) as Arc<dyn Provider>,
-        ))
-        .unwrap()
-        .with_delay_mode(RetryDelayMode::NoDelay);
+    let chain = RetryFallbackChain::new(
+        RetryPolicy::default()
+            .with_max_attempts(2)
+            .with_base_delay(Duration::ZERO),
+    )
+    .with_fallback(FallbackTarget::new(
+        "fallback-model-v2",
+        Arc::clone(&fallback) as Arc<dyn Provider>,
+    ))
+    .unwrap();
 
     let mut coord = SessionCoordinator::builder(
         base_config(5),
@@ -960,7 +960,13 @@ async fn compaction_summarization_honors_cancel_signal_and_summary_timeout() {
         store.clone(),
         Arc::clone(&provider_b) as Arc<dyn Provider>,
     )
-    .with_provider_compaction_summarizer(Some(hanging_sum as Arc<dyn Provider>), None)
+    .with_provider_compaction_summarizer(
+        Some(FallbackTarget::new(
+            "hanging-summary-model",
+            hanging_sum as Arc<dyn Provider>,
+        )),
+        None,
+    )
     .with_compaction_policy(timeout_policy)
     .unwrap()
     .create_session()
@@ -1027,8 +1033,11 @@ async fn provider_compaction_summary_journals_frozen_plan_fresh_ids_and_accounts
         Arc::clone(&main_provider) as Arc<dyn Provider>,
     )
     .with_provider_compaction_summarizer(
-        Some(Arc::clone(&summary_provider) as Arc<dyn Provider>),
-        Some("summary-fast-model".to_owned()),
+        Some(FallbackTarget::new(
+            "summary-fast-model",
+            Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        )),
+        None,
     )
     .with_compaction_policy(policy)
     .unwrap()
@@ -1124,14 +1133,14 @@ async fn structured_provider_errors_avoid_text_scraping_and_respect_retry_after_
     let chain = RetryFallbackChain::new(
         RetryPolicy::default()
             .with_max_attempts(3)
+            .with_base_delay(Duration::ZERO)
             .with_max_delay(Duration::from_secs(10)),
     )
     .with_fallback(FallbackTarget::new(
         "fallback-model",
         Arc::clone(&fallback) as Arc<dyn Provider>,
     ))
-    .unwrap()
-    .with_delay_mode(RetryDelayMode::NoDelay);
+    .unwrap();
 
     let mut coord = SessionCoordinator::builder(
         base_config(14),
@@ -1291,4 +1300,408 @@ fn seal_envelope_binds_non_default_model_request_options_into_plan_digest() {
         "changing service_tier must change plan_digest"
     );
     let _ = EffectId::new(1);
+}
+
+#[tokio::test]
+async fn empty_provider_compaction_summary_records_failure_usage_and_unblocks_rewind() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let main_provider = ScriptedProvider::new("empty-sum-main");
+    let summary_provider = ScriptedProvider::new("empty-sum-prov");
+
+    main_provider.push_text(&"long context payload ".repeat(45));
+    main_provider.push_text("main turn succeeds despite failed pre-turn compaction");
+    summary_provider.push_action(|_plan, _tx| {
+        Ok(ProviderTurnResult {
+            response_id: Some("empty-sum-resp".to_owned()),
+            assistant_content: vec![ContentBlock::Text {
+                text: "   ".to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            finish_reason: ProviderFinishReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 91,
+                output_tokens: 4,
+                cached_input_tokens: 12,
+                reasoning_tokens: 0,
+            },
+            replay_attachments: Vec::new(),
+            continuation: None,
+        })
+    });
+
+    let policy = CompactionPolicyConfig {
+        auto_enabled: true,
+        threshold_ratio: 0.60,
+        reserve_tokens: 30,
+        context_window_tokens: Some(320),
+        default_mode: CompactionMode::Handoff,
+        ..CompactionPolicyConfig::default()
+    };
+
+    let mut coord = SessionCoordinator::builder(
+        base_config(21),
+        store.clone(),
+        Arc::clone(&main_provider) as Arc<dyn Provider>,
+    )
+    .with_provider_compaction_summarizer(
+        Some(FallbackTarget::new(
+            "summary-model",
+            Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        )),
+        None,
+    )
+    .with_compaction_policy(policy)
+    .unwrap()
+    .create_session()
+    .await
+    .unwrap();
+
+    coord.run_turn("first heavy turn").await.unwrap();
+    // Pre-turn compaction fails because summary text is empty, while the turn itself proceeds!
+    let turn2 = coord.run_turn("second turn").await.unwrap();
+    assert_eq!(
+        turn2.final_text,
+        "main turn succeeds despite failed pre-turn compaction"
+    );
+
+    // 1. Journal MUST have NO open `DispatchCommitted` left in `load_pending_dispatches`!
+    let pending = store.load_pending_dispatches(SessionId::new(21)).unwrap();
+    assert!(
+        pending.is_empty(),
+        "empty summary failure must record a terminal journal outcome; pending={pending:?}"
+    );
+
+    // 2. Journal MUST record `compaction_summary_error` (NOT `side_question_error`) WITH billed usage!
+    let journal = store.load_journal(SessionId::new(21)).await.unwrap();
+    let failure = journal
+        .iter()
+        .find(|entry| entry.payload_json["kind"] == json!("compaction_summary_error"))
+        .expect("compaction_summary_error journal entry must exist");
+    assert_eq!(failure.payload_json["usage"]["input_tokens"], json!(91));
+    assert_eq!(failure.payload_json["usage"]["output_tokens"], json!(4));
+    assert!(
+        !journal
+            .iter()
+            .any(|entry| entry.payload_json["kind"] == json!("side_question_error")),
+        "compaction summary failure must not masquerade as side_question_error"
+    );
+
+    // 3. Rewinding right after MUST succeed (previously failed with "has unfinished work")!
+    let rewound = coord
+        .rewind_to_entry(2, Some("after-empty-summary"))
+        .await
+        .unwrap();
+    assert_eq!(rewound.rewound_to_entry_id, 2);
+}
+
+#[tokio::test]
+async fn side_question_enforces_cancel_timeout_and_records_token_usage() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new("btw-usage-prov");
+    provider.push_text("initial turn reply");
+    provider.push_action(|_plan, _tx| {
+        Ok(ProviderTurnResult {
+            response_id: Some("btw-resp-1".to_owned()),
+            assistant_content: vec![ContentBlock::Text {
+                text: "side answer".to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            finish_reason: ProviderFinishReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 55,
+                output_tokens: 17,
+                cached_input_tokens: 3,
+                reasoning_tokens: 2,
+            },
+            replay_attachments: Vec::new(),
+            continuation: None,
+        })
+    });
+
+    let mut coord = SessionCoordinator::builder(
+        base_config(22),
+        store.clone(),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("hello").await.unwrap();
+
+    // 1. Pre-cancelled signal fails cleanly before provider I/O.
+    let (cancel_tx, cancel_sig) = CancelSignal::channel();
+    cancel_tx.send(true).unwrap();
+    assert!(matches!(
+        coord
+            .run_side_question_cancellable("cancelled btw", cancel_sig)
+            .await,
+        Err(RuntimeError::Cancelled)
+    ));
+
+    // 2. Normal side question records token usage in `side_question_completed`.
+    let answer = coord.run_side_question("quick question").await.unwrap();
+    assert_eq!(answer, "side answer");
+    let journal = store.load_journal(SessionId::new(22)).await.unwrap();
+    let completed = journal
+        .iter()
+        .find(|entry| entry.payload_json["kind"] == json!("side_question_completed"))
+        .expect("side_question_completed entry must exist");
+    assert_eq!(completed.payload_json["usage"]["input_tokens"], json!(55));
+    assert_eq!(completed.payload_json["usage"]["output_tokens"], json!(17));
+
+    // 3. Hung side question hits `summary_timeout` cleanly and leaves zero pending dispatches.
+    let hanging = Arc::new(HangingProvider {
+        id: "hanging-btw".to_owned(),
+    });
+    let mut coord_timeout =
+        SessionCoordinator::builder(base_config(23), store.clone(), hanging as Arc<dyn Provider>)
+            .with_compaction_policy(CompactionPolicyConfig {
+                summary_timeout: Duration::from_millis(30),
+                ..CompactionPolicyConfig::default()
+            })
+            .unwrap()
+            .create_session()
+            .await
+            .unwrap();
+    let timed_out = coord_timeout
+        .run_side_question("will hang")
+        .await
+        .expect_err("hung /btw must time out");
+    assert!(matches!(
+        timed_out,
+        RuntimeError::Sdk(SdkError::TimedOut(_))
+    ));
+    assert_eq!(
+        store
+            .load_pending_dispatches(SessionId::new(23))
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn post_turn_auto_compaction_accounts_summary_usage_in_turn_summary() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let main_provider = ScriptedProvider::new("post-turn-main");
+    let summary_provider = ScriptedProvider::new("post-turn-sum");
+
+    // Turn 1 stays under threshold; Turn 2 returns high usage (250 + 60 = 310 >= trigger) so
+    // post-turn auto-compaction fires right after adopting the final answer!
+    main_provider.push_text("short reply one");
+    main_provider.push_action(|_plan, _tx| {
+        Ok(ProviderTurnResult {
+            response_id: Some("main-turn-2".to_owned()),
+            assistant_content: vec![ContentBlock::Text {
+                text: "second reply pushing context over post-turn threshold".to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            finish_reason: ProviderFinishReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 250,
+                output_tokens: 60,
+                cached_input_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            replay_attachments: Vec::new(),
+            continuation: None,
+        })
+    });
+    summary_provider.push_action(|_plan, _tx| {
+        Ok(ProviderTurnResult {
+            response_id: Some("post-turn-sum-1".to_owned()),
+            assistant_content: vec![ContentBlock::Text {
+                text: "Post-turn summary".to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            finish_reason: ProviderFinishReason::Stop,
+            usage: TokenUsage {
+                input_tokens: 44,
+                output_tokens: 19,
+                cached_input_tokens: 6,
+                reasoning_tokens: 3,
+            },
+            replay_attachments: Vec::new(),
+            continuation: None,
+        })
+    });
+
+    let policy = CompactionPolicyConfig {
+        auto_enabled: true,
+        threshold_ratio: 0.75,
+        reserve_tokens: 50,
+        context_window_tokens: Some(360),
+        default_mode: CompactionMode::Handoff,
+        ..CompactionPolicyConfig::default()
+    };
+
+    let mut coord = SessionCoordinator::builder(
+        base_config(24),
+        store,
+        Arc::clone(&main_provider) as Arc<dyn Provider>,
+    )
+    .with_provider_compaction_summarizer(
+        Some(FallbackTarget::new(
+            "summary-model",
+            Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        )),
+        None,
+    )
+    .with_compaction_policy(policy)
+    .unwrap()
+    .create_session()
+    .await
+    .unwrap();
+
+    coord.run_turn("first short turn").await.unwrap();
+    let turn2 = coord
+        .run_turn("second turn triggering post-turn compaction")
+        .await
+        .unwrap();
+    assert_eq!(summary_provider.seen_plans().len(), 1);
+    assert_eq!(turn2.usage.input_tokens, 250 + 44);
+    assert_eq!(turn2.usage.output_tokens, 60 + 19);
+    assert_eq!(turn2.usage.cached_input_tokens, 6);
+    assert_eq!(turn2.usage.reasoning_tokens, 3);
+}
+
+#[tokio::test]
+async fn timeout_never_repeats_primary_provider_but_fails_over_to_fallback_candidate() {
+    assert!(!is_retryable_provider_error(&SdkError::TimedOut(
+        "upstream timeout".to_owned()
+    )));
+    assert!(is_fallback_eligible_provider_error(&SdkError::TimedOut(
+        "upstream timeout".to_owned()
+    )));
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let primary = ScriptedProvider::new("timeout-primary");
+    let fallback = ScriptedProvider::new("timeout-fallback");
+    primary.push_error_pre_delta(SdkError::TimedOut("slow primary".to_owned()));
+    fallback.push_text("served by fallback after primary timeout");
+
+    let chain = RetryFallbackChain::new(
+        RetryPolicy::default()
+            .with_max_attempts(4)
+            .with_base_delay(Duration::ZERO),
+    )
+    .with_fallback(FallbackTarget::new(
+        "fallback-model",
+        Arc::clone(&fallback) as Arc<dyn Provider>,
+    ))
+    .unwrap();
+
+    let mut coord = SessionCoordinator::builder(
+        base_config(25),
+        store,
+        Arc::clone(&primary) as Arc<dyn Provider>,
+    )
+    .with_retry_fallback_chain(chain)
+    .create_session()
+    .await
+    .unwrap();
+
+    let summary = coord.run_turn("hello timeout").await.unwrap();
+    assert_eq!(
+        summary.final_text,
+        "served by fallback after primary timeout"
+    );
+    assert_eq!(
+        primary.seen_plans().len(),
+        1,
+        "timed-out request must NEVER be repeated at the same primary provider"
+    );
+    assert_eq!(fallback.seen_plans().len(), 1);
+}
+
+#[tokio::test]
+async fn coordinator_wires_model_request_options_into_sealed_envelope_and_provider_dispatch() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new("options-prov");
+    provider.push_text("tier accepted");
+
+    // 1. Advisory options (`ServiceTier::Fast`) pass default `stream_turn_with_options` and are
+    //    persisted inside the sealed stored envelope (`load_submitted_envelope`)!
+    let advisory_options = ModelRequestOptions::new().with_service_tier(ServiceTier::Fast);
+    let mut coord = SessionCoordinator::builder(
+        base_config(26),
+        store.clone(),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .with_model_request_options(advisory_options.clone())
+    .unwrap()
+    .create_session()
+    .await
+    .unwrap();
+
+    let summary = coord.run_turn("use fast tier").await.unwrap();
+    assert_eq!(summary.final_text, "tier accepted");
+
+    let journal = store.load_journal(SessionId::new(26)).await.unwrap();
+    let dispatch_entry = journal
+        .iter()
+        .find(|entry| entry.payload_json["kind"] == json!("provider_turn"))
+        .unwrap();
+    let effect_id = dispatch_entry.effect_id.unwrap();
+    let loaded_envelope = coord
+        .load_submitted_envelope(effect_id)
+        .await
+        .unwrap()
+        .expect("stored envelope must rebuild");
+    assert_eq!(loaded_envelope.options, advisory_options);
+
+    // 2. Non-empty sampling options are rejected fail-closed by providers that do not override
+    //    `stream_turn_with_options`, proving the coordinator routes through `stream_turn_with_options`!
+    let sampling_options = ModelRequestOptions::new()
+        .with_sampling(SamplingParams::default().with_temperature(0.2).unwrap())
+        .unwrap();
+    coord.set_model_request_options(sampling_options).unwrap();
+    let rejected = coord
+        .run_turn("request unsupported temperature")
+        .await
+        .expect_err("default stream_turn_with_options must reject unsupported sampling");
+    assert!(matches!(
+        rejected,
+        RuntimeError::Sdk(SdkError::InvalidArgument(_))
+    ));
+}
+
+#[tokio::test]
+async fn checkpoints_can_be_moved_and_deleted_after_rewind() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new("ckpt-move-del");
+    provider.push_text("answer one");
+    provider.push_text("answer two");
+    provider.push_text("answer three");
+
+    let mut coord = SessionCoordinator::builder(
+        base_config(27),
+        store,
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .create_session()
+    .await
+    .unwrap();
+
+    coord.run_turn("first").await.unwrap();
+    coord.create_checkpoint("alpha").await.unwrap();
+    coord.run_turn("second").await.unwrap();
+
+    coord.rewind_to_checkpoint("alpha").await.unwrap();
+    coord.run_turn("new work after rewind").await.unwrap();
+    let tip_entry = coord.transcript().last().unwrap().entry_id;
+
+    // `alpha` was copied to the rewound branch; moving it to the new tip succeeds!
+    let moved = coord.move_checkpoint("alpha", tip_entry).await.unwrap();
+    assert_eq!(moved.entry_id, tip_entry);
+    assert_eq!(
+        coord.list_checkpoints().await.unwrap()[0].entry_id,
+        tip_entry
+    );
+
+    // Deleting `alpha` removes it cleanly so creating `alpha` again succeeds!
+    assert!(coord.delete_checkpoint("alpha").await.unwrap());
+    assert!(!coord.delete_checkpoint("alpha").await.unwrap());
+    let recreated = coord.create_checkpoint("alpha").await.unwrap();
+    assert_eq!(recreated.entry_id, tip_entry);
 }

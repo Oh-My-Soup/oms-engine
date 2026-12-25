@@ -18,6 +18,7 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -34,9 +35,9 @@ use oms_contracts::{
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_provider_support::RetryPolicy;
 use oms_runtime::{
-    AutoApproveTrustedChannel, CompactionPolicyConfig, CompactionRequest,
-    ProviderCompactionSummarizer, RetryDelayMode, RetryFallbackChain, RuntimeError,
-    SessionCoordinator, SessionCoordinatorConfig, ToolRegistry,
+    AutoApproveTrustedChannel, CompactionPolicyConfig, CompactionRequest, FallbackTarget,
+    ProviderCompactionSummarizer, RetryFallbackChain, RuntimeError, SessionCoordinator,
+    SessionCoordinatorConfig, ToolRegistry,
 };
 use oms_sdk::{Middleware, Provider, SdkError, SessionStore, Tool, ToolExecutionContext};
 use oms_security_runtime::{LiveEpochFence, ProtectedSecret, StreamingLiteralRedactor};
@@ -397,8 +398,11 @@ async fn compaction_focus_builder_order_checkpoints_rewind_and_clear_redact_secr
         Arc::clone(&main_provider) as Arc<dyn Provider>,
     )
     .with_provider_compaction_summarizer(
-        Some(Arc::clone(&summary_provider) as Arc<dyn Provider>),
-        Some("summary-model".to_owned()),
+        Some(FallbackTarget::new(
+            "summary-model",
+            Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        )),
+        None,
     )
     .with_redactor(redactor)
     .with_event_sender(event_tx)
@@ -502,7 +506,10 @@ async fn fenced_out_writer_and_denied_admin_policy_cannot_issue_provider_compact
     )
     .with_epochs(epochs.clone())
     .with_provider_compaction_summarizer(
-        Some(Arc::clone(&summary_provider) as Arc<dyn Provider>),
+        Some(FallbackTarget::new(
+            "summary-model",
+            Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        )),
         None,
     )
     .create_session()
@@ -542,9 +549,8 @@ async fn fenced_out_writer_and_denied_admin_policy_cannot_issue_provider_compact
         store.clone(),
         Arc::clone(&main_b) as Arc<dyn Provider>,
     )
-    .with_compaction_summarizer(Arc::new(ProviderCompactionSummarizer::new(
+    .with_provider_compaction_strategy(Arc::new(ProviderCompactionSummarizer::new(
         Arc::clone(&sum_b) as Arc<dyn Provider>,
-        config_for(1, 103).authorization_domain,
     )))
     .create_session()
     .await
@@ -585,16 +591,13 @@ async fn fenced_out_writer_and_denied_admin_policy_cannot_issue_provider_compact
         store,
         Arc::clone(&main_c) as Arc<dyn Provider>,
     )
-    .with_compaction_summarizer(Arc::new(
-        ProviderCompactionSummarizer::new(
-            Arc::clone(&sum_c) as Arc<dyn Provider>,
-            config_for(1, 104).authorization_domain,
-        )
-        .with_capabilities(vec![CapabilitySpec::NetworkConnect {
-            origin: "https://api.example.test".to_owned(),
-            protocol: NetworkProtocol::Https,
-            redirect_policy: RedirectPolicy::DenyAll,
-        }]),
+    .with_provider_compaction_strategy(Arc::new(
+        ProviderCompactionSummarizer::new(Arc::clone(&sum_c) as Arc<dyn Provider>)
+            .with_capabilities(vec![CapabilitySpec::NetworkConnect {
+                origin: "https://api.example.test".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            }]),
     ))
     .create_session()
     .await
@@ -683,8 +686,11 @@ async fn pre_delta_retry_with_middleware_and_tool_loop_never_duplicates_or_sends
         text: "PLAN_MODE_INSTRUCTIONS".to_owned(),
     });
 
-    let chain = RetryFallbackChain::new(RetryPolicy::default().with_max_attempts(2))
-        .with_delay_mode(RetryDelayMode::NoDelay);
+    let chain = RetryFallbackChain::new(
+        RetryPolicy::default()
+            .with_max_attempts(2)
+            .with_base_delay(Duration::ZERO),
+    );
 
     let mut coord = SessionCoordinator::builder(
         config_for(1, 106),

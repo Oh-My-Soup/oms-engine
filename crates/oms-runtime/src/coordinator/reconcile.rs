@@ -105,7 +105,16 @@ impl SessionCoordinator {
                 .collect();
             self.note_adopted_exchange(new_attachments);
         }
-        self.restore_compaction_epoch(&journal, known);
+        let latest_reset = self
+            .store
+            .latest_reset_boundary(&self.session_id, &self.branch_id)?
+            .map_or(0, |boundary| boundary.after_entry_id);
+        if latest_reset > self.context_reset_after_entry_id {
+            self.context_reset_after_entry_id = latest_reset;
+            self.active_compacted_transcript = None;
+            self.continuation = None;
+        }
+        self.restore_compaction_epoch(&journal, known.max(self.context_reset_after_entry_id));
         Ok(())
     }
 

@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 use oms_contracts::{
-    EngineEvent, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, RunId, TurnId,
+    EngineEvent, ProviderEvent, ProviderRequestEnvelope, ProviderTurnResult, RunId, TurnId,
 };
 use oms_sdk::{CancelSignal, Provider, SdkError};
 use oms_security_runtime::StreamingLiteralRedactor;
@@ -25,8 +25,8 @@ pub(super) struct StreamAttemptResult {
 }
 
 impl SessionCoordinator {
-    /// Execute `provider.stream_turn` concurrently with bounded-literal streaming secret
-    /// redaction (`StreamingLiteralRedactor`), emitting public [`EngineEvent`]s
+    /// Execute `provider.stream_turn_with_options` concurrently with bounded-literal streaming
+    /// secret redaction (`StreamingLiteralRedactor`), emitting public [`EngineEvent`]s
     /// (`AssistantTextDelta`, `AssistantReasoningDelta`, `Warning`) while preserving any
     /// observed `ProviderEvent::RequestAcknowledged` timestamp and `emitted_any_delta` flag even
     /// on error.
@@ -35,7 +35,7 @@ impl SessionCoordinator {
         provider: &Arc<dyn Provider>,
         run_id: RunId,
         turn_id: TurnId,
-        plan: ProviderRequestPlan,
+        envelope: ProviderRequestEnvelope,
         mut cancel: CancelSignal,
     ) -> StreamAttemptResult {
         let (prov_tx, mut prov_rx) = mpsc::channel::<ProviderEvent>(64);
@@ -127,7 +127,7 @@ impl SessionCoordinator {
         let stream_res = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(SdkError::Cancelled("provider stream cancelled".to_owned())),
-            res = provider.stream_turn(plan, prov_tx) => res,
+            res = provider.stream_turn_with_options(envelope, prov_tx) => res,
         };
         #[expect(
             clippy::let_underscore_must_use,

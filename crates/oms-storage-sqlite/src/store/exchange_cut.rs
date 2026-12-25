@@ -69,7 +69,7 @@ fn validate_exchange_cut_messages(
         )));
     };
 
-    let group_ids = assign_exchange_groups(messages);
+    let group_ids = assign_atomic_exchange_groups(messages);
     let items: Vec<ShakeSpanItem> = group_ids
         .iter()
         .enumerate()
@@ -142,7 +142,7 @@ fn validate_exchange_cut_messages(
 /// Assign each message a non-zero `exchange_group_id` linking an `Assistant` message containing
 /// `ContentBlock::ToolCall` with every corresponding `ToolResult` message via `logical_call_id`
 /// (falling back to the immediately open tool group for positional `MessageRole::Tool` entries).
-fn assign_exchange_groups(messages: &[CanonicalMessage]) -> Vec<u64> {
+pub fn assign_atomic_exchange_groups(messages: &[CanonicalMessage]) -> Vec<u64> {
     let mut group_ids = vec![0u64; messages.len()];
     let mut call_id_to_group: HashMap<u64, u64> = HashMap::new();
     let mut next_group_id = 1u64;

@@ -1,11 +1,16 @@
 //! Verus-verified [`oms_kernel::RetryController`] + ordered [`RetryFallbackChain`] governing
 //! bounded, strictly pre-delta provider retries and model/provider fallbacks (`R9`, `R13`).
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::hash_map::RandomState,
+    hash::BuildHasher,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use oms_contracts::CapabilitySpec;
 use oms_kernel::{CandidateId, RetryController};
-use oms_provider_support::{RetryPolicy, compute_backoff_delay};
+use oms_provider_support::{RetryPolicy, compute_backoff_delay, is_retryable_sdk_error};
 use oms_sdk::{Provider, SdkError};
 
 use super::compaction::is_context_overflow_error;
@@ -14,20 +19,8 @@ use crate::error::RuntimeError;
 /// Hard upper bound on ordered fallback targets in one [`RetryFallbackChain`] (`CS-37`).
 pub const MAX_FALLBACK_TARGETS: usize = 8;
 
-/// Controls whether retry backoff sleeps on wall-clock timers or yields immediately (for
-/// deterministic unit/integration tests).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RetryDelayMode {
-    /// Sleep bounded exponential backoff durations via `tokio::time::sleep` (cancel-aware).
-    #[default]
-    Real,
-    /// Skip wall-clock sleeps while still exercising exact [`RetryController`] budgets and
-    /// backoff calculations.
-    NoDelay,
-}
-
 /// One ordered fallback model/provider target attempted after the primary exhausts its pre-delta
-/// retry budget.
+/// retry budget (or times out).
 #[derive(Clone)]
 pub struct FallbackTarget {
     pub model: String,
@@ -68,7 +61,6 @@ impl FallbackTarget {
 pub struct RetryFallbackChain {
     policy: RetryPolicy,
     fallbacks: Vec<FallbackTarget>,
-    delay_mode: RetryDelayMode,
 }
 
 impl Default for RetryFallbackChain {
@@ -78,7 +70,6 @@ impl Default for RetryFallbackChain {
         Self {
             policy: RetryPolicy::no_retry(),
             fallbacks: Vec::new(),
-            delay_mode: RetryDelayMode::Real,
         }
     }
 }
@@ -89,7 +80,6 @@ impl RetryFallbackChain {
         Self {
             policy,
             fallbacks: Vec::new(),
-            delay_mode: RetryDelayMode::Real,
         }
     }
 
@@ -110,12 +100,6 @@ impl RetryFallbackChain {
         Ok(self)
     }
 
-    /// Configure [`RetryDelayMode`] (`Real` vs `NoDelay` for deterministic tests).
-    pub const fn with_delay_mode(mut self, delay_mode: RetryDelayMode) -> Self {
-        self.delay_mode = delay_mode;
-        self
-    }
-
     /// Borrow the clamped [`RetryPolicy`].
     pub const fn policy(&self) -> &RetryPolicy {
         &self.policy
@@ -124,11 +108,6 @@ impl RetryFallbackChain {
     /// Borrow ordered fallback targets (excluding the coordinator's primary target).
     pub fn fallbacks(&self) -> &[FallbackTarget] {
         &self.fallbacks
-    }
-
-    /// Return the configured [`RetryDelayMode`].
-    pub const fn delay_mode(&self) -> RetryDelayMode {
-        self.delay_mode
     }
 
     /// Maximum retries allowed per candidate (`max_attempts - 1`).
@@ -162,15 +141,7 @@ impl RetryFallbackChain {
         self.fallbacks.get(index)
     }
 
-    /// Compute the bounded delay before retry `retry_index` (0-based) for the active candidate.
-    pub fn backoff_delay(&self, retry_index: u32) -> Duration {
-        match self.delay_mode {
-            RetryDelayMode::NoDelay => Duration::ZERO,
-            RetryDelayMode::Real => compute_backoff_delay(retry_index, None, &self.policy, 0.5),
-        }
-    }
-
-    /// Compute the delay before retry `retry_index` (0-based) for `error`, honoring any
+    /// Compute the jittered delay before retry `retry_index` (0-based) for `error`, honoring any
     /// structured server `Retry-After` duration.
     ///
     /// Returns `None` when the required delay exceeds `self.policy.max_delay()` or would push
@@ -187,7 +158,8 @@ impl RetryFallbackChain {
             SdkError::ProviderRejected { retry_after, .. } => *retry_after,
             _ => None,
         };
-        let delay = compute_backoff_delay(retry_index, retry_after, &self.policy, 0.5);
+        let jitter_unit = sample_jitter_unit(retry_index);
+        let delay = compute_backoff_delay(retry_index, retry_after, &self.policy, jitter_unit);
         if delay > self.policy.max_delay() {
             return None;
         }
@@ -198,33 +170,34 @@ impl RetryFallbackChain {
     }
 }
 
-/// Classify whether a pre-delta [`SdkError`] is a transient provider/transport failure eligible
-/// for bounded retry or fallback under [`RetryFallbackChain`].
+/// Sample a pseudo-random unit jitter value in `[0.0, 1.0]` using OS-seeded `RandomState`
+/// combined with the current wall clock so concurrent retry loops desynchronize without requiring
+/// extra RNG dependencies.
+fn sample_jitter_unit(retry_index: u32) -> f64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |elapsed| elapsed.as_nanos());
+    let sample = RandomState::new().hash_one((nanos, retry_index));
+    // Map the top 32 bits onto `[0.0, 1.0]`.
+    f64::from((sample >> 32) as u32) / f64::from(u32::MAX)
+}
+
+/// Classify whether a pre-delta [`SdkError`] is eligible for bounded same-provider retry under
+/// [`RetryFallbackChain`].
 ///
-/// Uses structured [`SdkError`] variants rather than scraping free-form error text, failing
-/// closed on cancellations, fencing/epoch rejections, capability denials, contract errors,
-/// invalid arguments, unstructured `Wire`/`Internal` errors, and context-overflow errors (which
-/// are routed to overflow compaction).
+/// Delegates to [`oms_provider_support::is_retryable_sdk_error`] (`CS-85`) while excluding
+/// context-overflow errors (which route to overflow compaction). In particular,
+/// [`SdkError::TimedOut`] is NOT repeated on the same provider so timed-out requests are never
+/// double-billed at the original provider.
 pub fn is_retryable_provider_error(error: &SdkError) -> bool {
-    if is_context_overflow_error(error) {
-        return false;
-    }
-    match error {
-        SdkError::ProviderRejected {
-            retryable,
-            context_overflow,
-            ..
-        } => *retryable && !*context_overflow,
-        SdkError::TimedOut(_) | SdkError::ConnectionLost(_) => true,
-        SdkError::Cancelled(_)
-        | SdkError::CapabilityDenied(_)
-        | SdkError::StaleEpoch(_)
-        | SdkError::FenceConflict(_)
-        | SdkError::InvalidArgument(_)
-        | SdkError::Contract(_)
-        | SdkError::MemoryDeleted(_)
-        | SdkError::NotFound(_)
-        | SdkError::Wire(_)
-        | SdkError::Internal(_) => false,
-    }
+    !is_context_overflow_error(error) && is_retryable_sdk_error(error)
+}
+
+/// Classify whether a pre-delta [`SdkError`] may fail over to the next configured fallback target
+/// in [`RetryFallbackChain`].
+///
+/// Includes [`SdkError::TimedOut`] in addition to [`is_retryable_provider_error`] because moving
+/// to a distinct fallback target does not repeat the timed-out request at the primary provider.
+pub fn is_fallback_eligible_provider_error(error: &SdkError) -> bool {
+    is_retryable_provider_error(error) || matches!(error, SdkError::TimedOut(_))
 }

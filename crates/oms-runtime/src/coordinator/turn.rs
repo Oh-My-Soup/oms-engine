@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, DeliveryState, EffectId, EffectLifecycleState, EngineEvent,
-    ExecutionOwner, InjectionReceipt, MessageRole, ProviderFinishReason, ProviderRequestPlan,
-    ProviderTurnResult, ReplayAttachment, RunId, TokenUsage, ToolResultBlock, TurnId,
+    ExecutionOwner, InjectionReceipt, MessageRole, ProviderFinishReason, ProviderRequestEnvelope,
+    ProviderRequestPlan, ProviderTurnResult, ReplayAttachment, RunId, TokenUsage, ToolResultBlock,
+    TurnId,
 };
 use oms_kernel::EffectCall;
 use oms_sdk::{CancelSignal, SdkError};
@@ -16,8 +17,8 @@ use super::{
     compaction::is_context_overflow_error,
     events::publish_event,
     provider_call::ProviderCall,
-    request_plan::{REQUEST_PLAN_REF, seal_plan, unsealed_digest},
-    retry_fallback::{RetryDelayMode, is_retryable_provider_error},
+    request_plan::{REQUEST_PLAN_REF, seal_envelope, unsealed_digest},
+    retry_fallback::{is_fallback_eligible_provider_error, is_retryable_provider_error},
     run_contributions::RunContributions,
     session::{ActiveRunHandle, SessionCoordinator, UserMessageState, now_unix_ms},
 };
@@ -249,9 +250,13 @@ impl SessionCoordinator {
                 self.allocate_effect_id()?
             };
 
-            let mut response = self
-                .request_provider_turn(&mut run, *current_turn_id, effect_id, &cancel)
-                .await?;
+            let mut response = Box::pin(self.request_provider_turn(
+                &mut run,
+                *current_turn_id,
+                effect_id,
+                &cancel,
+            ))
+            .await?;
             let usage = response.result.usage;
             accumulate_usage(&mut run.usage, usage);
             run.context_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
@@ -262,7 +267,7 @@ impl SessionCoordinator {
                 .iter()
                 .any(|call| call.execution_owner == ExecutionOwner::Host);
             if !has_host_calls {
-                let summary = self.adopt_final_answer(run, response, step_idx + 1).await?;
+                let mut summary = self.adopt_final_answer(run, response, step_idx + 1).await?;
                 // Post-turn automatic compaction trigger: never fail an already-committed turn.
                 if let Some(window) = self.compaction_policy.context_window_tokens {
                     let observed_tokens =
@@ -271,7 +276,7 @@ impl SessionCoordinator {
                         .compaction_policy
                         .should_trigger(observed_tokens, window)
                     {
-                        if let Err(compaction_err) = self
+                        match self
                             .maybe_auto_compact_with_observed_tokens_cancellable(
                                 window,
                                 observed_tokens,
@@ -279,13 +284,21 @@ impl SessionCoordinator {
                             )
                             .await
                         {
-                            publish_event(
-                                &self.event_tx,
-                                EngineEvent::Warning {
-                                    code: "POST_TURN_AUTO_COMPACTION_FAILED".to_owned(),
-                                    message: self.redact_str(&compaction_err.to_string()),
-                                },
-                            );
+                            Ok(Some(compacted)) => {
+                                if let Some(compaction_usage) = compacted.usage {
+                                    accumulate_usage(&mut summary.usage, compaction_usage);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(compaction_err) => {
+                                publish_event(
+                                    &self.event_tx,
+                                    EngineEvent::Warning {
+                                        code: "POST_TURN_AUTO_COMPACTION_FAILED".to_owned(),
+                                        message: self.redact_str(&compaction_err.to_string()),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -460,20 +473,24 @@ impl SessionCoordinator {
             };
             plan.projection_constraints =
                 Some(target_provider.projection_constraints(&plan).await?);
-            let plan_json = seal_plan(&mut plan)?;
-            let stored_plan = self.stored_request_plan(&plan, plan_json)?;
+            let mut envelope = ProviderRequestEnvelope {
+                plan,
+                options: self.model_request_options.clone(),
+            };
+            let plan_json = seal_envelope(&mut envelope)?;
+            let stored_plan = self.stored_request_plan(&envelope.plan, plan_json)?;
 
             let approval = self.authorize_provider_request_for(
                 target_provider.provider_id(),
                 &target_capabilities,
                 current_effect_id,
-                &plan.plan_digest,
+                &envelope.plan.plan_digest,
             )?;
             let mut call = ProviderCall::authorized(
                 target_provider.provider_id(),
                 turn_id,
                 current_effect_id,
-                &plan.plan_digest,
+                &envelope.plan.plan_digest,
                 &mut run.contributions.undelivered,
             )?;
             self.commit_provider_dispatch(
@@ -481,11 +498,11 @@ impl SessionCoordinator {
                 json!({
                     "kind": "provider_turn",
                     "provider_id": target_provider.provider_id(),
-                    "model": plan.model,
+                    "model": envelope.plan.model,
                     "candidate_id": active_candidate.as_u64(),
                     "run_id": run.run_id.as_u64(),
                     "attempt_id": attempt_id.as_u64(),
-                    "plan_digest": plan.plan_digest.as_hex(),
+                    "plan_digest": envelope.plan.plan_digest.as_hex(),
                     REQUEST_PLAN_REF: stored_plan.plan_ref.as_str(),
                     "middleware_injection_ids": run.contributions.middleware_ids,
                 }),
@@ -544,7 +561,7 @@ impl SessionCoordinator {
                     &target_provider,
                     run.run_id,
                     turn_id,
-                    plan,
+                    envelope,
                     cancel.clone(),
                 )
                 .await;
@@ -566,6 +583,7 @@ impl SessionCoordinator {
                             &error,
                             was_cancelled,
                             stream_outcome.observed_ack_ts,
+                            None,
                         )
                         .await;
 
@@ -608,9 +626,14 @@ impl SessionCoordinator {
                     }
 
                     // 2. Verus-verified `RetryController` pre-delta retry + fallback loop.
-                    if is_retryable_provider_error(&error) {
+                    // Same-provider retry follows `oms_provider_support::is_retryable_sdk_error`
+                    // (never repeating `TimedOut` on the same provider); distinct fallback targets
+                    // may still be tried after `TimedOut` via `is_fallback_eligible_provider_error`.
+                    if is_fallback_eligible_provider_error(&error) {
                         let per_candidate_limit = self.retry_fallback_chain.retries_per_candidate();
-                        let next_step = if retries_used_on_candidate < per_candidate_limit {
+                        let next_step = if is_retryable_provider_error(&error)
+                            && retries_used_on_candidate < per_candidate_limit
+                        {
                             if let Some(delay) = self.retry_fallback_chain.retry_delay_for_error(
                                 retries_used_on_candidate,
                                 &error,
@@ -663,21 +686,14 @@ impl SessionCoordinator {
                                     ),
                                 },
                             );
-                            let sleep_delay = if self.retry_fallback_chain.delay_mode()
-                                == RetryDelayMode::NoDelay
-                            {
-                                std::time::Duration::ZERO
-                            } else {
-                                delay
-                            };
-                            if !sleep_delay.is_zero() {
+                            if !delay.is_zero() {
                                 let mut cancel_wait = cancel.clone();
                                 tokio::select! {
                                     biased;
                                     () = cancel_wait.cancelled() => {
                                         return Err(RuntimeError::Cancelled);
                                     }
-                                    () = tokio::time::sleep(sleep_delay) => {}
+                                    () = tokio::time::sleep(delay) => {}
                                 }
                             }
                             active_candidate = next_candidate;

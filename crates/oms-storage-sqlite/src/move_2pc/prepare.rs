@@ -37,7 +37,7 @@ use crate::{
         validate_session_uuid,
     },
     store::{
-        SqliteSessionStore, ensure_session_not_deleted_tx, persist_verified_blob_tx,
+        SqliteSessionStore, ensure_session_not_deleted_for_move_in_tx, persist_verified_blob_tx,
         verify_blob_persisted_tx,
     },
 };
@@ -503,7 +503,7 @@ fn prepare_dest_move_in_inner(
         .map_err(sqlite_err)?;
 
     check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id, coordinator_id)?;
-    ensure_session_not_deleted_tx(&tx, session_id)?;
+    ensure_session_not_deleted_for_move_in_tx(&tx, session_id)?;
 
     let existing_session: Option<(i64, i64, i64, String)> = tx
         .query_row(

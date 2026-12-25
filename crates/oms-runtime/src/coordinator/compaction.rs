@@ -19,7 +19,6 @@ use oms_kernel::{
     EntryKind, FencedWriteGuard, KernelError, LeaseState, MoveState as KernelMoveState,
     Revision as KernelRevision, SessionArena, WriterId as KernelWriterId,
 };
-use oms_memory_local::PromptPlanner;
 use oms_sdk::CancelSignal;
 use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::{Value, json};
@@ -48,13 +47,15 @@ use staging::{
     StagedMessages, compute_protected_flags, estimate_message_tokens, exchange_group_ids,
     protect_provider_spans, stage_messages,
 };
+pub(in crate::coordinator) use summarizer::ConfiguredCompactionSummarizer;
+use summarizer::SummarizerBackend;
 pub use summarizer::{
     CompactionPolicyConfig, CompactionRequest, CompactionSummarizer, CompactionSummaryOutput,
     CompactionSummaryRequest, DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
     DEFAULT_COMPACTION_RESERVE_TOKENS, DEFAULT_COMPACTION_SUMMARY_TIMEOUT,
     HandoffCompactionContext, HandoffCompactionDecision, HandoffCompactionHook,
-    LocalHandoffSummarizer, ProviderCompactionSummarizer, ProviderSummaryDispatch,
-    SummaryTokenBudget, is_context_overflow_error,
+    LocalHandoffSummarizer, ProviderCompactionStrategy, ProviderCompactionSummarizer,
+    ProviderSummaryDispatch, SummaryTokenBudget, is_context_overflow_error,
 };
 use summary_fit::build_summary_canonical_message;
 
@@ -145,13 +146,25 @@ impl SessionCoordinator {
         let configured = self.compaction_summarizer.clone();
         match (request.mode, configured) {
             (CompactionMode::LocalHandoff, _) | (_, None) => {
-                self.compact_session_with_summarizer_cancellable(request, &local, cancel)
-                    .await
-            }
-            (_, Some(summarizer)) => {
-                self.compact_session_with_summarizer_cancellable(
+                self.compact_session_with_backend_cancellable(
                     request,
-                    summarizer.as_ref(),
+                    SummarizerBackend::Local(&local),
+                    cancel,
+                )
+                .await
+            }
+            (_, Some(ConfiguredCompactionSummarizer::Local(summarizer))) => {
+                self.compact_session_with_backend_cancellable(
+                    request,
+                    SummarizerBackend::Local(summarizer.as_ref()),
+                    cancel,
+                )
+                .await
+            }
+            (_, Some(ConfiguredCompactionSummarizer::Provider(strategy))) => {
+                self.compact_session_with_backend_cancellable(
+                    request,
+                    SummarizerBackend::Provider(strategy.as_ref()),
                     cancel,
                 )
                 .await
@@ -159,7 +172,7 @@ impl SessionCoordinator {
         }
     }
 
-    /// Execute compaction using an explicit caller-supplied [`CompactionSummarizer`].
+    /// Execute compaction using an explicit caller-supplied local [`CompactionSummarizer`].
     pub async fn compact_session_with_summarizer(
         &mut self,
         request: CompactionRequest,
@@ -172,8 +185,37 @@ impl SessionCoordinator {
     /// Cooperative-cancellable variant of [`Self::compact_session_with_summarizer`].
     pub async fn compact_session_with_summarizer_cancellable(
         &mut self,
-        mut request: CompactionRequest,
+        request: CompactionRequest,
         summarizer: &dyn CompactionSummarizer,
+        cancel: CancelSignal,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_backend_cancellable(
+            request,
+            SummarizerBackend::Local(summarizer),
+            cancel,
+        )
+        .await
+    }
+
+    /// Execute compaction using an explicit caller-supplied [`ProviderCompactionStrategy`].
+    pub async fn compact_session_with_provider_strategy_cancellable(
+        &mut self,
+        request: CompactionRequest,
+        strategy: &dyn ProviderCompactionStrategy,
+        cancel: CancelSignal,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_backend_cancellable(
+            request,
+            SummarizerBackend::Provider(strategy),
+            cancel,
+        )
+        .await
+    }
+
+    async fn compact_session_with_backend_cancellable(
+        &mut self,
+        mut request: CompactionRequest,
+        summarizer: SummarizerBackend<'_>,
         cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
         let context_limit_tokens = request.context_limit_tokens;
@@ -291,7 +333,7 @@ impl SessionCoordinator {
         staged: &StagedMessages,
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
         cancel: &CancelSignal,
     ) -> Result<Compacted, RuntimeError> {
         let context_limit_tokens = request.context_limit_tokens;
@@ -369,7 +411,7 @@ impl SessionCoordinator {
         staged: &StagedMessages,
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
         cancel: &CancelSignal,
     ) -> Result<Compacted, RuntimeError> {
         let mut retained = Vec::new();
@@ -471,7 +513,7 @@ impl SessionCoordinator {
         shake_items: &[ShakeSpanItem],
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
         cancel: &CancelSignal,
     ) -> Result<(Vec<CanonicalMessage>, Option<CompactionSummaryOutput>), RuntimeError> {
         let Some(first_msg) = messages.first() else {
@@ -594,7 +636,7 @@ impl SessionCoordinator {
         shake_items: &[ShakeSpanItem],
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
         cancel: &CancelSignal,
     ) -> Result<(Vec<CanonicalMessage>, Option<CompactionSummaryOutput>), RuntimeError> {
         let mut retained = Vec::new();
@@ -622,14 +664,14 @@ impl SessionCoordinator {
         clippy::too_many_arguments,
         reason = "internal helper passing dropped/retained spans, policy request, token counters, summarizer, and cancel signal"
     )]
-    pub(super) async fn invoke_summarizer_and_hook(
+    async fn invoke_summarizer_and_hook(
         &mut self,
         dropped: &[CanonicalMessage],
         retained: &[CanonicalMessage],
         request: &CompactionRequest,
         before_tokens: u64,
         target_token_budget: SummaryTokenBudget,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
         cancel: &CancelSignal,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
         if cancel.is_cancelled() {
@@ -650,11 +692,13 @@ impl SessionCoordinator {
             context_limit_tokens: request.context_limit_tokens,
         };
 
-        let mut output =
-            if let Some(dispatch) = summarizer.provider_summary_dispatch(&summary_req)? {
-                self.execute_provider_compaction_summary(&summary_req, dispatch, summarizer, cancel)
+        let mut output = match summarizer {
+            SummarizerBackend::Provider(strategy) => {
+                let dispatch = strategy.provider_summary_dispatch(&summary_req)?;
+                self.execute_provider_compaction_summary(&summary_req, dispatch, strategy, cancel)
                     .await?
-            } else {
+            }
+            SummarizerBackend::Local(local) => {
                 let live = self.epochs.current();
                 self.epochs.validate(
                     self.writer_lease_epoch,
@@ -672,9 +716,10 @@ impl SessionCoordinator {
                             timeout.as_millis()
                         ))));
                     }
-                    res = summarizer.summarize(summary_req, cancel.clone()) => res?,
+                    res = local.summarize(summary_req, cancel.clone()) => res?,
                 }
-            };
+            }
+        };
         output.summary_text = self.redact_str(&output.summary_text);
 
         if let Some(hook) = &self.handoff_compaction_hook {
@@ -805,13 +850,7 @@ impl SessionCoordinator {
         self.transcript.push(epoch_message);
         self.continuation = None;
         self.active_compacted_transcript = Some(compacted.messages);
-
-        let mut cfg = self.planner.config().clone();
-        cfg.cache_epoch = cfg
-            .cache_epoch
-            .checked_add(1)
-            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
-        self.planner = PromptPlanner::new(cfg);
+        self.bump_planner_cache_epoch()?;
 
         Ok(CompactionResult {
             before_tokens,

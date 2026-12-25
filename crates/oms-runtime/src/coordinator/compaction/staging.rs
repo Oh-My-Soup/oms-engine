@@ -7,6 +7,7 @@ use oms_compaction_kernel::{ShakeSpanItem, fits_hysteresis_budget, validate_span
 use oms_contracts::{
     CanonicalMessage, ContentBlock, MessageRole, ProjectionConstraints, SpanRange, ToolOutcome,
 };
+use oms_storage_sqlite::assign_atomic_exchange_groups;
 use serde_json::Value;
 
 use crate::error::RuntimeError;
@@ -209,34 +210,6 @@ fn contains_entry(spans: &[SpanRange], entry_id: u64) -> bool {
 fn may_rewrite(msg: &CanonicalMessage, constraints: &ProjectionConstraints) -> bool {
     (constraints.protected_spans.is_empty() && constraints.permitted_rewrite_regions.is_empty())
         || contains_entry(&constraints.permitted_rewrite_regions, msg.entry_id)
-}
-
-fn assign_atomic_exchange_groups(messages: &[CanonicalMessage]) -> Vec<u64> {
-    let mut groups = vec![0u64; messages.len()];
-    let mut next_group_id = 1u64;
-    let mut open_tool_group: Option<u64> = None;
-
-    for (msg, group) in messages.iter().zip(&mut groups) {
-        let has_tool_call = msg.role == MessageRole::Assistant
-            && msg
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolCall(_)));
-        if has_tool_call {
-            let gid = next_group_id;
-            next_group_id = next_group_id.saturating_add(1);
-            *group = gid;
-            open_tool_group = Some(gid);
-        } else if msg.role == MessageRole::Tool {
-            if let Some(gid) = open_tool_group.take() {
-                *group = gid;
-            }
-        } else {
-            open_tool_group = None;
-        }
-    }
-
-    groups
 }
 
 pub(super) fn compact_stage1_prune_tool_outputs(msg: &CanonicalMessage) -> CanonicalMessage {

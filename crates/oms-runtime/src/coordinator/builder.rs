@@ -7,8 +7,8 @@ use std::{
 
 use oms_contracts::{
     AuthorizationDomain, BatchId, BranchId, CapabilitySpec, EffectId, EngineEvent, EngineId,
-    ExecutionContextScope, LogicalCallId, RunId, SESSION_SCHEMA_VERSION, SessionHeader, SessionId,
-    TurnId,
+    ExecutionContextScope, LogicalCallId, ModelRequestOptions, RunId, SESSION_SCHEMA_VERSION,
+    SessionHeader, SessionId, TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator,
@@ -26,14 +26,14 @@ use tokio::sync::broadcast;
 use super::{
     approval::{ApprovalPolicyConfig, DenyAllApprovalChannel},
     compaction::{
-        CompactionPolicyConfig, CompactionSummarizer, HandoffCompactionHook,
-        ProviderCompactionSummarizer,
+        CompactionPolicyConfig, CompactionSummarizer, ConfiguredCompactionSummarizer,
+        HandoffCompactionHook, ProviderCompactionStrategy, ProviderCompactionSummarizer,
     },
     contribution_blobs::ContributionBlobLoader,
     events::{ObserverLosses, publish_event},
     late_evidence::LateEvidence,
     retention::RetentionWorker,
-    retry_fallback::RetryFallbackChain,
+    retry_fallback::{FallbackTarget, RetryFallbackChain},
     session::{SessionCoordinator, UserMessageState, now_unix_ms},
 };
 use crate::{
@@ -113,10 +113,10 @@ impl SessionCoordinatorConfig {
 }
 
 /// Deferred configuration for [`SessionCoordinatorBuilder::with_provider_compaction_summarizer`]
-/// materialized inside `into_coordinator` so call order relative to `.with_redactor(...)`,
-/// `.with_epochs(...)`, and `.with_provider_capabilities(...)` never drops security controls.
+/// materialized inside `into_coordinator` so call order relative to `.with_redactor(...)` and
+/// `.with_provider_capabilities(...)` never drops security controls.
 struct DeferredProviderSummarizer {
-    provider: Option<Arc<dyn Provider>>,
+    target: Option<FallbackTarget>,
     model_override: Option<String>,
 }
 
@@ -126,6 +126,7 @@ pub struct SessionCoordinatorBuilder {
     pub(super) store: SqliteSessionStore,
     provider: Arc<dyn Provider>,
     provider_capabilities: Vec<CapabilitySpec>,
+    model_request_options: ModelRequestOptions,
     pub(super) epochs: LiveEpochFence,
     memory: Option<Arc<dyn MemorySystem>>,
     contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
@@ -140,7 +141,7 @@ pub struct SessionCoordinatorBuilder {
     tools: ToolRegistry,
     host_caps: Option<Arc<dyn HostCapProxy>>,
     compaction_policy: CompactionPolicyConfig,
-    compaction_summarizer: Option<Arc<dyn CompactionSummarizer>>,
+    compaction_summarizer: Option<ConfiguredCompactionSummarizer>,
     provider_compaction_summarizer: Option<DeferredProviderSummarizer>,
     handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
     retry_fallback_chain: RetryFallbackChain,
@@ -160,6 +161,7 @@ impl SessionCoordinatorBuilder {
             store,
             provider,
             provider_capabilities: Vec::new(),
+            model_request_options: ModelRequestOptions::default(),
             epochs: LiveEpochFence::initial(),
             memory: None,
             contribution_loader: None,
@@ -291,29 +293,54 @@ impl SessionCoordinatorBuilder {
         Ok(self)
     }
 
-    /// Configure a custom [`CompactionSummarizer`] (such as [`ProviderCompactionSummarizer`] or
+    /// Configure a custom local/offline [`CompactionSummarizer`] (such as
     /// [`crate::LocalHandoffSummarizer`]).
     pub fn with_compaction_summarizer(mut self, summarizer: Arc<dyn CompactionSummarizer>) -> Self {
-        self.compaction_summarizer = Some(summarizer);
+        self.compaction_summarizer = Some(ConfiguredCompactionSummarizer::Local(summarizer));
         self.provider_compaction_summarizer = None;
         self
     }
 
-    /// Convenience helper wiring a [`ProviderCompactionSummarizer`] backed by `provider` (or the
-    /// session's primary provider) with automatic secret redaction, live epoch fencing, and
+    /// Configure a custom [`ProviderCompactionStrategy`] (such as
+    /// [`ProviderCompactionSummarizer`]) whose outbound requests are sealed, authorized,
+    /// journaled, cancelled, timed out, and metered by [`SessionCoordinator`].
+    pub fn with_provider_compaction_strategy(
+        mut self,
+        strategy: Arc<dyn ProviderCompactionStrategy>,
+    ) -> Self {
+        self.compaction_summarizer = Some(ConfiguredCompactionSummarizer::Provider(strategy));
+        self.provider_compaction_summarizer = None;
+        self
+    }
+
+    /// Convenience helper wiring a [`ProviderCompactionSummarizer`] backed by an explicit
+    /// [`FallbackTarget`] (carrying provider, model, and admission capabilities together) or by
+    /// the session's primary provider (`target == None`), with automatic secret redaction and
     /// provider capability propagation resolved at coordinator build time regardless of builder
     /// method ordering.
     pub fn with_provider_compaction_summarizer(
         mut self,
-        provider: Option<Arc<dyn Provider>>,
+        target: Option<FallbackTarget>,
         model_override: Option<String>,
     ) -> Self {
         self.compaction_summarizer = None;
         self.provider_compaction_summarizer = Some(DeferredProviderSummarizer {
-            provider,
+            target,
             model_override,
         });
         self
+    }
+
+    /// Configure validated [`ModelRequestOptions`] bound into `plan_digest` via
+    /// [`super::request_plan::seal_envelope`] and forwarded to
+    /// [`Provider::stream_turn_with_options`].
+    pub fn with_model_request_options(
+        mut self,
+        options: ModelRequestOptions,
+    ) -> Result<Self, RuntimeError> {
+        options.validate()?;
+        self.model_request_options = options;
+        Ok(self)
     }
 
     /// Attach a [`HandoffCompactionHook`] evaluated before committing compaction/handoff epochs.
@@ -399,23 +426,29 @@ impl SessionCoordinatorBuilder {
         });
         let compaction_summarizer = match self.provider_compaction_summarizer {
             Some(spec) => {
-                let uses_primary = spec.provider.is_none();
-                let target = spec.provider.unwrap_or_else(|| Arc::clone(&self.provider));
-                let mut summarizer = ProviderCompactionSummarizer::new(
-                    target,
-                    self.config.authorization_domain.clone(),
-                )
-                .with_epoch_fence(self.epochs.clone(), header.lease_epoch);
-                if uses_primary && !self.provider_capabilities.is_empty() {
-                    summarizer = summarizer.with_capabilities(self.provider_capabilities.clone());
+                let (provider, capabilities, target_model) = match spec.target {
+                    Some(target) => (target.provider, target.capabilities, Some(target.model)),
+                    None => (
+                        Arc::clone(&self.provider),
+                        self.provider_capabilities.clone(),
+                        None,
+                    ),
+                };
+                let mut summarizer = ProviderCompactionSummarizer::new(provider);
+                if !capabilities.is_empty() {
+                    summarizer = summarizer.with_capabilities(capabilities);
                 }
-                if let Some(model) = spec.model_override {
-                    summarizer = summarizer.with_model_override(model);
+                if let Some(model) = spec.model_override.or(target_model) {
+                    if !model.trim().is_empty() {
+                        summarizer = summarizer.with_model_override(model);
+                    }
                 }
                 if let Some(redactor) = self.redactor.clone() {
                     summarizer = summarizer.with_redactor(redactor);
                 }
-                Some(Arc::new(summarizer) as Arc<dyn CompactionSummarizer>)
+                Some(ConfiguredCompactionSummarizer::Provider(Arc::new(
+                    summarizer,
+                )))
             }
             None => self.compaction_summarizer,
         };
@@ -440,6 +473,7 @@ impl SessionCoordinatorBuilder {
             planner: self.planner,
             provider: self.provider,
             provider_capabilities: self.provider_capabilities,
+            model_request_options: self.model_request_options,
             middlewares: self.middlewares,
             post_approval_middlewares: self.post_approval_middlewares,
             observers: self.observers,
