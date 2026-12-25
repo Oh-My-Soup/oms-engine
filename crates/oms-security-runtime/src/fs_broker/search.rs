@@ -300,7 +300,7 @@ pub(super) fn grep_under_root(
             continue;
         }
         if files_scanned >= (MAX_GREP_FILES_SCANNED as u64)
-            || total_bytes_scanned >= MAX_GREP_TOTAL_BYTES
+            || total_bytes_scanned.saturating_add(walk_entry.byte_len) > MAX_GREP_TOTAL_BYTES
         {
             truncated = true;
             break;
@@ -475,7 +475,11 @@ fn slice_line_around_match(
     if line.len() <= max_bytes {
         return (line.to_owned(), match_col, false);
     }
-    let start = if match_col < max_bytes {
+    let match_len = line
+        .get(match_col..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(0, char::len_utf8);
+    let start = if match_col.saturating_add(match_len) <= max_bytes {
         0
     } else {
         let mut candidate = match_col.saturating_sub(max_bytes / 4);
@@ -508,5 +512,15 @@ mod tests {
             0
         );
         assert_eq!(count_skipped_walk_problems(&[warning], 3), 3);
+    }
+
+    #[test]
+    fn an_excerpt_contains_a_match_that_the_byte_limit_would_cut() {
+        let line = format!("{}\u{d55c}bbb", "a".repeat(MAX_GREP_LINE_BYTES - 1));
+        let (excerpt, column, truncated) =
+            slice_line_around_match(&line, MAX_GREP_LINE_BYTES - 1, MAX_GREP_LINE_BYTES);
+        assert_eq!(excerpt.find('\u{d55c}'), Some(column));
+        assert!(excerpt.len() <= MAX_GREP_LINE_BYTES);
+        assert!(truncated);
     }
 }

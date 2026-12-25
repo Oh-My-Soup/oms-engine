@@ -8,7 +8,7 @@
 //! against both [`CancelSignal`] and `summary_timeout`, and always records its terminal outcome
 //! and billed token usage — even when post-processing fails (such as an empty summary).
 
-use oms_contracts::{CanonicalMessage, ContentBlock, MessageRole};
+use oms_contracts::{CanonicalMessage, ContentBlock, MessageRole, TokenUsage};
 use oms_sdk::CancelSignal;
 use serde_json::{Map, Value, json};
 
@@ -20,6 +20,7 @@ use crate::{
     coordinator::{
         provider_call::{AuxiliaryProviderCallSpec, ProviderCallKind},
         session::{SessionCoordinator, now_unix_ms},
+        turn::accumulate_usage,
     },
     error::RuntimeError,
     kernel_bridge::content_digest_from_json,
@@ -62,53 +63,59 @@ impl SessionCoordinator {
             timeout: self.compaction_policy.summary_timeout,
         };
 
-        self.execute_auxiliary_provider_call(
-            spec,
-            cancel,
-            |_coordinator, turn_id| {
-                let now = now_unix_ms();
-                Ok(vec![
-                    CanonicalMessage {
-                        entry_id: 1,
-                        parent_entry_id: None,
-                        turn_id,
-                        role: MessageRole::System,
-                        content: vec![ContentBlock::Text { text: system_text }],
-                        created_at_unix_ms: now,
-                        injection_receipts: Vec::new(),
-                    },
-                    CanonicalMessage {
-                        entry_id: 2,
-                        parent_entry_id: Some(1),
-                        turn_id,
-                        role: MessageRole::User,
-                        content: vec![ContentBlock::Text { text: user_prompt }],
-                        created_at_unix_ms: now,
-                        injection_receipts: Vec::new(),
-                    },
-                ])
-            },
-            |coordinator, turn_result| {
-                let usage = turn_result.usage;
-                let mut output =
-                    strategy.build_provider_summary_output(summary_req, &turn_result)?;
-                output.summary_text = coordinator.redact_str(&output.summary_text);
-                if output.summary_text.trim().is_empty() {
-                    return Err(RuntimeError::Internal(
-                        "provider compaction summarizer returned empty summary text".to_owned(),
-                    ));
-                }
-                output.usage = Some(usage);
+        let mut billed = TokenUsage::default();
+        let output = self
+            .execute_auxiliary_provider_call(
+                spec,
+                cancel,
+                |_coordinator, turn_id| {
+                    let now = now_unix_ms();
+                    Ok(vec![
+                        CanonicalMessage {
+                            entry_id: 1,
+                            parent_entry_id: None,
+                            turn_id,
+                            role: MessageRole::System,
+                            content: vec![ContentBlock::Text { text: system_text }],
+                            created_at_unix_ms: now,
+                            injection_receipts: Vec::new(),
+                        },
+                        CanonicalMessage {
+                            entry_id: 2,
+                            parent_entry_id: Some(1),
+                            turn_id,
+                            role: MessageRole::User,
+                            content: vec![ContentBlock::Text { text: user_prompt }],
+                            created_at_unix_ms: now,
+                            injection_receipts: Vec::new(),
+                        },
+                    ])
+                },
+                |coordinator, turn_result| {
+                    let usage = turn_result.usage;
+                    billed = usage;
+                    let mut output =
+                        strategy.build_provider_summary_output(summary_req, &turn_result)?;
+                    output.summary_text = coordinator.redact_str(&output.summary_text);
+                    if output.summary_text.trim().is_empty() {
+                        return Err(RuntimeError::Internal(
+                            "provider compaction summarizer returned empty summary text".to_owned(),
+                        ));
+                    }
+                    output.usage = Some(usage);
 
-                let summary_digest = content_digest_from_json(&json!(&output.summary_text));
-                let mut extra = Map::new();
-                extra.insert(
-                    "summary_digest".to_owned(),
-                    Value::from(summary_digest.as_hex()),
-                );
-                Ok((output, summary_digest, extra))
-            },
-        )
-        .await
+                    let summary_digest = content_digest_from_json(&json!(&output.summary_text));
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "summary_digest".to_owned(),
+                        Value::from(summary_digest.as_hex()),
+                    );
+                    Ok((output, summary_digest, extra))
+                },
+            )
+            .await;
+        // The provider bills a response that is no usable summary as well.
+        accumulate_usage(&mut self.summary_usage, billed);
+        output
     }
 }

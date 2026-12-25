@@ -126,7 +126,7 @@ impl SqliteSessionStore {
     }
 
     /// Search cross-session prompt history by case-insensitive literal substring match, newest
-    /// first. Escapes SQLite `LIKE` wildcards (`%`, `_`, `\`) cleanly.
+    /// first.
     pub fn search_prompt_history(
         &self,
         query: &str,
@@ -136,24 +136,25 @@ impl SqliteSessionStore {
         if trimmed.is_empty() {
             return self.list_prompt_history(limit, 0);
         }
-        let escaped = escape_like_pattern(&trimmed.to_lowercase());
-        let like_pattern = format!("%{escaped}%");
-        let limit_i64 = i64::try_from(limit.min(HARD_MAX_PROMPT_HISTORY_ROWS)).unwrap_or(i64::MAX);
-
+        // `LOWER` of SQLite only knows ASCII letters, so the texts are compared here.
+        let needle = trimmed.to_lowercase();
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, prompt_text, created_at
                  FROM prompt_history
-                 WHERE LOWER(prompt_text) LIKE ?1 ESCAPE '\\'
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?2",
+                 ORDER BY created_at DESC, id DESC",
             )
             .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![like_pattern, limit_i64], read_prompt_row)
-            .map_err(sqlite_err)?;
-        collect_prompt_rows(rows)
+        let hits = stmt
+            .query_map([], read_prompt_row)
+            .map_err(sqlite_err)?
+            .filter(|row| match row {
+                Ok((_, _, prompt_text, _)) => prompt_text.to_lowercase().contains(&needle),
+                Err(_) => true,
+            })
+            .take(limit.min(HARD_MAX_PROMPT_HISTORY_ROWS));
+        collect_prompt_rows(hits)
     }
 }
 
@@ -180,15 +181,4 @@ fn collect_prompt_rows(
         });
     }
     Ok(out)
-}
-
-fn escape_like_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }

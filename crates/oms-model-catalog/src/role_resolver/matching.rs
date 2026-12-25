@@ -55,12 +55,15 @@ pub(super) fn split_openrouter_upstream_pin(
         return Ok((raw, None));
     };
     let upstream = after.trim();
-    // Preserve Vertex revision suffixes (`claude-sonnet-4-6@default` or `@20251001`) when not OpenRouter.
-    let lowered_before = before.to_ascii_lowercase();
-    let is_vertex_revision = (lowered_before.starts_with("vertex/")
-        || lowered_before.starts_with("google-vertex/"))
-        && (upstream.eq_ignore_ascii_case("default")
-            || (upstream.len() == 8 && upstream.bytes().all(|byte| byte.is_ascii_digit())));
+    // Preserve Vertex revision suffixes (`claude-sonnet-4-6@default` or `@20251001`) when not
+    // OpenRouter. A thinking effort can follow the revision.
+    let is_vertex = before
+        .split_once('/')
+        .is_some_and(|(provider, _)| normalize_provider_id(provider) == "vertex");
+    let (revision, _effort) = split_thinking_suffix(upstream);
+    let is_vertex_revision = is_vertex
+        && (revision.eq_ignore_ascii_case("default")
+            || (revision.len() == 8 && revision.bytes().all(|byte| byte.is_ascii_digit())));
     if is_vertex_revision {
         return Ok((raw, None));
     }
@@ -250,7 +253,7 @@ pub(super) fn matches_any_pattern(patterns: &[String], model: &CatalogModel) -> 
 
 /// Normalize dotted numeric revisions (`4.6` -> `4-6`) so `claude-sonnet-4.6` matches
 /// `claude-sonnet-4-6`.
-fn revision_spelling_key(input: &str) -> String {
+pub(crate) fn revision_spelling_key(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     for (idx, &byte) in bytes.iter().enumerate() {

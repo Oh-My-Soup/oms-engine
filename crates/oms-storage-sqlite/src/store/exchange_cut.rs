@@ -12,8 +12,7 @@ use rusqlite::{Transaction, params};
 use crate::schema::{sqlite_err, u64_to_i64};
 
 /// Refuse cutting `(session_id, branch_id)` at `entry_id` if doing so would split an atomic
-/// `ToolCall <-> ToolResult` exchange or leave any host-owned tool call unanswered at the cut
-/// boundary.
+/// `ToolCall <-> ToolResult` exchange or keep a host-owned tool call that has no result up to there.
 pub(super) fn ensure_valid_exchange_cut_tx(
     tx: &Transaction<'_>,
     session_id: SessionId,
@@ -93,45 +92,38 @@ fn validate_exchange_cut_messages(
         )));
     }
 
-    // Also refuse an open/unanswered tool call at the cut point (or within the exchange group
-    // ending at `entry_id`) whose tool results are absent at `<= entry_id`.
-    let target_gid = group_ids.get(target_idx).copied().unwrap_or(0);
-    if target_gid != 0 {
-        let mut latest_result_idx: HashMap<u64, usize> = HashMap::new();
-        for (res_idx, msg) in messages.iter().enumerate().take(cut_idx) {
-            for block in &msg.content {
-                if let ContentBlock::ToolResult(result) = block {
-                    latest_result_idx
-                        .entry(result.logical_call_id.as_u64())
-                        .and_modify(|max_idx| *max_idx = (*max_idx).max(res_idx))
-                        .or_insert(res_idx);
-                }
+    // Also refuse a retained tool call without a result at `<= entry_id`, wherever it is. The copy
+    // would keep it open for good.
+    let mut latest_result_idx: HashMap<u64, usize> = HashMap::new();
+    for (res_idx, msg) in messages.iter().enumerate().take(cut_idx) {
+        for block in &msg.content {
+            if let ContentBlock::ToolResult(result) = block {
+                latest_result_idx.insert(result.logical_call_id.as_u64(), res_idx);
             }
         }
+    }
 
-        for (msg_idx, (msg, &gid)) in messages.iter().zip(&group_ids).enumerate().take(cut_idx) {
-            if gid != target_gid || msg.role != MessageRole::Assistant {
+    for (msg_idx, msg) in messages.iter().enumerate().take(cut_idx) {
+        if msg.role != MessageRole::Assistant {
+            continue;
+        }
+        for block in &msg.content {
+            let ContentBlock::ToolCall(spec) = block else {
+                continue;
+            };
+            if spec.execution_owner != ExecutionOwner::Host {
                 continue;
             }
-            for block in &msg.content {
-                let ContentBlock::ToolCall(spec) = block else {
-                    continue;
-                };
-                if spec.execution_owner != ExecutionOwner::Host {
-                    continue;
-                }
-                let call_id = spec.logical_call_id.as_u64();
-                let answered = latest_result_idx
-                    .get(&call_id)
-                    .is_some_and(|&res_idx| res_idx > msg_idx);
-                if !answered {
-                    return Err(SdkError::InvalidArgument(format!(
-                        "cannot cut branch {} of session {} at entry {entry_id}: unanswered tool call {} at cut point",
-                        branch_id.as_u64(),
-                        session_id.as_u64(),
-                        spec.logical_call_id
-                    )));
-                }
+            let answered = latest_result_idx
+                .get(&spec.logical_call_id.as_u64())
+                .is_some_and(|&res_idx| res_idx > msg_idx);
+            if !answered {
+                return Err(SdkError::InvalidArgument(format!(
+                    "cannot cut branch {} of session {} at entry {entry_id}: unanswered tool call {} at cut point",
+                    branch_id.as_u64(),
+                    session_id.as_u64(),
+                    spec.logical_call_id
+                )));
             }
         }
     }
