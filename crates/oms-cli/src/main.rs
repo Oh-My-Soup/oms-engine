@@ -18,6 +18,7 @@
 #![expect(clippy::print_stderr, reason = "command line output")]
 
 mod cli_args;
+mod daemon_socket;
 mod env_key_provider;
 mod event_printer;
 mod interrupt;
@@ -129,7 +130,7 @@ async fn dispatch(cli: Cli) -> CliResult<()> {
             DaemonCommands::Ping(args) => daemon_commands::ping(&args.socket, json_output).await,
         },
         Some(Commands::Build(args)) => dispatch_build(args, json_output),
-        Some(Commands::Run(args)) => cmd_run(args, json_output).await,
+        Some(Commands::Run(args)) => Box::pin(cmd_run(args, json_output)).await,
     }
 }
 

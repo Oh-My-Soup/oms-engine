@@ -39,6 +39,7 @@ use tokio::sync::mpsc::Sender;
 use crate::{
     CliResult,
     cli_args::TuiArgs,
+    daemon_socket::resolve_daemon_socket,
     interrupt::wait_for_interrupt,
     openai_provider::{
         apply_catalog_overrides, build_any_openai_provider_from_loaded, parse_cli_api_flag,
@@ -385,7 +386,7 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             Arc::new(approval_channel)
         };
 
-        let builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
+        let mut builder = SessionCoordinator::builder(coord_cfg, session_store, provider)
             .with_provider_capabilities(provider_needs)
             .with_epochs(epochs)
             .with_local_memory(memory)
@@ -395,6 +396,9 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             .with_redactor(loaded.redactor.clone())
             .with_event_sender(coord_event_tx)
             .with_approval_channel(approval_impl);
+        if let Some(sock) = resolve_daemon_socket(args.daemon_socket.as_deref()).await {
+            builder = builder.with_daemon_socket(sock);
+        }
 
         let mut coordinator = if should_recover {
             match builder.recover_session(true).await {
@@ -526,6 +530,11 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             for warning in evidence_warning.iter().chain(&retention_warning) {
                 eprintln!("warning: {warning}");
             }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort daemon lease release during TUI teardown"
+            )]
+            let _ = coordinator.release_daemon_lease().await;
             drop(coordinator);
             #[expect(
                 clippy::let_underscore_must_use,

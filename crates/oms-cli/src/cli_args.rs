@@ -410,6 +410,10 @@ pub(crate) struct TuiArgs {
     /// Run the graphical TUI without requiring API credentials (local session / slash commands / demo preview).
     #[arg(long)]
     pub(crate) offline: bool,
+    /// Optional `oms-daemon` socket path for claiming an exclusive session lease during the
+    /// interactive session (auto-discovered from the default per-user daemon socket when running).
+    #[arg(long)]
+    pub(crate) daemon_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

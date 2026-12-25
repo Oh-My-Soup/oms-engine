@@ -1701,6 +1701,137 @@ async fn session_coordinator_claims_heartbeats_and_releases_daemon_session_lease
 }
 
 #[tokio::test]
+async fn failed_session_recovery_releases_acquired_daemon_lease_immediately() {
+    use oms_contracts::{
+        CanonicalMessage, ContentDigest, EffectLifecycleState, ExecutionOwner, JournalEntry,
+        LeaseEpoch, LogicalCallId, MessageRole, ProviderCallId, StorageFence, ToolCallSpec, TurnId,
+    };
+    use oms_daemon::{DaemonClient, DaemonServer, DaemonServices, LeaseHolder};
+    use oms_sdk::SessionStore;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("recovery-failure-lease.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(331);
+    let bid = BranchId::new(1);
+    let engine1 = EngineId::new(1);
+
+    // Create a persisted session without a daemon lease, then append a transcript message whose
+    // `LogicalCallId(u64::MAX)` triggers `KernelError::IdExhausted` inside `raise_above_transcript`
+    // AFTER `load_header` and `take_over_lease` have already succeeded.
+    let init_provider = MockProvider::new(Vec::new());
+    let init_cfg = SessionCoordinatorConfig::new(engine1, sid, bid, "gpt-5-mini");
+    let _coord = SessionCoordinator::builder(
+        init_cfg,
+        store.clone(),
+        Arc::clone(&init_provider) as Arc<dyn Provider>,
+    )
+    .create_session()
+    .await
+    .unwrap();
+
+    let header = store.load_header(sid).await.unwrap().unwrap();
+    let fence = StorageFence {
+        session_id: sid,
+        branch_id: bid,
+        writer_id: engine1,
+        expected_rev: header.revision,
+        expected_lease_epoch: header.lease_epoch,
+    };
+    let bad_msg = CanonicalMessage {
+        entry_id: 1,
+        parent_entry_id: None,
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolCall(ToolCallSpec {
+            logical_call_id: LogicalCallId::new(u64::MAX),
+            provider_call_id: Some(ProviderCallId::new("call-max").unwrap()),
+            provider_item_id: None,
+            execution_owner: ExecutionOwner::Host,
+            tool_name: "read_file".to_owned(),
+            arguments_json: json!({}),
+        })],
+        created_at_unix_ms: 1_750_000_000_000,
+        injection_receipts: Vec::new(),
+    };
+    let journal_entry = JournalEntry {
+        journal_seq: 1,
+        session_id: sid,
+        branch_id: bid,
+        turn_id: TurnId::new(1),
+        effect_id: None,
+        logical_call_id: None,
+        state: EffectLifecycleState::Completed,
+        payload_digest: ContentDigest::sha256_of(b"{}"),
+        payload_json: json!({}),
+        recorded_at_unix_ms: 1_750_000_000_000,
+    };
+    store
+        .commit_exchange_atomic(&fence, bad_msg, journal_entry, Vec::new())
+        .await
+        .unwrap();
+
+    // Recovering with a live daemon socket acquires the daemon lease, advances the store epoch,
+    // fails in `raise_above_transcript`, and MUST release the daemon lease before returning Err.
+    let recover_provider = MockProvider::new(Vec::new());
+    let recover_cfg = SessionCoordinatorConfig::new(EngineId::new(2), sid, bid, "gpt-5-mini");
+    let Err(err) = SessionCoordinator::builder(
+        recover_cfg,
+        store,
+        Arc::clone(&recover_provider) as Arc<dyn Provider>,
+    )
+    .with_daemon_socket(handle.socket_path())
+    .with_daemon_lease_ttl_ms(60_000)
+    .recover_session(true)
+    .await
+    else {
+        panic!("recovery must fail on LogicalCallId::MAX overflow");
+    };
+    assert!(
+        matches!(
+            err,
+            RuntimeError::Kernel(oms_kernel::KernelError::IdExhausted)
+        ),
+        "expected IdExhausted from post-acquire recovery step, got {err:?}"
+    );
+
+    let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+    let (leases, server_now) = client.list_leases_with_server_time().await.unwrap();
+    let now = server_now.unwrap_or(0);
+    assert!(
+        !leases
+            .iter()
+            .any(|lease| lease.session_id == sid && lease.is_held_and_valid(now)),
+        "failed post-acquire recovery must release daemon lease immediately: {leases:?}"
+    );
+
+    // Another engine must be able to claim the session lease immediately without waiting 60s.
+    let claimed = client
+        .claim_lease(
+            sid,
+            LeaseHolder {
+                engine_id: EngineId::new(3),
+                pid: 4242,
+                started_at_unix_ms: now,
+            },
+            60_000,
+        )
+        .await
+        .expect("competing engine must claim immediately once failed recovery releases lease");
+    assert!(
+        claimed.lease_epoch > LeaseEpoch::initial(),
+        "reclaimed lease epoch must advance monotonically: {claimed:?}"
+    );
+
+    drop(client);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn erase_memory_scope_propagates_future_clamped_deletion_timestamp_floor_to_next_exchange() {
     use oms_contracts::{BlobRef, ContentDigest, IdempotencyKey, RetentionRecord, RetentionStatus};
     use oms_sdk::MemorySystem;

@@ -75,26 +75,46 @@ impl SessionCoordinatorBuilder {
         } else {
             None
         };
+        let daemon_lease_epoch = daemon_lease.as_ref().map(DaemonSessionLease::lease_epoch);
 
-        let mut header = match self.store.load_header(self.config.session_id).await {
-            Ok(Some(header)) => header,
-            Ok(None) => {
-                if let Some(lease) = daemon_lease {
-                    let _released = lease.release().await;
-                }
-                return Err(RuntimeError::SessionNotFound(self.config.session_id));
+        match Box::pin(self.recover_session_after_daemon_lease(take_over_lease, daemon_lease_epoch))
+            .await
+        {
+            Ok((mut coordinator, report)) => {
+                coordinator.daemon_lease = daemon_lease;
+                publish_event(
+                    &coordinator.event_tx,
+                    EngineEvent::SessionReady {
+                        session_id: coordinator.session_id,
+                        branch_id: coordinator.branch_id,
+                        lease_epoch: coordinator.writer_lease_epoch,
+                    },
+                );
+                coordinator.start_background_storage_work();
+                Ok((coordinator, report))
             }
             Err(error) => {
                 if let Some(lease) = daemon_lease {
                     let _released = lease.release().await;
                 }
-                return Err(error.into());
+                Err(error)
             }
-        };
+        }
+    }
 
-        let needs_store_epoch_advance = daemon_lease
-            .as_ref()
-            .is_some_and(|lease| lease.lease_epoch() > header.lease_epoch);
+    async fn recover_session_after_daemon_lease(
+        self,
+        take_over_lease: bool,
+        daemon_lease_epoch: Option<LeaseEpoch>,
+    ) -> Result<(SessionCoordinator, RecoveryReport), RuntimeError> {
+        let mut header = self
+            .store
+            .load_header(self.config.session_id)
+            .await?
+            .ok_or(RuntimeError::SessionNotFound(self.config.session_id))?;
+
+        let needs_store_epoch_advance =
+            daemon_lease_epoch.is_some_and(|epoch| epoch > header.lease_epoch);
         if take_over_lease
             || header.lease_holder != self.config.engine_id
             || needs_store_epoch_advance
@@ -105,21 +125,13 @@ impl SessionCoordinatorBuilder {
             } else {
                 header.lease_epoch.max(live_epoch).checked_next()?
             };
-            header = match SessionCoordinator::take_over_lease(
+            header = SessionCoordinator::take_over_lease(
                 &self.store,
                 self.config.session_id,
                 self.config.engine_id,
                 next_epoch,
                 &self.epochs,
-            ) {
-                Ok(updated) => updated,
-                Err(error) => {
-                    if let Some(lease) = daemon_lease {
-                        let _released = lease.release().await;
-                    }
-                    return Err(error);
-                }
-            };
+            )?;
         } else {
             self.epochs.advance_lease(header.lease_epoch);
         }
@@ -142,7 +154,7 @@ impl SessionCoordinatorBuilder {
             .unwrap_or(0);
 
         let retrieve_memory_every_run = self.config.retrieve_memory_on_resume;
-        let mut coordinator = self.into_coordinator(&header, &id_counters, daemon_lease);
+        let mut coordinator = self.into_coordinator(&header, &id_counters, None);
         coordinator.retrieve_memory_every_run = retrieve_memory_every_run;
         // Switching live middleware (e.g. `ModeGateMiddleware` Plan -> Normal) must never replay
         // obsolete middleware instructions on recovery.
@@ -229,17 +241,6 @@ impl SessionCoordinatorBuilder {
             replayed_contributions: replayed,
             pending_retention_count,
         };
-
-        publish_event(
-            &coordinator.event_tx,
-            EngineEvent::SessionReady {
-                session_id: coordinator.session_id,
-                branch_id: coordinator.branch_id,
-                lease_epoch: coordinator.writer_lease_epoch,
-            },
-        );
-
-        coordinator.start_background_storage_work();
 
         Ok((coordinator, report))
     }

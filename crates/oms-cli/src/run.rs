@@ -32,6 +32,7 @@ use serde::Serialize;
 use crate::{
     CliResult,
     cli_args::RunArgs,
+    daemon_socket::resolve_daemon_socket,
     env_key_provider::{RunProvider, build_env_key_provider},
     event_printer::{Printed, print_events, show, show_answer},
     interrupt::wait_for_interrupt,
@@ -296,12 +297,7 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
     if let Some(active_redactor) = redactor {
         builder = builder.with_redactor(active_redactor);
     }
-    let effective_daemon_socket = args.daemon_socket.clone().or_else(|| {
-        oms_daemon::default_daemon_socket_path()
-            .ok()
-            .filter(|path| path.exists())
-    });
-    if let Some(sock) = effective_daemon_socket {
+    if let Some(sock) = resolve_daemon_socket(args.daemon_socket.as_deref()).await {
         builder = builder.with_daemon_socket(sock);
     }
     if args.auto_approve {
