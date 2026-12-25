@@ -45,6 +45,8 @@ use super::{
             protect_provider_spans, stage_messages,
         },
     },
+    provider_admission::default_provider_summarizer_capabilities,
+    redaction::redact_json_value_recursive,
     session::{SessionCoordinator, now_unix_ms},
 };
 use crate::{
@@ -210,6 +212,10 @@ impl SpeculativeCompactionHandle {
             if let Some(active_redactor) = redactor {
                 let bytes = active_redactor.redact_bytes(output.summary_text.as_bytes());
                 output.summary_text = String::from_utf8_lossy(&bytes).into_owned();
+                if let Some(artifact) = output.structured_artifact.take() {
+                    output.structured_artifact =
+                        Some(redact_json_value_recursive(artifact, &active_redactor));
+                }
             }
             Ok(output)
         });
@@ -264,8 +270,10 @@ impl SpeculativeCompactionHandle {
 
     /// Await the pre-computed summary ONLY if the live session state still matches `self.fence`.
     ///
-    /// Returns `Ok(None)` and aborts the background work if invalidated or stale.
-    pub async fn await_if_valid(
+    /// Restricted to this module so callers MUST adopt speculative compaction through
+    /// [`SessionCoordinator::apply_speculative_compaction`], enforcing epoch validation, full
+    /// redaction, and [`super::compaction::HandoffCompactionHook`].
+    async fn await_if_valid(
         mut self,
         current_fence: &SpeculativeFence,
     ) -> Result<Option<(CompactionSummaryOutput, Vec<u64>, Vec<u64>)>, RuntimeError> {
@@ -353,6 +361,7 @@ impl SessionCoordinator {
     /// Compute the current [`SpeculativeFence`] for this coordinator, covering session, branch,
     /// revision, tip entry, live `(lease, policy, capability)` epochs, and persisted notes digest.
     pub fn current_speculative_fence(&self) -> Result<SpeculativeFence, RuntimeError> {
+        self.tools.refresh_epochs(&self.epochs)?;
         let live = self.epochs.current();
         let notes = self.session_notes_store().list_notes(self.session_id)?;
         let notes_digest = content_digest_from_json(&json!(notes));
@@ -361,7 +370,7 @@ impl SessionCoordinator {
             branch_id: self.branch_id,
             base_revision: self.observed_rev,
             base_last_entry_id: self.last_entry_id,
-            lease_epoch: self.writer_lease_epoch,
+            lease_epoch: live.lease_epoch,
             policy_epoch: live.policy_epoch,
             capability_epoch: live.capability_epoch,
             notes_digest,
@@ -417,6 +426,7 @@ impl SessionCoordinator {
 
         // Enforce SQLite write-lease + MoveState::Active fencing and LiveEpochs BEFORE any I/O.
         self.store.validate_fence(&self.storage_fence())?;
+        self.tools.refresh_epochs(&self.epochs)?;
         let live = self.epochs.current();
         self.epochs.validate(
             self.writer_lease_epoch,
@@ -438,15 +448,23 @@ impl SessionCoordinator {
             };
 
         // Enforce kernel provider admission (NetworkConnect / SecretUse) BEFORE launching outbound
-        // LLM summarization (`R13`, `B3`).
+        // LLM summarization (`R13`, `B3`). Never permit an empty capability set to skip admission.
         if let Some((prov_id, declared_caps)) = summarizer.provider_admission_target() {
             let effect_id = self.allocate_effect_id()?;
-            let effective_caps =
-                if declared_caps.is_empty() && prov_id == self.provider.provider_id() {
-                    self.provider_capabilities.as_slice()
-                } else {
-                    declared_caps
-                };
+            let fallback_caps = if declared_caps.is_empty()
+                && (prov_id != self.provider.provider_id() || self.provider_capabilities.is_empty())
+            {
+                Some(default_provider_summarizer_capabilities(prov_id)?)
+            } else {
+                None
+            };
+            let effective_caps = if !declared_caps.is_empty() {
+                declared_caps
+            } else if let Some(ref baseline) = fallback_caps {
+                baseline.as_slice()
+            } else {
+                self.provider_capabilities.as_slice()
+            };
             let req_digest = content_digest_from_json(&json!({
                 "kind": "speculative_compaction_summary",
                 "session_id": self.session_id.as_u64(),
@@ -498,6 +516,11 @@ impl SessionCoordinator {
         }
         self.store.validate_fence(&self.storage_fence())?;
         let fence_before = self.current_speculative_fence()?;
+        self.epochs.validate(
+            self.writer_lease_epoch,
+            fence_before.policy_epoch,
+            fence_before.capability_epoch,
+        )?;
         if !handle.is_valid_for(&fence_before) {
             handle.invalidate();
             return Ok(None);
@@ -510,12 +533,18 @@ impl SessionCoordinator {
             return Ok(None);
         };
 
-        // Re-verify fence after awaiting the background task in case epochs/notes/state shifted.
+        // Re-verify fence and live epochs after awaiting the background task in case
+        // lease/policy/capability epochs, notes, or session state shifted.
         if self.needs_reconciliation {
             return Ok(None);
         }
         self.store.validate_fence(&self.storage_fence())?;
         let fence_after = self.current_speculative_fence()?;
+        self.epochs.validate(
+            self.writer_lease_epoch,
+            fence_after.policy_epoch,
+            fence_after.capability_epoch,
+        )?;
         if fence_after != fence_before {
             return Ok(None);
         }

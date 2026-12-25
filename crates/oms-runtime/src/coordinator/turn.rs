@@ -16,7 +16,7 @@ pub(super) use super::turn_recovery::extract_text_from_blocks;
 use super::{
     compaction::is_context_overflow_error,
     events::publish_event,
-    provider_call::ProviderCall,
+    provider_call::{ProviderCall, ProviderFailureDetails},
     request_plan::{REQUEST_PLAN_REF, seal_plan, unsealed_digest},
     retry_fallback::is_retryable_provider_error,
     run_contributions::RunContributions,
@@ -565,8 +565,12 @@ impl SessionCoordinator {
                         self.record_provider_failure(
                             call,
                             &loop_err,
-                            false,
-                            stream_outcome.observed_ack_ts,
+                            ProviderFailureDetails {
+                                cancelled: false,
+                                acknowledged_at: stream_outcome.observed_ack_ts,
+                                emitted_any_delta: stream_outcome.emitted_any_delta,
+                                stream_stalled: stream_outcome.stream_stalled,
+                            },
                         )
                         .await?;
                         // Pre-delta invariant (`R9`, `R13`): never retry once any delta was emitted.
@@ -604,8 +608,12 @@ impl SessionCoordinator {
                         self.record_provider_failure(
                             call,
                             &empty_err,
-                            false,
-                            stream_outcome.observed_ack_ts,
+                            ProviderFailureDetails {
+                                cancelled: false,
+                                acknowledged_at: stream_outcome.observed_ack_ts,
+                                emitted_any_delta: stream_outcome.emitted_any_delta,
+                                stream_stalled: stream_outcome.stream_stalled,
+                            },
                         )
                         .await?;
                         if let Some(sched) = self.try_prepare_recovery_retry(
@@ -636,8 +644,12 @@ impl SessionCoordinator {
                         .record_provider_failure(
                             call,
                             &error,
-                            was_cancelled,
-                            stream_outcome.observed_ack_ts,
+                            ProviderFailureDetails {
+                                cancelled: was_cancelled,
+                                acknowledged_at: stream_outcome.observed_ack_ts,
+                                emitted_any_delta: stream_outcome.emitted_any_delta,
+                                stream_stalled: stream_outcome.stream_stalled,
+                            },
                         )
                         .await;
 

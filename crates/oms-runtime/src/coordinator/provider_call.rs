@@ -71,6 +71,16 @@ impl<'run> ProviderCall<'run> {
 /// New delivery state of all contributions of a call.
 type Delivery = (DeliveryState, Option<u64>);
 
+/// Structured facts captured when a dispatched provider call terminates with an error or
+/// cancellation so recovery/retry logic can fail closed accurately.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProviderFailureDetails {
+    pub(super) cancelled: bool,
+    pub(super) acknowledged_at: Option<u64>,
+    pub(super) emitted_any_delta: bool,
+    pub(super) stream_stalled: bool,
+}
+
 impl SessionCoordinator {
     /// `Authorized -> DispatchCommitted`: store `MayHaveDispatched`, the frozen plan (`blobs`) and
     /// `Frozen -> Submitted` before the request leaves the process.
@@ -148,15 +158,14 @@ impl SessionCoordinator {
         &mut self,
         mut call: ProviderCall<'_>,
         error: &SdkError,
-        cancelled: bool,
-        acknowledged_at: Option<u64>,
+        details: ProviderFailureDetails,
     ) -> Result<(), RuntimeError> {
         // The provider may have changed or dropped the state that the continuation names.
         if !call.is_side_question {
             self.continuation = None;
         }
         let message = self.redact_str(&error.to_string());
-        if cancelled {
+        if details.cancelled {
             call.effect.resolve_cancel_ack(
                 NonExecutionProof::NoNonExecutionProof,
                 non_empty_error_payload(499, "provider_cancelled", &message),
@@ -168,16 +177,23 @@ impl SessionCoordinator {
                 &message,
             ))?;
         }
+        let disconnected = matches!(
+            error,
+            SdkError::ConnectionLost(_) | SdkError::TimedOut(_) | SdkError::Wire(_)
+        );
         let mut payload = json!({
             "kind": if call.is_side_question {
                 "side_question_error"
             } else {
                 "provider_turn_error"
             },
-            "cancelled": cancelled,
+            "cancelled": details.cancelled,
+            "emitted_any_delta": details.emitted_any_delta,
+            "stream_stalled": details.stream_stalled,
+            "disconnected": disconnected,
             "error": message,
         });
-        let delivery = if let Some(at_ms) = acknowledged_at {
+        let delivery = if let Some(at_ms) = details.acknowledged_at {
             if let Some(fields) = payload.as_object_mut() {
                 fields.insert("acknowledged_at_unix_ms".to_owned(), Value::from(at_ms));
             }

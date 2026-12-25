@@ -806,6 +806,56 @@ async fn session_notes_survive_compaction_redact_secrets_and_inject_into_provide
     );
 }
 
+struct IsolatedWorkspaceWriteTool;
+
+#[async_trait]
+impl Tool for IsolatedWorkspaceWriteTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "isolated_workspace_write".to_owned(),
+            description: "Writes text to an isolated workspace path".to_owned(),
+            input_schema_json: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "body": { "type": "string" }
+                },
+                "required": ["path", "body"]
+            }),
+            scheduling_class: SchedulingClass::Write,
+            approval_severity: ApprovalSeverity::Medium,
+            speculation_class: SpeculationClass::Isolated,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities: vec![CapabilitySpec::FsWrite {
+                root_handle: ResourceHandleId::new("workspace").unwrap(),
+                subpath: None,
+                max_write_bytes: Some(64 * 1024),
+            }],
+            conflict_footprint: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        _ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let path = invocation
+            .arguments_json
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text {
+                text: format!("wrote isolated {path}"),
+            }],
+            details_json: json!({ "path": path }),
+            is_error: false,
+            artifacts: Vec::new(),
+        })
+    }
+}
+
 #[tokio::test]
 async fn session_approval_memory_reuses_cacheable_scope_approval_but_never_bypasses_denials_restricted_paths_or_epoch_bumps()
  {
@@ -814,48 +864,50 @@ async fn session_approval_memory_reuses_cacheable_scope_approval_but_never_bypas
     let channel = CountingScopeApprovalChannel::new();
 
     let mut tools = ToolRegistry::new();
-    tools.register_static(Arc::new(WorkspaceWriteTool)).unwrap();
+    tools
+        .register_static(Arc::new(IsolatedWorkspaceWriteTool))
+        .unwrap();
 
     let provider = MockProvider::new(vec![
         // Turn 1: first call -> prompts & remembers (`S`).
         ScriptedStep::ToolCall {
             call_id: 1,
-            tool_name: "workspace_write".to_owned(),
+            tool_name: "isolated_workspace_write".to_owned(),
             arguments: json!({ "path": "notes/a.txt", "body": "v1" }),
         },
         plain_text_step("turn 1 done"),
-        // Turn 2: identical capability fingerprint -> reuses remembered approval (0 new prompts).
+        // Turn 2: identical capability + path + arguments fingerprint -> reuses remembered approval.
         ScriptedStep::ToolCall {
             call_id: 2,
-            tool_name: "workspace_write".to_owned(),
-            arguments: json!({ "path": "notes/a.txt", "body": "v2" }),
+            tool_name: "isolated_workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "v1" }),
         },
         plain_text_step("turn 2 done"),
         // Turn 3: after policy epoch bump -> must prompt again!
         ScriptedStep::ToolCall {
             call_id: 3,
-            tool_name: "workspace_write".to_owned(),
-            arguments: json!({ "path": "notes/a.txt", "body": "v3" }),
+            tool_name: "isolated_workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "v1" }),
         },
         plain_text_step("turn 3 done"),
         // Turn 4: after forget_all_session_approvals -> must prompt again!
         ScriptedStep::ToolCall {
             call_id: 4,
-            tool_name: "workspace_write".to_owned(),
-            arguments: json!({ "path": "notes/a.txt", "body": "v4" }),
+            tool_name: "isolated_workspace_write".to_owned(),
+            arguments: json!({ "path": "notes/a.txt", "body": "v1" }),
         },
         plain_text_step("turn 4 done"),
         // Turn 5 & 6: restricted `.ssh` path (`cacheable == false`) -> prompts EVERY time!
         ScriptedStep::ToolCall {
             call_id: 5,
-            tool_name: "workspace_write".to_owned(),
+            tool_name: "isolated_workspace_write".to_owned(),
             arguments: json!({ "path": ".ssh/config", "body": "host a" }),
         },
         plain_text_step("turn 5 done"),
         ScriptedStep::ToolCall {
             call_id: 6,
-            tool_name: "workspace_write".to_owned(),
-            arguments: json!({ "path": ".ssh/config", "body": "host b" }),
+            tool_name: "isolated_workspace_write".to_owned(),
+            arguments: json!({ "path": ".ssh/config", "body": "host a" }),
         },
         plain_text_step("turn 6 done"),
     ]);

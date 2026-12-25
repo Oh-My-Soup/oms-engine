@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use super::{
     events::publish_event,
+    provider_admission::default_provider_summarizer_capabilities,
     session::{SessionCoordinator, now_unix_ms},
 };
 use crate::{
@@ -587,14 +588,23 @@ impl SessionCoordinator {
         // Enforce write-lease fencing and kernel provider admission BEFORE issuing any
         // summarizer or outbound LLM call (`R13`, Scenario 10).
         self.store.validate_fence(&self.storage_fence())?;
+        self.tools.refresh_epochs(&self.epochs)?;
         if let Some((prov_id, declared_caps)) = summarizer.provider_admission_target() {
             let effect_id = self.allocate_effect_id()?;
-            let effective_caps =
-                if declared_caps.is_empty() && prov_id == self.provider.provider_id() {
-                    self.provider_capabilities.as_slice()
-                } else {
-                    declared_caps
-                };
+            let fallback_caps = if declared_caps.is_empty()
+                && (prov_id != self.provider.provider_id() || self.provider_capabilities.is_empty())
+            {
+                Some(default_provider_summarizer_capabilities(prov_id)?)
+            } else {
+                None
+            };
+            let effective_caps = if !declared_caps.is_empty() {
+                declared_caps
+            } else if let Some(ref baseline) = fallback_caps {
+                baseline.as_slice()
+            } else {
+                self.provider_capabilities.as_slice()
+            };
             let req_digest = content_digest_from_json(&json!({
                 "kind": "compaction_summary",
                 "session_id": self.session_id.as_u64(),

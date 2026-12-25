@@ -2,23 +2,28 @@
 //! empty-stop / stream-stall / thinking-loop recovery nudges, and integration with
 //! `oms_provider_support::{ThinkingLoopDetector, StreamMarkupHealer}` (`CS-37`).
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, EffectId, EffectLifecycleState, EngineEvent, MessageRole,
-    ProviderFinishReason, ProviderTurnResult, SchedulingClass, TokenUsage, TurnId,
+    ApprovalSeverity, CanonicalMessage, CapabilitySpec, ContentBlock, EffectId,
+    EffectLifecycleState, EngineEvent, ExecutionOwner, MessageRole, ProviderFinishReason,
+    ProviderTurnResult, SchedulingClass, SpeculationClass, TokenUsage, TurnId,
 };
 use oms_provider_support::{
     stream_heal::{StreamHealConfig, StreamMarkupHealer},
     thinking_loop::{ThinkingLoopConfig, ThinkingLoopDetection, ThinkingLoopDetector},
 };
 use oms_sdk::{CancelSignal, SdkError, SessionStore};
+use serde_json::Value;
 
 use super::{
     events::publish_event, run_contributions::RunContributions, session::SessionCoordinator,
     turn::TurnSummary,
 };
-use crate::error::RuntimeError;
+use crate::{
+    error::RuntimeError,
+    tool_host::{ToolBackend, ToolRegistry},
+};
 
 /// Hard upper bound on automatic recovery nudges per failure class within a single turn (`CS-37`).
 pub const MAX_TURN_RECOVERY_RETRIES: u8 = 4;
@@ -82,7 +87,7 @@ impl TurnRecoveryPolicy {
         }
     }
 
-    /// Production Wave 2.0 recovery defaults enabling bounded empty-stop / stream-stall /
+    /// Production recovery defaults enabling bounded empty-stop, stream-stall, and
     /// thinking-loop recovery along with `ThinkingLoopDetector` and `StreamMarkupHealer`.
     pub fn standard() -> Self {
         Self {
@@ -425,22 +430,83 @@ impl SessionCoordinator {
         let last_user_prompt = parts.join("\n");
 
         // Enforce R13 fail-closed safety: never blindly replay after a tool OutcomeUnknown,
-        // crash-recovered/acknowledged provider OutcomeUnknown, or a non-idempotent tool batch
-        // in the prior turn.
+        // crash-recovered OutcomeUnknown, an unresolved post-delta / cancelled / stalled /
+        // disconnected / acknowledged provider OutcomeUnknown, or any tool batch that is not
+        // strictly proven read-only and non-effectful.
         let journal = self.store.load_journal(self.session_id).await?;
+        let mut resolved_provider_seq: BTreeMap<TurnId, u64> = BTreeMap::new();
+        for entry in &journal {
+            if entry.branch_id != self.branch_id || entry.turn_id < last_user_turn_id {
+                continue;
+            }
+            let kind = entry.payload_json.get("kind").and_then(Value::as_str);
+            let is_clean_completion = (kind == Some("provider_response_received")
+                && entry.state == EffectLifecycleState::Completed)
+                || (kind == Some("assistant_turn_recorded")
+                    && entry.state == EffectLifecycleState::Recorded);
+            if is_clean_completion {
+                resolved_provider_seq
+                    .entry(entry.turn_id)
+                    .and_modify(|max_seq| *max_seq = (*max_seq).max(entry.journal_seq))
+                    .or_insert(entry.journal_seq);
+            }
+        }
+
         for entry in &journal {
             if entry.branch_id != self.branch_id || entry.turn_id < last_user_turn_id {
                 continue;
             }
             if entry.state == EffectLifecycleState::OutcomeUnknown {
+                let kind = entry.payload_json.get("kind").and_then(Value::as_str);
+                if kind == Some("side_question_error") {
+                    continue;
+                }
                 let is_tool_effect = entry.logical_call_id.is_some();
-                let is_crash_recovered = entry
-                    .payload_json
-                    .get("kind")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("crash_recovery_outcome_unknown");
-                let was_acknowledged = entry.payload_json.get("acknowledged_at_unix_ms").is_some();
-                if is_tool_effect || is_crash_recovered || was_acknowledged {
+                let is_crash_recovered = kind == Some("crash_recovery_outcome_unknown");
+                if is_tool_effect || is_crash_recovered {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "cannot retry_last_turn: prior turn {} contains an OutcomeUnknown effect (journal_seq {})",
+                        entry.turn_id.as_u64(),
+                        entry.journal_seq
+                    )));
+                }
+                if kind == Some("provider_turn_error") {
+                    // An earlier pre-delta recovery attempt (such as an acknowledged EmptyStop)
+                    // that was cleanly superseded by a later completed response on the same turn
+                    // must not block retrying the completed turn.
+                    let superseded_by_clean_response = resolved_provider_seq
+                        .get(&entry.turn_id)
+                        .is_some_and(|&completed_seq| completed_seq > entry.journal_seq);
+                    if superseded_by_clean_response {
+                        continue;
+                    }
+                    let safe_unacknowledged_rejection =
+                        entry.payload_json.get("acknowledged_at_unix_ms").is_none()
+                            && entry
+                                .payload_json
+                                .get("emitted_any_delta")
+                                .and_then(Value::as_bool)
+                                == Some(false)
+                            && entry.payload_json.get("cancelled").and_then(Value::as_bool)
+                                == Some(false)
+                            && entry
+                                .payload_json
+                                .get("stream_stalled")
+                                .and_then(Value::as_bool)
+                                == Some(false)
+                            && entry
+                                .payload_json
+                                .get("disconnected")
+                                .and_then(Value::as_bool)
+                                == Some(false);
+                    if !safe_unacknowledged_rejection {
+                        return Err(RuntimeError::InvalidArgument(format!(
+                            "cannot retry_last_turn: prior turn {} ended with an unresolved OutcomeUnknown provider error (journal_seq {})",
+                            entry.turn_id.as_u64(),
+                            entry.journal_seq
+                        )));
+                    }
+                } else {
                     return Err(RuntimeError::InvalidArgument(format!(
                         "cannot retry_last_turn: prior turn {} contains an OutcomeUnknown effect (journal_seq {})",
                         entry.turn_id.as_u64(),
@@ -457,16 +523,11 @@ impl SessionCoordinator {
                         | EffectLifecycleState::Failed
                 )
             {
-                let tool_name = entry
-                    .payload_json
-                    .get("tool_name")
-                    .and_then(serde_json::Value::as_str);
-                let is_idempotent_read = tool_name
-                    .and_then(|name| self.tools.get(name))
-                    .is_some_and(|reg| reg.descriptor.scheduling_class == SchedulingClass::Read);
-                if !is_idempotent_read {
+                let tool_name = entry.payload_json.get("tool_name").and_then(Value::as_str);
+                let args = entry.payload_json.get("arguments_json");
+                if !is_replay_safe_read_tool(&self.tools, tool_name, args) {
                     return Err(RuntimeError::InvalidArgument(format!(
-                        "cannot retry_last_turn: prior turn {} dispatched non-idempotent tool `{}`",
+                        "cannot retry_last_turn: prior turn {} dispatched non-idempotent or effectful tool `{}`",
                         entry.turn_id.as_u64(),
                         tool_name.unwrap_or("unknown")
                     )));
@@ -474,17 +535,87 @@ impl SessionCoordinator {
             }
         }
 
-        // If the prior turn failed after committing the trailing User message (before any
-        // Assistant reply), reuse that User message instead of committing a duplicate back-to-back
-        // User message!
-        let trailing_unanswered_user = last_user_idx.saturating_add(1) == history.len();
+        // Only commit a fresh User message when the prior turn already produced a completed final
+        // Assistant reply (without pending host tool calls). If the prior turn failed before a
+        // final reply — including after a Read tool batch or after leaving a Developer notice —
+        // reuse the existing User prompt instead of duplicating it.
+        let tail = history
+            .get(last_user_idx.saturating_add(1)..)
+            .unwrap_or_default();
+        let has_final_assistant_reply = tail
+            .iter()
+            .rev()
+            .find(|msg| matches!(msg.role, MessageRole::Assistant | MessageRole::Tool))
+            .is_some_and(|msg| {
+                msg.role == MessageRole::Assistant
+                    && !msg.content.iter().any(|block| {
+                        matches!(
+                            block,
+                            ContentBlock::ToolCall(spec)
+                                if spec.execution_owner == ExecutionOwner::Host
+                        )
+                    })
+            });
         self.run_turn_cancellable_with_user_mode(
             &last_user_prompt,
-            !trailing_unanswered_user,
+            has_final_assistant_reply,
             cancel,
         )
         .await
     }
+}
+
+fn is_replay_safe_read_tool(
+    tools: &ToolRegistry,
+    tool_name: Option<&str>,
+    arguments: Option<&Value>,
+) -> bool {
+    let Some(reg) = tool_name.and_then(|name| tools.get(name)) else {
+        return false;
+    };
+    if reg.descriptor.scheduling_class != SchedulingClass::Read {
+        return false;
+    }
+    if !matches!(
+        reg.descriptor.speculation_class,
+        SpeculationClass::Pure | SpeculationClass::SnapshotRead | SpeculationClass::None
+    ) {
+        return false;
+    }
+    if reg.descriptor.approval_severity > ApprovalSeverity::Low {
+        return false;
+    }
+    if let ToolBackend::ConfinedRpc(handle) = &reg.backend {
+        if handle.sandbox_severity() > ApprovalSeverity::Low {
+            return false;
+        }
+    }
+    if !reg
+        .descriptor
+        .required_capabilities
+        .iter()
+        .all(is_read_only_capability)
+    {
+        return false;
+    }
+    if let Some(args) = arguments {
+        let Ok(dynamic_caps) = reg.call_capabilities(args) else {
+            return false;
+        };
+        if !dynamic_caps.iter().all(is_read_only_capability) {
+            return false;
+        }
+    }
+    true
+}
+
+const fn is_read_only_capability(capability: &CapabilitySpec) -> bool {
+    matches!(
+        capability,
+        CapabilitySpec::FsRead { .. }
+            | CapabilitySpec::SessionRead { .. }
+            | CapabilitySpec::ArtifactRead { .. }
+    )
 }
 
 pub(super) fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {

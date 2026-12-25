@@ -10,9 +10,10 @@
 use std::fmt::Write as _;
 
 use oms_contracts::{
-    ArtifactDigest, ContentDigest, ExecutionContextScope, ModuleId, ModuleIdentity,
-    ModuleTransport, PromptContribution, PromptRegion, PublisherId, SessionId, SessionNote,
-    SessionNoteId, StorageFence, StoreTrustRootId, TargetTriple, TrustClass,
+    ArtifactDigest, ContentDigest, ExecutionContextScope, MAX_BOUNDED_ID_LEN,
+    MAX_SESSION_NOTE_BODY_BYTES, ModuleId, ModuleIdentity, ModuleTransport, PromptContribution,
+    PromptRegion, PublisherId, SessionId, SessionNote, SessionNoteId, StorageFence,
+    StoreTrustRootId, TargetTriple, TrustClass,
 };
 use oms_security_runtime::StreamingLiteralRedactor;
 use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
@@ -68,11 +69,25 @@ impl SessionNotesStore {
     }
 
     fn redact_note(&self, note: &SessionNote) -> Result<SessionNote, RuntimeError> {
-        let redacted_id = SessionNoteId::new(self.redact_text(note.id.as_str()))?;
-        let redacted_body = self.redact_text(&note.body);
+        let raw_id = self.redact_text(note.id.as_str());
+        let bounded_id = truncate_utf8_trimmed(&raw_id, MAX_BOUNDED_ID_LEN);
+        let safe_id = if bounded_id.is_empty() {
+            REDACTED_MARKER.to_owned()
+        } else {
+            bounded_id
+        };
+        let redacted_id = SessionNoteId::new(safe_id)?;
+
+        let raw_body = self.redact_text(&note.body);
+        let bounded_body = truncate_utf8(&raw_body, MAX_SESSION_NOTE_BODY_BYTES);
+        let safe_body = if bounded_body.trim().is_empty() {
+            REDACTED_MARKER.to_owned()
+        } else {
+            bounded_body
+        };
         Ok(SessionNote::new(
             redacted_id,
-            redacted_body,
+            safe_body,
             note.created_at_ms,
             note.pinned,
         )?)
@@ -245,7 +260,15 @@ fn scrub_generic_secret_patterns(input: &str) -> String {
             idx = idx.saturating_add(consumed);
             continue;
         }
-        if let Some((prefix_len, total_len)) = match_auth_scheme(tail) {
+        if let Some((prefix_len, total_len)) = match_sensitive_assignment(input, idx) {
+            if let Some(prefix) = tail.get(..prefix_len) {
+                out.push_str(prefix);
+            }
+            out.push_str(REDACTED_MARKER);
+            idx = idx.saturating_add(total_len);
+            continue;
+        }
+        if let Some((prefix_len, total_len)) = match_auth_scheme(input, idx) {
             if let Some(prefix) = tail.get(..prefix_len) {
                 out.push_str(prefix);
             }
@@ -256,14 +279,6 @@ fn scrub_generic_secret_patterns(input: &str) -> String {
         if let Some(consumed) = match_known_token_prefix(input, idx) {
             out.push_str(REDACTED_MARKER);
             idx = idx.saturating_add(consumed);
-            continue;
-        }
-        if let Some((prefix_len, total_len)) = match_sensitive_assignment(input, idx) {
-            if let Some(prefix) = tail.get(..prefix_len) {
-                out.push_str(prefix);
-            }
-            out.push_str(REDACTED_MARKER);
-            idx = idx.saturating_add(total_len);
             continue;
         }
 
@@ -278,22 +293,53 @@ fn scrub_generic_secret_patterns(input: &str) -> String {
 }
 
 fn match_pem_block(tail: &str) -> Option<usize> {
-    if !tail.starts_with("-----BEGIN ") {
+    const BEGIN_PREFIX: &str = "-----BEGIN ";
+    const DASHES: &str = "-----";
+
+    let after_begin = tail.strip_prefix(BEGIN_PREFIX)?;
+    let line_limit = after_begin.find(['\n', '\r']).unwrap_or(after_begin.len());
+    let header_segment = after_begin.get(..line_limit)?;
+    let close_rel = header_segment.find(DASHES)?;
+    let label = header_segment.get(..close_rel)?.trim();
+    if !is_private_key_pem_label(label) {
         return None;
     }
-    let header_end = tail.find("-----")?;
-    let after_begin = tail.get(header_end.saturating_add(5)..)?;
-    let close_begin = after_begin.find("-----")?;
-    let label = after_begin.get(..close_begin)?;
-    if !label.contains("PRIVATE KEY") {
-        return None;
-    }
+
+    let header_len = BEGIN_PREFIX
+        .len()
+        .saturating_add(close_rel)
+        .saturating_add(DASHES.len());
+    let body_tail = tail.get(header_len..)?;
     let end_marker = format!("-----END {label}-----");
-    let end_idx = tail.find(&end_marker)?;
-    Some(end_idx.saturating_add(end_marker.len()))
+    if let Some(end_rel) = body_tail.find(&end_marker) {
+        Some(
+            header_len
+                .saturating_add(end_rel)
+                .saturating_add(end_marker.len()),
+        )
+    } else {
+        // Unterminated or spoofed PEM private key block: redact through end of input (fail-closed).
+        Some(tail.len())
+    }
 }
 
-fn match_auth_scheme(tail: &str) -> Option<(usize, usize)> {
+fn is_private_key_pem_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 64
+        && label.contains("PRIVATE KEY")
+        && label.bytes().all(|byte| {
+            byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b' ' | b'-')
+        })
+}
+
+fn match_auth_scheme(input: &str, idx: usize) -> Option<(usize, usize)> {
+    if idx > 0 {
+        let prev = input.as_bytes().get(idx.saturating_sub(1)).copied()?;
+        if prev.is_ascii_alphanumeric() {
+            return None;
+        }
+    }
+    let tail = input.get(idx..)?;
     for scheme in ["bearer", "basic"] {
         if tail.len() <= scheme.len() {
             continue;
@@ -310,12 +356,33 @@ fn match_auth_scheme(tail: &str) -> Option<(usize, usize)> {
         if ws_len == 0 {
             continue;
         }
-        let token_start = scheme.len().saturating_add(ws_len);
+        let mut token_start = scheme.len().saturating_add(ws_len);
+        let quote = match tail.get(token_start..) {
+            Some(slice) if slice.starts_with("\\\"") => {
+                token_start = token_start.saturating_add(2);
+                Some(QuoteStyle::EscapedDouble)
+            }
+            Some(slice) if slice.starts_with('"') => {
+                token_start = token_start.saturating_add(1);
+                Some(QuoteStyle::Single(b'"'))
+            }
+            Some(slice) if slice.starts_with('\'') => {
+                token_start = token_start.saturating_add(1);
+                Some(QuoteStyle::Single(b'\''))
+            }
+            _ => None,
+        };
         let token_tail = tail.get(token_start..)?;
-        let token_len = token_tail
-            .bytes()
-            .take_while(|&byte| is_token_byte(byte))
-            .count();
+        if token_tail.starts_with(REDACTED_MARKER) {
+            return None;
+        }
+        let token_len = match quote {
+            Some(style) => take_quoted_value_len(token_tail, style),
+            None => token_tail
+                .bytes()
+                .take_while(|&byte| is_token_byte(byte))
+                .count(),
+        };
         if token_len >= 6 {
             return Some((token_start, token_start.saturating_add(token_len)));
         }
@@ -326,7 +393,7 @@ fn match_auth_scheme(tail: &str) -> Option<(usize, usize)> {
 fn match_known_token_prefix(input: &str, idx: usize) -> Option<usize> {
     if idx > 0 {
         let prev = input.as_bytes().get(idx.saturating_sub(1)).copied()?;
-        if prev.is_ascii_alphanumeric() || prev == b'_' {
+        if prev.is_ascii_alphanumeric() {
             return None;
         }
     }
@@ -340,7 +407,14 @@ fn match_known_token_prefix(input: &str, idx: usize) -> Option<usize> {
         ("ghr_", 16),
         ("sk-ant-", 16),
         ("sk-proj-", 16),
+        ("sk-live-", 16),
+        ("sk-test-", 16),
         ("sk-", 16),
+        ("glpat-", 16),
+        ("xai-", 16),
+        ("gsk_", 16),
+        ("AIza", 16),
+        ("hf_", 16),
         ("AKIA", 20),
         ("ASIA", 20),
     ];
@@ -355,32 +429,97 @@ fn match_known_token_prefix(input: &str, idx: usize) -> Option<usize> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum QuoteStyle {
+    Single(u8),
+    EscapedDouble,
+}
+
 fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)> {
-    if idx > 0 {
+    let tail = input.get(idx..)?;
+    let key_quote = if tail.starts_with("\\\"") {
+        Some(QuoteStyle::EscapedDouble)
+    } else if tail.starts_with('"') {
+        Some(QuoteStyle::Single(b'"'))
+    } else if tail.starts_with('\'') {
+        Some(QuoteStyle::Single(b'\''))
+    } else {
+        None
+    };
+
+    let quote_offset = match key_quote {
+        Some(QuoteStyle::EscapedDouble) => 2,
+        Some(QuoteStyle::Single(_)) => 1,
+        None => 0,
+    };
+    let after_quote = tail.get(quote_offset..)?;
+    let first_key_byte = after_quote.as_bytes().first().copied()?;
+
+    if key_quote.is_none() && idx > 0 {
         let prev = input.as_bytes().get(idx.saturating_sub(1)).copied()?;
-        if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+        let is_camel_boundary = prev.is_ascii_lowercase() && first_key_byte.is_ascii_uppercase();
+        if prev.is_ascii_alphanumeric() && !is_camel_boundary {
             return None;
         }
     }
-    let tail = input.get(idx..)?;
+
     let keys = [
         "aws_secret_access_key",
+        "awssecretaccesskey",
+        "proxy-authorization",
+        "aws_access_key_id",
+        "awsaccesskeyid",
+        "aws_session_token",
+        "awssessiontoken",
+        "secret_access_key",
+        "secretaccesskey",
         "dpop_private_key",
-        "refresh_token",
-        "client_secret",
-        "access_token",
+        "dpop-private-key",
+        "dpopprivatekey",
+        "x-access-token",
+        "x-secret-key",
+        "x-auth-token",
         "authorization",
+        "refresh_token",
+        "refresh-token",
+        "refreshtoken",
+        "client_secret",
+        "client-secret",
+        "clientsecret",
+        "session_token",
+        "session-token",
+        "sessiontoken",
+        "access_token",
+        "access-token",
+        "accesstoken",
+        "bearer_token",
+        "bearer-token",
+        "bearertoken",
+        "private_key",
+        "private-key",
+        "privatekey",
+        "secret_key",
+        "secret-key",
+        "secretkey",
+        "auth_token",
+        "auth-token",
+        "authtoken",
+        "api_secret",
+        "api-secret",
+        "apisecret",
+        "signing_key",
+        "signing-key",
+        "signingkey",
         "x-api-key",
-        "api_key",
-        "apikey",
         "password",
+        "api_key",
+        "api-key",
+        "apikey",
+        "passwd",
         "secret",
         "token",
     ];
     for key in keys {
-        let quoted_prefix = tail.starts_with('"') || tail.starts_with('\'');
-        let quote_offset = usize::from(quoted_prefix);
-        let after_quote = tail.get(quote_offset..)?;
         if after_quote.len() < key.len() {
             continue;
         }
@@ -389,12 +528,26 @@ fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)>
             continue;
         }
         let mut cursor = quote_offset.saturating_add(key.len());
-        if quoted_prefix {
-            let closing = tail.as_bytes().get(cursor).copied()?;
-            if closing != b'"' && closing != b'\'' {
-                continue;
+        match key_quote {
+            Some(QuoteStyle::EscapedDouble) => {
+                if !tail.get(cursor..)?.starts_with("\\\"") {
+                    continue;
+                }
+                cursor = cursor.saturating_add(2);
             }
-            cursor = cursor.saturating_add(1);
+            Some(QuoteStyle::Single(q_byte)) => {
+                if tail.as_bytes().get(cursor).copied() != Some(q_byte) {
+                    continue;
+                }
+                cursor = cursor.saturating_add(1);
+            }
+            None => {
+                if tail.as_bytes().get(cursor).is_some_and(|next| {
+                    next.is_ascii_alphanumeric() || *next == b'_' || *next == b'-'
+                }) {
+                    continue;
+                }
+            }
         }
         let ws1 = tail
             .get(cursor..)?
@@ -413,28 +566,152 @@ fn match_sensitive_assignment(input: &str, idx: usize) -> Option<(usize, usize)>
             .take_while(|byte| matches!(byte, b' ' | b'\t'))
             .count();
         cursor = cursor.saturating_add(ws2);
-        let val_quoted = matches!(tail.as_bytes().get(cursor).copied(), Some(b'"' | b'\''));
-        if val_quoted {
-            cursor = cursor.saturating_add(1);
-        }
+
+        let val_quote = match tail.get(cursor..) {
+            Some(slice) if slice.starts_with("\\\"") => {
+                cursor = cursor.saturating_add(2);
+                Some(QuoteStyle::EscapedDouble)
+            }
+            Some(slice) if slice.starts_with('"') => {
+                cursor = cursor.saturating_add(1);
+                Some(QuoteStyle::Single(b'"'))
+            }
+            Some(slice) if slice.starts_with('\'') => {
+                cursor = cursor.saturating_add(1);
+                Some(QuoteStyle::Single(b'\''))
+            }
+            _ => None,
+        };
         let val_start = cursor;
-        let val_len = tail
-            .get(val_start..)?
-            .bytes()
-            .take_while(|&byte| {
-                if val_quoted {
-                    byte != b'"' && byte != b'\'' && byte != b'\n' && byte != b'\r'
-                } else {
-                    !byte.is_ascii_whitespace()
-                        && !matches!(byte, b',' | b';' | b'}' | b']' | b'"' | b'\'')
-                }
-            })
-            .count();
+        let val_tail = tail.get(val_start..)?;
+        if val_tail.starts_with(REDACTED_MARKER) {
+            return None;
+        }
+
+        let is_auth_header = matches!(key, "authorization" | "proxy-authorization");
+        let val_len = match val_quote {
+            Some(style) => take_quoted_value_len(val_tail, style),
+            None if is_auth_header => take_auth_header_value_len(val_tail),
+            None => take_unquoted_assignment_len(val_tail),
+        };
         if val_len >= 4 {
             return Some((val_start, val_start.saturating_add(val_len)));
         }
     }
     None
+}
+
+fn take_quoted_value_len(text: &str, style: QuoteStyle) -> usize {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        if matches!(byte, b'\n' | b'\r') {
+            return text.get(..idx).map_or(0, |slice| slice.trim_end().len());
+        }
+        match style {
+            QuoteStyle::EscapedDouble => {
+                if byte == b'\\' && bytes.get(idx.saturating_add(1)) == Some(&b'"') {
+                    return idx;
+                }
+                if byte == b'\\' {
+                    idx = advance_escaped_char(text, idx);
+                    continue;
+                }
+                idx = idx.saturating_add(1);
+            }
+            QuoteStyle::Single(q_byte) => {
+                if byte == b'\\' && q_byte == b'"' {
+                    idx = advance_escaped_char(text, idx);
+                    continue;
+                }
+                if byte == q_byte {
+                    return idx;
+                }
+                idx = idx.saturating_add(1);
+            }
+        }
+    }
+    text.trim_end_matches(['\r', '\n']).len()
+}
+
+fn take_auth_header_value_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut idx = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while idx < bytes.len() {
+        let Some(&byte) = bytes.get(idx) else {
+            break;
+        };
+        if matches!(byte, b'\r' | b'\n') {
+            break;
+        }
+        if let Some(q_byte) = in_quote {
+            if byte == b'\\' && q_byte == b'"' {
+                idx = advance_escaped_char(text, idx);
+                continue;
+            }
+            idx = idx.saturating_add(1);
+            if byte == q_byte {
+                in_quote = None;
+            }
+            continue;
+        }
+        if matches!(byte, b'}' | b']') {
+            break;
+        }
+        if byte == b'"' || byte == b'\'' {
+            in_quote = Some(byte);
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        idx = idx.saturating_add(1);
+    }
+    let clamped = text.floor_char_boundary(idx.min(bytes.len()));
+    text.get(..clamped)
+        .map_or(0, |slice| slice.trim_end().len())
+}
+
+fn take_unquoted_assignment_len(text: &str) -> usize {
+    text.bytes()
+        .take_while(|&byte| {
+            !byte.is_ascii_whitespace()
+                && !matches!(
+                    byte,
+                    b',' | b';' | b'}' | b']' | b')' | b'"' | b'\'' | b'\\' | b'<' | b'>'
+                )
+        })
+        .count()
+}
+
+fn advance_escaped_char(text: &str, backslash_idx: usize) -> usize {
+    let next_idx = backslash_idx.saturating_add(1);
+    let Some(rest) = text.get(next_idx..) else {
+        return text.len();
+    };
+    match rest.chars().next() {
+        Some(ch) => next_idx.saturating_add(ch.len_utf8()),
+        None => text.len(),
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let cut = input.floor_char_boundary(max_bytes);
+    input.get(..cut).unwrap_or_default().to_owned()
+}
+
+fn truncate_utf8_trimmed(input: &str, max_bytes: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let cut = trimmed.floor_char_boundary(max_bytes);
+    trimmed.get(..cut).unwrap_or_default().trim().to_owned()
 }
 
 const fn is_token_byte(byte: u8) -> bool {

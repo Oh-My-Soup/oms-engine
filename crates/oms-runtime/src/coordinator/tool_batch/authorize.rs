@@ -164,13 +164,16 @@ impl SessionCoordinator {
                         &registered.module_digest,
                         &call.capabilities,
                         &call.handles,
+                        call.path.as_deref(),
+                        &arguments,
                     );
                     if allow_session_cache
+                        && live.lease_epoch == self.writer_lease_epoch
                         && self.session_approvals.is_approved_for_session(
                             self.session_id,
                             self.branch_id,
                             &fingerprint,
-                            self.writer_lease_epoch,
+                            live.lease_epoch,
                             live.policy_epoch,
                             live.capability_epoch,
                         )
@@ -222,24 +225,28 @@ impl SessionCoordinator {
             self.reauthorize_rewrite(turn_id, authorized, rewritten, &reason, invalidations)
                 .await
         } else {
-            // Only cache after post-approval middleware accepts the call unchanged so a
-            // middleware denial or rewrite can never poison `SessionApprovalMemory`.
+            // Only cache after post-approval middleware accepts the call unchanged AND live epochs
+            // still match the coordinator's active lease so a middleware denial, rewrite, or lease
+            // takeover can never poison `SessionApprovalMemory`.
             if let Some(fingerprint) = pending_cache_fingerprint {
-                if let Err(error) = self.session_approvals.remember_session_approval(
-                    self.session_id,
-                    self.branch_id,
-                    fingerprint,
-                    self.writer_lease_epoch,
-                    live.policy_epoch,
-                    live.capability_epoch,
-                ) {
-                    publish_event(
-                        &self.event_tx,
-                        EngineEvent::Warning {
-                            code: "SESSION_APPROVAL_CACHE_SKIPPED".to_owned(),
-                            message: self.redact_str(&error.to_string()),
-                        },
-                    );
+                let post_live = self.epochs.current();
+                if post_live == live && post_live.lease_epoch == self.writer_lease_epoch {
+                    if let Err(error) = self.session_approvals.remember_session_approval(
+                        self.session_id,
+                        self.branch_id,
+                        fingerprint,
+                        post_live.lease_epoch,
+                        post_live.policy_epoch,
+                        post_live.capability_epoch,
+                    ) {
+                        publish_event(
+                            &self.event_tx,
+                            EngineEvent::Warning {
+                                code: "SESSION_APPROVAL_CACHE_SKIPPED".to_owned(),
+                                message: self.redact_str(&error.to_string()),
+                            },
+                        );
+                    }
                 }
             }
             Ok((authorized, arguments))

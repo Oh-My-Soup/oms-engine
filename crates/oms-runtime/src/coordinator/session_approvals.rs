@@ -19,16 +19,18 @@ use std::{
 
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, BranchId, CapabilityEpoch, CapabilitySpec, LeaseEpoch,
-    PolicyEpoch, ResourceHandleId, SessionId, SpeculationClass,
+    PolicyEpoch, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     approval::{ResolvedCall, prompt_severity},
     session::SessionCoordinator,
 };
 use crate::{
-    error::RuntimeError, kernel_bridge::content_digest_from_json, tool_host::RegisteredTool,
+    error::RuntimeError,
+    kernel_bridge::{canonical_op_content_digest, content_digest_from_json},
+    tool_host::RegisteredTool,
 };
 
 /// Hard maximum remembered approval fingerprints stored per `(session_id, branch_id)` (`CS-37`).
@@ -46,12 +48,13 @@ struct RememberedEpochStamp {
 
 type SessionBranchKey = (SessionId, BranchId);
 
-/// Returns `true` iff a tool call's capability class and severity are eligible for runtime
-/// session-scoped approval caching (`S`).
+/// Returns `true` iff a tool call's capability class, scheduling class, speculation class, and
+/// severity are eligible for runtime session-scoped approval caching (`S`).
 ///
 /// High-risk capabilities (`ProcessSpawn`, `SecretUse`, `Delegate`), `High`/`Critical` severity
-/// calls, and `SpeculationClass::Effectful` tools are NEVER cached under an argument-blind
-/// capability fingerprint (`R13`/`R16`).
+/// calls, `SchedulingClass::Exec`, `SpeculationClass::Effectful`, and mutating
+/// (`FsWrite`, `NetworkConnect`, `SessionAppend`, or `SchedulingClass::Write`) tools with default
+/// `SpeculationClass::None` are NEVER cached (`R13`/`R16`).
 pub(super) fn is_call_cacheable_for_session(
     registered: &RegisteredTool,
     call: &ResolvedCall,
@@ -59,26 +62,44 @@ pub(super) fn is_call_cacheable_for_session(
     if prompt_severity(registered, call) >= ApprovalSeverity::High {
         return false;
     }
+    if registered.descriptor.scheduling_class == SchedulingClass::Exec {
+        return false;
+    }
     if registered.descriptor.speculation_class == SpeculationClass::Effectful {
         return false;
     }
-    !call.capabilities.iter().any(|cap| {
+    if call.capabilities.iter().any(|cap| {
         matches!(
             cap,
             CapabilitySpec::ProcessSpawn { .. }
                 | CapabilitySpec::SecretUse { .. }
                 | CapabilitySpec::Delegate { .. }
         )
-    })
+    }) {
+        return false;
+    }
+    let has_mutating_effect = registered.descriptor.scheduling_class == SchedulingClass::Write
+        || call.capabilities.iter().any(|cap| {
+            matches!(
+                cap,
+                CapabilitySpec::FsWrite { .. }
+                    | CapabilitySpec::NetworkConnect { .. }
+                    | CapabilitySpec::SessionAppend { .. }
+            )
+        });
+    !(has_mutating_effect && registered.descriptor.speculation_class == SpeculationClass::None)
 }
 
 /// Compute a deterministic SHA-256 hex capability fingerprint binding tool identity, module
-/// artifact digest, canonical sorted requested [`CapabilitySpec`]s, and sorted resource handles.
+/// artifact digest, canonical sorted requested [`CapabilitySpec`]s, sorted resource handles,
+/// resolved target path, and canonicalized invocation arguments.
 pub fn compute_capability_fingerprint(
     tool_id: &str,
     module_digest: &ArtifactDigest,
     capabilities: &[CapabilitySpec],
     resource_handles: &[ResourceHandleId],
+    target_path: Option<&str>,
+    arguments: &Value,
 ) -> String {
     let mut cap_json: Vec<String> = capabilities
         .iter()
@@ -94,11 +115,14 @@ pub fn compute_capability_fingerprint(
     handles.sort_unstable();
     handles.dedup();
 
+    let op_digest = canonical_op_content_digest(tool_id, arguments);
     let digest = content_digest_from_json(&json!({
         "tool_id": tool_id,
         "module_digest": module_digest.as_hex(),
         "capabilities": cap_json,
         "handles": handles,
+        "target_path": target_path,
+        "arguments_digest": op_digest.as_hex(),
     }));
     digest.as_hex().to_owned()
 }
@@ -234,14 +258,17 @@ impl SessionApprovalMemory {
 
 impl SessionCoordinator {
     /// Check whether `capability_fingerprint` is remembered for this `(session_id, branch_id)`
-    /// under the current `(lease_epoch, policy_epoch, capability_epoch)`.
+    /// under the current live `(lease_epoch, policy_epoch, capability_epoch)`.
     pub fn is_approved_for_session(&self, capability_fingerprint: &str) -> bool {
         let live = self.epochs.current();
+        if live.lease_epoch != self.writer_lease_epoch {
+            return false;
+        }
         self.session_approvals.is_approved_for_session(
             self.session_id,
             self.branch_id,
             capability_fingerprint,
-            self.writer_lease_epoch,
+            live.lease_epoch,
             live.policy_epoch,
             live.capability_epoch,
         )

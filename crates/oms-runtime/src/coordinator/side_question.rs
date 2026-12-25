@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use super::{
-    provider_call::ProviderCall,
+    provider_call::{ProviderCall, ProviderFailureDetails},
     request_plan::{REQUEST_PLAN_REF, seal_plan, unsealed_digest},
     session::{SessionCoordinator, now_unix_ms},
     turn::extract_text_from_blocks,
@@ -147,7 +147,16 @@ impl SessionCoordinator {
                     reason = "the provider error is returned below, and the next run reconciles a call without a terminal entry"
                 )]
                 let _ = self
-                    .record_provider_failure(call, &error, false, None)
+                    .record_provider_failure(
+                        call,
+                        &error,
+                        ProviderFailureDetails {
+                            cancelled: false,
+                            acknowledged_at: None,
+                            emitted_any_delta: false,
+                            stream_stalled: false,
+                        },
+                    )
                     .await;
                 return Err(RuntimeError::from(error));
             }
