@@ -399,11 +399,10 @@ fn sqlite_err(error: rusqlite::Error) -> CatalogError {
     CatalogError::CacheDb(error.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn symlinked_cache_db_path_returns_invalid_argument() {
         let dir = tempfile::tempdir().unwrap();
