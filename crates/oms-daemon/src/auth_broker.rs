@@ -145,14 +145,18 @@ impl std::fmt::Debug for StoredCredential {
 }
 
 impl StoredCredential {
+    /// Returns the active cooldown deadline when this credential is blocked at `now_unix_ms`.
+    fn active_blocked_until(&self, now_unix_ms: u64) -> Option<u64> {
+        self.blocked_until_unix_ms
+            .filter(|&until| now_unix_ms < until || (until == u64::MAX && now_unix_ms == u64::MAX))
+    }
+
     /// Project this daemon-internal record into a strictly wire-redacted [`RedactedCredentialEntry`].
     ///
     /// Guarantees `refresh_token`, `client_secret`, and `dpop_private_key` are NEVER present
     /// in the returned entry or its `metadata` JSON.
     fn to_redacted_entry(&self, now_unix_ms: u64) -> RedactedCredentialEntry {
-        let is_blocked = self.blocked_until_unix_ms.is_some_and(|until| {
-            now_unix_ms < until || (until == u64::MAX && now_unix_ms == u64::MAX)
-        });
+        let is_blocked = self.active_blocked_until(now_unix_ms).is_some();
         let has_refresh_credential = self.refresh_token.is_some()
             || self.client_secret.is_some()
             || self.dpop_private_key.is_some();
@@ -636,7 +640,10 @@ impl AuthBrokerService {
     /// refresh material, returning ONLY the strictly redacted [`RedactedCredentialEntry`].
     ///
     /// Uses a per-credential single-flight lock and releases the global broker mutex during the
-    /// bounded network refresh `.await` so unrelated auth RPCs are never stalled.
+    /// bounded network refresh `.await` so unrelated auth RPCs are never stalled. Under the
+    /// flight lock, callers recheck both active cooldowns (`blocked_until_unix_ms`) and whether
+    /// `refresh_count` already advanced while they waited, returning the active cooldown or
+    /// rotated snapshot without issuing a duplicate upstream refresh.
     pub async fn request_refresh(
         &self,
         credential_id: &str,
@@ -644,32 +651,49 @@ impl AuthBrokerService {
     ) -> Result<RedactedCredentialEntry, DaemonError> {
         let call_started = Instant::now();
 
-        // Verify credential exists before allocating a per-credential lock entry (CS-37).
-        {
+        // Verify credential exists before allocating a per-credential lock entry (CS-37), and
+        // record the pre-wait `refresh_count` so callers queued behind an in-flight refresh reuse
+        // the newly rotated snapshot instead of calling the upstream refresher again.
+        let observed_refresh_count = {
             let guard = self.inner.lock().await;
-            if !guard.credentials.contains_key(credential_id) {
-                return Err(DaemonError::CredentialNotFound(credential_id.to_owned()));
-            }
-        }
-
-        let flight_lock = self.per_credential_lock(credential_id).await;
-        let _flight_guard = flight_lock.lock().await;
-
-        // Snapshot credential and its generation counter under a brief lock, then drop
-        // `self.inner` before awaiting I/O.
-        let (cred_snapshot, expected_generation) = {
-            let guard = self.inner.lock().await;
-            let _check_etag = next_etag(guard.etag)?;
             let cred = guard
                 .credentials
                 .get(credential_id)
-                .cloned()
                 .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
-            let generation = guard.generations.get(credential_id).copied().unwrap_or(0);
-            (cred, generation)
+            cred.refresh_count
         };
 
+        let flight_lock = self.per_credential_lock(credential_id).await;
+        let flight_guard = flight_lock.lock().await;
+
+        // Re-check active cooldown and `refresh_count` under the flight lock before calling the
+        // upstream refresher, then drop `self.inner` before awaiting I/O.
         let request_now_unix_ms = now_unix_ms.saturating_add(whole_millis(call_started.elapsed()));
+        let (cred_snapshot, expected_generation) = {
+            let mut guard = self.inner.lock().await;
+            guard.limit_cooldowns(request_now_unix_ms);
+            let cred = guard
+                .credentials
+                .get(credential_id)
+                .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
+            if let Some(blocked_until) = cred.active_blocked_until(request_now_unix_ms) {
+                let remaining_ms = blocked_until.saturating_sub(request_now_unix_ms).max(1);
+                let reason = cred
+                    .block_reason
+                    .as_deref()
+                    .unwrap_or("credential is on cooldown");
+                return Err(DaemonError::RefreshFailed(format!(
+                    "credential `{credential_id}` refresh rate-limited for {remaining_ms}ms: {reason}"
+                )));
+            }
+            if cred.refresh_count > observed_refresh_count {
+                return Ok(cred.to_redacted_entry(request_now_unix_ms));
+            }
+            let _check_etag = next_etag(guard.etag)?;
+            let generation = guard.generations.get(credential_id).copied().unwrap_or(0);
+            (cred.clone(), generation)
+        };
+
         let refresh_result = tokio::time::timeout(
             self.refresh_timeout,
             self.refresher.refresh(RefreshRequest {
@@ -732,6 +756,7 @@ impl AuthBrokerService {
                     },
                 );
                 guard.etag = etag;
+                drop(flight_guard);
                 return Err(DaemonError::RefreshFailed(format!(
                     "credential `{credential_id}` refresh rate-limited for {effective_retry_ms}ms: {clean_reason}"
                 )));
@@ -757,7 +782,9 @@ impl AuthBrokerService {
         cred.blocked_until_unix_ms = None;
         cred.block_reason = None;
         let redacted = cred.to_redacted_entry(finished_unix_ms);
+        guard.cooldowns.remove(credential_id);
         guard.etag = etag;
+        drop(flight_guard);
         Ok(redacted)
     }
 }

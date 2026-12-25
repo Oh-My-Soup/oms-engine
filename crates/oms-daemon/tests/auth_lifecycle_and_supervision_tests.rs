@@ -13,7 +13,10 @@
 #[cfg(unix)]
 use std::collections::BTreeMap;
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -22,7 +25,7 @@ use oms_contracts::{EngineId, SessionId};
 use oms_daemon::{
     AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DaemonClient, DaemonError,
     DaemonServer, DaemonServices, LeaseHolder, RefreshOutcome, RefreshRequest,
-    StoredCredentialInput,
+    RefreshedTokenResult, StoredCredentialInput,
 };
 #[cfg(unix)]
 use oms_daemon::{
@@ -32,6 +35,7 @@ use oms_daemon::{
 use serde_json::json;
 #[cfg(unix)]
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 #[tokio::test]
 async fn auth_broker_scrubs_truncated_escaped_pem_and_nested_quoted_secrets_in_errors_and_snapshots()
@@ -182,6 +186,212 @@ async fn request_refresh_anchors_cooldown_to_post_io_completion_time() {
             .is_some_and(|until| until > check_ts),
         "blocked_until_unix_ms must be anchored after I/O completion: {entry:?}"
     );
+}
+
+#[tokio::test]
+async fn concurrent_single_use_token_refresh_invokes_upstream_once_and_reuses_rotated_snapshot() {
+    struct SingleUseTokenRefresher {
+        calls: Arc<AtomicUsize>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl CredentialRefresher for SingleUseTokenRefresher {
+        async fn refresh(&self, req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
+            let call_no = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call_no > 1 || req.credential.refresh_token.as_deref() != Some("rt-single-use-1") {
+                return Err(DaemonError::RefreshFailed(
+                    "single-use refresh token already consumed".to_owned(),
+                ));
+            }
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(RefreshOutcome::Refreshed(RefreshedTokenResult {
+                new_access_token: "acc-rotated-2".to_owned(),
+                new_expires_at_unix_ms: Some(req.now_unix_ms.saturating_add(3_600_000)),
+                rotated_refresh_token: Some("rt-single-use-2".to_owned()),
+            }))
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let broker = Arc::new(AuthBrokerService::new(Arc::new(SingleUseTokenRefresher {
+        calls: Arc::clone(&calls),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    })));
+    broker
+        .upsert_credential(StoredCredentialInput {
+            credential_id: "acct-single-use".to_owned(),
+            provider: "openai".to_owned(),
+            account_label: Some("user@example.com".to_owned()),
+            access_token: Some("acc-stale-1".to_owned()),
+            expires_at_unix_ms: Some(1_000),
+            refresh_token: Some("rt-single-use-1".to_owned()),
+            client_secret: None,
+            dpop_private_key: None,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let broker_a = Arc::clone(&broker);
+    let task_a =
+        tokio::spawn(async move { broker_a.request_refresh("acct-single-use", 10_000).await });
+    entered.notified().await;
+
+    let broker_b = Arc::clone(&broker);
+    let task_b =
+        tokio::spawn(async move { broker_b.request_refresh("acct-single-use", 10_000).await });
+
+    // Give the second caller time to observe `refresh_count == 0` and block on the flight lock.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !task_b.is_finished(),
+        "second concurrent caller must queue on the per-credential flight lock"
+    );
+
+    release.notify_one();
+    let res_a = task_a
+        .await
+        .unwrap()
+        .expect("first caller should rotate credential");
+    let res_b = task_b
+        .await
+        .unwrap()
+        .expect("queued caller should reuse rotated snapshot without second upstream call");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "upstream refresher must be called exactly once for concurrent single-use refresh"
+    );
+    assert_eq!(res_a.access_token.as_deref(), Some("acc-rotated-2"));
+    assert_eq!(res_b.access_token.as_deref(), Some("acc-rotated-2"));
+    assert_eq!(res_a.refresh_count, 1);
+    assert_eq!(res_b.refresh_count, 1);
+    assert!(!res_a.is_blocked);
+    assert!(!res_b.is_blocked);
+
+    let wire = serde_json::to_string(&res_b).unwrap();
+    assert!(!wire.contains("rt-single-use-1"));
+    assert!(!wire.contains("rt-single-use-2"));
+}
+
+#[tokio::test]
+async fn queued_refresh_behind_rate_limited_caller_returns_active_cooldown_without_second_call() {
+    struct BlockingCooldownRefresher {
+        calls: Arc<AtomicUsize>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl CredentialRefresher for BlockingCooldownRefresher {
+        async fn refresh(&self, req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
+            let call_no = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call_no == 1 {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(RefreshOutcome::Cooldown {
+                    retry_after_ms: 30_000,
+                    reason: "429 retry later rt-cool-secret-999".to_owned(),
+                })
+            } else {
+                Ok(RefreshOutcome::Refreshed(RefreshedTokenResult {
+                    new_access_token: "acc-after-cooldown".to_owned(),
+                    new_expires_at_unix_ms: Some(req.now_unix_ms.saturating_add(3_600_000)),
+                    rotated_refresh_token: None,
+                }))
+            }
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let broker = Arc::new(AuthBrokerService::new(Arc::new(
+        BlockingCooldownRefresher {
+            calls: Arc::clone(&calls),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        },
+    )));
+    broker
+        .upsert_credential(StoredCredentialInput {
+            credential_id: "acct-cooldown".to_owned(),
+            provider: "anthropic".to_owned(),
+            account_label: None,
+            access_token: Some("acc-old".to_owned()),
+            expires_at_unix_ms: Some(1_000),
+            refresh_token: Some("rt-cool-secret-999".to_owned()),
+            client_secret: None,
+            dpop_private_key: None,
+            metadata: json!({}),
+        })
+        .await
+        .unwrap();
+
+    let broker_a = Arc::clone(&broker);
+    let task_a =
+        tokio::spawn(async move { broker_a.request_refresh("acct-cooldown", 50_000).await });
+    entered.notified().await;
+
+    let broker_b = Arc::clone(&broker);
+    let task_b =
+        tokio::spawn(async move { broker_b.request_refresh("acct-cooldown", 50_010).await });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !task_b.is_finished(),
+        "second caller must queue behind in-flight rate-limited refresh"
+    );
+
+    release.notify_one();
+    let err_a = task_a.await.unwrap().unwrap_err();
+    let err_b = task_b.await.unwrap().unwrap_err();
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "queued caller must honor installed cooldown without a second upstream call"
+    );
+    assert!(
+        matches!(&err_a, DaemonError::RefreshFailed(msg) if msg.contains("rate-limited")),
+        "first caller should receive rate-limited RefreshFailed, got {err_a:?}"
+    );
+    assert!(
+        matches!(&err_b, DaemonError::RefreshFailed(msg) if msg.contains("rate-limited")),
+        "queued caller should receive active cooldown RefreshFailed, got {err_b:?}"
+    );
+    assert!(!err_a.to_string().contains("rt-cool-secret-999"));
+    assert!(!err_b.to_string().contains("rt-cool-secret-999"));
+
+    // Subsequent caller during active cooldown also returns immediately without calling upstream.
+    let err_c = broker
+        .request_refresh("acct-cooldown", 50_050)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err_c, DaemonError::RefreshFailed(msg) if msg.contains("rate-limited")),
+        "subsequent caller during cooldown should receive RefreshFailed, got {err_c:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Once the cooldown expires, refresh is allowed again.
+    let recovered = broker
+        .request_refresh("acct-cooldown", 120_000)
+        .await
+        .expect("refresh should succeed once cooldown expires");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        recovered.access_token.as_deref(),
+        Some("acc-after-cooldown")
+    );
+    assert!(!recovered.is_blocked);
 }
 
 #[tokio::test]
