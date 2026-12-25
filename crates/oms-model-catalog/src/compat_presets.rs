@@ -5,10 +5,7 @@
 
 use oms_provider_openai::{ChatCompletionsCompat, OpenAiApiKind};
 
-use crate::{
-    bundled::{CatalogModel, ModelCapabilities, normalize_provider_id},
-    pricing::ModelPricing,
-};
+use crate::bundled::{CatalogModel, ModelCapabilities, normalize_provider_id};
 
 /// Canonical provider IDs shipped with built-in OpenAI-compatible endpoint/model presets.
 pub const OPENAI_COMPAT_PRESET_PROVIDERS: &[&str] = &[
@@ -96,7 +93,8 @@ fn make_preset_model(spec: PresetModelSpec<'_>) -> CatalogModel {
             .map(|effort| (*effort).to_owned())
             .collect(),
         default_thinking_effort: spec.default_effort.map(str::to_owned),
-        pricing: ModelPricing::default(),
+        pricing: None,
+        small_fast: false,
         route_suffix: None,
         upstream_pin: None,
     }

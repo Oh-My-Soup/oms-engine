@@ -18,6 +18,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -25,21 +26,26 @@ use oms_compaction_kernel::{
     ShakeStage, fits_hysteresis_budget, select_minimal_shake_stage, stage_cost,
 };
 use oms_contracts::{
-    BranchId, CanonicalMessage, CapabilityEpoch, CompactionMode, ContentDigest, LeaseEpoch,
-    MessageRole, PolicyEpoch, SessionId,
+    BranchId, CanonicalMessage, CapabilityEpoch, CompactionMode, ContentBlock, ContentDigest,
+    LeaseEpoch, MessageRole, PolicyEpoch, ProviderEvent, ProviderRequestPlan, SessionId,
 };
 use oms_kernel::{
     EntryKind, FencedWriteGuard, LeaseState, MoveState as KernelMoveState,
     Revision as KernelRevision, SessionArena, WriterId as KernelWriterId,
 };
+use oms_sdk::{CancelSignal, Provider, SdkError};
 use oms_security_runtime::StreamingLiteralRedactor;
 use serde_json::json;
-use tokio::task::JoinHandle;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 use super::{
     compaction::{
         CompactionRequest, CompactionResult, CompactionSummarizer, CompactionSummaryOutput,
-        CompactionSummaryRequest, LocalHandoffSummarizer, build_summary_canonical_message,
+        CompactionSummaryRequest, ConfiguredCompactionSummarizer, LocalHandoffSummarizer,
+        ProviderCompactionStrategy, SummaryTokenBudget, build_summary_canonical_message,
         staging::{
             compute_protected_flags, estimate_message_tokens, exchange_group_ids,
             protect_provider_spans, stage_messages,
@@ -47,6 +53,7 @@ use super::{
     },
     provider_admission::default_provider_summarizer_capabilities,
     redaction::redact_json_value_recursive,
+    request_plan::{seal_plan, unsealed_digest},
     session::{SessionCoordinator, now_unix_ms},
 };
 use crate::{
@@ -154,6 +161,15 @@ pub struct SpeculativeFence {
     pub notes_digest: ContentDigest,
 }
 
+enum SpeculativeBackend {
+    Local(Arc<dyn CompactionSummarizer>),
+    Provider {
+        strategy: Arc<dyn ProviderCompactionStrategy>,
+        provider: Arc<dyn Provider>,
+        plan: ProviderRequestPlan,
+    },
+}
+
 /// Handle to an asynchronous background compaction summary pre-computation strictly fenced to
 /// its [`SpeculativeFence`] and verified `(dropped_entry_ids, retained_entry_ids)` cut.
 pub struct SpeculativeCompactionHandle {
@@ -162,6 +178,7 @@ pub struct SpeculativeCompactionHandle {
     expected_dropped_entry_ids: Vec<u64>,
     expected_retained_entry_ids: Vec<u64>,
     invalidated: Arc<AtomicBool>,
+    cancel_tx: watch::Sender<bool>,
     task: Option<JoinHandle<Result<CompactionSummaryOutput, RuntimeError>>>,
 }
 
@@ -189,8 +206,9 @@ impl SpeculativeCompactionHandle {
         fence: SpeculativeFence,
         request: CompactionRequest,
         summary_request: CompactionSummaryRequest,
-        summarizer: Arc<dyn CompactionSummarizer>,
+        backend: SpeculativeBackend,
         redactor: Option<StreamingLiteralRedactor>,
+        summary_timeout: Duration,
     ) -> Self {
         let expected_dropped_entry_ids: Vec<u64> = summary_request
             .dropped_messages
@@ -204,11 +222,60 @@ impl SpeculativeCompactionHandle {
             .collect();
         let invalidated = Arc::new(AtomicBool::new(false));
         let invalidated_bg = Arc::clone(&invalidated);
+        let (cancel_tx, cancel) = CancelSignal::channel();
         let task = tokio::spawn(async move {
-            if invalidated_bg.load(Ordering::Acquire) {
+            if invalidated_bg.load(Ordering::Acquire) || cancel.is_cancelled() {
                 return Err(RuntimeError::Cancelled);
             }
-            let mut output = summarizer.summarize(summary_request).await?;
+            let mut cancel_wait = cancel.clone();
+            let mut output = match backend {
+                SpeculativeBackend::Local(summarizer) => {
+                    tokio::select! {
+                        biased;
+                        () = cancel_wait.cancelled() => return Err(RuntimeError::Cancelled),
+                        () = tokio::time::sleep(summary_timeout) => {
+                            return Err(RuntimeError::Sdk(SdkError::TimedOut(format!(
+                                "speculative compaction summarization timed out after {}ms",
+                                summary_timeout.as_millis()
+                            ))));
+                        }
+                        res = summarizer.summarize(summary_request, cancel.clone()) => res?,
+                    }
+                }
+                SpeculativeBackend::Provider {
+                    strategy,
+                    provider,
+                    plan,
+                } => {
+                    let (prov_tx, mut prov_rx) = mpsc::channel::<ProviderEvent>(64);
+                    let drain_task =
+                        tokio::spawn(async move { while prov_rx.recv().await.is_some() {} });
+                    let streamed = tokio::select! {
+                        biased;
+                        () = cancel_wait.cancelled() => Err(SdkError::Cancelled(
+                            "speculative compaction summarization cancelled".to_owned(),
+                        )),
+                        () = tokio::time::sleep(summary_timeout) => Err(SdkError::TimedOut(
+                            format!(
+                                "speculative compaction summarization timed out after {}ms",
+                                summary_timeout.as_millis()
+                            ),
+                        )),
+                        res = provider.stream_turn(plan, prov_tx) => res,
+                    };
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "drain task only discards provider events"
+                    )]
+                    let _ = drain_task.await;
+                    let turn_result = match streamed {
+                        Ok(res) => res,
+                        Err(SdkError::Cancelled(_)) => return Err(RuntimeError::Cancelled),
+                        Err(err) => return Err(RuntimeError::from(err)),
+                    };
+                    strategy.build_provider_summary_output(&summary_request, &turn_result)?
+                }
+            };
             if let Some(active_redactor) = redactor {
                 let bytes = active_redactor.redact_bytes(output.summary_text.as_bytes());
                 output.summary_text = String::from_utf8_lossy(&bytes).into_owned();
@@ -225,6 +292,7 @@ impl SpeculativeCompactionHandle {
             expected_dropped_entry_ids,
             expected_retained_entry_ids,
             invalidated,
+            cancel_tx,
             task: Some(task),
         }
     }
@@ -263,6 +331,7 @@ impl SpeculativeCompactionHandle {
     /// Explicitly invalidate and abort the background pre-computation.
     pub fn invalidate(&mut self) {
         self.invalidated.store(true, Ordering::Release);
+        let _sent = self.cancel_tx.send(true);
         if let Some(handle) = self.task.take() {
             handle.abort();
         }
@@ -316,7 +385,11 @@ impl CompactionSummarizer for PrecomputedSummarizer {
     async fn summarize(
         &self,
         req: CompactionSummaryRequest,
+        cancel: CancelSignal,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
         let actual_dropped: Vec<u64> = req
             .dropped_messages
             .iter()
@@ -344,7 +417,7 @@ impl CompactionSummarizer for PrecomputedSummarizer {
 struct VerifiedSummaryCut {
     dropped: Vec<CanonicalMessage>,
     retained: Vec<CanonicalMessage>,
-    target_token_budget: u64,
+    target_token_budget: SummaryTokenBudget,
 }
 
 impl SessionCoordinator {
@@ -447,48 +520,6 @@ impl SessionCoordinator {
             return Ok(None);
         };
 
-        let summarizer: Arc<dyn CompactionSummarizer> =
-            match (request.mode, &self.compaction_summarizer) {
-                (CompactionMode::LocalHandoff, _) | (_, None) => Arc::new(LocalHandoffSummarizer),
-                (_, Some(configured)) => Arc::clone(configured),
-            };
-
-        // Enforce kernel provider admission (NetworkConnect / SecretUse) BEFORE launching outbound
-        // LLM summarization (`R13`, `B3`). Never permit an empty capability set to skip admission.
-        if let Some((prov_id, declared_caps)) = summarizer.provider_admission_target() {
-            let effect_id = self.allocate_effect_id()?;
-            let fallback_caps = if declared_caps.is_empty()
-                && (prov_id != self.provider.provider_id() || self.provider_capabilities.is_empty())
-            {
-                Some(default_provider_summarizer_capabilities(prov_id)?)
-            } else {
-                None
-            };
-            let effective_caps = if !declared_caps.is_empty() {
-                declared_caps
-            } else if let Some(ref baseline) = fallback_caps {
-                baseline.as_slice()
-            } else {
-                self.provider_capabilities.as_slice()
-            };
-            let req_digest = content_digest_from_json(&json!({
-                "kind": "speculative_compaction_summary",
-                "session_id": self.session_id.as_u64(),
-                "branch_id": self.branch_id.as_u64(),
-                "mode": request.mode.as_str(),
-                "dropped_entry_ids": cut.dropped.iter().map(|msg| msg.entry_id).collect::<Vec<_>>(),
-                "focus": request.focus,
-            }));
-            let approval = self.authorize_provider_request_for(
-                prov_id,
-                effective_caps,
-                effect_id,
-                &req_digest,
-            )?;
-            self.revalidate_provider_request(&approval)?;
-        }
-
-        let fence = self.current_speculative_fence()?;
         let summary_req = CompactionSummaryRequest {
             session_id: self.session_id,
             branch_id: self.branch_id,
@@ -500,12 +531,104 @@ impl SessionCoordinator {
             target_token_budget: cut.target_token_budget,
             context_limit_tokens: request.context_limit_tokens,
         };
+
+        let backend = match (request.mode, self.compaction_summarizer.clone()) {
+            (CompactionMode::LocalHandoff, _) | (_, None) => {
+                SpeculativeBackend::Local(Arc::new(LocalHandoffSummarizer))
+            }
+            (_, Some(ConfiguredCompactionSummarizer::Local(local))) => {
+                SpeculativeBackend::Local(local)
+            }
+            (_, Some(ConfiguredCompactionSummarizer::Provider(strategy))) => {
+                let dispatch = strategy.provider_summary_dispatch(&summary_req)?;
+                let prov_id = dispatch.provider.provider_id();
+                let run_id = self.allocate_run_id()?;
+                let turn_id = self.allocate_turn_id()?;
+                let attempt_id = self.allocate_attempt_id()?;
+                let effect_id = self.allocate_effect_id()?;
+                let now = now_unix_ms();
+                let system_text = self.redact_str(&dispatch.system_instruction);
+                let user_prompt = self.redact_str(&dispatch.user_prompt);
+                let mut plan = ProviderRequestPlan {
+                    session_id: self.session_id,
+                    branch_id: self.branch_id,
+                    run_id,
+                    turn_id,
+                    attempt_id,
+                    model: dispatch.model,
+                    messages: vec![
+                        CanonicalMessage {
+                            entry_id: 1,
+                            parent_entry_id: None,
+                            turn_id,
+                            role: MessageRole::System,
+                            content: vec![ContentBlock::Text { text: system_text }],
+                            created_at_unix_ms: now,
+                            injection_receipts: Vec::new(),
+                        },
+                        CanonicalMessage {
+                            entry_id: 2,
+                            parent_entry_id: Some(1),
+                            turn_id,
+                            role: MessageRole::User,
+                            content: vec![ContentBlock::Text { text: user_prompt }],
+                            created_at_unix_ms: now,
+                            injection_receipts: Vec::new(),
+                        },
+                    ],
+                    tools: Vec::new(),
+                    rendered_contributions: Vec::new(),
+                    replay_attachments: Vec::new(),
+                    continuation: None,
+                    projection_constraints: None,
+                    cache_routing_key: None,
+                    prefix_fingerprint: None,
+                    authorization_domain: self.authorization_domain.clone(),
+                    plan_digest: unsealed_digest(),
+                };
+                let _plan_json = seal_plan(&mut plan)?;
+
+                let fallback_caps = if dispatch.capabilities.is_empty()
+                    && (prov_id != self.provider.provider_id()
+                        || self.provider_capabilities.is_empty())
+                {
+                    Some(default_provider_summarizer_capabilities(prov_id)?)
+                } else {
+                    None
+                };
+                let effective_caps = if !dispatch.capabilities.is_empty() {
+                    dispatch.capabilities.as_slice()
+                } else if let Some(ref baseline) = fallback_caps {
+                    baseline.as_slice()
+                } else {
+                    self.provider_capabilities.as_slice()
+                };
+
+                // Enforce kernel provider admission (NetworkConnect / SecretUse) BEFORE launching
+                // outbound LLM summarization (`R13`, `B3`).
+                let approval = self.authorize_provider_request_for(
+                    prov_id,
+                    effective_caps,
+                    effect_id,
+                    &plan.plan_digest,
+                )?;
+                self.revalidate_provider_request(&approval)?;
+                SpeculativeBackend::Provider {
+                    strategy,
+                    provider: dispatch.provider,
+                    plan,
+                }
+            }
+        };
+
+        let fence = self.current_speculative_fence()?;
         Ok(Some(SpeculativeCompactionHandle::start(
             fence,
             request,
             summary_req,
-            summarizer,
+            backend,
             self.redactor.clone(),
+            self.compaction_policy.summary_timeout,
         )))
     }
 
@@ -635,7 +758,8 @@ impl SessionCoordinator {
             if !dropped.is_empty() {
                 let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
                 let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
-                let target_token_budget = ceiling.saturating_sub(retained_tokens).max(64);
+                let target_token_budget =
+                    SummaryTokenBudget::MaxTokens(ceiling.saturating_sub(retained_tokens));
                 return Ok(Some(VerifiedSummaryCut {
                     dropped,
                     retained,
@@ -730,7 +854,8 @@ impl SessionCoordinator {
                     .collect();
                 let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
                 let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
-                let target_token_budget = ceiling.saturating_sub(retained_tokens);
+                let target_token_budget =
+                    SummaryTokenBudget::MaxTokens(ceiling.saturating_sub(retained_tokens));
                 Ok(Some(VerifiedSummaryCut {
                     dropped,
                     retained,
@@ -752,7 +877,8 @@ impl SessionCoordinator {
                 }
                 let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
                 let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
-                let target_token_budget = ceiling.saturating_sub(retained_tokens);
+                let target_token_budget =
+                    SummaryTokenBudget::MaxTokens(ceiling.saturating_sub(retained_tokens));
                 Ok(Some(VerifiedSummaryCut {
                     dropped,
                     retained,

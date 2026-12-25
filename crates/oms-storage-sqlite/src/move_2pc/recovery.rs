@@ -347,6 +347,14 @@ mod tests {
                 prepared.bundle.id_counters = None;
             }
             if version < SnapshotVersion::V4 {
+                prepared.bundle.pinned = false;
+                prepared.bundle.session_uuid = None;
+                prepared.bundle.branch_metadata.clear();
+                prepared.bundle.entry_labels.clear();
+                prepared.bundle.checkpoints.clear();
+                prepared.bundle.reset_boundaries.clear();
+            }
+            if version < SnapshotVersion::V5 {
                 prepared.bundle.session_notes.clear();
             }
             let old_digest = prepared.bundle.compute_digest(version).unwrap();

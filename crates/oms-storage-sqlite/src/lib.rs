@@ -56,7 +56,8 @@ pub use store::{
     ReceiptDeliveryUpdate, ResetBoundary, SESSION_ARCHIVE_VERSION, ScopedRetentionRecord,
     SessionArchiveManifest, SessionForkDetails, SessionForkLineage, SessionIdCounters,
     SessionListItem, SessionPackReport, SessionRefCandidate, SessionRefError, SessionSummary,
-    SessionUnpackReport, SqliteSessionStore, StoredInjectionReceipt, StoredReplayAttachment,
-    StoredSessionLeaseStatus, canonicalize_project_root, is_mode_gate_key,
+    SessionUnpackReport, SqliteSessionStore, StoredCheckpoint, StoredInjectionReceipt,
+    StoredReplayAttachment, StoredSessionLeaseStatus, assign_atomic_exchange_groups,
+    canonicalize_project_root, is_mode_gate_key,
 };
 pub use transcript_arena::TranscriptArenaRow;

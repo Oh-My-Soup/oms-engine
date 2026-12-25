@@ -23,7 +23,6 @@ use crate::{
         DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS, DEFAULT_CATALOG_MAX_OUTPUT_TOKENS, ModelCatalog,
     },
     error::CatalogError,
-    pricing::ModelPricing,
     selection::apply_compat_overlay_with_warnings,
 };
 
@@ -616,7 +615,8 @@ impl ModelCatalog {
                             capabilities: ModelCapabilities::default(),
                             thinking_efforts: Vec::new(),
                             default_thinking_effort: None,
-                            pricing: ModelPricing::default(),
+                            pricing: None,
+                            small_fast: false,
                             route_suffix: None,
                             upstream_pin: None,
                         });

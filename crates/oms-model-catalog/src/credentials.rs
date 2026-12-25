@@ -213,7 +213,13 @@ pub(crate) fn register_brokered_profile(
     };
 
     let fence = epochs.unwrap_or_default();
-    let broker = ScopedHttpCredentialBroker::new(fence.clone())?.with_redactor(redactor.clone());
+    let broker = ScopedHttpCredentialBroker::new(fence.clone())?
+        .with_redactor(redactor.clone())
+        .map_err(|error| {
+            OpenAiError::InvalidConfig(format!(
+                "failed to attach secret redactor to credential broker: {error}"
+            ))
+        })?;
     broker.register_secret(bound_secret_entry(
         &profile,
         &profile.endpoint_url,

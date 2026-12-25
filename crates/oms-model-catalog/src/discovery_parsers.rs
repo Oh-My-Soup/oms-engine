@@ -77,6 +77,10 @@ pub fn parse_openai_models_response(
             continue;
         };
 
+        if should_filter_non_chat_openai_model(&canonical, model_id) {
+            continue;
+        }
+
         let mut model = base_model_or_default(&canonical, model_id);
         if let Some(name) = item
             .get("name")
@@ -128,7 +132,7 @@ pub fn parse_openai_models_response(
         }
         if let Some(pricing_obj) = item.get("pricing").and_then(Value::as_object) {
             if let Some(parsed_pricing) = parse_openrouter_pricing(pricing_obj) {
-                model.pricing = parsed_pricing;
+                model.pricing = Some(parsed_pricing);
             }
         }
 
@@ -301,7 +305,7 @@ pub fn parse_ollama_tags_response(body: &[u8]) -> Result<Vec<CatalogModel>, Cata
         };
 
         let mut model = base_model_or_default("ollama", model_id);
-        model.pricing = ModelPricing::free();
+        model.pricing = Some(ModelPricing::free());
         if let Some(param_size) = item
             .pointer("/details/parameter_size")
             .and_then(Value::as_str)
@@ -420,10 +424,61 @@ fn base_model_or_default(provider: &str, model_id: &str) -> CatalogModel {
         capabilities: ModelCapabilities::default(),
         thinking_efforts: Vec::new(),
         default_thinking_effort: None,
-        pricing: ModelPricing::default(),
+        small_fast: false,
+        pricing: None,
         route_suffix: None,
         upstream_pin: None,
     }
+}
+
+/// Filter out non-chat OpenAI-family endpoints (audio/transcription/TTS/realtime, image
+/// generation, embeddings, moderation, video, and legacy base completions) that cannot answer
+/// chat/responses requests.
+fn should_filter_non_chat_openai_model(canonical_provider: &str, model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    let check_id = if matches!(
+        canonical_provider,
+        "openai" | "azure" | "openai-codex" | "github-copilot"
+    ) {
+        lower.as_str()
+    } else if let Some(rest) = lower.strip_prefix("openai/") {
+        rest
+    } else {
+        return false;
+    };
+
+    let tokens: Vec<&str> = check_id
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
+    check_id.starts_with("dall-e")
+        || check_id.starts_with("gpt-image")
+        || check_id.starts_with("chatgpt-image")
+        || check_id.starts_with("text-embedding")
+        || check_id.starts_with("whisper")
+        || check_id.starts_with("tts-")
+        || check_id == "tts"
+        || check_id.starts_with("sora")
+        || check_id.starts_with("babbage")
+        || check_id.starts_with("davinci")
+        || check_id.starts_with("curie")
+        || check_id.starts_with("ada")
+        || tokens.iter().any(|tok| {
+            matches!(
+                *tok,
+                "transcribe"
+                    | "tts"
+                    | "whisper"
+                    | "embedding"
+                    | "embeddings"
+                    | "moderation"
+                    | "realtime"
+                    | "audio"
+                    | "image"
+                    | "diarize"
+            )
+        })
 }
 
 fn strip_google_model_prefix(raw: &str) -> &str {

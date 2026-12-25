@@ -3053,9 +3053,9 @@ async fn delete_session_and_fork_refuse_all_non_active_move_states_and_preserve_
         MoveState::AbortedInbound
     );
 
-    // 4. MovedOut on source: delete_session and fork_* must fail, preserving tombstone and
-    //    `session_move_tx_history` so neither `create_session` nor replayed `prepare_dest_move_in`
-    //    can resurrect the moved-out session ID.
+    // 4. MovedOut on source: fork_* must fail, and deleting the MovedOut stub records a
+    //    `was_moved_out = 1` tombstone while preserving `session_move_tx_history` so neither
+    //    local `create_session` nor replayed `prepare_dest_move_in` can resurrect the old move.
     let sid_moved = SessionId::new(972);
     seed_rich_session(&node_a, sid_moved, bid, writer_a, LeaseEpoch::new(1)).await;
     let tx_commit = coord
@@ -3079,10 +3079,6 @@ async fn delete_session_and_fork_refuse_all_non_active_move_states_and_preserve_
     assert_eq!(node_a.move_state(sid_moved).unwrap(), MoveState::MovedOut);
 
     assert!(matches!(
-        node_a.delete_session(&sid_moved),
-        Err(SdkError::FenceConflict(_))
-    ));
-    assert!(matches!(
         node_a.fork_session(sid_moved, bid, SessionId::new(9740), None),
         Err(SdkError::FenceConflict(_))
     ));
@@ -3095,8 +3091,10 @@ async fn delete_session_and_fork_refuse_all_non_active_move_states_and_preserve_
         Err(SdkError::FenceConflict(_))
     ));
 
-    // Tombstone and tx history remain intact: create_session and replayed prepare_dest_move_in fail!
+    // Tombstone and tx history remain intact even after cleaning up the MovedOut stub:
+    // local create_session and replayed prepare_dest_move_in both fail closed!
     let moved_header = node_a.load_header(sid_moved).await.unwrap().unwrap();
+    node_a.delete_session(&sid_moved).unwrap();
     assert!(matches!(
         node_a.create_session(moved_header, writer_a, LeaseEpoch::new(9)),
         Err(SdkError::FenceConflict(_))

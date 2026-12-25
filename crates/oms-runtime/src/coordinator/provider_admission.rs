@@ -41,22 +41,8 @@ pub(super) struct ProviderApproval {
 }
 
 impl SessionCoordinator {
-    /// Evaluate what the primary provider needs through the kernel and bind the approval to the plan.
-    pub(super) fn authorize_provider_request(
-        &self,
-        effect_id: EffectId,
-        plan_digest: &ContentDigest,
-    ) -> Result<ProviderApproval, RuntimeError> {
-        self.authorize_provider_request_for(
-            self.provider.provider_id(),
-            &self.provider_capabilities,
-            effect_id,
-            plan_digest,
-        )
-    }
-
     /// Evaluate what `provider_id` + `capabilities` need through the kernel and bind the approval
-    /// to the plan (used for both primary and fallback provider targets).
+    /// to the plan (used for primary, fallback, and auxiliary provider targets).
     pub(super) fn authorize_provider_request_for(
         &self,
         provider_id: &str,

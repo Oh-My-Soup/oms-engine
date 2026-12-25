@@ -23,10 +23,12 @@ use crate::schema::{
 mod blobs;
 mod branch_copy;
 mod branches;
+mod checkpoints;
 mod compaction_epoch;
 mod database_file;
 mod effect_step;
 mod exchange_commit;
+mod exchange_cut;
 mod fork;
 mod gc;
 mod id_counters;
@@ -49,9 +51,11 @@ mod transfer;
 pub use blobs::BlobCollection;
 pub(crate) use blobs::{persist_verified_blob_tx, verify_blob_persisted_tx};
 pub use branches::BranchMetadata;
+pub use checkpoints::StoredCheckpoint;
 pub(crate) use database_file::{harden_sqlite_db_files, prepare_private_sqlite_path};
 pub use effect_step::{EffectStepCommit, ReceiptDeliveryUpdate};
 pub use exchange_commit::GroupedExchangeCommit;
+pub use exchange_cut::assign_atomic_exchange_groups;
 pub use fork::{SessionForkDetails, SessionForkLineage};
 pub use gc::{DEFAULT_BLOB_GRACE_PERIOD_MS, GarbageCollectOptions, GarbageCollectReport};
 pub use id_counters::SessionIdCounters;
@@ -74,6 +78,9 @@ pub(crate) use replay_attachments::{
 pub use retention::ScopedRetentionRecord;
 pub use session_management::{
     DeletedSessionReport, EntryLabel, MAX_SESSION_LABEL_BYTES, ResetBoundary,
+};
+pub(crate) use session_management::{
+    ensure_session_not_deleted_for_move_in_tx, ensure_session_not_deleted_tx,
 };
 pub(crate) use session_notes::{insert_session_note_strict_tx, load_session_notes_conn};
 pub use session_refs::{SessionRefCandidate, SessionRefError};
@@ -272,6 +279,7 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         if exists.is_none() {
+            ensure_session_not_deleted_tx(&tx, header.session_id)?;
             let header_json = header_to_json(header)?;
             let session_uuid = deterministic_session_uuid(header.session_id);
             tx.execute(

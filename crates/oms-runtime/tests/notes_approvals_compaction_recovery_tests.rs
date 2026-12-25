@@ -738,6 +738,7 @@ async fn speculative_compaction_fences_lease_advance_redacts_artifact_runs_hook_
         async fn summarize(
             &self,
             req: CompactionSummaryRequest,
+            _cancel: oms_sdk::CancelSignal,
         ) -> Result<CompactionSummaryOutput, RuntimeError> {
             Ok(CompactionSummaryOutput {
                 summary_text: format!("summary containing {}", self.secret),
@@ -815,6 +816,7 @@ async fn speculative_compaction_fences_lease_advance_redacts_artifact_runs_hook_
         allow_manual_below_hysteresis: true,
         ..CompactionPolicyConfig::default()
     })
+    .unwrap()
     .with_compaction_summarizer(Arc::new(ArtifactSummarizer {
         secret: secret.to_owned(),
     }))
@@ -901,7 +903,6 @@ async fn speculative_compaction_fences_lease_advance_redacts_artifact_runs_hook_
     );
     let summarizer_empty_caps = ProviderCompactionSummarizer::new(
         Arc::clone(&secondary_provider) as Arc<dyn Provider>,
-        cfg_2.authorization_domain.clone(),
     );
     let mut coord_2 =
         SessionCoordinator::builder(cfg_2, store, Arc::clone(&primary_2) as Arc<dyn Provider>)
@@ -909,7 +910,8 @@ async fn speculative_compaction_fences_lease_advance_redacts_artifact_runs_hook_
                 allow_manual_below_hysteresis: true,
                 ..CompactionPolicyConfig::default()
             })
-            .with_compaction_summarizer(Arc::new(summarizer_empty_caps))
+            .unwrap()
+            .with_provider_compaction_strategy(Arc::new(summarizer_empty_caps))
             .create_session()
             .await
             .unwrap();
@@ -1369,6 +1371,7 @@ async fn direct_compaction_redacts_structured_artifact_before_invoking_handoff_h
         async fn summarize(
             &self,
             req: CompactionSummaryRequest,
+            _cancel: oms_sdk::CancelSignal,
         ) -> Result<CompactionSummaryOutput, RuntimeError> {
             Ok(CompactionSummaryOutput {
                 summary_text: format!("direct summary containing {}", self.secret),
@@ -1432,6 +1435,7 @@ async fn direct_compaction_redacts_structured_artifact_before_invoking_handoff_h
                 allow_manual_below_hysteresis: true,
                 ..CompactionPolicyConfig::default()
             })
+            .unwrap()
             .with_compaction_summarizer(Arc::new(DirectArtifactSummarizer {
                 secret: secret.to_owned(),
             }))

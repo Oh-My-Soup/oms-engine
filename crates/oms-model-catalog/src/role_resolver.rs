@@ -1,5 +1,5 @@
 //! `@role`, fuzzy model-ID/alias routing, `OpenRouter` `:nitro`/`:free`/`@upstream` suffixes,
-//! and security-preserving global-vs-project policy merging (`[P0-07]`).
+//! and security-preserving global-vs-project policy merging.
 //!
 //! # Security Invariant
 //! Merging a project-level [`ModelRoutingPolicy`] onto a global policy via

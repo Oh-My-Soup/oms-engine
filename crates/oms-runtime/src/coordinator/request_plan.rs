@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ContentDigest, EffectId, MessageRole, ProviderRequestPlan,
+    BlobRef, CanonicalMessage, ContentDigest, EffectId, MessageRole, ModelRequestOptions,
+    ProviderRequestEnvelope, ProviderRequestPlan,
 };
 use oms_sdk::SessionStore;
 use oms_storage_sqlite::{blob_ref_for_digest, session_blob_scope};
@@ -21,6 +22,7 @@ use crate::{
 /// Journal key that holds the blob of the stored plan.
 pub(super) const REQUEST_PLAN_REF: &str = "request_plan_ref";
 
+const OPTIONS_FIELD: &str = "options";
 const TOOLS_REF: &str = "tools_ref";
 
 /// A plan that is ready to be stored with its dispatch entry.
@@ -71,6 +73,30 @@ pub(super) fn seal_plan(plan: &mut ProviderRequestPlan) -> Result<Value, Runtime
     Ok(plan_json)
 }
 
+/// Set `envelope.plan.plan_digest` to cover both the plan and any non-default
+/// [`ModelRequestOptions`], returning the sealed JSON record for storage before dispatch.
+///
+/// When `envelope.options.is_default()`, this produces the exact same digest and JSON record as
+/// `seal_plan` for backwards compatibility with existing stored plans.
+pub fn seal_envelope(envelope: &mut ProviderRequestEnvelope) -> Result<Value, RuntimeError> {
+    if envelope.options.is_default() {
+        return seal_plan(&mut envelope.plan);
+    }
+    envelope.plan.plan_digest = unsealed_digest();
+    let mut plan_json = serde_json::to_value(&envelope.plan)?;
+    let Some(record) = plan_json.as_object_mut() else {
+        return Err(RuntimeError::Internal(
+            "a request plan must serialize to a JSON object".to_owned(),
+        ));
+    };
+    record.insert(
+        OPTIONS_FIELD.to_owned(),
+        serde_json::to_value(&envelope.options)?,
+    );
+    envelope.plan.plan_digest = content_digest_from_json(&plan_json);
+    Ok(plan_json)
+}
+
 impl SessionCoordinator {
     /// Turn a sealed plan into the record that is stored before the request is sent.
     pub(super) fn stored_request_plan(
@@ -118,11 +144,25 @@ impl SessionCoordinator {
     /// inspect a call whose outcome a crash hid.
     ///
     /// Returns `None` if this session stored no plan for that call, as in databases from older
-    /// versions. Fails if a part of the plan has been deleted or changed since.
+    /// versions. Fails if a part of the plan (or its stored [`ModelRequestOptions`]) has been
+    /// deleted or changed since.
     pub async fn load_submitted_plan(
         &self,
         effect_id: EffectId,
     ) -> Result<Option<ProviderRequestPlan>, RuntimeError> {
+        Ok(self
+            .load_submitted_envelope(effect_id)
+            .await?
+            .map(|envelope| envelope.plan))
+    }
+
+    /// Rebuild the full [`ProviderRequestEnvelope`] (plan + [`ModelRequestOptions`]) that was
+    /// frozen for provider call `effect_id`, verifying `plan_digest` across both the plan and
+    /// any stored options.
+    pub async fn load_submitted_envelope(
+        &self,
+        effect_id: EffectId,
+    ) -> Result<Option<ProviderRequestEnvelope>, RuntimeError> {
         let journal = self.store.load_journal(self.session_id).await?;
         let Some((plan_ref, expected_digest)) = journal.iter().find_map(|entry| {
             let payload = &entry.payload_json;
@@ -136,6 +176,10 @@ impl SessionCoordinator {
         let mut plan_json = self.load_plan_blob(plan_ref)?;
         let Some(record) = plan_json.as_object_mut() else {
             return Err(damaged_plan(effect_id));
+        };
+        let options: ModelRequestOptions = match record.remove(OPTIONS_FIELD) {
+            Some(raw_options) => serde_json::from_value(raw_options)?,
+            None => ModelRequestOptions::default(),
         };
         let tools = match record.remove(TOOLS_REF) {
             Some(Value::String(tools_ref)) => self.load_plan_blob(&tools_ref)?,
@@ -166,12 +210,13 @@ impl SessionCoordinator {
             }
         }
 
-        let mut plan: ProviderRequestPlan = serde_json::from_value(plan_json)?;
-        seal_plan(&mut plan)?;
-        if plan.plan_digest.as_hex() != expected_digest {
+        let plan: ProviderRequestPlan = serde_json::from_value(plan_json)?;
+        let mut envelope = ProviderRequestEnvelope::new(plan, options);
+        seal_envelope(&mut envelope)?;
+        if envelope.plan.plan_digest.as_hex() != expected_digest {
             return Err(damaged_plan(effect_id));
         }
-        Ok(Some(plan))
+        Ok(Some(envelope))
     }
 
     fn transcript_message(&self, entry_id: u64) -> Option<&CanonicalMessage> {

@@ -31,7 +31,8 @@ pub use epochs::{LiveEpochFence, LiveEpochs};
 pub use fs_broker::{
     BrokeredRoot, ConfinedFsCapBroker, DEFAULT_GREP_MAX_FILE_BYTES, DEFAULT_MAX_LIST_ENTRIES,
     DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_WRITE_BYTES, DEFAULT_WORKSPACE_HANDLE, MAX_EXTRA_ROOTS,
-    MAX_GLOB_RESULTS, MAX_GREP_FILES_SCANNED, MAX_GREP_MATCHES, RootRegistrationPolicy,
+    MAX_GLOB_RESULTS, MAX_GREP_FILES_SCANNED, MAX_GREP_MATCHES, MAX_GREP_TOTAL_BYTES,
+    RootRegistrationPolicy,
 };
 pub use generic_redactor::{GENERIC_REDACTION_SENTINEL, scrub_generic_secret_patterns};
 pub use http_broker::{

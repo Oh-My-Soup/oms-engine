@@ -4,7 +4,7 @@ use oms_contracts::{ContractError, EngineId, LeaseEpoch, SessionHeader, SessionI
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::SqliteSessionStore;
+use super::{SqliteSessionStore, session_management::ensure_session_not_deleted_tx};
 use crate::schema::{
     MoveState, deterministic_session_uuid, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64,
 };
@@ -56,6 +56,7 @@ impl SqliteSessionStore {
                 header.session_id
             )));
         }
+        ensure_session_not_deleted_tx(&tx, header.session_id)?;
 
         let session_uuid = deterministic_session_uuid(header.session_id);
         tx.execute(

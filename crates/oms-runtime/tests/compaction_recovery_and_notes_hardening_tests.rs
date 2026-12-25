@@ -139,6 +139,7 @@ async fn recovered_compaction_epoch_redacts_inline_summary_secrets_before_provid
         async fn summarize(
             &self,
             req: CompactionSummaryRequest,
+            _cancel: oms_sdk::CancelSignal,
         ) -> Result<CompactionSummaryOutput, RuntimeError> {
             Ok(CompactionSummaryOutput {
                 summary_text: format!("Compacted context containing {}", self.secret),
@@ -164,6 +165,7 @@ async fn recovered_compaction_epoch_redacts_inline_summary_secrets_before_provid
         allow_manual_below_hysteresis: true,
         ..CompactionPolicyConfig::default()
     })
+    .unwrap()
     .with_compaction_summarizer(Arc::new(SecretEmbeddingSummarizer {
         secret: secret.to_owned(),
     }))
@@ -487,6 +489,7 @@ async fn compact_on_overflow_does_not_retry_hook_veto_and_preserves_policy_on_ca
         async fn summarize(
             &self,
             req: CompactionSummaryRequest,
+            _cancel: oms_sdk::CancelSignal,
         ) -> Result<CompactionSummaryOutput, RuntimeError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if !self.delay.is_zero() {
@@ -540,6 +543,7 @@ async fn compact_on_overflow_does_not_retry_hook_veto_and_preserves_policy_on_ca
         provider as Arc<dyn Provider>,
     )
     .with_compaction_policy(policy)
+    .unwrap()
     .with_compaction_summarizer(Arc::new(CountingSummarizer {
         calls: Arc::clone(&summary_calls),
         delay: Duration::ZERO,
@@ -589,6 +593,7 @@ async fn compact_on_overflow_does_not_retry_hook_veto_and_preserves_policy_on_ca
         default_mode: CompactionMode::Handoff,
         ..CompactionPolicyConfig::default()
     })
+    .unwrap()
     .with_compaction_summarizer(Arc::new(CountingSummarizer {
         calls: Arc::new(AtomicUsize::new(0)),
         delay: Duration::from_secs(5),

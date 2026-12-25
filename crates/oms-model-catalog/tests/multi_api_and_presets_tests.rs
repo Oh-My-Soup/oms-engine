@@ -193,7 +193,8 @@ fn effort_clamping_respects_model_ladder_subagent_ceiling_and_gemini_25_budgets(
         },
         thinking_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
         default_thinking_effort: Some("high".to_owned()),
-        pricing: ModelPricing::default(),
+        pricing: Some(ModelPricing::default()),
+        small_fast: false,
         route_suffix: None,
         upstream_pin: None,
     };
@@ -252,7 +253,8 @@ fn effort_clamping_respects_model_ladder_subagent_ceiling_and_gemini_25_budgets(
         },
         thinking_efforts: Vec::new(),
         default_thinking_effort: None,
-        pricing: ModelPricing::default(),
+        pricing: Some(ModelPricing::default()),
+        small_fast: true,
         route_suffix: None,
         upstream_pin: None,
     };
@@ -320,7 +322,8 @@ fn effort_inherit_never_elevates_ceiling_never_bypassed_and_reasoning_false_disa
         },
         thinking_efforts: vec!["off".to_owned(), "low".to_owned(), "high".to_owned()],
         default_thinking_effort: Some("low".to_owned()),
-        pricing: ModelPricing::default(),
+        pricing: Some(ModelPricing::default()),
+        small_fast: false,
         route_suffix: None,
         upstream_pin: None,
     };
@@ -349,7 +352,8 @@ fn effort_inherit_never_elevates_ceiling_never_bypassed_and_reasoning_false_disa
         },
         thinking_efforts: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
         default_thinking_effort: Some("high".to_owned()),
-        pricing: ModelPricing::default(),
+        pricing: Some(ModelPricing::default()),
+        small_fast: false,
         route_suffix: None,
         upstream_pin: None,
     };
@@ -502,10 +506,11 @@ providers:
         !entry.model.capabilities.vision,
         "input: [text] must clear vision"
     );
-    assert!((entry.model.pricing.input_usd_per_mtok - 3.0).abs() < 1e-9);
-    assert!((entry.model.pricing.output_usd_per_mtok - 18.0).abs() < 1e-9);
-    assert!((entry.model.pricing.cache_read_usd_per_mtok - 0.3).abs() < 1e-9);
-    assert!((entry.model.pricing.cache_write_usd_per_mtok - 3.75).abs() < 1e-9);
+    let entry_pricing = entry.model.pricing.expect("bundled model pricing preserved");
+    assert!((entry_pricing.input_usd_per_mtok - 3.0).abs() < 1e-9);
+    assert!((entry_pricing.output_usd_per_mtok - 18.0).abs() < 1e-9);
+    assert!((entry_pricing.cache_read_usd_per_mtok - 0.3).abs() < 1e-9);
+    assert!((entry_pricing.cache_write_usd_per_mtok - 3.75).abs() < 1e-9);
 
     // Unknown cost sub-key warns while preserving bundled pricing; mistyped known cost key fails closed.
     let unknown_cost_yaml = r"
@@ -522,7 +527,12 @@ providers:
         .unwrap();
     assert_eq!(cost_entries.len(), 1);
     assert!(
-        cost_entries[0].model.pricing.input_usd_per_mtok > 0.0,
+        cost_entries[0]
+            .model
+            .pricing
+            .expect("bundled pricing preserved")
+            .input_usd_per_mtok
+            > 0.0,
         "unsupported cost sub-key must not wipe bundled pricing"
     );
     assert!(
@@ -755,7 +765,16 @@ providers:
     let (entries, warnings) = catalog.catalog_models_with_warnings().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].model.context_window_tokens, 200_000);
-    assert!((entries[0].model.pricing.input_usd_per_mtok - 1.5).abs() < 1e-9);
+    assert!(
+        (entries[0]
+            .model
+            .pricing
+            .expect("override pricing populated")
+            .input_usd_per_mtok
+            - 1.5)
+            .abs()
+            < 1e-9
+    );
     assert!(!entries[0].compat.as_ref().unwrap().supports_developer_role);
     for expected_key in [
         "openRouterRouting",
@@ -1168,8 +1187,12 @@ providers:
 "#;
     let pricing_cat = ModelCatalog::parse_yaml(None, pricing_merge_yaml).unwrap();
     let pricing_entry = pricing_cat.resolve_catalog_entry(Some("own/m1")).unwrap();
-    assert!((pricing_entry.model.pricing.input_usd_per_mtok - 2.0).abs() < 1e-9);
-    assert!((pricing_entry.model.pricing.output_usd_per_mtok - 30.0).abs() < 1e-9);
+    let pricing = pricing_entry
+        .model
+        .pricing
+        .expect("merged pricing populated");
+    assert!((pricing.input_usd_per_mtok - 2.0).abs() < 1e-9);
+    assert!((pricing.output_usd_per_mtok - 30.0).abs() < 1e-9);
     load_live_model_from_yaml_strs(None, pricing_merge_yaml, Some("own/m1"), None)
         .expect("live loader clears replaced pricing sub-alias during merge");
 
@@ -1192,8 +1215,12 @@ providers:
         .unwrap()
         .resolve_catalog_entry(Some("own/m1"))
         .unwrap();
-    assert!((cross_entry.model.pricing.input_usd_per_mtok - 4.0).abs() < 1e-9);
-    assert!((cross_entry.model.pricing.output_usd_per_mtok - 30.0).abs() < 1e-9);
+    let cross_pricing = cross_entry
+        .model
+        .pricing
+        .expect("cross-merged pricing populated");
+    assert!((cross_pricing.input_usd_per_mtok - 4.0).abs() < 1e-9);
+    assert!((cross_pricing.output_usd_per_mtok - 30.0).abs() < 1e-9);
     load_live_model_from_yaml_strs(None, cross_pricing_yaml, Some("own/m1"), None)
         .expect("live loader merges pricing override onto base cost without alias collision");
 

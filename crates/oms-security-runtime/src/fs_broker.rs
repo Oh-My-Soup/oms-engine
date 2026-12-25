@@ -38,6 +38,7 @@ pub use self::{
     policy::{DEFAULT_WORKSPACE_HANDLE, MAX_EXTRA_ROOTS, RootRegistrationPolicy},
     search::{
         DEFAULT_GREP_MAX_FILE_BYTES, MAX_GLOB_RESULTS, MAX_GREP_FILES_SCANNED, MAX_GREP_MATCHES,
+        MAX_GREP_TOTAL_BYTES,
     },
 };
 use crate::epochs::LiveEpochFence;
@@ -207,16 +208,7 @@ impl ConfinedFsCapBroker {
         policy: &RootRegistrationPolicy,
     ) -> Result<ResourceHandleId, SdkError> {
         let handle = ResourceHandleId::new(DEFAULT_WORKSPACE_HANDLE)?;
-        let canonical = validate_root_directory(dir, policy)?;
-        let mut root = BrokeredRoot::open(
-            handle.clone(),
-            &canonical,
-            policy.max_read_bytes,
-            policy.max_list_entries,
-        )?;
-        if policy.allow_write {
-            root = root.with_write_enabled(policy.max_write_bytes);
-        }
+        let root = open_validated_brokered_root(handle.clone(), dir, policy)?;
         self.register_root(root);
         Ok(handle)
     }
@@ -238,16 +230,7 @@ impl ConfinedFsCapBroker {
                 "use register_workspace_root to bind reserved handle '{DEFAULT_WORKSPACE_HANDLE}'"
             )));
         }
-        let canonical = validate_root_directory(dir, policy)?;
-        let mut root = BrokeredRoot::open(
-            handle.clone(),
-            &canonical,
-            policy.max_read_bytes,
-            policy.max_list_entries,
-        )?;
-        if policy.allow_write {
-            root = root.with_write_enabled(policy.max_write_bytes);
-        }
+        let root = open_validated_brokered_root(handle.clone(), dir, policy)?;
 
         let mut guard = self.roots.write().unwrap_or_else(PoisonError::into_inner);
         if guard.contains_key(&handle) {
@@ -255,15 +238,7 @@ impl ConfinedFsCapBroker {
                 "extra filesystem root handle '{handle}' is already registered"
             )));
         }
-        let existing_extra_count = guard
-            .keys()
-            .filter(|existing| existing.as_str() != DEFAULT_WORKSPACE_HANDLE)
-            .count();
-        if existing_extra_count >= MAX_EXTRA_ROOTS {
-            return Err(SdkError::CapabilityDenied(format!(
-                "extra root limit ({MAX_EXTRA_ROOTS}) exceeded"
-            )));
-        }
+        ensure_extra_root_capacity(&guard, 1)?;
         guard.insert(handle, Arc::new(root));
         Ok(())
     }
@@ -285,16 +260,7 @@ impl ConfinedFsCapBroker {
         // Fast-path capacity check before performing filesystem validation/open calls.
         {
             let guard = self.roots.read().unwrap_or_else(PoisonError::into_inner);
-            let existing_extra_count = guard
-                .keys()
-                .filter(|existing| existing.as_str() != DEFAULT_WORKSPACE_HANDLE)
-                .count();
-            if existing_extra_count.saturating_add(dirs.len()) > MAX_EXTRA_ROOTS {
-                return Err(SdkError::CapabilityDenied(format!(
-                    "adding {} extra roots would exceed limit {MAX_EXTRA_ROOTS}",
-                    dirs.len()
-                )));
-            }
+            ensure_extra_root_capacity(&guard, dirs.len())?;
         }
 
         // Pre-validate and open every directory before acquiring the write lock so failure is atomic.
@@ -309,16 +275,7 @@ impl ConfinedFsCapBroker {
         // handles BEFORE inserting any root so batch registration is strictly atomic under
         // concurrent callers.
         let mut guard = self.roots.write().unwrap_or_else(PoisonError::into_inner);
-        let existing_extra_count = guard
-            .keys()
-            .filter(|existing| existing.as_str() != DEFAULT_WORKSPACE_HANDLE)
-            .count();
-        if existing_extra_count.saturating_add(opened.len()) > MAX_EXTRA_ROOTS {
-            return Err(SdkError::CapabilityDenied(format!(
-                "adding {} extra roots would exceed limit {MAX_EXTRA_ROOTS}",
-                opened.len()
-            )));
-        }
+        ensure_extra_root_capacity(&guard, opened.len())?;
 
         let mut next_index: usize = 1;
         let mut handles: Vec<ResourceHandleId> = Vec::with_capacity(opened.len());
@@ -333,21 +290,8 @@ impl ConfinedFsCapBroker {
             handles.push(handle);
         }
 
-        let allow_write = policy.allow_write && policy.max_write_bytes > 0;
-        let max_write_bytes = if allow_write {
-            policy.max_write_bytes
-        } else {
-            0
-        };
         for (handle, confined_root) in handles.iter().cloned().zip(opened) {
-            let root = BrokeredRoot {
-                handle: handle.clone(),
-                confined_root,
-                max_read_bytes: policy.max_read_bytes,
-                max_list_entries: policy.max_list_entries,
-                allow_write,
-                max_write_bytes,
-            };
+            let root = brokered_root_from_policy(handle.clone(), confined_root, policy);
             guard.insert(handle, Arc::new(root));
         }
         Ok(handles)
@@ -425,9 +369,61 @@ pub(super) fn map_fs_safe_error(err: FsSafeError) -> SdkError {
     }
 }
 
+/// Validate `dir` against `policy` and construct a [`BrokeredRoot`] with the policy's read,
+/// list, and write limits.
+fn open_validated_brokered_root(
+    handle: ResourceHandleId,
+    dir: &Path,
+    policy: &RootRegistrationPolicy,
+) -> Result<BrokeredRoot, SdkError> {
+    let canonical = validate_root_directory(dir, policy)?;
+    let confined_root = ConfinedRoot::open(&canonical).map_err(map_fs_safe_error)?;
+    Ok(brokered_root_from_policy(handle, confined_root, policy))
+}
+
+fn brokered_root_from_policy(
+    handle: ResourceHandleId,
+    confined_root: ConfinedRoot,
+    policy: &RootRegistrationPolicy,
+) -> BrokeredRoot {
+    let root = BrokeredRoot {
+        handle,
+        confined_root,
+        max_read_bytes: policy.max_read_bytes,
+        max_list_entries: policy.max_list_entries,
+        allow_write: false,
+        max_write_bytes: 0,
+    };
+    if policy.allow_write {
+        root.with_write_enabled(policy.max_write_bytes)
+    } else {
+        root
+    }
+}
+
+fn ensure_extra_root_capacity(
+    roots: &HashMap<ResourceHandleId, Arc<BrokeredRoot>>,
+    additional: usize,
+) -> Result<(), SdkError> {
+    let existing_extra_count = roots
+        .keys()
+        .filter(|existing| existing.as_str() != DEFAULT_WORKSPACE_HANDLE)
+        .count();
+    if existing_extra_count.saturating_add(additional) > MAX_EXTRA_ROOTS {
+        return Err(SdkError::CapabilityDenied(format!(
+            "adding {additional} extra root(s) would exceed limit ({MAX_EXTRA_ROOTS})"
+        )));
+    }
+    Ok(())
+}
+
 /// Epochs that a request carries.
 #[derive(Clone, Copy)]
-struct RequestEpochs(LeaseEpoch, PolicyEpoch, CapabilityEpoch);
+pub(super) struct RequestEpochs(
+    pub(super) LeaseEpoch,
+    pub(super) PolicyEpoch,
+    pub(super) CapabilityEpoch,
+);
 
 impl ConfinedFsCapBroker {
     /// Run `operation` on the root `handle` in the thread pool for blocking calls.
@@ -580,8 +576,9 @@ impl HostCapProxy for ConfinedFsCapBroker {
     async fn fs_grep(&self, req: HostFsGrepRequest) -> Result<HostFsGrepResponse, SdkError> {
         let epochs = RequestEpochs(req.lease_epoch, req.policy_epoch, req.capability_epoch);
         let handle = req.root_handle.clone();
+        let fence = self.epochs.clone();
         self.run("fs_grep", epochs, handle, move |root| {
-            grep_under_root(root, &req)
+            grep_under_root(root, &req, &fence, epochs)
         })
         .await
     }

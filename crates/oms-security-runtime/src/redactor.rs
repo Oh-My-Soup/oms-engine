@@ -215,19 +215,38 @@ impl StreamingLiteralRedactor {
     /// known literal again changes nothing. Bytes that a stream has already emitted stay as they
     /// are, so call this before the secret is first used.
     pub fn protect(&self, secret: ProtectedSecret) -> Result<(), RedactorError> {
+        self.protect_all([secret])
+    }
+
+    /// Protect all `secrets` atomically in this redactor and all of its clones.
+    ///
+    /// Validates every secret before mutating the shared rule set so a failure leaves the redactor
+    /// untouched, and compiles the updated automaton once under a single lock (`CS-85`).
+    pub fn protect_all(
+        &self,
+        secrets: impl IntoIterator<Item = ProtectedSecret>,
+    ) -> Result<(), RedactorError> {
         let mut shared = self.shared.write().unwrap_or_else(PoisonError::into_inner);
         let current_limit = shared.compiled.max_pattern_len();
-        let rule = literal_rule(secret, current_limit.max(MAX_PROTECTED_SECRET_BYTES))?;
-        if shared
-            .rules
-            .iter()
-            .any(|known| known.pattern == rule.pattern)
-        {
+        let max_allowed = current_limit.max(MAX_PROTECTED_SECRET_BYTES);
+        let mut pending = Vec::new();
+        for secret in secrets {
+            pending.push(literal_rule(secret, max_allowed)?);
+        }
+        let mut rules = shared.rules.clone();
+        let mut limit = current_limit;
+        let mut changed = false;
+        for rule in pending {
+            if rules.iter().any(|known| known.pattern == rule.pattern) {
+                continue;
+            }
+            limit = limit.max(rule.pattern.len());
+            rules.push(rule);
+            changed = true;
+        }
+        if !changed {
             return Ok(());
         }
-        let limit = current_limit.max(rule.pattern.len());
-        let mut rules = shared.rules.clone();
-        rules.push(rule);
         *shared = Arc::new(RuleSet::compile(rules, limit)?);
         Ok(())
     }

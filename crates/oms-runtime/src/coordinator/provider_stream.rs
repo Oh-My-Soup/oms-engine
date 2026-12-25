@@ -12,7 +12,7 @@ use std::sync::{
 };
 
 use oms_contracts::{
-    EngineEvent, ProviderEvent, ProviderRequestPlan, ProviderTurnResult, RunId, TurnId,
+    EngineEvent, ProviderEvent, ProviderRequestEnvelope, ProviderTurnResult, RunId, TurnId,
 };
 use oms_provider_support::{
     stream_heal::StreamMarkupHealer,
@@ -40,15 +40,18 @@ pub(super) struct StreamAttemptResult {
 }
 
 impl SessionCoordinator {
-    /// Execute `provider.stream_turn` concurrently with bounded-literal streaming secret
-    /// redaction (`StreamingLiteralRedactor`) and optional [`StreamMarkupHealer`],
-    /// [`ThinkingLoopDetector`], and stream-stall timeout monitoring.
+    /// Execute `provider.stream_turn_with_options` concurrently with bounded-literal streaming
+    /// secret redaction (`StreamingLiteralRedactor`) and optional [`StreamMarkupHealer`],
+    /// [`ThinkingLoopDetector`], and stream-stall timeout monitoring, emitting public
+    /// [`EngineEvent`]s (`AssistantTextDelta`, `AssistantReasoningDelta`, `Warning`) while
+    /// preserving any observed `ProviderEvent::RequestAcknowledged` timestamp and
+    /// `emitted_any_delta` flag even on error.
     pub(super) async fn execute_provider_stream_with(
         &self,
         provider: &Arc<dyn Provider>,
         run_id: RunId,
         turn_id: TurnId,
-        plan: ProviderRequestPlan,
+        envelope: ProviderRequestEnvelope,
         mut cancel: CancelSignal,
     ) -> StreamAttemptResult {
         let (prov_tx, mut prov_rx) = mpsc::channel::<ProviderEvent>(64);
@@ -308,7 +311,7 @@ impl SessionCoordinator {
                     "provider stream aborted by turn recovery monitor".to_owned(),
                 ))
             }
-            res = provider.stream_turn(plan, prov_tx) => {
+            res = provider.stream_turn_with_options(envelope, prov_tx) => {
                 let _sent = clean_eof_tx.send(res.is_ok());
                 res
             }

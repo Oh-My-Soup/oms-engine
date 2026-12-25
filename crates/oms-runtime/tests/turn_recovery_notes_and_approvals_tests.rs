@@ -647,6 +647,7 @@ async fn idle_compaction_gate_respects_warm_prefix_window_and_speculative_handle
     let mut coord =
         SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
             .with_compaction_policy(compaction_policy)
+            .unwrap()
             .with_idle_compaction_gate(IdleCompactionGate::new(60_000, 10))
             .create_session()
             .await
@@ -765,6 +766,7 @@ async fn session_notes_survive_compaction_redact_secrets_and_inject_into_provide
     .with_local_memory(local_memory)
     .with_redactor(redactor)
     .with_compaction_policy(compaction_policy)
+    .unwrap()
     .create_session()
     .await
     .unwrap();
@@ -1282,6 +1284,7 @@ async fn speculative_compaction_invalidates_on_policy_epoch_or_note_mutation_and
         async fn summarize(
             &self,
             req: CompactionSummaryRequest,
+            _cancel: oms_sdk::CancelSignal,
         ) -> Result<CompactionSummaryOutput, RuntimeError> {
             self.captured_focus.lock().unwrap().push(req.focus.clone());
             self.called.notify_one();
@@ -1325,6 +1328,7 @@ async fn speculative_compaction_invalidates_on_policy_epoch_or_note_mutation_and
                 allow_manual_below_hysteresis: true,
                 ..CompactionPolicyConfig::default()
             })
+            .unwrap()
             .with_compaction_summarizer(Arc::clone(&summarizer) as Arc<dyn CompactionSummarizer>)
             .create_session()
             .await
@@ -1910,10 +1914,11 @@ async fn erase_memory_scope_propagates_future_clamped_deletion_timestamp_floor_t
 #[tokio::test]
 async fn compaction_mode_remote_fails_closed_across_policy_coordinator_speculative_and_summarizers()
 {
-    use oms_contracts::{AuthorizationDomain, CanonicalMessage, MessageRole, TurnId};
+    use oms_contracts::{CanonicalMessage, MessageRole, TurnId};
     use oms_runtime::{
         CompactionPolicyConfig, CompactionRequest, CompactionSummarizer, CompactionSummaryRequest,
-        LocalHandoffSummarizer, ProviderCompactionSummarizer,
+        LocalHandoffSummarizer, ProviderCompactionStrategy, ProviderCompactionSummarizer,
+        SummaryTokenBudget,
     };
 
     // 1. Policy validation rejects CompactionMode::Remote fail-closed.
@@ -1931,10 +1936,8 @@ async fn compaction_mode_remote_fails_closed_across_policy_coordinator_speculati
 
     // 2. Both summarizers reject CompactionMode::Remote without invoking the provider.
     let summary_provider = MockProvider::new(vec![plain_text_step("must never be called")]);
-    let provider_summarizer = ProviderCompactionSummarizer::new(
-        Arc::clone(&summary_provider) as Arc<dyn Provider>,
-        AuthorizationDomain::new("remote-compaction-test").unwrap(),
-    );
+    let provider_summarizer =
+        ProviderCompactionSummarizer::new(Arc::clone(&summary_provider) as Arc<dyn Provider>);
     let dropped_msg = CanonicalMessage {
         entry_id: 1,
         parent_entry_id: None,
@@ -1955,11 +1958,11 @@ async fn compaction_mode_remote_fails_closed_across_policy_coordinator_speculati
         dropped_messages: vec![dropped_msg],
         retained_messages: Vec::new(),
         context_limit_tokens: 4_096,
-        target_token_budget: 256,
+        target_token_budget: SummaryTokenBudget::MaxTokens(256),
     };
 
     let local_err = LocalHandoffSummarizer
-        .summarize(summary_req.clone())
+        .summarize(summary_req.clone(), oms_sdk::CancelSignal::never())
         .await
         .expect_err("LocalHandoffSummarizer must reject CompactionMode::Remote");
     assert!(
@@ -1968,9 +1971,9 @@ async fn compaction_mode_remote_fails_closed_across_policy_coordinator_speculati
     );
 
     let prov_err = provider_summarizer
-        .summarize(summary_req)
-        .await
-        .expect_err("ProviderCompactionSummarizer must reject CompactionMode::Remote");
+        .provider_summary_dispatch(&summary_req)
+        .err()
+        .expect("ProviderCompactionSummarizer must reject CompactionMode::Remote");
     assert!(
         matches!(prov_err, RuntimeError::InvalidArgument(_)),
         "expected InvalidArgument from ProviderCompactionSummarizer, got {prov_err:?}"

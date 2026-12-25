@@ -11,10 +11,12 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use super::v4_format::{
-    JSONL_V4_HEADER_TYPE, JSONL_V4_SCHEMA_VERSION, V4_BLOB_TYPE, V4_INJECTION_RECEIPT_TYPE,
-    V4_JOURNAL_ENTRY_TYPE, V4_REPLAY_ATTACHMENT_TYPE, V4_RETENTION_RECORD_TYPE,
-    V4_SESSION_NOTE_TYPE, V4_TRANSCRIPT_ENTRY_TYPE, V4BlobLine, V4HeaderEnvelope,
-    V4InjectionReceiptLine, V4JournalEntryLine, V4ReplayAttachmentLine, V4RetentionRecordLine,
+    JSONL_V4_HEADER_TYPE, JSONL_V4_SCHEMA_VERSION, V4_BLOB_TYPE, V4_BRANCH_METADATA_TYPE,
+    V4_CHECKPOINT_TYPE, V4_ENTRY_LABEL_TYPE, V4_INJECTION_RECEIPT_TYPE, V4_JOURNAL_ENTRY_TYPE,
+    V4_REPLAY_ATTACHMENT_TYPE, V4_RESET_BOUNDARY_TYPE, V4_RETENTION_RECORD_TYPE,
+    V4_SESSION_NOTE_TYPE, V4_TRANSCRIPT_ENTRY_TYPE, V4BlobLine, V4BranchMetadataLine,
+    V4CheckpointLine, V4EntryLabelLine, V4HeaderEnvelope, V4InjectionReceiptLine,
+    V4JournalEntryLine, V4ReplayAttachmentLine, V4ResetBoundaryLine, V4RetentionRecordLine,
     V4SessionNoteLine, V4TranscriptEntryLine,
 };
 use crate::{
@@ -22,7 +24,11 @@ use crate::{
         MoveState, UNSCOPED_BLOB_SCOPE, context_blob_scope, deterministic_session_uuid, i64_to_u64,
         session_blob_scope, sqlite_err, u64_to_i64, verify_digest_and_blob_ref,
     },
-    session_rows::{collect_referenced_blob_refs, collect_scope_blob_refs, load_blob_in_scopes},
+    session_rows::{
+        collect_referenced_blob_refs, collect_scope_blob_refs, load_blob_in_scopes,
+        load_branch_metadata_rows_conn, load_checkpoint_rows_conn, load_entry_label_rows_conn,
+        load_reset_boundary_rows_conn,
+    },
     store::{
         SqliteSessionStore, load_replay_attachment_rows_conn, load_session_notes_conn,
         load_stored_id_counters_conn,
@@ -77,6 +83,7 @@ impl SqliteSessionStore {
             title: Option<String>,
             revision_i64: i64,
             move_state_str: String,
+            pinned_i64: i64,
             session_uuid_opt: Option<String>,
         }
 
@@ -86,7 +93,7 @@ impl SqliteSessionStore {
 
         let session_row: Option<RawExportSessionRow> = tx
             .query_row(
-                "SELECT header_json, title, revision, move_state, session_uuid
+                "SELECT header_json, title, revision, move_state, pinned, session_uuid
                  FROM sessions WHERE session_id = ?1",
                 params![session_id_i64],
                 |row| {
@@ -95,7 +102,8 @@ impl SqliteSessionStore {
                         title: row.get(1)?,
                         revision_i64: row.get(2)?,
                         move_state_str: row.get(3)?,
-                        session_uuid_opt: row.get(4)?,
+                        pinned_i64: row.get(4)?,
+                        session_uuid_opt: row.get(5)?,
                     })
                 },
             )
@@ -107,11 +115,14 @@ impl SqliteSessionStore {
             title,
             revision_i64,
             move_state_str,
+            pinned_i64,
             session_uuid_opt,
         } = session_row
             .ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))?;
-        let session_uuid =
-            session_uuid_opt.unwrap_or_else(|| deterministic_session_uuid(session_id));
+        let pinned = pinned_i64 != 0;
+        let session_uuid = session_uuid_opt
+            .clone()
+            .unwrap_or_else(|| deterministic_session_uuid(session_id));
         let move_state = MoveState::from_db_str(&move_state_str)?;
         let mut header: SessionHeader = serde_json::from_str(&header_json)
             .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
@@ -305,11 +316,15 @@ impl SqliteSessionStore {
         }
         let id_counters = load_stored_id_counters_conn(&tx, session_id_i64)?;
         let session_notes = load_session_notes_conn(&tx, session_id_i64)?;
+        let branch_metadata = load_branch_metadata_rows_conn(&tx, session_id)?;
+        let entry_labels = load_entry_label_rows_conn(&tx, session_id)?;
+        let checkpoints = load_checkpoint_rows_conn(&tx, session_id)?;
+        let reset_boundaries = load_reset_boundary_rows_conn(&tx, session_id)?;
 
         tx.commit().map_err(sqlite_err)?;
 
         // 6. Emit deterministic JSONL v4 lines: envelope header -> blobs -> arena -> receipts -> retention -> journal
-        //    -> replay attachments -> session notes.
+        //    -> replay attachments -> session notes -> branch metadata -> entry labels -> checkpoints -> reset boundaries.
         let record_count = [
             blob_lines.len(),
             arena_rows.len(),
@@ -318,6 +333,10 @@ impl SqliteSessionStore {
             journal_lines.len(),
             replay_attachments.len(),
             session_notes.len(),
+            branch_metadata.len(),
+            entry_labels.len(),
+            checkpoints.len(),
+            reset_boundaries.len(),
         ]
         .into_iter()
         .map(|count| count as u64)
@@ -330,6 +349,8 @@ impl SqliteSessionStore {
             header: header.clone(),
             title,
             move_state,
+            pinned,
+            session_uuid: session_uuid_opt,
             id_counters,
             record_count: Some(record_count),
         };
@@ -377,6 +398,46 @@ impl SqliteSessionStore {
                     record_type: V4_SESSION_NOTE_TYPE.to_owned(),
                     schema_version: JSONL_V4_SCHEMA_VERSION,
                     note,
+                },
+            )?;
+        }
+        for record in branch_metadata {
+            append_jsonl_line(
+                &mut out,
+                &V4BranchMetadataLine {
+                    record_type: V4_BRANCH_METADATA_TYPE.to_owned(),
+                    schema_version: JSONL_V4_SCHEMA_VERSION,
+                    record,
+                },
+            )?;
+        }
+        for record in entry_labels {
+            append_jsonl_line(
+                &mut out,
+                &V4EntryLabelLine {
+                    record_type: V4_ENTRY_LABEL_TYPE.to_owned(),
+                    schema_version: JSONL_V4_SCHEMA_VERSION,
+                    record,
+                },
+            )?;
+        }
+        for record in checkpoints {
+            append_jsonl_line(
+                &mut out,
+                &V4CheckpointLine {
+                    record_type: V4_CHECKPOINT_TYPE.to_owned(),
+                    schema_version: JSONL_V4_SCHEMA_VERSION,
+                    record,
+                },
+            )?;
+        }
+        for record in reset_boundaries {
+            append_jsonl_line(
+                &mut out,
+                &V4ResetBoundaryLine {
+                    record_type: V4_RESET_BOUNDARY_TYPE.to_owned(),
+                    schema_version: JSONL_V4_SCHEMA_VERSION,
+                    record,
                 },
             )?;
         }

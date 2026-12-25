@@ -12,8 +12,8 @@ use std::{
 use oms_contracts::{
     AuthorizationDomain, BatchId, BranchId, CanonicalMessage, CapabilitySpec, Continuation,
     EffectId, EffectLifecycleState, EngineEvent, EngineId, ExecutionContextScope, JournalEntry,
-    LeaseEpoch, LogicalCallId, MessageRole, ReplayAttachment, RunId, SessionHeader, SessionId,
-    StorageFence, TurnId,
+    LeaseEpoch, LogicalCallId, MessageRole, ModelRequestOptions, ReplayAttachment, RunId,
+    SessionHeader, SessionId, StorageFence, TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator, KernelError,
@@ -31,7 +31,7 @@ use tokio::sync::broadcast;
 use super::{
     approval::ApprovalPolicyConfig,
     builder::{PreToolIoHook, SessionCoordinatorBuilder, SessionCoordinatorConfig},
-    compaction::{CompactionPolicyConfig, CompactionSummarizer, HandoffCompactionHook},
+    compaction::{CompactionPolicyConfig, ConfiguredCompactionSummarizer, HandoffCompactionHook},
     contribution_blobs::ContributionBlobLoader,
     daemon_lease::DaemonSessionLease,
     events::ObserverLosses,
@@ -111,6 +111,7 @@ pub struct SessionCoordinator {
     pub(super) planner: PromptPlanner,
     pub(super) provider: Arc<dyn Provider>,
     pub(super) provider_capabilities: Vec<CapabilitySpec>,
+    pub(super) model_request_options: ModelRequestOptions,
     pub(super) middlewares: Vec<Arc<dyn Middleware>>,
     pub(super) post_approval_middlewares: Vec<Arc<dyn Middleware>>,
     pub(super) observers: Vec<Arc<dyn TrajectoryObserver>>,
@@ -122,7 +123,7 @@ pub struct SessionCoordinator {
     pub(super) tools: ToolRegistry,
     pub(super) host_caps: Arc<dyn HostCapProxy>,
     pub(super) compaction_policy: CompactionPolicyConfig,
-    pub(super) compaction_summarizer: Option<Arc<dyn CompactionSummarizer>>,
+    pub(super) compaction_summarizer: Option<ConfiguredCompactionSummarizer>,
     pub(super) handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
     pub(super) retry_fallback_chain: RetryFallbackChain,
     pub(super) turn_recovery_policy: TurnRecoveryPolicy,
@@ -315,6 +316,21 @@ impl SessionCoordinator {
         self.retry_fallback_chain = chain;
     }
 
+    /// Borrow the active [`ModelRequestOptions`] bound into sealed request envelopes.
+    pub const fn model_request_options(&self) -> &ModelRequestOptions {
+        &self.model_request_options
+    }
+
+    /// Replace the active [`ModelRequestOptions`] after validating them fail-closed.
+    pub fn set_model_request_options(
+        &mut self,
+        options: ModelRequestOptions,
+    ) -> Result<(), RuntimeError> {
+        options.validate()?;
+        self.model_request_options = options;
+        Ok(())
+    }
+
     /// Borrow all configured [`TrajectoryObserver`]s attached to this coordinator.
     pub fn observers(&self) -> &[Arc<dyn TrajectoryObserver>] {
         &self.observers
@@ -505,6 +521,17 @@ impl SessionCoordinator {
             .checked_add(1)
             .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
         Ok(id)
+    }
+
+    /// Advance the prompt planner cache epoch after a compaction, rewind, or context reset.
+    pub(super) fn bump_planner_cache_epoch(&mut self) -> Result<(), RuntimeError> {
+        let mut cfg = self.planner.config().clone();
+        cfg.cache_epoch = cfg
+            .cache_epoch
+            .checked_add(1)
+            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+        self.planner = PromptPlanner::new(cfg);
+        Ok(())
     }
 }
 

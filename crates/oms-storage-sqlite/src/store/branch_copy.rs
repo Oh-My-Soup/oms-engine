@@ -69,6 +69,8 @@ pub(super) fn copy_branch_up_to_tx(
     let receipt_id_remap = copy.copy_receipts_tx(tx, included_receipt_ids.as_ref())?;
     copy.copy_messages_tx(tx, parent_messages, &receipt_id_remap)?;
     copy.copy_replay_attachments_tx(tx)?;
+    copy.copy_entry_labels_tx(tx)?;
+    copy.copy_checkpoints_tx(tx)?;
     copy.copy_reset_boundaries_tx(tx)?;
     copy_latest_compaction_epoch_tx(tx, parent, child, max_entry_id)
 }
@@ -91,60 +93,35 @@ impl BranchCopy {
         &self,
         tx: &Transaction<'_>,
     ) -> Result<Vec<RawTranscriptRow>, SdkError> {
-        let mut parent_messages: Vec<RawTranscriptRow> = Vec::new();
         let parent_session_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
         let parent_branch_i64 = u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = self
+            .max_entry_id
+            .map(|cutoff| u64_to_i64(cutoff, "entry_id"))
+            .transpose()?;
 
-        if let Some(cutoff) = self.max_entry_id {
-            let cutoff_i64 = u64_to_i64(cutoff, "entry_id")?;
-            let mut stmt = tx
-                .prepare(
-                    "SELECT entry_id, parent_entry_id, message_json, created_at
-                     FROM canonical_transcript
-                     WHERE session_id = ?1 AND branch_id = ?2 AND entry_id <= ?3
-                     ORDER BY entry_id ASC, seq ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(
-                    params![parent_session_i64, parent_branch_i64, cutoff_i64],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, Option<i64>>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    },
-                )
-                .map_err(sqlite_err)?;
-            for row in rows {
-                parent_messages.push(row.map_err(sqlite_err)?);
-            }
-        } else {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT entry_id, parent_entry_id, message_json, created_at
-                     FROM canonical_transcript
-                     WHERE session_id = ?1 AND branch_id = ?2
-                     ORDER BY entry_id ASC, seq ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![parent_session_i64, parent_branch_i64], |row| {
+        let mut stmt = tx
+            .prepare(
+                "SELECT entry_id, parent_entry_id, message_json, created_at
+                 FROM canonical_transcript
+                 WHERE session_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR entry_id <= ?3)
+                 ORDER BY entry_id ASC, seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(
+                params![parent_session_i64, parent_branch_i64, cutoff_i64],
+                |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, Option<i64>>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
                     ))
-                })
-                .map_err(sqlite_err)?;
-            for row in rows {
-                parent_messages.push(row.map_err(sqlite_err)?);
-            }
-        }
-        Ok(parent_messages)
+                },
+            )
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
 
     /// Copy adopted contribution receipts with fresh child-scoped `injection_id`s & scoped blobs.
@@ -327,22 +304,132 @@ impl BranchCopy {
         Ok(())
     }
 
-    /// Copy durable context-reset boundaries (`/clear`) covering entries `<= max_entry_id` so
-    /// branching, forking, or rewinding past a reset boundary never resurrects pre-clear context.
+    /// Copy entry bookmark labels covering entries `<= max_entry_id` (or all when `None`).
+    fn copy_entry_labels_tx(&self, tx: &Transaction<'_>) -> Result<(), SdkError> {
+        let parent_session_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
+        let parent_branch_i64 = u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?;
+        let child_session_i64 = u64_to_i64(self.child_session_id.as_u64(), "session_id")?;
+        let child_branch_i64 = u64_to_i64(self.child_branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = self
+            .max_entry_id
+            .map(|cutoff| u64_to_i64(cutoff, "max_entry_id"))
+            .transpose()?;
+
+        let labels: Vec<(i64, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT entry_id, label, updated_at
+                     FROM entry_labels
+                     WHERE session_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR entry_id <= ?3)
+                     ORDER BY entry_id ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(
+                    params![parent_session_i64, parent_branch_i64, cutoff_i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
+
+        for (entry_id, label, updated_at) in labels {
+            tx.execute(
+                "INSERT INTO entry_labels
+                    (session_id, branch_id, entry_id, label, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    child_session_i64,
+                    child_branch_i64,
+                    entry_id,
+                    label,
+                    updated_at
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        Ok(())
+    }
+
+    /// Copy durable checkpoints covering entries `<= max_entry_id` (or all when `None`).
+    fn copy_checkpoints_tx(&self, tx: &Transaction<'_>) -> Result<(), SdkError> {
+        let parent_session_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
+        let parent_branch_i64 = u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?;
+        let child_session_i64 = u64_to_i64(self.child_session_id.as_u64(), "session_id")?;
+        let child_branch_i64 = u64_to_i64(self.child_branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = self
+            .max_entry_id
+            .map(|cutoff| u64_to_i64(cutoff, "max_entry_id"))
+            .transpose()?;
+
+        let checkpoints: Vec<(String, i64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT name, entry_id, created_at
+                     FROM session_checkpoints
+                     WHERE session_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR entry_id <= ?3)
+                     ORDER BY entry_id ASC, created_at ASC, name ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(
+                    params![parent_session_i64, parent_branch_i64, cutoff_i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
+
+        for (name, entry_id, created_at) in checkpoints {
+            tx.execute(
+                "INSERT INTO session_checkpoints
+                    (session_id, branch_id, name, entry_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    child_session_i64,
+                    child_branch_i64,
+                    name,
+                    entry_id,
+                    created_at
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        Ok(())
+    }
+
+    /// Copy durable context-reset boundaries (`/clear`) strictly before `max_entry_id`
+    /// (`after_entry_id < max_entry_id`, or all when `None`) so branching/forking at an entry
+    /// right before `/clear` restores that entry visibly while cuts past `/clear` keep prior
+    /// pre-clear context hidden.
     fn copy_reset_boundaries_tx(&self, tx: &Transaction<'_>) -> Result<(), SdkError> {
         let parent_session_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
         let parent_branch_i64 = u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?;
         let child_session_i64 = u64_to_i64(self.child_session_id.as_u64(), "session_id")?;
         let child_branch_i64 = u64_to_i64(self.child_branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = self
+            .max_entry_id
+            .map(|cutoff| u64_to_i64(cutoff, "max_entry_id"))
+            .transpose()?;
 
-        let mut boundaries: Vec<(i64, String, i64)> = Vec::new();
-        if let Some(cutoff) = self.max_entry_id {
-            let cutoff_i64 = u64_to_i64(cutoff, "max_entry_id")?;
+        let boundaries: Vec<(i64, String, i64)> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT after_entry_id, reason, created_at
                      FROM context_reset_boundaries
-                     WHERE session_id = ?1 AND branch_id = ?2 AND after_entry_id <= ?3
+                     WHERE session_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR after_entry_id < ?3)
                      ORDER BY seq ASC",
                 )
                 .map_err(sqlite_err)?;
@@ -358,31 +445,8 @@ impl BranchCopy {
                     },
                 )
                 .map_err(sqlite_err)?;
-            for row in rows {
-                boundaries.push(row.map_err(sqlite_err)?);
-            }
-        } else {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT after_entry_id, reason, created_at
-                     FROM context_reset_boundaries
-                     WHERE session_id = ?1 AND branch_id = ?2
-                     ORDER BY seq ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![parent_session_i64, parent_branch_i64], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })
-                .map_err(sqlite_err)?;
-            for row in rows {
-                boundaries.push(row.map_err(sqlite_err)?);
-            }
-        }
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
 
         for (after_entry_id, reason, created_at) in boundaries {
             tx.execute(

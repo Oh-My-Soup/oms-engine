@@ -39,7 +39,8 @@ pub(super) fn parse_catalog_model_from_value(
         capabilities: ModelCapabilities::default(),
         thinking_efforts: Vec::new(),
         default_thinking_effort: None,
-        pricing: ModelPricing::default(),
+        pricing: None,
+        small_fast: false,
         route_suffix: None,
         upstream_pin: None,
     };
@@ -442,7 +443,7 @@ fn parse_string_list_lower(field: &str, value: &Value) -> Result<Vec<String>, Ca
 /// untouched fields, warning on unsupported keys while failing closed on duplicate sub-aliases or
 /// non-numeric values.
 fn apply_pricing_override(
-    pricing: &mut ModelPricing,
+    pricing: &mut Option<ModelPricing>,
     value: &Value,
     context_label: &str,
     warnings: &mut Vec<String>,
@@ -452,7 +453,8 @@ fn apply_pricing_override(
             "model `cost`/`pricing` override must be a mapping".to_owned(),
         ));
     };
-    let mut updated = *pricing;
+    let mut updated = pricing.unwrap_or_default();
+    let mut saw_known_field = false;
     let mut seen_input: Option<&str> = None;
     let mut seen_output: Option<&str> = None;
     let mut seen_cache_read: Option<&str> = None;
@@ -465,18 +467,22 @@ fn apply_pricing_override(
             "input" | "input_usd_per_mtok" | "inputUsdPerMtok" => {
                 updated.input_usd_per_mtok = parse_finite_f64(key, val)?;
                 record_unique_pricing_alias(&mut seen_input, key)?;
+                saw_known_field = true;
             }
             "output" | "output_usd_per_mtok" | "outputUsdPerMtok" => {
                 updated.output_usd_per_mtok = parse_finite_f64(key, val)?;
                 record_unique_pricing_alias(&mut seen_output, key)?;
+                saw_known_field = true;
             }
             "cacheRead" | "cache_read" | "cache_read_usd_per_mtok" | "cacheReadUsdPerMtok" => {
                 updated.cache_read_usd_per_mtok = parse_finite_f64(key, val)?;
                 record_unique_pricing_alias(&mut seen_cache_read, key)?;
+                saw_known_field = true;
             }
             "cacheWrite" | "cache_write" | "cache_write_usd_per_mtok" | "cacheWriteUsdPerMtok" => {
                 updated.cache_write_usd_per_mtok = parse_finite_f64(key, val)?;
                 record_unique_pricing_alias(&mut seen_cache_write, key)?;
+                saw_known_field = true;
             }
             "longContextThreshold" | "long_context_threshold" => {
                 updated.long_context_threshold = if val.is_null() {
@@ -490,6 +496,7 @@ fn apply_pricing_override(
                     Some(threshold)
                 };
                 record_unique_pricing_alias(&mut seen_long_ctx_threshold, key)?;
+                saw_known_field = true;
             }
             "longContextMultiplier" | "long_context_multiplier" => {
                 updated.long_context_multiplier = if val.is_null() {
@@ -498,6 +505,7 @@ fn apply_pricing_override(
                     Some(parse_finite_f64(key, val)?)
                 };
                 record_unique_pricing_alias(&mut seen_long_ctx_multiplier, key)?;
+                saw_known_field = true;
             }
             unknown => {
                 warnings.push(format!(
@@ -506,8 +514,10 @@ fn apply_pricing_override(
             }
         }
     }
-    updated.validate()?;
-    *pricing = updated;
+    if pricing.is_some() || saw_known_field {
+        updated.validate()?;
+        *pricing = Some(updated);
+    }
     Ok(())
 }
 

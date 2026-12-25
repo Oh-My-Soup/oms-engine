@@ -15,17 +15,21 @@ use sha2::{Digest, Sha256};
 use super::error::SessionMoveError;
 use crate::{
     schema::{UNSCOPED_BLOB_SCOPE, blob_ref_for_digest},
-    store::{SessionIdCounters, StoredReplayAttachment},
+    store::{
+        BranchMetadata, EntryLabel, ResetBoundary, SessionIdCounters, StoredCheckpoint,
+        StoredReplayAttachment,
+    },
     transcript_arena::TranscriptArenaRow,
 };
 
 /// Domain separation prefix for 256-bit canonical session move snapshot digests.
-const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V4\0";
+const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V5\0";
 
 /// Domain prefixes of digests that older builds may have left in a database.
 const SNAPSHOT_DOMAIN_V1: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
 const SNAPSHOT_DOMAIN_V2: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V2\0";
 const SNAPSHOT_DOMAIN_V3: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
+const SNAPSHOT_DOMAIN_V4: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V4\0";
 
 /// Which snapshot digest to compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,20 +38,46 @@ pub(super) enum SnapshotVersion {
     V1,
     /// Does not cover replay attachments, ID counters and the scopes of retention records.
     V2,
-    /// Does not cover compaction-surviving session notes.
+    /// Covers replay attachments, ID counters, retention scopes, and intrinsic blob scopes,
+    /// without session pin, UUID, branch metadata, entry labels, checkpoints, reset boundaries,
+    /// or session notes.
     V3,
-    /// Covers every field of the bundle, including each blob's intrinsic scope grants and
-    /// compaction-surviving session notes.
+    /// Covers pin, UUID, branch metadata, entry labels, checkpoints, and reset boundaries,
+    /// without compaction-surviving session notes.
     V4,
+    /// Covers every field of the bundle, including pin, UUID, branch metadata, entry labels,
+    /// checkpoints, reset boundaries, compaction-surviving session notes, and each blob's
+    /// intrinsic scope grants.
+    V5,
 }
 
 impl SnapshotVersion {
     /// The version that this build writes.
-    pub(super) const CURRENT: Self = Self::V4;
+    pub(super) const CURRENT: Self = Self::V5;
     /// Versions that only serve to recognize moves that an older build started.
-    pub(super) const OUTDATED: [Self; 3] = [Self::V1, Self::V2, Self::V3];
+    pub(super) const OUTDATED: [Self; 4] = [Self::V1, Self::V2, Self::V3, Self::V4];
 }
 
+/// Borrowed inputs hashed by [`compute_canonical_snapshot_digest`].
+pub(super) struct SnapshotDigestInput<'a> {
+    pub(super) header: &'a SessionHeader,
+    pub(super) title: Option<&'a str>,
+    pub(super) pinned: bool,
+    pub(super) session_uuid: Option<&'a str>,
+    pub(super) transcript_arena: &'a [TranscriptArenaRow],
+    pub(super) execution_journal: &'a [JournalEntry],
+    pub(super) injection_receipts: &'a [SessionMoveReceiptRecord],
+    pub(super) retention_outbox: &'a [RetentionRecord],
+    pub(super) blobs: &'a [SessionMoveBlob],
+    pub(super) replay_attachments: &'a [StoredReplayAttachment],
+    pub(super) id_counters: Option<SessionIdCounters>,
+    pub(super) retention_scopes: &'a BTreeMap<String, ExecutionContextScope>,
+    pub(super) branch_metadata: &'a [BranchMetadata],
+    pub(super) entry_labels: &'a [EntryLabel],
+    pub(super) checkpoints: &'a [StoredCheckpoint],
+    pub(super) reset_boundaries: &'a [ResetBoundary],
+    pub(super) session_notes: &'a [SessionNote],
+}
 /// Per-blob intrinsic scope grants carried by a frozen source snapshot or staged destination bundle.
 pub(super) type BlobScopeGrants = BTreeMap<String, BTreeSet<String>>;
 
@@ -113,6 +143,18 @@ pub struct SessionMoveBundle {
     /// Compaction-surviving session notes attached to this session.
     #[serde(default)]
     pub session_notes: Vec<SessionNote>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub session_uuid: Option<String>,
+    #[serde(default)]
+    pub branch_metadata: Vec<BranchMetadata>,
+    #[serde(default)]
+    pub entry_labels: Vec<EntryLabel>,
+    #[serde(default)]
+    pub checkpoints: Vec<StoredCheckpoint>,
+    #[serde(default)]
+    pub reset_boundaries: Vec<ResetBoundary>,
     pub snapshot_digest_bytes: [u8; 32],
     pub snapshot_digest_hex: String,
 }
@@ -124,9 +166,10 @@ impl SessionMoveBundle {
     }
 
     /// Deterministically recompute the canonical 256-bit SHA-256 digest over this bundle's
-    /// complete logical state (`header`, `title`, `transcript_arena`, `execution_journal`,
-    /// `injection_receipts`, `retention_outbox` with `retention_scopes`, `blobs`,
-    /// `replay_attachments`, `id_counters`, and `session_notes`).
+    /// complete logical state (`header`, `title`, `pinned`, `session_uuid`, `transcript_arena`,
+    /// `execution_journal`, `injection_receipts`, `retention_outbox` with `retention_scopes`,
+    /// `blobs`, `replay_attachments`, `id_counters`, `branch_metadata`, `entry_labels`,
+    /// `checkpoints`, `reset_boundaries`, and `session_notes`).
     pub fn compute_canonical_digest(&self) -> Result<PayloadDigest256, SessionMoveError> {
         self.compute_digest(SnapshotVersion::CURRENT)
     }
@@ -150,17 +193,25 @@ impl SessionMoveBundle {
     ) -> Result<PayloadDigest256, SessionMoveError> {
         compute_canonical_snapshot_digest(
             version,
-            &self.header,
-            self.title.as_deref(),
-            &self.transcript_arena,
-            &self.execution_journal,
-            &self.injection_receipts,
-            &self.retention_outbox,
-            &self.blobs,
-            &self.replay_attachments,
-            self.id_counters,
-            &self.retention_scopes,
-            &self.session_notes,
+            &SnapshotDigestInput {
+                header: &self.header,
+                title: self.title.as_deref(),
+                pinned: self.pinned,
+                session_uuid: self.session_uuid.as_deref(),
+                transcript_arena: &self.transcript_arena,
+                execution_journal: &self.execution_journal,
+                injection_receipts: &self.injection_receipts,
+                retention_outbox: &self.retention_outbox,
+                blobs: &self.blobs,
+                replay_attachments: &self.replay_attachments,
+                id_counters: self.id_counters,
+                retention_scopes: &self.retention_scopes,
+                branch_metadata: &self.branch_metadata,
+                entry_labels: &self.entry_labels,
+                checkpoints: &self.checkpoints,
+                reset_boundaries: &self.reset_boundaries,
+                session_notes: &self.session_notes,
+            },
         )
     }
 }
@@ -272,33 +323,21 @@ pub(super) fn decode_digest_hex_32(hex_str: &str) -> Result<[u8; 32], SessionMov
 /// Compute a deterministic, domain-separated 256-bit SHA-256 digest over the complete logical
 /// session snapshot (invariant to per-node lease holder/epoch mutations and physical SQLite
 /// rowid offsets when importing alongside existing sessions).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument after the version is one part of the session snapshot"
-)]
 pub(super) fn compute_canonical_snapshot_digest(
     version: SnapshotVersion,
-    header: &SessionHeader,
-    title: Option<&str>,
-    transcript_arena: &[TranscriptArenaRow],
-    execution_journal: &[JournalEntry],
-    injection_receipts: &[SessionMoveReceiptRecord],
-    retention_outbox: &[RetentionRecord],
-    blobs: &[SessionMoveBlob],
-    replay_attachments: &[StoredReplayAttachment],
-    id_counters: Option<SessionIdCounters>,
-    retention_scopes: &BTreeMap<String, ExecutionContextScope>,
-    session_notes: &[SessionNote],
+    input: &SnapshotDigestInput<'_>,
 ) -> Result<PayloadDigest256, SessionMoveError> {
     let mut hasher = Sha256::new();
     hasher.update(match version {
         SnapshotVersion::V1 => SNAPSHOT_DOMAIN_V1,
         SnapshotVersion::V2 => SNAPSHOT_DOMAIN_V2,
         SnapshotVersion::V3 => SNAPSHOT_DOMAIN_V3,
-        SnapshotVersion::V4 => SESSION_MOVE_SNAPSHOT_DOMAIN,
+        SnapshotVersion::V4 => SNAPSHOT_DOMAIN_V4,
+        SnapshotVersion::V5 => SESSION_MOVE_SNAPSHOT_DOMAIN,
     });
 
     // 1. Authoritative logical session metadata (excluding volatile per-node lease fields).
+    let header = input.header;
     hash_u64(&mut hasher, header.session_id.as_u64());
     hash_u64(&mut hasher, header.active_branch_id.as_u64());
     hash_u64(&mut hasher, header.revision);
@@ -308,7 +347,7 @@ pub(super) fn compute_canonical_snapshot_digest(
     );
     hash_bytes(&mut hasher, header.schema_version.to_string().as_bytes());
     hash_u64(&mut hasher, header.created_at_unix_ms);
-    match title {
+    match input.title {
         Some(text) => {
             hasher.update([1u8]);
             hash_bytes(&mut hasher, text.as_bytes());
@@ -317,9 +356,10 @@ pub(super) fn compute_canonical_snapshot_digest(
     }
 
     // 2. Canonical transcript arena DAG (using session-relative ordinal parent index + full payload).
-    let mut seq_to_ordinal: HashMap<u64, u64> = HashMap::with_capacity(transcript_arena.len());
-    hash_u64(&mut hasher, transcript_arena.len() as u64);
-    for (idx, row) in transcript_arena.iter().enumerate() {
+    let mut seq_to_ordinal: HashMap<u64, u64> =
+        HashMap::with_capacity(input.transcript_arena.len());
+    hash_u64(&mut hasher, input.transcript_arena.len() as u64);
+    for (idx, row) in input.transcript_arena.iter().enumerate() {
         let ordinal = idx as u64;
         let parent_ordinal = match row.parent_seq {
             Some(ps) => Some(*seq_to_ordinal.get(&ps).ok_or_else(|| {
@@ -345,7 +385,7 @@ pub(super) fn compute_canonical_snapshot_digest(
     }
 
     // 3. Execution journal rows (sorted by `journal_seq ASC`).
-    let mut sorted_journal: Vec<&JournalEntry> = execution_journal.iter().collect();
+    let mut sorted_journal: Vec<&JournalEntry> = input.execution_journal.iter().collect();
     sorted_journal.sort_by_key(|entry| entry.journal_seq);
     hash_u64(&mut hasher, sorted_journal.len() as u64);
     for entry in sorted_journal {
@@ -356,7 +396,8 @@ pub(super) fn compute_canonical_snapshot_digest(
     }
 
     // 4. Injection receipts (sorted by `(branch_id, ordering_key, injection_id)`).
-    let mut sorted_receipts: Vec<&SessionMoveReceiptRecord> = injection_receipts.iter().collect();
+    let mut sorted_receipts: Vec<&SessionMoveReceiptRecord> =
+        input.injection_receipts.iter().collect();
     sorted_receipts.sort_by(|left, right| {
         left.branch_id
             .as_u64()
@@ -379,7 +420,7 @@ pub(super) fn compute_canonical_snapshot_digest(
     }
 
     // 5. Retention outbox records (sorted by `idempotency_key`).
-    let mut sorted_retention: Vec<&RetentionRecord> = retention_outbox.iter().collect();
+    let mut sorted_retention: Vec<&RetentionRecord> = input.retention_outbox.iter().collect();
     sorted_retention.sort_by(|left, right| {
         left.idempotency_key
             .as_str()
@@ -397,7 +438,7 @@ pub(super) fn compute_canonical_snapshot_digest(
     //    grants, and raw bytes). Ambient cross-session `blob_scopes` rows added by unrelated
     //    sessions are filtered out when recomputing from staged/frozen SQLite state, so mutating a
     //    bundle's carried scopes always invalidates the digest.
-    let mut sorted_blobs: Vec<&SessionMoveBlob> = blobs.iter().collect();
+    let mut sorted_blobs: Vec<&SessionMoveBlob> = input.blobs.iter().collect();
     sorted_blobs.sort_by(|left, right| left.blob_ref.as_str().cmp(right.blob_ref.as_str()));
     hash_u64(&mut hasher, sorted_blobs.len() as u64);
     for blob in sorted_blobs {
@@ -415,8 +456,8 @@ pub(super) fn compute_canonical_snapshot_digest(
 
     // 7. Replay attachments (in commit order), ID counters and scopes of retention records.
     if version >= SnapshotVersion::V3 {
-        hash_u64(&mut hasher, replay_attachments.len() as u64);
-        for stored in replay_attachments {
+        hash_u64(&mut hasher, input.replay_attachments.len() as u64);
+        for stored in input.replay_attachments {
             hash_canonical_value(
                 &mut hasher,
                 &serde_json::to_value(stored).map_err(|error| json_err(&error))?,
@@ -424,17 +465,79 @@ pub(super) fn compute_canonical_snapshot_digest(
         }
         hash_canonical_value(
             &mut hasher,
-            &serde_json::to_value(id_counters).map_err(|error| json_err(&error))?,
+            &serde_json::to_value(input.id_counters).map_err(|error| json_err(&error))?,
         );
         hash_canonical_value(
             &mut hasher,
-            &serde_json::to_value(retention_scopes).map_err(|error| json_err(&error))?,
+            &serde_json::to_value(input.retention_scopes).map_err(|error| json_err(&error))?,
         );
     }
 
-    // 8. Compaction-surviving session notes (sorted deterministically by note ID).
+    // 8. Session pin, UUID, branch metadata, entry labels, checkpoints, and reset boundaries.
     if version >= SnapshotVersion::V4 {
-        let mut sorted_notes: Vec<&SessionNote> = session_notes.iter().collect();
+        hasher.update([u8::from(input.pinned)]);
+        match input.session_uuid {
+            Some(uuid) => {
+                hasher.update([1u8]);
+                hash_bytes(&mut hasher, uuid.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        let mut sorted_branch_meta: Vec<&BranchMetadata> = input.branch_metadata.iter().collect();
+        sorted_branch_meta.sort_by_key(|meta| meta.branch_id.as_u64());
+        hash_u64(&mut hasher, sorted_branch_meta.len() as u64);
+        for meta in sorted_branch_meta {
+            hash_canonical_value(
+                &mut hasher,
+                &serde_json::to_value(meta).map_err(|error| json_err(&error))?,
+            );
+        }
+
+        let mut sorted_labels: Vec<&EntryLabel> = input.entry_labels.iter().collect();
+        sorted_labels.sort_by_key(|label| (label.branch_id.as_u64(), label.entry_id));
+        hash_u64(&mut hasher, sorted_labels.len() as u64);
+        for label in sorted_labels {
+            hash_canonical_value(
+                &mut hasher,
+                &serde_json::to_value(label).map_err(|error| json_err(&error))?,
+            );
+        }
+
+        let mut sorted_checkpoints: Vec<&StoredCheckpoint> = input.checkpoints.iter().collect();
+        sorted_checkpoints.sort_by(|left, right| {
+            left.branch_id
+                .as_u64()
+                .cmp(&right.branch_id.as_u64())
+                .then_with(|| left.entry_id.cmp(&right.entry_id))
+                .then_with(|| left.created_at_unix_ms.cmp(&right.created_at_unix_ms))
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        hash_u64(&mut hasher, sorted_checkpoints.len() as u64);
+        for checkpoint in sorted_checkpoints {
+            hash_canonical_value(
+                &mut hasher,
+                &serde_json::to_value(checkpoint).map_err(|error| json_err(&error))?,
+            );
+        }
+
+        // Hash logical reset-boundary fields in per-branch chronological order without physical
+        // database-wide SQLite `seq` rowids so digests match across nodes with other sessions.
+        let mut sorted_boundaries: Vec<&ResetBoundary> = input.reset_boundaries.iter().collect();
+        sorted_boundaries.sort_by_key(|boundary| (boundary.branch_id.as_u64(), boundary.seq));
+        hash_u64(&mut hasher, sorted_boundaries.len() as u64);
+        for boundary in sorted_boundaries {
+            hash_u64(&mut hasher, boundary.session_id.as_u64());
+            hash_u64(&mut hasher, boundary.branch_id.as_u64());
+            hash_u64(&mut hasher, boundary.after_entry_id);
+            hash_bytes(&mut hasher, boundary.reason.as_bytes());
+            hash_u64(&mut hasher, boundary.created_at_unix_ms);
+        }
+    }
+
+    // 9. Compaction-surviving session notes (sorted deterministically by note ID).
+    if version >= SnapshotVersion::V5 {
+        let mut sorted_notes: Vec<&SessionNote> = input.session_notes.iter().collect();
         sorted_notes.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
         hash_u64(&mut hasher, sorted_notes.len() as u64);
         for note in sorted_notes {

@@ -1,5 +1,4 @@
-//! Independent verifier remediation tests covering Wave 0 runtime security & correctness
-//! invariants:
+//! Runtime security & correctness regression tests covering:
 //! - Scenario 10 stale-writer lease fencing on `/clear` and checkpoints
 //! - Secret redaction across compaction `focus`, builder ordering, checkpoints, rewind, and `/clear`
 //! - Pre-I/O lease/policy fencing for remote LLM compaction summarizers
@@ -19,6 +18,7 @@
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -35,9 +35,9 @@ use oms_contracts::{
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_provider_support::RetryPolicy;
 use oms_runtime::{
-    AutoApproveTrustedChannel, CompactionPolicyConfig, CompactionRequest,
-    ProviderCompactionSummarizer, RetryDelayMode, RetryFallbackChain, RuntimeError,
-    SessionCoordinator, SessionCoordinatorConfig, ToolRegistry,
+    AutoApproveTrustedChannel, CompactionPolicyConfig, CompactionRequest, FallbackTarget,
+    ProviderCompactionSummarizer, RetryFallbackChain, RuntimeError, SessionCoordinator,
+    SessionCoordinatorConfig, ToolRegistry,
 };
 use oms_sdk::{Middleware, Provider, SdkError, SessionStore, Tool, ToolExecutionContext};
 use oms_security_runtime::{LiveEpochFence, ProtectedSecret, StreamingLiteralRedactor};
@@ -359,7 +359,7 @@ async fn stale_writer_cannot_clear_context_or_create_checkpoint_after_lease_take
     assert!(matches!(cp_err, RuntimeError::StaleEpoch(_)));
     assert_eq!(
         store
-            .list_entry_labels(&SessionId::new(100), &BranchId::initial())
+            .list_checkpoints(&SessionId::new(100), &BranchId::initial())
             .unwrap()
             .len(),
         0
@@ -398,8 +398,11 @@ async fn compaction_focus_builder_order_checkpoints_rewind_and_clear_redact_secr
         Arc::clone(&main_provider) as Arc<dyn Provider>,
     )
     .with_provider_compaction_summarizer(
-        Some(Arc::clone(&summary_provider) as Arc<dyn Provider>),
-        Some("summary-model".to_owned()),
+        Some(FallbackTarget::new(
+            "summary-model",
+            Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        )),
+        None,
     )
     .with_redactor(redactor)
     .with_event_sender(event_tx)
@@ -440,17 +443,17 @@ async fn compaction_focus_builder_order_checkpoints_rewind_and_clear_redact_secr
         "raw secret in focus must never be persisted in execution_journal"
     );
 
-    // 2. Checkpoint name containing secret must be redacted in entry_labels and execution_journal!
+    // 2. Checkpoint name containing secret must be redacted in session_checkpoints and execution_journal!
     let cp = coord
         .create_checkpoint(&format!("before-{secret}"))
         .await
         .unwrap();
     assert!(!cp.name.contains(secret));
     assert!(cp.name.contains("[REDACTED]"));
-    let labels = store
-        .list_entry_labels(&SessionId::new(101), &BranchId::initial())
+    let checkpoints = store
+        .list_checkpoints(&SessionId::new(101), &BranchId::initial())
         .unwrap();
-    assert!(labels.iter().all(|item| !item.label.contains(secret)));
+    assert!(checkpoints.iter().all(|item| !item.name.contains(secret)));
 
     // 3. Rewind reason containing secret must be redacted in branch_metadata!
     let rewound = coord
@@ -503,7 +506,10 @@ async fn fenced_out_writer_and_denied_admin_policy_cannot_issue_provider_compact
     )
     .with_epochs(epochs.clone())
     .with_provider_compaction_summarizer(
-        Some(Arc::clone(&summary_provider) as Arc<dyn Provider>),
+        Some(FallbackTarget::new(
+            "summary-model",
+            Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        )),
         None,
     )
     .create_session()
@@ -543,9 +549,8 @@ async fn fenced_out_writer_and_denied_admin_policy_cannot_issue_provider_compact
         store.clone(),
         Arc::clone(&main_b) as Arc<dyn Provider>,
     )
-    .with_compaction_summarizer(Arc::new(ProviderCompactionSummarizer::new(
+    .with_provider_compaction_strategy(Arc::new(ProviderCompactionSummarizer::new(
         Arc::clone(&sum_b) as Arc<dyn Provider>,
-        config_for(1, 103).authorization_domain,
     )))
     .create_session()
     .await
@@ -586,16 +591,13 @@ async fn fenced_out_writer_and_denied_admin_policy_cannot_issue_provider_compact
         store,
         Arc::clone(&main_c) as Arc<dyn Provider>,
     )
-    .with_compaction_summarizer(Arc::new(
-        ProviderCompactionSummarizer::new(
-            Arc::clone(&sum_c) as Arc<dyn Provider>,
-            config_for(1, 104).authorization_domain,
-        )
-        .with_capabilities(vec![CapabilitySpec::NetworkConnect {
-            origin: "https://api.example.test".to_owned(),
-            protocol: NetworkProtocol::Https,
-            redirect_policy: RedirectPolicy::DenyAll,
-        }]),
+    .with_provider_compaction_strategy(Arc::new(
+        ProviderCompactionSummarizer::new(Arc::clone(&sum_c) as Arc<dyn Provider>)
+            .with_capabilities(vec![CapabilitySpec::NetworkConnect {
+                origin: "https://api.example.test".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            }]),
     ))
     .create_session()
     .await
@@ -665,9 +667,13 @@ async fn pre_delta_retry_with_middleware_and_tool_loop_never_duplicates_or_sends
 
     // Step 0 attempt 1 fails pre-delta (marking initial middleware receipt DeliveryUnknown),
     // Step 0 attempt 2 succeeds with a tool call, and Step 1 finishes with final text.
-    provider.push_error_pre_delta(SdkError::Internal(
-        "HTTP 503 service unavailable".to_owned(),
-    ));
+    provider.push_error_pre_delta(SdkError::ProviderRejected {
+        status: 503,
+        retryable: true,
+        retry_after: None,
+        context_overflow: false,
+        message: "service unavailable".to_owned(),
+    });
     provider.push_tool_call(1, "echo_tool", json!({ "msg": "ping" }));
     provider.push_text("final answer after tool");
 
@@ -680,8 +686,11 @@ async fn pre_delta_retry_with_middleware_and_tool_loop_never_duplicates_or_sends
         text: "PLAN_MODE_INSTRUCTIONS".to_owned(),
     });
 
-    let chain = RetryFallbackChain::new(RetryPolicy::default().with_max_attempts(2))
-        .with_delay_mode(RetryDelayMode::NoDelay);
+    let chain = RetryFallbackChain::new(
+        RetryPolicy::default()
+            .with_max_attempts(2)
+            .with_base_delay(Duration::ZERO),
+    );
 
     let mut coord = SessionCoordinator::builder(
         config_for(1, 106),
@@ -753,6 +762,7 @@ async fn post_turn_observed_tokens_and_low_threshold_auto_compaction_genuinely_c
         overflow_recovery_enabled: false,
         context_window_tokens: Some(1_000),
         default_mode: CompactionMode::LocalHandoff,
+        ..CompactionPolicyConfig::default()
     };
     let mut coord_a = SessionCoordinator::builder(
         config_for(1, 107),
@@ -760,6 +770,7 @@ async fn post_turn_observed_tokens_and_low_threshold_auto_compaction_genuinely_c
         Arc::clone(&provider_a) as Arc<dyn Provider>,
     )
     .with_compaction_policy(policy_a)
+    .unwrap()
     .create_session()
     .await
     .unwrap();
@@ -793,6 +804,7 @@ async fn post_turn_observed_tokens_and_low_threshold_auto_compaction_genuinely_c
         overflow_recovery_enabled: false,
         context_window_tokens: Some(1_000),
         default_mode: CompactionMode::LocalHandoff,
+        ..CompactionPolicyConfig::default()
     };
     // Seed history first with auto disabled, then enable low-threshold policy and call `maybe_auto_compact`.
     let mut coord_b = SessionCoordinator::builder(

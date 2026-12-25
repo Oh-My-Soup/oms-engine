@@ -11,7 +11,9 @@ use super::{
     SqliteSessionStore,
     branch_copy::copy_branch_up_to_tx,
     branches::{BranchMetadata, insert_branch_metadata_tx},
+    exchange_cut::ensure_valid_exchange_cut_tx,
     pending_work::ensure_no_open_work,
+    session_management::ensure_session_not_deleted_tx,
 };
 use crate::schema::{
     MoveState, deterministic_session_uuid, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64,
@@ -215,8 +217,11 @@ impl SqliteSessionStore {
         if !owns_running_turn {
             ensure_no_open_work(&tx, parent_session_id, from_branch_id)?;
         }
+        if let Some(entry_id) = from_entry_id {
+            ensure_valid_exchange_cut_tx(&tx, parent_session_id, from_branch_id, entry_id)?;
+        }
 
-        // 3. Ensure new_session_id does not already exist.
+        // 3. Ensure new_session_id does not already exist and was never previously deleted.
         let child_exists: Option<i64> = tx
             .query_row(
                 "SELECT 1 FROM sessions WHERE session_id = ?1",
@@ -230,6 +235,7 @@ impl SqliteSessionStore {
                 "session {new_session_id} already exists"
             )));
         }
+        ensure_session_not_deleted_tx(&tx, new_session_id)?;
 
         // 4. Create independent child session header & row.
         let now = now_unix_ms();

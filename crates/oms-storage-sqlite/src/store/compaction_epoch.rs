@@ -19,42 +19,27 @@ pub(super) fn copy_latest_compaction_epoch_tx(
     max_entry_id: Option<u64>,
 ) -> Result<(), SdkError> {
     let (parent_session, parent_branch) = parent;
-    let latest: Option<String> = match max_entry_id {
-        None => tx
-            .query_row(
-                "SELECT entry_json FROM execution_journal
-                 WHERE session_id = ?1
-                   AND branch_id = ?2
-                   AND json_extract(entry_json, '$.payload_json.kind') = 'compaction_epoch'
-                 ORDER BY journal_seq DESC
-                 LIMIT 1",
-                params![
-                    u64_to_i64(parent_session.as_u64(), "session_id")?,
-                    u64_to_i64(parent_branch.as_u64(), "branch_id")?
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?,
-        Some(cutoff) => tx
-            .query_row(
-                "SELECT entry_json FROM execution_journal
-                 WHERE session_id = ?1
-                   AND branch_id = ?2
-                   AND json_extract(entry_json, '$.payload_json.kind') = 'compaction_epoch'
-                   AND COALESCE(json_extract(entry_json, '$.payload_json.epoch_entry_id'), 0) <= ?3
-                 ORDER BY journal_seq DESC
-                 LIMIT 1",
-                params![
-                    u64_to_i64(parent_session.as_u64(), "session_id")?,
-                    u64_to_i64(parent_branch.as_u64(), "branch_id")?,
-                    u64_to_i64(cutoff, "max_entry_id")?
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?,
-    };
+    let cutoff_i64 = max_entry_id
+        .map(|cutoff| u64_to_i64(cutoff, "max_entry_id"))
+        .transpose()?;
+    let latest: Option<String> = tx
+        .query_row(
+            "SELECT entry_json FROM execution_journal
+             WHERE session_id = ?1
+               AND branch_id = ?2
+               AND json_extract(entry_json, '$.payload_json.kind') = 'compaction_epoch'
+               AND (?3 IS NULL OR COALESCE(json_extract(entry_json, '$.payload_json.epoch_entry_id'), 0) <= ?3)
+             ORDER BY journal_seq DESC
+             LIMIT 1",
+            params![
+                u64_to_i64(parent_session.as_u64(), "session_id")?,
+                u64_to_i64(parent_branch.as_u64(), "branch_id")?,
+                cutoff_i64
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
     let Some(json) = latest else {
         return Ok(());
     };

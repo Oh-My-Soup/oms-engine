@@ -3,13 +3,12 @@
 use std::sync::Arc;
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, DeliveryState, EffectId, EffectLifecycleState, EngineEvent,
-    ExecutionOwner, InjectionReceipt, MessageRole, ProviderFinishReason, ProviderRequestPlan,
-    ProviderTurnResult, ReplayAttachment, RunId, TokenUsage, ToolResultBlock, TurnId,
+    EffectId, EffectLifecycleState, EngineEvent, ExecutionOwner, InjectionReceipt,
+    ProviderFinishReason, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, RunId,
+    TokenUsage, ToolResultBlock, TurnId,
 };
 use oms_kernel::EffectCall;
 use oms_sdk::{CancelSignal, SdkError};
-use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::json;
 
 pub(super) use super::turn_recovery::extract_text_from_blocks;
@@ -17,8 +16,8 @@ use super::{
     compaction::is_context_overflow_error,
     events::publish_event,
     provider_call::{ProviderCall, ProviderFailureDetails},
-    request_plan::{REQUEST_PLAN_REF, seal_plan, unsealed_digest},
-    retry_fallback::is_retryable_provider_error,
+    request_plan::{REQUEST_PLAN_REF, seal_envelope, unsealed_digest},
+    retry_fallback::{is_fallback_eligible_provider_error, is_retryable_provider_error},
     run_contributions::RunContributions,
     session::{ActiveRunHandle, SessionCoordinator, UserMessageState, now_unix_ms},
     turn_recovery::{
@@ -50,24 +49,24 @@ pub struct TurnSummary {
 }
 
 /// What one run collects over its provider requests and tool batches.
-struct RunState {
-    run_id: RunId,
-    contributions: RunContributions,
-    tool_results: Vec<ToolResultBlock>,
-    frozen_receipts: Vec<InjectionReceipt>,
-    approval_invalidations: usize,
-    broker_stale_epoch_rejections: usize,
-    usage: TokenUsage,
-    context_tokens: u64,
-    recovery_budget: TurnRecoveryBudget,
+pub(super) struct RunState {
+    pub(super) run_id: RunId,
+    pub(super) contributions: RunContributions,
+    pub(super) tool_results: Vec<ToolResultBlock>,
+    pub(super) frozen_receipts: Vec<InjectionReceipt>,
+    pub(super) approval_invalidations: usize,
+    pub(super) broker_stale_epoch_rejections: usize,
+    pub(super) usage: TokenUsage,
+    pub(super) context_tokens: u64,
+    pub(super) recovery_budget: TurnRecoveryBudget,
 }
 
 /// A provider response that is journaled but not part of the transcript yet.
-struct ProviderResponse {
-    turn_id: TurnId,
-    effect_id: EffectId,
-    effect: EffectCall,
-    result: ProviderTurnResult,
+pub(super) struct ProviderResponse {
+    pub(super) turn_id: TurnId,
+    pub(super) effect_id: EffectId,
+    pub(super) effect: EffectCall,
+    pub(super) result: ProviderTurnResult,
 }
 
 impl SessionCoordinator {
@@ -186,9 +185,31 @@ impl SessionCoordinator {
         }
 
         // Pre-turn automatic compaction trigger against configured model context window.
+        // Never fail the user's turn if automatic summarization fails; emit a warning instead.
+        let mut pre_turn_compaction_usage = TokenUsage::default();
         if let Some(window) = self.compaction_policy.context_window_tokens {
             if self.should_auto_compact(window) {
-                let _ = self.maybe_auto_compact(window).await?;
+                match self
+                    .maybe_auto_compact_cancellable(window, cancel.clone())
+                    .await
+                {
+                    Ok(Some(res)) => {
+                        if let Some(usage) = res.usage {
+                            accumulate_usage(&mut pre_turn_compaction_usage, usage);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(RuntimeError::Cancelled) => return Err(RuntimeError::Cancelled),
+                    Err(compaction_err) => {
+                        publish_event(
+                            &self.event_tx,
+                            EngineEvent::Warning {
+                                code: "PRE_TURN_AUTO_COMPACTION_FAILED".to_owned(),
+                                message: self.redact_str(&compaction_err.to_string()),
+                            },
+                        );
+                    }
+                }
             }
         }
 
@@ -204,7 +225,7 @@ impl SessionCoordinator {
             frozen_receipts: Vec::new(),
             approval_invalidations: 0,
             broker_stale_epoch_rejections: 0,
-            usage: TokenUsage::default(),
+            usage: pre_turn_compaction_usage,
             context_tokens: 0,
             recovery_budget: TurnRecoveryBudget::default(),
         };
@@ -219,10 +240,34 @@ impl SessionCoordinator {
             } else {
                 // Safe mid-turn tool-loop compaction trigger (respecting exchange-atomic boundaries
                 // via `oms-compaction-kernel` after the prior tool batch was durably adopted).
+                // Like pre-turn and post-turn compaction, non-cancellation failures warn and
+                // continue the turn instead of aborting work already in progress.
                 if self.compaction_policy.mid_turn_tool_loop_enabled {
                     if let Some(window) = self.compaction_policy.context_window_tokens {
                         if self.should_auto_compact(window) {
-                            let _ = self.maybe_auto_compact(window).await?;
+                            match self
+                                .maybe_auto_compact_cancellable(window, cancel.clone())
+                                .await
+                            {
+                                Ok(Some(res)) => {
+                                    if let Some(usage) = res.usage {
+                                        accumulate_usage(&mut run.usage, usage);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(RuntimeError::Cancelled) => {
+                                    return Err(RuntimeError::Cancelled);
+                                }
+                                Err(compaction_err) => {
+                                    publish_event(
+                                        &self.event_tx,
+                                        EngineEvent::Warning {
+                                            code: "MID_TURN_AUTO_COMPACTION_FAILED".to_owned(),
+                                            message: self.redact_str(&compaction_err.to_string()),
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -236,9 +281,13 @@ impl SessionCoordinator {
                 self.allocate_effect_id()?
             };
 
-            let mut response = self
-                .request_provider_turn(&mut run, *current_turn_id, effect_id, &cancel)
-                .await?;
+            let mut response = Box::pin(self.request_provider_turn(
+                &mut run,
+                *current_turn_id,
+                effect_id,
+                &cancel,
+            ))
+            .await?;
             let usage = response.result.usage;
             accumulate_usage(&mut run.usage, usage);
             run.context_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
@@ -249,7 +298,7 @@ impl SessionCoordinator {
                 .iter()
                 .any(|call| call.execution_owner == ExecutionOwner::Host);
             if !has_host_calls {
-                let summary = self.adopt_final_answer(run, response, step_idx + 1).await?;
+                let mut summary = self.adopt_final_answer(run, response, step_idx + 1).await?;
                 // Post-turn automatic compaction trigger: never fail an already-committed turn.
                 if let Some(window) = self.compaction_policy.context_window_tokens {
                     let observed_tokens =
@@ -258,17 +307,29 @@ impl SessionCoordinator {
                         .compaction_policy
                         .should_trigger(observed_tokens, window)
                     {
-                        if let Err(compaction_err) = self
-                            .maybe_auto_compact_with_observed_tokens(window, observed_tokens)
+                        match self
+                            .maybe_auto_compact_with_observed_tokens_cancellable(
+                                window,
+                                observed_tokens,
+                                cancel.clone(),
+                            )
                             .await
                         {
-                            publish_event(
-                                &self.event_tx,
-                                EngineEvent::Warning {
-                                    code: "POST_TURN_AUTO_COMPACTION_FAILED".to_owned(),
-                                    message: self.redact_str(&compaction_err.to_string()),
-                                },
-                            );
+                            Ok(Some(compacted)) => {
+                                if let Some(compaction_usage) = compacted.usage {
+                                    accumulate_usage(&mut summary.usage, compaction_usage);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(compaction_err) => {
+                                publish_event(
+                                    &self.event_tx,
+                                    EngineEvent::Warning {
+                                        code: "POST_TURN_AUTO_COMPACTION_FAILED".to_owned(),
+                                        message: self.redact_str(&compaction_err.to_string()),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -307,87 +368,6 @@ impl SessionCoordinator {
         })
     }
 
-    /// Persist the canonical user message atomically under fenced CAS, without adopting any
-    /// receipt.
-    async fn commit_user_message(
-        &mut self,
-        run_id: RunId,
-        turn_id: TurnId,
-        user_prompt: &str,
-    ) -> Result<(), RuntimeError> {
-        let user_entry_id = self.allocate_entry_id()?;
-        let user_msg = CanonicalMessage {
-            entry_id: user_entry_id,
-            parent_entry_id: self.last_entry_id,
-            turn_id,
-            role: MessageRole::User,
-            content: vec![ContentBlock::Text {
-                text: user_prompt.to_owned(),
-            }],
-            created_at_unix_ms: self.current_timestamp_unix_ms(),
-            injection_receipts: Vec::new(),
-        };
-        let user_journal = self.make_journal_entry(
-            turn_id,
-            None,
-            None,
-            EffectLifecycleState::Recorded,
-            json!({
-                "kind": "user_message",
-                "run_id": run_id.as_u64(),
-                "entry_id": user_entry_id,
-            }),
-        )?;
-        let user_commit = GroupedExchangeCommit {
-            fence: self.storage_fence(),
-            terminal_journal_entries: vec![user_journal],
-            canonical_messages: vec![user_msg.clone()],
-            adopted_injection_ids: Vec::new(),
-            retention_records: self.build_retention_records(
-                user_entry_id,
-                &user_msg,
-                user_msg.created_at_unix_ms,
-            )?,
-            replay_attachments: Vec::new(),
-            continuation_update: None,
-            id_counters: Some(self.current_id_counters()),
-        };
-
-        // Stays `Unknown` if the caller drops this future before the storage has answered.
-        self.user_message_state = UserMessageState::Unknown;
-        self.needs_reconciliation = true;
-        match self.commit_grouped_exchange_atomic_async(user_commit).await {
-            Ok(new_rev) => self.observed_rev = new_rev,
-            Err(error) => {
-                // An internal error can come after the commit. All others reject it.
-                if !matches!(
-                    error,
-                    RuntimeError::Internal(_) | RuntimeError::Sdk(SdkError::Internal(_))
-                ) {
-                    self.user_message_state = UserMessageState::NotCommitted;
-                    self.needs_reconciliation = false;
-                }
-                return Err(error);
-            }
-        }
-        self.user_message_state = UserMessageState::Committed;
-        self.needs_reconciliation = false;
-        self.last_entry_id = Some(user_entry_id);
-        self.push_transcript_message(user_msg);
-
-        self.emit_trajectory_event(
-            Some(turn_id),
-            "user_message",
-            json!({
-                "role": "user",
-                "text": user_prompt,
-                "entry_id": user_entry_id,
-            }),
-        )
-        .await;
-        Ok(())
-    }
-
     /// Freeze a request plan, send it (with Verus-verified [`oms_kernel::RetryController`]
     /// bounded pre-delta retry/fallback and optional pre-delta overflow compaction recovery), and
     /// journal the response.
@@ -401,6 +381,7 @@ impl SessionCoordinator {
         let mut controller = self.retry_fallback_chain.build_controller()?;
         let mut active_candidate = controller.try_next_candidate()?;
         let mut retries_used_on_candidate: u32 = 0;
+        let mut cumulative_retry_wait = std::time::Duration::ZERO;
         let mut current_effect_id = first_effect_id;
         let mut overflow_recovered = false;
         let mut pending_recovery_nudge: Option<String> = None;
@@ -452,20 +433,24 @@ impl SessionCoordinator {
             };
             plan.projection_constraints =
                 Some(target_provider.projection_constraints(&plan).await?);
-            let plan_json = seal_plan(&mut plan)?;
-            let stored_plan = self.stored_request_plan(&plan, plan_json)?;
+            let mut envelope = ProviderRequestEnvelope {
+                plan,
+                options: self.model_request_options.clone(),
+            };
+            let plan_json = seal_envelope(&mut envelope)?;
+            let stored_plan = self.stored_request_plan(&envelope.plan, plan_json)?;
 
             let approval = self.authorize_provider_request_for(
                 target_provider.provider_id(),
                 &target_capabilities,
                 current_effect_id,
-                &plan.plan_digest,
+                &envelope.plan.plan_digest,
             )?;
             let mut call = ProviderCall::authorized(
                 target_provider.provider_id(),
                 turn_id,
                 current_effect_id,
-                &plan.plan_digest,
+                &envelope.plan.plan_digest,
                 &mut run.contributions.undelivered,
             )?;
             self.commit_provider_dispatch(
@@ -473,11 +458,11 @@ impl SessionCoordinator {
                 json!({
                     "kind": "provider_turn",
                     "provider_id": target_provider.provider_id(),
-                    "model": plan.model,
+                    "model": envelope.plan.model,
                     "candidate_id": active_candidate.as_u64(),
                     "run_id": run.run_id.as_u64(),
                     "attempt_id": attempt_id.as_u64(),
-                    "plan_digest": plan.plan_digest.as_hex(),
+                    "plan_digest": envelope.plan.plan_digest.as_hex(),
                     REQUEST_PLAN_REF: stored_plan.plan_ref.as_str(),
                     "middleware_injection_ids": run.contributions.middleware_ids,
                 }),
@@ -536,7 +521,7 @@ impl SessionCoordinator {
                     &target_provider,
                     run.run_id,
                     turn_id,
-                    plan,
+                    envelope,
                     cancel.clone(),
                 )
                 .await;
@@ -570,6 +555,7 @@ impl SessionCoordinator {
                                 acknowledged_at: stream_outcome.observed_ack_ts,
                                 emitted_any_delta: stream_outcome.emitted_any_delta,
                                 stream_stalled: stream_outcome.stream_stalled,
+                                usage: None,
                             },
                         )
                         .await?;
@@ -613,6 +599,7 @@ impl SessionCoordinator {
                                 acknowledged_at: stream_outcome.observed_ack_ts,
                                 emitted_any_delta: stream_outcome.emitted_any_delta,
                                 stream_stalled: stream_outcome.stream_stalled,
+                                usage: None,
                             },
                         )
                         .await?;
@@ -649,6 +636,7 @@ impl SessionCoordinator {
                                 acknowledged_at: stream_outcome.observed_ack_ts,
                                 emitted_any_delta: stream_outcome.emitted_any_delta,
                                 stream_stalled: stream_outcome.stream_stalled,
+                                usage: None,
                             },
                         )
                         .await;
@@ -726,7 +714,12 @@ impl SessionCoordinator {
                                     message: "provider reported context overflow pre-delta; compacting transcript before retry".to_owned(),
                                 },
                             );
-                            let _ = self.compact_on_overflow(window, None).await?;
+                            let compacted = self
+                                .compact_on_overflow_cancellable(window, None, cancel.clone())
+                                .await?;
+                            if let Some(usage) = compacted.usage {
+                                accumulate_usage(&mut run.usage, usage);
+                            }
                             current_effect_id = self.allocate_effect_id()?;
                             self.restage_undelivered_for_retry(
                                 &mut run.contributions,
@@ -737,19 +730,33 @@ impl SessionCoordinator {
                     }
 
                     // 2. Verus-verified `RetryController` pre-delta retry + fallback loop.
-                    if is_retryable_provider_error(&error) {
+                    // Same-provider retry follows `oms_provider_support::is_retryable_sdk_error`
+                    // (never repeating `TimedOut` on the same provider); distinct fallback targets
+                    // may still be tried after `TimedOut` via `is_fallback_eligible_provider_error`.
+                    if is_fallback_eligible_provider_error(&error) {
                         let per_candidate_limit = self.retry_fallback_chain.retries_per_candidate();
-                        let next_step = if retries_used_on_candidate < per_candidate_limit {
-                            match controller.retry_current_with_budget() {
-                                Ok(same_candidate) => {
-                                    let delay = self
-                                        .retry_fallback_chain
-                                        .backoff_delay(retries_used_on_candidate);
-                                    retries_used_on_candidate =
-                                        retries_used_on_candidate.saturating_add(1);
-                                    Some((same_candidate, delay, false))
+                        let next_step = if is_retryable_provider_error(&error)
+                            && retries_used_on_candidate < per_candidate_limit
+                        {
+                            if let Some(delay) = self.retry_fallback_chain.retry_delay_for_error(
+                                retries_used_on_candidate,
+                                &error,
+                                cumulative_retry_wait,
+                            ) {
+                                match controller.retry_current_with_budget() {
+                                    Ok(same_candidate) => {
+                                        cumulative_retry_wait =
+                                            cumulative_retry_wait.saturating_add(delay);
+                                        retries_used_on_candidate =
+                                            retries_used_on_candidate.saturating_add(1);
+                                        Some((same_candidate, delay, false))
+                                    }
+                                    Err(_) => None,
                                 }
-                                Err(_) => None,
+                            } else {
+                                // Server Retry-After exceeded max_delay or remaining total wait:
+                                // fail fast on this candidate and advance to fallback if available.
+                                None
                             }
                         } else {
                             None
@@ -831,150 +838,5 @@ impl SessionCoordinator {
                 result,
             });
         }
-    }
-
-    /// Commit the final assistant text with this turn's exact receipts, its retention records,
-    /// replay attachments, continuation and ID counters in one transaction.
-    async fn adopt_final_answer(
-        &mut self,
-        mut run: RunState,
-        response: ProviderResponse,
-        steps_executed: usize,
-    ) -> Result<TurnSummary, RuntimeError> {
-        let ProviderResponse {
-            turn_id,
-            effect_id,
-            mut effect,
-            result,
-        } = response;
-        let redacted_content = self.redact_content_blocks(result.assistant_content);
-        // Joining the blocks can complete a secret that was split between two of them.
-        let final_text = self.redact_str(&extract_text_from_blocks(&redacted_content));
-
-        let undelivered = std::mem::take(&mut run.contributions.undelivered);
-        let mut adopted_receipts = Vec::with_capacity(undelivered.len());
-        let mut adopted_injection_ids = Vec::with_capacity(undelivered.len());
-        for (mut receipt, mut record) in undelivered {
-            record.adopt_canonically()?;
-            receipt.delivery_state = DeliveryState::CanonicallyAdopted;
-            adopted_injection_ids.push(receipt.injection_id.clone());
-            adopted_receipts.push(receipt);
-        }
-        effect.adopt_recorded()?;
-
-        let assistant_entry_id = self.allocate_entry_id()?;
-        let assistant_msg = CanonicalMessage {
-            entry_id: assistant_entry_id,
-            parent_entry_id: self.last_entry_id,
-            turn_id,
-            role: MessageRole::Assistant,
-            content: redacted_content,
-            created_at_unix_ms: self.current_timestamp_unix_ms(),
-            injection_receipts: adopted_receipts.clone(),
-        };
-        let retention_records = self.build_retention_records(
-            assistant_entry_id,
-            &assistant_msg,
-            assistant_msg.created_at_unix_ms,
-        )?;
-        let recorded_entry = self.make_journal_entry(
-            turn_id,
-            None,
-            None,
-            EffectLifecycleState::Recorded,
-            json!({
-                "kind": "assistant_turn_recorded",
-                "provider_effect_id": effect_id.as_u64(),
-                "run_id": run.run_id.as_u64(),
-                "entry_id": assistant_entry_id,
-                "finish_reason": result.finish_reason,
-                "middleware_injection_ids": run.contributions.middleware_ids,
-            }),
-        )?;
-
-        let commit = GroupedExchangeCommit {
-            fence: self.storage_fence(),
-            terminal_journal_entries: vec![recorded_entry],
-            canonical_messages: vec![assistant_msg.clone()],
-            adopted_injection_ids,
-            retention_records,
-            replay_attachments: self.storable_replay_attachments(&result.replay_attachments),
-            continuation_update: Some(result.continuation.clone()),
-            id_counters: Some(self.current_id_counters()),
-        };
-        self.observed_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
-        self.last_entry_id = Some(assistant_entry_id);
-        self.continuation = result.continuation;
-        self.note_adopted_exchange(result.replay_attachments);
-        self.needs_reconciliation = false;
-        run.frozen_receipts.extend(adopted_receipts);
-        self.push_transcript_message(assistant_msg.clone());
-
-        for block in &assistant_msg.content {
-            if let ContentBlock::Reasoning { text, .. } = block {
-                if !text.is_empty() {
-                    self.emit_trajectory_event(
-                        Some(turn_id),
-                        "reasoning",
-                        json!({
-                            "role": "assistant",
-                            "thinking": text,
-                            "entry_id": assistant_entry_id,
-                        }),
-                    )
-                    .await;
-                }
-            }
-        }
-        self.emit_trajectory_event(
-            Some(turn_id),
-            "assistant_message",
-            json!({
-                "role": "assistant",
-                "text": final_text,
-                "entry_id": assistant_entry_id,
-                "finish_reason": result.finish_reason,
-            }),
-        )
-        .await;
-        if !self.observers.is_empty() {
-            self.persist_id_counters_best_effort().await;
-        }
-
-        self.deliver_retention_in_background();
-        if let Some(gate) = self.idle_compaction_gate.as_mut() {
-            gate.record_turn_activity(now_unix_ms());
-        }
-
-        publish_event(
-            &self.event_tx,
-            EngineEvent::TurnCompleted {
-                session_id: self.session_id,
-                run_id: run.run_id,
-                turn_id,
-                finish_reason: result.finish_reason,
-            },
-        );
-
-        Ok(TurnSummary {
-            run_id: run.run_id,
-            turn_id,
-            steps_executed,
-            final_text,
-            finish_reason: result.finish_reason,
-            tool_results: run.tool_results,
-            frozen_receipts: run.frozen_receipts,
-            replayed_receipt_ids: run.contributions.replayed_ids,
-            approval_invalidations: run.approval_invalidations,
-            broker_stale_epoch_rejections: run.broker_stale_epoch_rejections,
-            usage: run.usage,
-            context_tokens: run.context_tokens,
-        })
-    }
-
-    /// Note that an exchange is part of the transcript, with everything that its request delivered.
-    pub(super) fn note_adopted_exchange(&mut self, attachments: Vec<ReplayAttachment>) {
-        self.replay_attachments.extend(attachments);
-        self.session_start_memory_retrieved = true;
     }
 }

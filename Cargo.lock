@@ -1641,11 +1641,13 @@ dependencies = [
 name = "oms-provider-support"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "oms-contracts",
  "oms-sdk",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1723,6 +1725,7 @@ dependencies = [
  "async-trait",
  "flate2",
  "hex",
+ "oms-compaction-kernel",
  "oms-contracts",
  "oms-move-kernel",
  "oms-platform-fs-safe",

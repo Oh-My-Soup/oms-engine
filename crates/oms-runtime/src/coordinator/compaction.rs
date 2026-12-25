@@ -13,31 +13,33 @@ use oms_compaction_kernel::{
 };
 use oms_contracts::{
     CanonicalMessage, CompactionMode, ContentBlock, ContentDigest, EffectLifecycleState,
-    EngineEvent, JournalEntry, MessageRole, ProviderRequestPlan, TurnId,
+    EngineEvent, JournalEntry, MessageRole, ProviderRequestPlan, TokenUsage,
 };
 use oms_kernel::{
     EntryKind, FencedWriteGuard, KernelError, LeaseState, MoveState as KernelMoveState,
     Revision as KernelRevision, SessionArena, WriterId as KernelWriterId,
 };
-use oms_memory_local::PromptPlanner;
+use oms_sdk::CancelSignal;
 use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::{Value, json};
 
 use super::{
     events::publish_event,
-    provider_admission::default_provider_summarizer_capabilities,
     session::{SessionCoordinator, now_unix_ms},
 };
 use crate::{
     error::RuntimeError,
-    kernel_bridge::{content_digest_from_json, digest256_from_bytes, to_kernel_branch_id},
+    kernel_bridge::{digest256_from_bytes, to_kernel_branch_id},
 };
 
 mod auto_policy;
+mod dispatch;
 mod epoch;
 pub(super) mod staging;
 mod summarizer;
+mod summary_fit;
 
+pub(in crate::coordinator) use dispatch::COMPACTION_SUMMARY_KIND;
 use epoch::{
     EPOCH_ENTRY_ID_FIELD, EPOCH_KIND, PROJECTION_FIELD, describe_projection, rebuild_projection,
 };
@@ -45,13 +47,17 @@ use staging::{
     StagedMessages, compute_protected_flags, estimate_message_tokens, exchange_group_ids,
     protect_provider_spans, stage_messages,
 };
+pub(in crate::coordinator) use summarizer::ConfiguredCompactionSummarizer;
+use summarizer::SummarizerBackend;
 pub use summarizer::{
     CompactionPolicyConfig, CompactionRequest, CompactionSummarizer, CompactionSummaryOutput,
     CompactionSummaryRequest, DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
-    DEFAULT_COMPACTION_RESERVE_TOKENS, HandoffCompactionContext, HandoffCompactionDecision,
-    HandoffCompactionHook, LocalHandoffSummarizer, ProviderCompactionSummarizer,
-    is_context_overflow_error,
+    DEFAULT_COMPACTION_RESERVE_TOKENS, DEFAULT_COMPACTION_SUMMARY_TIMEOUT,
+    HandoffCompactionContext, HandoffCompactionDecision, HandoffCompactionHook,
+    LocalHandoffSummarizer, ProviderCompactionStrategy, ProviderCompactionSummarizer,
+    ProviderSummaryDispatch, SummaryTokenBudget, is_context_overflow_error,
 };
+pub(super) use summary_fit::build_summary_canonical_message;
 
 /// Verified compaction summary returned by [`SessionCoordinator::compact_session`] and
 /// [`SessionCoordinator::compact_session_with_options`].
@@ -69,6 +75,8 @@ pub struct CompactionResult {
     pub summary_text: Option<String>,
     /// Optional structured JSON continuation artifact produced for handoff compactions.
     pub structured_artifact: Option<Value>,
+    /// Optional token usage consumed by an LLM compaction summarizer call.
+    pub usage: Option<TokenUsage>,
 }
 
 /// A projection that fits the budget.
@@ -80,6 +88,7 @@ struct Compacted {
     focus: Option<String>,
     summary_text: Option<String>,
     structured_artifact: Option<Value>,
+    usage: Option<TokenUsage>,
 }
 
 impl SessionCoordinator {
@@ -94,12 +103,25 @@ impl SessionCoordinator {
         &mut self,
         context_limit_tokens: u64,
     ) -> Result<CompactionResult, RuntimeError> {
-        self.compact_session_with_options(CompactionRequest {
-            context_limit_tokens,
-            mode: self.compaction_policy.default_mode,
-            focus: None,
-            force_below_hysteresis: false,
-        })
+        self.compact_session_cancellable(context_limit_tokens, CancelSignal::never())
+            .await
+    }
+
+    /// Cooperative-cancellable variant of [`Self::compact_session`].
+    pub async fn compact_session_cancellable(
+        &mut self,
+        context_limit_tokens: u64,
+        cancel: CancelSignal,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_options_cancellable(
+            CompactionRequest {
+                context_limit_tokens,
+                mode: self.compaction_policy.default_mode,
+                focus: None,
+                force_below_hysteresis: false,
+            },
+            cancel,
+        )
         .await
     }
 
@@ -110,30 +132,52 @@ impl SessionCoordinator {
         &mut self,
         request: CompactionRequest,
     ) -> Result<CompactionResult, RuntimeError> {
-        self.compact_session_with_options_override(request, false)
+        self.compact_session_with_options_cancellable(request, CancelSignal::never())
             .await
     }
 
-    pub(super) async fn compact_session_with_options_override(
+    /// Cooperative-cancellable variant of [`Self::compact_session_with_options`].
+    pub async fn compact_session_with_options_cancellable(
         &mut self,
         request: CompactionRequest,
+        cancel: CancelSignal,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_options_cancellable_override(request, cancel, false)
+            .await
+    }
+
+    pub(super) async fn compact_session_with_options_cancellable_override(
+        &mut self,
+        request: CompactionRequest,
+        cancel: CancelSignal,
         allow_below_hysteresis_override: bool,
     ) -> Result<CompactionResult, RuntimeError> {
         let local = LocalHandoffSummarizer;
         let configured = self.compaction_summarizer.clone();
         match (request.mode, configured) {
             (CompactionMode::LocalHandoff, _) | (_, None) => {
-                self.compact_session_with_summarizer_override(
+                self.compact_session_with_backend_cancellable_override(
                     request,
-                    &local,
+                    SummarizerBackend::Local(&local),
+                    cancel,
                     allow_below_hysteresis_override,
                 )
                 .await
             }
-            (_, Some(summarizer)) => {
-                self.compact_session_with_summarizer_override(
+            (_, Some(ConfiguredCompactionSummarizer::Local(summarizer))) => {
+                self.compact_session_with_backend_cancellable_override(
                     request,
-                    summarizer.as_ref(),
+                    SummarizerBackend::Local(summarizer.as_ref()),
+                    cancel,
+                    allow_below_hysteresis_override,
+                )
+                .await
+            }
+            (_, Some(ConfiguredCompactionSummarizer::Provider(strategy))) => {
+                self.compact_session_with_backend_cancellable_override(
+                    request,
+                    SummarizerBackend::Provider(strategy.as_ref()),
+                    cancel,
                     allow_below_hysteresis_override,
                 )
                 .await
@@ -141,20 +185,53 @@ impl SessionCoordinator {
         }
     }
 
-    /// Execute compaction using an explicit caller-supplied [`CompactionSummarizer`].
+    /// Execute compaction using an explicit caller-supplied local [`CompactionSummarizer`].
     pub async fn compact_session_with_summarizer(
         &mut self,
         request: CompactionRequest,
         summarizer: &dyn CompactionSummarizer,
     ) -> Result<CompactionResult, RuntimeError> {
-        self.compact_session_with_summarizer_override(request, summarizer, false)
+        self.compact_session_with_summarizer_cancellable(request, summarizer, CancelSignal::never())
             .await
     }
 
-    async fn compact_session_with_summarizer_override(
+    /// Cooperative-cancellable variant of [`Self::compact_session_with_summarizer`].
+    pub async fn compact_session_with_summarizer_cancellable(
+        &mut self,
+        request: CompactionRequest,
+        summarizer: &dyn CompactionSummarizer,
+        cancel: CancelSignal,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_backend_cancellable_override(
+            request,
+            SummarizerBackend::Local(summarizer),
+            cancel,
+            false,
+        )
+        .await
+    }
+
+    /// Execute compaction using an explicit caller-supplied [`ProviderCompactionStrategy`].
+    pub async fn compact_session_with_provider_strategy_cancellable(
+        &mut self,
+        request: CompactionRequest,
+        strategy: &dyn ProviderCompactionStrategy,
+        cancel: CancelSignal,
+    ) -> Result<CompactionResult, RuntimeError> {
+        self.compact_session_with_backend_cancellable_override(
+            request,
+            SummarizerBackend::Provider(strategy),
+            cancel,
+            false,
+        )
+        .await
+    }
+
+    async fn compact_session_with_backend_cancellable_override(
         &mut self,
         mut request: CompactionRequest,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
+        cancel: CancelSignal,
         allow_below_hysteresis_override: bool,
     ) -> Result<CompactionResult, RuntimeError> {
         if request.mode.is_remote() {
@@ -168,6 +245,9 @@ impl SessionCoordinator {
             return Err(RuntimeError::InvalidArgument(
                 "context_limit_tokens must be > 0".to_owned(),
             ));
+        }
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
         }
         self.reconcile_interrupted_run().await?;
         request.focus = request.focus.map(|focus| self.redact_str(&focus));
@@ -186,6 +266,7 @@ impl SessionCoordinator {
                 mode: request.mode,
                 summary_text: None,
                 structured_artifact: None,
+                usage: None,
             });
         }
 
@@ -234,6 +315,7 @@ impl SessionCoordinator {
                 mode: request.mode,
                 summary_text: None,
                 structured_artifact: None,
+                usage: None,
             });
         }
 
@@ -244,6 +326,7 @@ impl SessionCoordinator {
                 &request,
                 before_tokens,
                 summarizer,
+                &cancel,
             )
             .await?
         } else {
@@ -253,6 +336,7 @@ impl SessionCoordinator {
                 &request,
                 before_tokens,
                 summarizer,
+                &cancel,
             )
             .await?
         };
@@ -272,7 +356,8 @@ impl SessionCoordinator {
         staged: &StagedMessages,
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
+        cancel: &CancelSignal,
     ) -> Result<Compacted, RuntimeError> {
         let context_limit_tokens = request.context_limit_tokens;
         let (mut stage, _) = select_minimal_shake_stage(&staged.items, context_limit_tokens)
@@ -296,6 +381,7 @@ impl SessionCoordinator {
                         request,
                         before_tokens,
                         summarizer,
+                        cancel,
                     )
                     .await?
                 }
@@ -306,6 +392,7 @@ impl SessionCoordinator {
                         request,
                         before_tokens,
                         summarizer,
+                        cancel,
                     )
                     .await?
                 }
@@ -319,7 +406,10 @@ impl SessionCoordinator {
                     mode: request.mode,
                     focus: request.focus.clone(),
                     summary_text: summary_output.as_ref().map(|out| out.summary_text.clone()),
-                    structured_artifact: summary_output.and_then(|out| out.structured_artifact),
+                    structured_artifact: summary_output
+                        .as_ref()
+                        .and_then(|out| out.structured_artifact.clone()),
+                    usage: summary_output.and_then(|out| out.usage),
                 });
             }
             stage = match stage {
@@ -344,7 +434,8 @@ impl SessionCoordinator {
         staged: &StagedMessages,
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
+        cancel: &CancelSignal,
     ) -> Result<Compacted, RuntimeError> {
         let mut retained = Vec::new();
         let mut dropped = Vec::new();
@@ -361,7 +452,14 @@ impl SessionCoordinator {
             // otherwise return unchanged projection cleanly.
             if !fits_hysteresis_budget(before_tokens, request.context_limit_tokens) {
                 return self
-                    .compact_to_budget(source_messages, staged, request, before_tokens, summarizer)
+                    .compact_to_budget(
+                        source_messages,
+                        staged,
+                        request,
+                        before_tokens,
+                        summarizer,
+                        cancel,
+                    )
                     .await;
             }
             return Ok(Compacted {
@@ -372,14 +470,16 @@ impl SessionCoordinator {
                 focus: request.focus.clone(),
                 summary_text: None,
                 structured_artifact: None,
+                usage: None,
             });
         }
 
         let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
         let hysteresis_ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
-        let summary_budget = hysteresis_ceiling.saturating_sub(retained_tokens).max(64);
+        let summary_budget =
+            SummaryTokenBudget::MaxTokens(hysteresis_ceiling.saturating_sub(retained_tokens));
 
-        let summary_output = self
+        let mut summary_output = self
             .invoke_summarizer_and_hook(
                 &dropped,
                 &retained,
@@ -387,41 +487,47 @@ impl SessionCoordinator {
                 before_tokens,
                 summary_budget,
                 summarizer,
+                cancel,
             )
             .await?;
 
-        let first_dropped = dropped.first();
-        let fallback_entry = first_dropped.map_or(1, |msg| msg.entry_id);
-        let fallback_turn = first_dropped.map_or(self.next_turn_id, |msg| msg.turn_id);
-        let summary_msg = build_summary_canonical_message(
-            &summary_output.summary_text,
-            fallback_entry,
-            fallback_turn,
-        );
-
-        let mut projection = Vec::with_capacity(retained.len().saturating_add(1));
-        let sum_tokens = estimate_message_tokens(&summary_msg);
-        if fits_hysteresis_budget(
-            retained_tokens.saturating_add(sum_tokens),
-            request.context_limit_tokens,
-        ) {
-            projection.push(summary_msg);
-            projection.extend(retained);
-            let tokens = projection.iter().map(estimate_message_tokens).sum();
-            return Ok(Compacted {
-                messages: projection,
-                stage: ShakeStage::Stage3SummarizeMiddleSpan,
-                tokens,
-                mode: request.mode,
-                focus: request.focus.clone(),
-                summary_text: Some(summary_output.summary_text),
-                structured_artifact: summary_output.structured_artifact,
-            });
+        if let Some(first_dropped) = dropped.first() {
+            if let Ok(summary_msg) = self.fit_summary_to_hysteresis_budget(
+                &dropped,
+                &retained,
+                request,
+                retained_tokens,
+                first_dropped,
+                &mut summary_output,
+            ) {
+                let mut projection = Vec::with_capacity(retained.len().saturating_add(1));
+                projection.push(summary_msg);
+                projection.extend(retained);
+                let tokens = projection.iter().map(estimate_message_tokens).sum();
+                return Ok(Compacted {
+                    messages: projection,
+                    stage: ShakeStage::Stage3SummarizeMiddleSpan,
+                    tokens,
+                    mode: request.mode,
+                    focus: request.focus.clone(),
+                    summary_text: Some(summary_output.summary_text),
+                    structured_artifact: summary_output.structured_artifact,
+                    usage: summary_output.usage,
+                });
+            }
         }
 
-        // If the forced summary exceeded budget, run verified stage compaction so hysteresis holds.
-        self.compact_to_budget(source_messages, staged, request, before_tokens, summarizer)
-            .await
+        // If the forced summary could not fit with all protected spans, run verified stage
+        // compaction so hysteresis holds.
+        self.compact_to_budget(
+            source_messages,
+            staged,
+            request,
+            before_tokens,
+            summarizer,
+            cancel,
+        )
+        .await
     }
 
     async fn build_stage3_middle_span_projection(
@@ -430,7 +536,8 @@ impl SessionCoordinator {
         shake_items: &[ShakeSpanItem],
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
+        cancel: &CancelSignal,
     ) -> Result<(Vec<CanonicalMessage>, Option<CompactionSummaryOutput>), RuntimeError> {
         let Some(first_msg) = messages.first() else {
             return Ok((Vec::new(), None));
@@ -509,39 +616,16 @@ impl SessionCoordinator {
                 })
                 .collect::<Result<_, _>>()?;
 
-            let mut out = Vec::with_capacity(retained.len().saturating_add(1));
-            let mut summary_output = None;
-            if !dropped.is_empty() {
-                let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
-                let ceiling = context_limit_tokens.saturating_mul(4) / 5;
-                let summary_budget = ceiling.saturating_sub(retained_tokens);
-                let generated = self
-                    .invoke_summarizer_and_hook(
-                        &dropped,
-                        &retained,
-                        request,
-                        before_tokens,
-                        summary_budget,
-                        summarizer,
-                    )
-                    .await?;
-                let first_dropped = dropped.first().unwrap_or(first_msg);
-                let summary_msg = build_summary_canonical_message(
-                    &generated.summary_text,
-                    first_dropped.entry_id,
-                    first_dropped.turn_id,
-                );
-                let sum_tokens = estimate_message_tokens(&summary_msg);
-                if fits_hysteresis_budget(
-                    retained_tokens.saturating_add(sum_tokens),
-                    context_limit_tokens,
-                ) {
-                    out.push(summary_msg);
-                    summary_output = Some(generated);
-                }
-            }
-            out.extend(retained);
-            return Ok((out, summary_output));
+            return self
+                .assemble_projection_with_summary(
+                    &dropped,
+                    retained,
+                    request,
+                    before_tokens,
+                    summarizer,
+                    cancel,
+                )
+                .await;
         }
 
         // Fallback to verified `oms_compaction_kernel::find_valid_middle_cut` if summary cost
@@ -549,13 +633,24 @@ impl SessionCoordinator {
         let desired = messages.len() / 2;
         let cut = find_valid_middle_cut(shake_items, 0, desired, messages.len())
             .unwrap_or(messages.len());
-        let mut out = Vec::new();
+        let mut retained = Vec::new();
+        let mut dropped = Vec::new();
         for (idx, (msg, item)) in messages.iter().zip(shake_items).enumerate() {
             if idx >= cut || item.protected {
-                out.push(msg.clone());
+                retained.push(msg.clone());
+            } else {
+                dropped.push(msg.clone());
             }
         }
-        Ok((out, None))
+        self.assemble_projection_with_summary(
+            &dropped,
+            retained,
+            request,
+            before_tokens,
+            summarizer,
+            cancel,
+        )
+        .await
     }
 
     async fn build_stage4_tail_only_projection(
@@ -564,7 +659,8 @@ impl SessionCoordinator {
         shake_items: &[ShakeSpanItem],
         request: &CompactionRequest,
         before_tokens: u64,
-        summarizer: &dyn CompactionSummarizer,
+        summarizer: SummarizerBackend<'_>,
+        cancel: &CancelSignal,
     ) -> Result<(Vec<CanonicalMessage>, Option<CompactionSummaryOutput>), RuntimeError> {
         let mut retained = Vec::new();
         let mut dropped = Vec::new();
@@ -576,92 +672,37 @@ impl SessionCoordinator {
             }
         }
 
-        if let Some(first_dropped) = dropped.first() {
-            let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
-            let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
-            let summary_budget = ceiling.saturating_sub(retained_tokens);
-            let generated = self
-                .invoke_summarizer_and_hook(
-                    &dropped,
-                    &retained,
-                    request,
-                    before_tokens,
-                    summary_budget,
-                    summarizer,
-                )
-                .await?;
-            let summary_msg = build_summary_canonical_message(
-                &generated.summary_text,
-                first_dropped.entry_id,
-                first_dropped.turn_id,
-            );
-            let sum_tokens = estimate_message_tokens(&summary_msg);
-            if fits_hysteresis_budget(
-                retained_tokens.saturating_add(sum_tokens),
-                request.context_limit_tokens,
-            ) {
-                let mut out = Vec::with_capacity(retained.len().saturating_add(1));
-                out.push(summary_msg);
-                out.extend(retained);
-                return Ok((out, Some(generated)));
-            }
-        }
-
-        Ok((retained, None))
+        self.assemble_projection_with_summary(
+            &dropped,
+            retained,
+            request,
+            before_tokens,
+            summarizer,
+            cancel,
+        )
+        .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper passing dropped/retained spans, policy request, token counters, summarizer, and cancel signal"
+    )]
     async fn invoke_summarizer_and_hook(
         &mut self,
         dropped: &[CanonicalMessage],
         retained: &[CanonicalMessage],
         request: &CompactionRequest,
         before_tokens: u64,
-        target_token_budget: u64,
-        summarizer: &dyn CompactionSummarizer,
+        target_token_budget: SummaryTokenBudget,
+        summarizer: SummarizerBackend<'_>,
+        cancel: &CancelSignal,
     ) -> Result<CompactionSummaryOutput, RuntimeError> {
-        // Enforce write-lease fencing and kernel provider admission BEFORE issuing any
-        // summarizer or outbound LLM call (`R13`, Scenario 10).
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+        // Enforce write-lease fencing before any summarizer or outbound LLM call (`R13`).
         self.store.validate_fence(&self.storage_fence())?;
         self.tools.refresh_epochs(&self.epochs)?;
-        if let Some((prov_id, declared_caps)) = summarizer.provider_admission_target() {
-            let effect_id = self.allocate_effect_id()?;
-            let fallback_caps = if declared_caps.is_empty()
-                && (prov_id != self.provider.provider_id() || self.provider_capabilities.is_empty())
-            {
-                Some(default_provider_summarizer_capabilities(prov_id)?)
-            } else {
-                None
-            };
-            let effective_caps = if !declared_caps.is_empty() {
-                declared_caps
-            } else if let Some(ref baseline) = fallback_caps {
-                baseline.as_slice()
-            } else {
-                self.provider_capabilities.as_slice()
-            };
-            let req_digest = content_digest_from_json(&json!({
-                "kind": "compaction_summary",
-                "session_id": self.session_id.as_u64(),
-                "branch_id": self.branch_id.as_u64(),
-                "mode": request.mode.as_str(),
-                "dropped_entry_ids": dropped.iter().map(|msg| msg.entry_id).collect::<Vec<_>>(),
-                "focus": request.focus,
-            }));
-            let approval = self.authorize_provider_request_for(
-                prov_id,
-                effective_caps,
-                effect_id,
-                &req_digest,
-            )?;
-            self.revalidate_provider_request(&approval)?;
-        } else {
-            let live = self.epochs.current();
-            self.epochs.validate(
-                self.writer_lease_epoch,
-                live.policy_epoch,
-                live.capability_epoch,
-            )?;
-        }
 
         let summary_req = CompactionSummaryRequest {
             session_id: self.session_id,
@@ -674,7 +715,35 @@ impl SessionCoordinator {
             target_token_budget,
             context_limit_tokens: request.context_limit_tokens,
         };
-        let mut output = summarizer.summarize(summary_req).await?;
+
+        let mut output = match summarizer {
+            SummarizerBackend::Provider(strategy) => {
+                let dispatch = strategy.provider_summary_dispatch(&summary_req)?;
+                self.execute_provider_compaction_summary(&summary_req, dispatch, strategy, cancel)
+                    .await?
+            }
+            SummarizerBackend::Local(local) => {
+                let live = self.epochs.current();
+                self.epochs.validate(
+                    self.writer_lease_epoch,
+                    live.policy_epoch,
+                    live.capability_epoch,
+                )?;
+                let timeout = self.compaction_policy.summary_timeout;
+                let mut cancel_wait = cancel.clone();
+                tokio::select! {
+                    biased;
+                    () = cancel_wait.cancelled() => return Err(RuntimeError::Cancelled),
+                    () = tokio::time::sleep(timeout) => {
+                        return Err(RuntimeError::Sdk(oms_sdk::SdkError::TimedOut(format!(
+                            "compaction summarization timed out after {}ms",
+                            timeout.as_millis()
+                        ))));
+                    }
+                    res = local.summarize(summary_req, cancel.clone()) => res?,
+                }
+            }
+        };
         output.summary_text = self.redact_str(&output.summary_text);
         if let Some(artifact) = output.structured_artifact.take() {
             output.structured_artifact = Some(self.redact_json_value(artifact));
@@ -805,13 +874,7 @@ impl SessionCoordinator {
         self.transcript.push(epoch_message);
         self.continuation = None;
         self.active_compacted_transcript = Some(compacted.messages);
-
-        let mut cfg = self.planner.config().clone();
-        cfg.cache_epoch = cfg
-            .cache_epoch
-            .checked_add(1)
-            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
-        self.planner = PromptPlanner::new(cfg);
+        self.bump_planner_cache_epoch()?;
 
         Ok(CompactionResult {
             before_tokens,
@@ -823,6 +886,7 @@ impl SessionCoordinator {
             mode: compacted.mode,
             summary_text: compacted.summary_text,
             structured_artifact: compacted.structured_artifact,
+            usage: compacted.usage,
         })
     }
 
@@ -906,23 +970,5 @@ impl SessionCoordinator {
             authorization_domain: self.authorization_domain.clone(),
             plan_digest: ContentDigest::sha256_of(b"pending"),
         }
-    }
-}
-
-pub(super) fn build_summary_canonical_message(
-    summary_text: &str,
-    entry_id: u64,
-    turn_id: TurnId,
-) -> CanonicalMessage {
-    CanonicalMessage {
-        entry_id: entry_id.max(1),
-        parent_entry_id: None,
-        turn_id,
-        role: MessageRole::Developer,
-        content: vec![ContentBlock::Text {
-            text: summary_text.to_owned(),
-        }],
-        created_at_unix_ms: now_unix_ms(),
-        injection_receipts: Vec::new(),
     }
 }

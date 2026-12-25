@@ -136,13 +136,16 @@ pub(super) fn pick_role_default_candidate<'pool>(
         | ModelRole::Widget
         | ModelRole::Memory
         | ModelRole::Summary => allowed.iter().copied().min_by(|left, right| {
+            let left_text = left.capabilities.text;
+            let right_text = right.capabilities.text;
             let left_fast = is_fast_or_small_model(left);
             let right_fast = is_fast_or_small_model(right);
-            right_fast.cmp(&left_fast).then_with(|| {
-                left.pricing
-                    .input_usd_per_mtok
-                    .total_cmp(&right.pricing.input_usd_per_mtok)
-            })
+            right_text
+                .cmp(&left_text)
+                .then_with(|| right_fast.cmp(&left_fast))
+                .then_with(|| {
+                    compare_known_input_pricing(left.pricing.as_ref(), right.pricing.as_ref())
+                })
         }),
         ModelRole::Judge => allowed
             .iter()
@@ -274,14 +277,35 @@ fn revision_spelling_key(input: &str) -> String {
     out
 }
 
+fn compare_known_input_pricing(
+    left: Option<&crate::pricing::ModelPricing>,
+    right: Option<&crate::pricing::ModelPricing>,
+) -> std::cmp::Ordering {
+    match (left, right) {
+        (Some(lhs), Some(rhs)) => lhs.input_usd_per_mtok.total_cmp(&rhs.input_usd_per_mtok),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
 fn is_fast_or_small_model(model: &CatalogModel) -> bool {
-    let lower = model.id.to_ascii_lowercase();
-    lower.contains("mini")
-        || lower.contains("nano")
-        || lower.contains("haiku")
-        || lower.contains("flash")
-        || lower.contains("fast")
-        || lower.contains("lite")
+    if model.small_fast {
+        return true;
+    }
+    // For dynamically discovered models not present in the bundled catalog, match whole
+    // delimiter-separated tokens only so words like `gemini` never match `mini`.
+    model
+        .id
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| {
+            token.eq_ignore_ascii_case("mini")
+                || token.eq_ignore_ascii_case("nano")
+                || token.eq_ignore_ascii_case("haiku")
+                || token.eq_ignore_ascii_case("flash")
+                || token.eq_ignore_ascii_case("fast")
+                || token.eq_ignore_ascii_case("lite")
+        })
 }
 
 /// Deterministic ordered-subsequence fuzzy scorer rewarding contiguous runs, word-boundary

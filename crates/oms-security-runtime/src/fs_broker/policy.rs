@@ -6,7 +6,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use oms_platform_user::{canonicalize, home_dir, shell_path};
+use oms_platform_user::{
+    canonicalize, config_home, data_home, home_dir, oms_dir_names, shell_path,
+};
 use oms_sdk::SdkError;
 
 use super::{DEFAULT_MAX_LIST_ENTRIES, DEFAULT_MAX_READ_BYTES};
@@ -21,17 +23,19 @@ pub const MAX_EXTRA_ROOTS: usize = 32;
 /// Security and resource-cap policy applied when registering workspace or `--add-dir` roots
 /// onto [`super::ConfinedFsCapBroker`].
 ///
-/// Defaults strictly enforce `R13` fail-closed boundaries:
+/// Defaults strictly enforce `R13` and `CS-34` fail-closed boundaries:
 /// - `allow_write == false` (read-only unless explicitly opted in)
-/// - `protected_home_dir` populated from the active user home directory
+/// - `protected_home_dir` is mandatory (no policy without `$HOME` protection can be constructed)
+/// - `$HOME/.oms` plus OMS config/data directories are resolved through symlinks and rejected on
+///   overlap in either direction
 /// - symlinks at the root path itself are rejected before canonicalization
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootRegistrationPolicy {
     /// Protected user home directory (rejects registering `$HOME`, any ancestor containing
     /// `$HOME`, or `$HOME/.oms` credential/grant directories).
-    pub protected_home_dir: Option<PathBuf>,
-    /// Additional protected directories (such as OMS `--data-dir`) that no brokered root may
-    /// overlap or contain.
+    pub protected_home_dir: PathBuf,
+    /// Additional protected directories (such as OMS `--data-dir`, config/data homes) that no
+    /// brokered root may overlap or contain.
     pub protected_data_dirs: Vec<PathBuf>,
     /// Whether the registered root permits writes/removes/renames (`false` = read-only default).
     pub allow_write: bool,
@@ -43,35 +47,46 @@ pub struct RootRegistrationPolicy {
     pub max_write_bytes: usize,
 }
 
-impl Default for RootRegistrationPolicy {
-    fn default() -> Self {
-        Self::with_system_home_protection()
-    }
-}
-
 impl RootRegistrationPolicy {
-    /// Construct a default read-only registration policy protecting the active OS `$HOME`.
-    pub fn with_system_home_protection() -> Self {
+    /// Construct a default read-only registration policy protecting the active OS `$HOME` plus
+    /// every OMS shared and per-program config and data directory (`oms`, `oms-v2`, `oms-next`
+    /// below both `config_home()` and `data_home()`).
+    ///
+    /// Fails closed (`CS-34`) with [`SdkError::CapabilityDenied`] when the system home directory
+    /// cannot be determined (for example when `HOME` is unset or relative).
+    pub fn with_system_home_protection() -> Result<Self, SdkError> {
+        let home = home_dir().ok_or_else(|| {
+            SdkError::CapabilityDenied(
+                "cannot determine user home directory for filesystem root protection".to_owned(),
+            )
+        })?;
+        let mut protected_data_dirs = Vec::new();
+        for base in [config_home(), data_home()].into_iter().flatten() {
+            for dir_name in oms_dir_names() {
+                protected_data_dirs.push(base.join(dir_name));
+            }
+        }
+        Ok(Self {
+            protected_home_dir: home,
+            protected_data_dirs,
+            allow_write: false,
+            max_read_bytes: DEFAULT_MAX_READ_BYTES,
+            max_list_entries: DEFAULT_MAX_LIST_ENTRIES,
+            max_write_bytes: 0,
+        })
+    }
+
+    /// Construct a read-only registration policy anchored to an explicit protected home
+    /// directory (suitable for deterministic tests and isolated environments without `$HOME`).
+    pub fn with_protected_home_dir(home: impl Into<PathBuf>) -> Self {
         Self {
-            protected_home_dir: home_dir(),
+            protected_home_dir: home.into(),
             protected_data_dirs: Vec::new(),
             allow_write: false,
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
             max_list_entries: DEFAULT_MAX_LIST_ENTRIES,
             max_write_bytes: 0,
         }
-    }
-
-    /// Override the protected `$HOME` directory explicitly (useful for deterministic testing).
-    pub fn with_protected_home_dir(mut self, home: impl Into<PathBuf>) -> Self {
-        self.protected_home_dir = Some(home.into());
-        self
-    }
-
-    /// Disable `$HOME` protection only for isolated synthetic tests without a home directory.
-    pub fn without_home_protection(mut self) -> Self {
-        self.protected_home_dir = None;
-        self
     }
 
     /// Add a protected data/credential directory that must not overlap any registered root.
@@ -140,30 +155,23 @@ pub(super) fn validate_root_directory(
         ))
     })?;
 
-    if let Some(home) = &policy.protected_home_dir {
-        let home_canon = canonicalize_existing_or_ancestor(home);
-        if home_canon.starts_with(&dir_canon) {
-            return Err(SdkError::CapabilityDenied(format!(
-                "refusing root `{}` because it is or contains protected home directory `{}`",
-                dir.display(),
-                home.display()
-            )));
-        }
-        let oms_dir = home_canon.join(".oms");
-        if dir_canon.starts_with(&oms_dir) {
-            return Err(SdkError::CapabilityDenied(format!(
-                "refusing root `{}` inside protected OMS state directory `{}`",
-                dir.display(),
-                oms_dir.display()
-            )));
-        }
+    let home_canon = canonicalize_existing_or_ancestor(&policy.protected_home_dir);
+    if home_canon.starts_with(&dir_canon) {
+        return Err(SdkError::CapabilityDenied(format!(
+            "refusing root `{}` because it is or contains protected home directory `{}`",
+            dir.display(),
+            policy.protected_home_dir.display()
+        )));
     }
 
-    for protected in &policy.protected_data_dirs {
+    // Resolve `$HOME/.oms` through symlinks as well (for example when `~/.oms` links into a
+    // dotfiles repository) and refuse overlap in BOTH directions, alongside protected data dirs.
+    let home_oms = home_canon.join(".oms");
+    for protected in std::iter::once(&home_oms).chain(policy.protected_data_dirs.iter()) {
         let protected_canon = canonicalize_existing_or_ancestor(protected);
         if protected_canon.starts_with(&dir_canon) || dir_canon.starts_with(&protected_canon) {
             return Err(SdkError::CapabilityDenied(format!(
-                "refusing root `{}` because it overlaps protected data directory `{}`",
+                "refusing root `{}` because it overlaps protected directory `{}`",
                 dir.display(),
                 protected.display()
             )));

@@ -59,7 +59,14 @@ fn bundled_catalog_covers_all_official_and_companion_providers() {
         .expect("google-vertex alias resolves");
     assert_eq!(vertex_gemini.provider, "vertex");
     assert!(vertex_gemini.supports_audio());
-    assert_eq!(vertex_gemini.pricing.long_context_threshold, Some(200_000));
+    assert_eq!(
+        vertex_gemini
+            .pricing
+            .expect("bundled pricing")
+            .long_context_threshold,
+        Some(200_000)
+    );
+    assert!(!vertex_gemini.small_fast);
 }
 
 #[test]
@@ -80,7 +87,8 @@ fn pricing_calculator_computes_exact_micro_usd_with_cache_and_long_context() {
         cached_input_tokens: 40_000,
         reasoning_tokens: 2_000,
     };
-    let normal = PricingCalculator::calculate_with_cache_write(usage, 20_000, &sonnet.pricing)
+    let sonnet_pricing = sonnet.pricing.expect("sonnet bundled pricing");
+    let normal = PricingCalculator::calculate_with_cache_write(usage, 20_000, &sonnet_pricing)
         .expect("normal tier cost");
     assert!(!normal.long_context_applied);
     assert_eq!(normal.input_micro_usd, 180_000);
@@ -98,7 +106,7 @@ fn pricing_calculator_computes_exact_micro_usd_with_cache_and_long_context() {
         reasoning_tokens: 0,
     };
     let long_cost =
-        PricingCalculator::calculate(long_usage, &sonnet.pricing).expect("long context cost");
+        PricingCalculator::calculate(long_usage, &sonnet_pricing).expect("long context cost");
     assert!(long_cost.long_context_applied);
     // Uncached 200k * $6 = 1_200_000; cached 50k * $0.60 = 30_000; output 10k * $30 = 300_000.
     assert_eq!(long_cost.input_micro_usd, 1_200_000);
@@ -185,7 +193,15 @@ fn discovery_parsers_decode_all_official_provider_payload_formats() {
     assert_eq!(or_models[0].max_output_tokens, 32_768);
     assert!(or_models[0].supports_vision());
     assert!(or_models[0].supports_reasoning());
-    assert!((or_models[0].pricing.input_usd_per_mtok - 1.5).abs() < 1e-9);
+    assert!(
+        (or_models[0]
+            .pricing
+            .expect("openrouter pricing parsed")
+            .input_usd_per_mtok
+            - 1.5)
+            .abs()
+            < 1e-9
+    );
 
     // 2. Anthropic `/v1/models` enriched from bundled catalog.
     let anthropic_payload = serde_json::to_vec(&json!({
@@ -233,7 +249,12 @@ fn discovery_parsers_decode_all_official_provider_payload_formats() {
     .unwrap();
     let ollama_models = parse_ollama_tags_response(&ollama_payload).unwrap();
     assert_eq!(ollama_models.len(), 2);
-    assert!(ollama_models[0].pricing.is_zero_cost());
+    assert!(
+        ollama_models[0]
+            .pricing
+            .expect("ollama local models have explicit free pricing")
+            .is_zero_cost()
+    );
     assert!(ollama_models[1].supports_vision());
 
     // 5. AWS Bedrock foundation models + unified dispatcher.
@@ -713,4 +734,93 @@ fn model_cache_db_rejects_sidecar_symlinks_non_regular_files_and_hardens_sidecar
         }
     }
     drop(cache);
+}
+
+#[test]
+fn openai_discovery_filters_non_chat_models_and_unknown_pricing_sorts_last_without_matching_gemini()
+{
+    let payload = serde_json::to_vec(&json!({
+        "data": [
+            { "id": "gpt-4o-mini-transcribe" },
+            { "id": "gpt-4o-mini-tts" },
+            { "id": "whisper-1" },
+            { "id": "tts-1-hd" },
+            { "id": "dall-e-3" },
+            { "id": "gpt-image-1" },
+            { "id": "text-embedding-3-small" },
+            { "id": "omni-moderation-latest" },
+            { "id": "gpt-4o-realtime-preview" },
+            { "id": "gpt-5.4-nano" },
+            { "id": "gpt-9-unpriced-mini" }
+        ]
+    }))
+    .unwrap();
+
+    let discovered = parse_openai_models_response("openai", &payload).unwrap();
+    let ids: Vec<&str> = discovered.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-5.4-nano", "gpt-9-unpriced-mini"]);
+    assert!(discovered[0].pricing.is_some());
+    assert!(discovered[1].pricing.is_none());
+    assert_eq!(
+        discovered[1]
+            .calculate_cost(TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 500,
+                cached_input_tokens: 0,
+                reasoning_tokens: 0,
+            })
+            .unwrap(),
+        None
+    );
+
+    // `@smol` / `@commit` / `@title` / `@summary` MUST pick priced `gpt-5.4-nano`, never an
+    // unpriced discovered mini model or a filtered audio/transcribe endpoint!
+    let mut pool = discovered;
+    let google_pro = bundled_catalog()
+        .find_model("google", "gemini-2.5-pro")
+        .unwrap()
+        .clone();
+    let google_flash = bundled_catalog()
+        .find_model("google", "gemini-2.5-flash")
+        .unwrap()
+        .clone();
+    pool.push(google_pro.clone());
+    pool.push(google_flash.clone());
+
+    let openai_resolver = ModelRoleResolver::new(pool.clone(), ModelRoutingPolicy::default());
+    for role in ["@smol", "@commit", "@title", "@summary"] {
+        let picked = openai_resolver.resolve(role).unwrap();
+        assert_eq!(
+            picked.model.id, "gpt-5.4-nano",
+            "role {role} must prefer known-price small model over unpriced discovered model"
+        );
+    }
+
+    // `gemini-2.5-pro` must NOT match as a small/fast model just because "gemini" contains "mini".
+    let google_only = ModelRoleResolver::new(
+        vec![google_pro, google_flash],
+        ModelRoutingPolicy::default(),
+    );
+    let google_smol = google_only.resolve("@smol").unwrap();
+    assert_eq!(google_smol.model.id, "gemini-2.5-flash");
+
+    // Even when `gemini-2.5-pro` is artificially cheaper than a true small/fast model, the
+    // explicit `small_fast` catalog flag keeps `gemini-2.5-pro` out of small-model preference.
+    let mut cheap_pro = bundled_catalog()
+        .find_model("google", "gemini-2.5-pro")
+        .unwrap()
+        .clone();
+    cheap_pro.pricing = Some(ModelPricing::new(0.01, 0.01, 0.0, 0.0));
+    let expensive_haiku = bundled_catalog()
+        .find_model("anthropic", "claude-haiku-4-5")
+        .unwrap()
+        .clone();
+    let pro_vs_haiku = ModelRoleResolver::new(
+        vec![cheap_pro, expensive_haiku],
+        ModelRoutingPolicy::default(),
+    );
+    assert_eq!(
+        pro_vs_haiku.resolve("@smol").unwrap().model.id,
+        "claude-haiku-4-5"
+    );
 }
