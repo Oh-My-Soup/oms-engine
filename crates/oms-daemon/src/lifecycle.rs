@@ -416,6 +416,13 @@ impl AutoSpawnedDaemon {
         self.inner.try_wait()
     }
 
+    #[cfg_attr(
+        windows,
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "same signature as on Unix where ProcessTree::detach returns io::Result"
+        )
+    )]
     fn detach(self) -> std::io::Result<()> {
         #[cfg(not(windows))]
         {

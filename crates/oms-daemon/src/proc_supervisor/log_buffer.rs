@@ -166,6 +166,10 @@ fn verify_same_inode(path: &Path, file: &File) -> Result<(), DaemonError> {
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as on Unix where inode verification can return DaemonError"
+)]
 fn verify_same_inode(_path: &Path, _file: &File) -> Result<(), DaemonError> {
     Ok(())
 }
