@@ -1428,6 +1428,7 @@ dependencies = [
  "oms-model-catalog",
  "oms-platform-user",
  "oms-provider-openai",
+ "oms-provider-support",
  "oms-runtime",
  "oms-sdk",
  "oms-security-runtime",

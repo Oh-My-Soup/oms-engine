@@ -9,9 +9,10 @@ use oms_contracts::{
 };
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, CodexResponsesConfig, CodexResponsesProvider,
-    DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_OPENAI_RESPONSES_ENDPOINT, OpenAiApiKind,
-    OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, PROVIDER_MODULE_ID, ThinkingCallback,
+    DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
+    DEFAULT_OPENAI_RESPONSES_ENDPOINT, OpenAiApiKind, OpenAiChatCompletionsConfig,
+    OpenAiChatCompletionsProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
+    PROVIDER_MODULE_ID, ThinkingCallback,
 };
 use oms_runtime::{SqliteContributionResolver, SqliteReplayPayloadStore};
 use oms_sdk::{ContributionResolver, EpochProvider, Provider};
@@ -22,7 +23,11 @@ use oms_security_runtime::{
 use oms_storage_sqlite::SqliteSessionStore;
 use url::Url;
 
-use crate::{CliResult, cli_args::RunArgs, openai_provider::provider_capabilities};
+use crate::{
+    CliResult,
+    cli_args::RunArgs,
+    openai_provider::{provider_capabilities, session_image_resolver},
+};
 
 /// Provider, the capabilities it needs, the model name and the redactor of its key.
 pub(crate) type RunProvider = (
@@ -160,7 +165,9 @@ pub(crate) fn build_env_key_provider(
         }
     };
     Ok((
-        any_provider.into_arc_provider(),
+        any_provider
+            .with_image_resolver(session_image_resolver(session_store, session_id))
+            .into_arc_provider(),
         needs,
         model_name,
         redactor,
@@ -191,9 +198,8 @@ fn resolve_env_api_and_endpoint(
 
     let raw_endpoint = explicit_endpoint.unwrap_or(match api_kind {
         OpenAiApiKind::CodexResponses => DEFAULT_CODEX_RESPONSES_ENDPOINT,
-        OpenAiApiKind::Responses | OpenAiApiKind::ChatCompletions => {
-            DEFAULT_OPENAI_RESPONSES_ENDPOINT
-        }
+        OpenAiApiKind::ChatCompletions => DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
+        OpenAiApiKind::Responses => DEFAULT_OPENAI_RESPONSES_ENDPOINT,
     });
 
     let resolved_endpoint = match api_kind {
@@ -292,6 +298,24 @@ mod tests {
             let err = resolve_env_api_and_endpoint(Some("  "), api_override).unwrap_err();
             assert!(err.contains("--endpoint"), "{err}");
         }
+        assert_eq!(
+            resolve_env_api_and_endpoint(None, Some(OpenAiApiKind::ChatCompletions)).unwrap(),
+            (
+                OpenAiApiKind::ChatCompletions,
+                DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT.to_owned(),
+            )
+        );
+        assert_eq!(
+            resolve_env_api_and_endpoint(
+                Some("https://api.example.com/v1"),
+                Some(OpenAiApiKind::ChatCompletions),
+            )
+            .unwrap(),
+            (
+                OpenAiApiKind::ChatCompletions,
+                "https://api.example.com/v1/chat/completions".to_owned(),
+            )
+        );
         assert_eq!(
             resolve_env_api_and_endpoint(None, None).unwrap(),
             (

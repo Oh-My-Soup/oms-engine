@@ -34,10 +34,7 @@ use tokio::sync::mpsc;
 use self::request::{AuthorizedResponse, lost_response};
 use crate::{
     epochs::LiveEpochFence,
-    redactor::{
-        MAX_PROTECTED_SECRET_BYTES, ProtectedSecret, RedactorError, StreamingLiteralRedactor,
-        redact_whole,
-    },
+    redactor::{ProtectedSecret, RedactorError, StreamingLiteralRedactor, redact_whole},
 };
 
 mod origins;
@@ -124,7 +121,7 @@ impl ScopedHttpCredentialBroker {
     /// [`crate::MIN_REDACTED_KEY_BYTES`] bytes long) across all clones of that redactor.
     ///
     /// Fails closed with [`RedactorError`] if any already-registered secret cannot be protected
-    /// into `redactor` (for example, if it exceeds [`MAX_PROTECTED_SECRET_BYTES`]).
+    /// into `redactor` (for example, if it exceeds [`crate::MAX_PROTECTED_SECRET_BYTES`]).
     pub fn with_redactor(self, redactor: StreamingLiteralRedactor) -> Result<Self, RedactorError> {
         self.set_redactor(Some(redactor))?;
         Ok(self)
@@ -148,7 +145,7 @@ impl ScopedHttpCredentialBroker {
     /// length at least [`crate::MIN_REDACTED_KEY_BYTES`]) is immediately protected into `redactor`
     /// so clones of that redactor automatically redact them. Fails closed with [`RedactorError`]
     /// without attaching `redactor` or partially mutating its rules if any registered secret
-    /// cannot be protected (for example, if it exceeds [`MAX_PROTECTED_SECRET_BYTES`]).
+    /// cannot be protected (for example, if it exceeds [`crate::MAX_PROTECTED_SECRET_BYTES`]).
     pub fn set_redactor(
         &self,
         redactor: Option<StreamingLiteralRedactor>,
@@ -165,24 +162,7 @@ impl ScopedHttpCredentialBroker {
                 .values()
                 .filter_map(BrokerSecretEntry::stream_redaction_rule)
                 .collect();
-            let effective_limit = active.max_pattern_bytes().max(MAX_PROTECTED_SECRET_BYTES);
-            for rule in &rules {
-                if rule.literal.is_empty() {
-                    return Err(RedactorError::EmptyLiteral {
-                        secret_id: rule.id.clone(),
-                    });
-                }
-                if rule.literal.len() > effective_limit {
-                    return Err(RedactorError::PatternTooLong {
-                        secret_id: rule.id.clone(),
-                        len: rule.literal.len(),
-                        max_pattern_bytes: effective_limit,
-                    });
-                }
-            }
-            for rule in rules {
-                active.protect(rule)?;
-            }
+            active.protect_all(rules)?;
         }
         *redactor_guard = redactor;
         Ok(())
