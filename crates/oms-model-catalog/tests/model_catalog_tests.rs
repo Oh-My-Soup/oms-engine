@@ -106,7 +106,8 @@ fn build_scoped_broker_for_url(
 
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .expect("redactor");
     broker
         .register_secret(
             BrokerSecretEntry::new(

@@ -1044,7 +1044,8 @@ async fn http_broker_rejects_stale_epochs_header_smuggling_and_bad_urls_before_i
     .unwrap();
     let broker = ScopedHttpCredentialBroker::new(fence.clone())
         .unwrap()
-        .with_redactor(redactor);
+        .with_redactor(redactor)
+        .unwrap();
 
     let handle = SecretHandleId::new("api_key").unwrap();
     broker

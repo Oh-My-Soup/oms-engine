@@ -6,11 +6,10 @@ use oms_contracts::{CapabilitySpec, NetworkProtocol, RedirectPolicy, SecretHandl
 use oms_model_catalog::LoadedLiveModelProfile;
 use oms_provider_openai::{
     AnyOpenAiProvider, CodexResponsesProvider, OpenAiApiKind, OpenAiChatCompletionsProvider,
-    OpenAiResponsesProvider, ThinkingCallback, resolve_chat_completions_endpoint,
-    resolve_codex_responses_endpoint, resolve_responses_endpoint,
+    OpenAiResponsesProvider, ThinkingCallback,
 };
 use oms_runtime::{SqliteContributionResolver, SqliteReplayPayloadStore};
-use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker, Provider};
+use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker};
 use oms_security_runtime::{LiveEpochFence, canonical_origin};
 use oms_storage_sqlite::SqliteSessionStore;
 use url::Url;
@@ -20,14 +19,11 @@ use crate::CliResult;
 pub(crate) fn parse_cli_api_flag(raw: &str) -> CliResult<Option<OpenAiApiKind>> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => Ok(None),
-        "responses" | "openai-responses" => Ok(Some(OpenAiApiKind::Responses)),
-        "codex-responses" | "openai-codex-responses" => Ok(Some(OpenAiApiKind::CodexResponses)),
-        "chat-completions" | "openai-completions" | "openai-chat-completions" => {
-            Ok(Some(OpenAiApiKind::ChatCompletions))
-        }
-        other => Err(format!(
-            "unsupported --api `{other}` (expected `auto`, `responses`, `codex-responses`, or `chat-completions`)"
-        )),
+        _ => raw.parse::<OpenAiApiKind>().map(Some).map_err(|_| {
+            format!(
+                "unsupported --api `{raw}` (expected `auto`, `responses`, `codex-responses`, or `chat-completions`)"
+            )
+        }),
     }
 }
 
@@ -36,18 +32,27 @@ pub(crate) fn apply_catalog_overrides(
     endpoint_override: Option<&str>,
     api_override: Option<OpenAiApiKind>,
 ) -> CliResult<()> {
+    let explicit_endpoint = endpoint_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
     if let Some(api) = api_override {
+        let switches_codex_family = (loaded.profile.api_kind == OpenAiApiKind::CodexResponses)
+            != (api == OpenAiApiKind::CodexResponses);
+        if switches_codex_family && explicit_endpoint.is_none() {
+            return Err(format!(
+                "cannot switch catalog profile from `{}` to `{api}` without an explicit `--endpoint`; add `--endpoint <url>` because Codex and standard OpenAI APIs use different hosts and credentials",
+                loaded.profile.api_kind
+            ));
+        }
         loaded.profile.api_kind = api;
     }
 
-    if endpoint_override.is_none() && api_override.is_none() {
+    if explicit_endpoint.is_none() && api_override.is_none() {
         return Ok(());
     }
 
-    let base_candidate = if let Some(explicit) = endpoint_override
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    let base_candidate = if let Some(explicit) = explicit_endpoint {
         explicit.to_owned()
     } else {
         let trimmed = loaded.profile.endpoint_url.trim().trim_end_matches('/');
@@ -59,11 +64,7 @@ pub(crate) fn apply_catalog_overrides(
             .to_owned()
     };
 
-    let resolved_url = match loaded.profile.api_kind {
-        OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&base_candidate),
-        OpenAiApiKind::Responses => resolve_responses_endpoint(&base_candidate),
-        OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(&base_candidate),
-    };
+    let resolved_url = loaded.profile.api_kind.resolve_endpoint(&base_candidate);
 
     if resolved_url != loaded.profile.endpoint_url {
         loaded.retarget_endpoint(&resolved_url).map_err(|error| {
@@ -109,7 +110,7 @@ pub(crate) fn build_any_openai_provider_from_loaded(
     session_id: SessionId,
     thinking_cb: Option<ThinkingCallback>,
     instructions_override: Option<String>,
-) -> CliResult<Arc<dyn Provider>> {
+) -> CliResult<AnyOpenAiProvider> {
     let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs);
     let replay_store = Arc::new(
         SqliteReplayPayloadStore::new(session_store.clone(), session_id)
@@ -165,7 +166,7 @@ pub(crate) fn build_any_openai_provider_from_loaded(
             AnyOpenAiProvider::CodexResponses(codex_provider)
         }
     };
-    Ok(any_provider.into_arc_provider())
+    Ok(any_provider)
 }
 
 #[cfg(test)]
@@ -260,12 +261,36 @@ mod tests {
             Some("Be concise.".to_owned()),
         )
         .unwrap();
-        assert_eq!(provider.provider_id(), "oms/provider-openai");
+        assert_eq!(provider.api_kind(), OpenAiApiKind::CodexResponses);
+        assert_eq!(
+            provider.endpoint_url(),
+            "https://proxy.example.com/backend-api/codex/responses"
+        );
 
-        apply_catalog_overrides(&mut loaded, None, Some(OpenAiApiKind::Responses)).unwrap();
+        let missing_endpoint_err =
+            apply_catalog_overrides(&mut loaded, None, Some(OpenAiApiKind::Responses)).unwrap_err();
+        assert!(
+            missing_endpoint_err.contains("--endpoint"),
+            "{missing_endpoint_err}"
+        );
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::CodexResponses);
+
+        apply_catalog_overrides(
+            &mut loaded,
+            Some("https://api.openai.com/v1"),
+            Some(OpenAiApiKind::Responses),
+        )
+        .unwrap();
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::Responses);
         assert_eq!(
             loaded.profile.endpoint_url,
-            "https://proxy.example.com/backend-api/v1/responses"
+            "https://api.openai.com/v1/responses"
         );
+
+        let reverse_err =
+            apply_catalog_overrides(&mut loaded, None, Some(OpenAiApiKind::CodexResponses))
+                .unwrap_err();
+        assert!(reverse_err.contains("--endpoint"), "{reverse_err}");
+        assert_eq!(loaded.profile.api_kind, OpenAiApiKind::Responses);
     }
 }

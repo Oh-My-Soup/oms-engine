@@ -34,7 +34,10 @@ use tokio::sync::mpsc;
 use self::request::{AuthorizedResponse, lost_response};
 use crate::{
     epochs::LiveEpochFence,
-    redactor::{ProtectedSecret, RedactorError, StreamingLiteralRedactor, redact_whole},
+    redactor::{
+        MAX_PROTECTED_SECRET_BYTES, ProtectedSecret, RedactorError, StreamingLiteralRedactor,
+        redact_whole,
+    },
 };
 
 mod origins;
@@ -119,9 +122,12 @@ impl ScopedHttpCredentialBroker {
     /// Attach an optional [`StreamingLiteralRedactor`] for scrubbing diagnostic error excerpts and
     /// automatically protecting registered broker secrets (at least
     /// [`crate::MIN_REDACTED_KEY_BYTES`] bytes long) across all clones of that redactor.
-    pub fn with_redactor(self, redactor: StreamingLiteralRedactor) -> Self {
-        self.set_redactor(Some(redactor));
-        self
+    ///
+    /// Fails closed with [`RedactorError`] if any already-registered secret cannot be protected
+    /// into `redactor` (for example, if it exceeds [`MAX_PROTECTED_SECRET_BYTES`]).
+    pub fn with_redactor(self, redactor: StreamingLiteralRedactor) -> Result<Self, RedactorError> {
+        self.set_redactor(Some(redactor))?;
+        Ok(self)
     }
 
     /// Override the maximum number of authorized redirect hops (default: [`DEFAULT_MAX_REDIRECTS`]).
@@ -140,11 +146,13 @@ impl ScopedHttpCredentialBroker {
     ///
     /// When `Some(redactor)` is attached, every secret already registered in this broker (with
     /// length at least [`crate::MIN_REDACTED_KEY_BYTES`]) is immediately protected into `redactor`
-    /// so clones of that redactor automatically redact them. Secrets exceeding the streaming
-    /// redactor's [`crate::MAX_PROTECTED_SECRET_BYTES`] delay bound are skipped here while still
-    /// being scrubbed whole-buffer by [`Self::scrub_diagnostic`] and
-    /// [`Self::scrubbed_error_excerpt`].
-    pub fn set_redactor(&self, redactor: Option<StreamingLiteralRedactor>) {
+    /// so clones of that redactor automatically redact them. Fails closed with [`RedactorError`]
+    /// without attaching `redactor` or partially mutating its rules if any registered secret
+    /// cannot be protected (for example, if it exceeds [`MAX_PROTECTED_SECRET_BYTES`]).
+    pub fn set_redactor(
+        &self,
+        redactor: Option<StreamingLiteralRedactor>,
+    ) -> Result<(), RedactorError> {
         let mut redactor_guard = self
             .redactor
             .write()
@@ -157,19 +165,27 @@ impl ScopedHttpCredentialBroker {
                 .values()
                 .filter_map(BrokerSecretEntry::stream_redaction_rule)
                 .collect();
-            for rule in rules {
-                match active.protect(rule) {
-                    Ok(()) | Err(RedactorError::PatternTooLong { .. }) => {}
-                    Err(RedactorError::EmptyLiteral { .. }) => {
-                        debug_assert!(
-                            false,
-                            "stream_redaction_rule never returns an empty literal"
-                        );
-                    }
+            let effective_limit = active.max_pattern_bytes().max(MAX_PROTECTED_SECRET_BYTES);
+            for rule in &rules {
+                if rule.literal.is_empty() {
+                    return Err(RedactorError::EmptyLiteral {
+                        secret_id: rule.id.clone(),
+                    });
                 }
+                if rule.literal.len() > effective_limit {
+                    return Err(RedactorError::PatternTooLong {
+                        secret_id: rule.id.clone(),
+                        len: rule.literal.len(),
+                        max_pattern_bytes: effective_limit,
+                    });
+                }
+            }
+            for rule in rules {
+                active.protect(rule)?;
             }
         }
         *redactor_guard = redactor;
+        Ok(())
     }
 
     /// Register (or replace) a scoped secret entry in the broker registry.
@@ -426,7 +442,7 @@ mod tests {
             .unwrap();
         let redactor_with = StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap();
         let clone_with = redactor_with.clone();
-        let _broker_with = broker_with.with_redactor(redactor_with);
+        let _broker_with = broker_with.with_redactor(redactor_with).unwrap();
 
         let payload = format!("leaked token={pre_secret} end");
         assert_eq!(
@@ -446,7 +462,7 @@ mod tests {
             .unwrap();
         let redactor_set = StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap();
         let clone_set = redactor_set.clone();
-        broker_set.set_redactor(Some(redactor_set));
+        broker_set.set_redactor(Some(redactor_set)).unwrap();
 
         let second_payload = format!("header Bearer {second_secret} ok");
         assert_eq!(
@@ -467,7 +483,8 @@ mod tests {
 
         let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(shared_redactor);
+            .with_redactor(shared_redactor)
+            .unwrap();
 
         // Simulate initial `oms-auth` token registration after broker + redactor wiring.
         let oauth_v1 = "oauth-codex-access-v1-112233445566";
@@ -525,7 +542,7 @@ mod tests {
         broker
             .register_secret(secret_entry("pre-short", "localxx"))
             .unwrap();
-        let broker = broker.with_redactor(shared_redactor);
+        let broker = broker.with_redactor(shared_redactor).unwrap();
         broker
             .register_secret(secret_entry("post-short", "ollama"))
             .unwrap();
@@ -558,7 +575,8 @@ mod tests {
         let redactor = StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap();
         let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
             .unwrap()
-            .with_redactor(redactor);
+            .with_redactor(redactor)
+            .unwrap();
         let handle = SecretHandleId::new("oversized-token").unwrap();
         let err = broker
             .register_secret(secret_entry(handle.as_str(), &oversized))
@@ -570,8 +588,8 @@ mod tests {
             "failed registration must not store an unprotected secret"
         );
 
-        // 2. Attaching a redactor when an oversized secret was already registered does not panic
-        //    and still protects valid pre-existing secrets while scrubbing the oversized secret.
+        // 2. Attaching a redactor when an oversized secret was already registered fails closed
+        //    without attaching the redactor or partially mutating its rules.
         let broker_pre = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
         let valid_secret = "sk-valid-preexisting-secret-7777";
         broker_pre
@@ -582,16 +600,42 @@ mod tests {
             .unwrap();
         let late_redactor = StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap();
         let late_clone = late_redactor.clone();
-        broker_pre.set_redactor(Some(late_redactor));
-
+        let set_err = broker_pre.set_redactor(Some(late_redactor)).unwrap_err();
+        assert!(
+            matches!(
+                set_err,
+                RedactorError::PatternTooLong {
+                    ref secret_id,
+                    len,
+                    max_pattern_bytes,
+                } if secret_id == "oversized-pre"
+                    && len == oversized.len()
+                    && max_pattern_bytes == MAX_PROTECTED_SECRET_BYTES
+            ),
+            "{set_err:?}"
+        );
+        assert!(!set_err.to_string().contains(&oversized));
+        assert!(format!("{broker_pre:?}").contains("has_redactor: false"));
         assert_eq!(
             late_clone.redact_bytes(format!("valid={valid_secret}").as_bytes()),
-            b"valid=[REDACTED]"
+            format!("valid={valid_secret}").into_bytes(),
+            "failed set_redactor must not partially mutate the caller's redactor"
         );
         assert!(
             !broker_pre
                 .scrub_diagnostic(&format!("big={oversized}"))
                 .contains(&oversized)
+        );
+        assert!(broker_pre.set_redactor(None).is_ok());
+
+        let with_redactor = StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap();
+        let with_err = broker_pre.with_redactor(with_redactor).unwrap_err();
+        assert!(
+            matches!(
+                with_err,
+                RedactorError::PatternTooLong { ref secret_id, .. } if secret_id == "oversized-pre"
+            ),
+            "{with_err:?}"
         );
     }
 }

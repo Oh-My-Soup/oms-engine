@@ -9,8 +9,6 @@ use std::{
 use oms_platform_user::home_dir;
 use oms_provider_openai::{
     ChatCompletionsCompat, DEFAULT_CODEX_BASE_URL, OpenAiApiKind, OpenAiError,
-    resolve_chat_completions_endpoint, resolve_codex_responses_endpoint,
-    resolve_responses_endpoint,
 };
 use oms_security_runtime::LiveEpochFence;
 use serde_json::{Map, Value};
@@ -391,11 +389,7 @@ where
         .filter(|value| !value.is_empty());
 
     let api_kind = parse_api_kind(api_str, base_url)?;
-    let endpoint_url = match api_kind {
-        OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(base_url),
-        OpenAiApiKind::Responses => resolve_responses_endpoint(base_url),
-        OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(base_url),
-    };
+    let endpoint_url = api_kind.resolve_endpoint(base_url);
 
     let mut compat = ChatCompletionsCompat::default();
     if let Some(p_compat) = provider_val.get("compat") {
@@ -478,11 +472,7 @@ where
             DEFAULT_ENV_OPENAI_BASE_URL.to_owned()
         }
     });
-    let endpoint_url = match api_kind {
-        OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&base_url),
-        OpenAiApiKind::Responses => resolve_responses_endpoint(&base_url),
-        OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(&base_url),
-    };
+    let endpoint_url = api_kind.resolve_endpoint(&base_url);
 
     let is_official_openai = base_url.contains("api.openai.com");
     let compat = if is_official_openai {

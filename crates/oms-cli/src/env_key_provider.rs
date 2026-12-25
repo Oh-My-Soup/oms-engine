@@ -11,8 +11,7 @@ use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, CodexResponsesConfig, CodexResponsesProvider,
     DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_OPENAI_RESPONSES_ENDPOINT, OpenAiApiKind,
     OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiResponsesConfig,
-    OpenAiResponsesProvider, PROVIDER_MODULE_ID, ThinkingCallback, is_official_codex_endpoint,
-    resolve_chat_completions_endpoint, resolve_codex_responses_endpoint,
+    OpenAiResponsesProvider, PROVIDER_MODULE_ID, ThinkingCallback,
 };
 use oms_runtime::{SqliteContributionResolver, SqliteReplayPayloadStore};
 use oms_sdk::{ContributionResolver, EpochProvider, Provider};
@@ -23,10 +22,7 @@ use oms_security_runtime::{
 use oms_storage_sqlite::SqliteSessionStore;
 use url::Url;
 
-use crate::{
-    CliResult, cli_args::RunArgs, openai_provider::provider_capabilities,
-    redaction::build_cli_api_key_redactor,
-};
+use crate::{CliResult, cli_args::RunArgs, openai_provider::provider_capabilities};
 
 /// Provider, the capabilities it needs, the model name and the redactor of its key.
 pub(crate) type RunProvider = (
@@ -45,7 +41,7 @@ pub(crate) fn build_env_key_provider(
     thinking_cb: ThinkingCallback,
 ) -> CliResult<RunProvider> {
     let (api_kind, resolved_endpoint) =
-        resolve_env_api_and_endpoint(args.endpoint.as_deref(), api_flag_override);
+        resolve_env_api_and_endpoint(args.endpoint.as_deref(), api_flag_override)?;
     let model_name = args
         .model
         .as_deref()
@@ -73,12 +69,14 @@ pub(crate) fn build_env_key_provider(
     let affinity = ProviderAccountAffinity::new(format!("oms-cli-{}", account_tag(&api_key)))
         .map_err(|error| format!("invalid account affinity: {error}"))?;
 
-    let active_redactor = build_cli_api_key_redactor(&api_key)?;
+    let active_redactor = StreamingLiteralRedactor::with_default_limit(Vec::new())
+        .map_err(|error| format!("failed to build streaming secret redactor: {error}"))?;
     let redactor = Some(active_redactor.clone());
 
     let http_broker = ScopedHttpCredentialBroker::new(epochs.clone())
         .map_err(|error| format!("failed to construct HTTP credential broker: {error}"))?
-        .with_redactor(active_redactor.clone());
+        .with_redactor(active_redactor.clone())
+        .map_err(|error| format!("failed to attach streaming secret redactor: {error}"))?;
     http_broker
         .register_secret(
             BrokerSecretEntry::new(
@@ -172,26 +170,23 @@ pub(crate) fn build_env_key_provider(
 fn resolve_env_api_and_endpoint(
     endpoint: Option<&str>,
     api_flag_override: Option<OpenAiApiKind>,
-) -> (OpenAiApiKind, String) {
-    let explicit_endpoint = endpoint.map(str::trim);
+) -> CliResult<(OpenAiApiKind, String)> {
+    let explicit_endpoint = match endpoint {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("--endpoint must not be empty".to_owned());
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
     let api_kind = match api_flag_override {
         Some(explicit) => explicit,
-        None => match explicit_endpoint {
-            Some(raw) => {
-                let trimmed = raw.trim_end_matches('/');
-                if trimmed.ends_with("/chat/completions") {
-                    OpenAiApiKind::ChatCompletions
-                } else if trimmed.ends_with("/codex/responses")
-                    || trimmed.ends_with("/codex")
-                    || is_official_codex_endpoint(trimmed)
-                {
-                    OpenAiApiKind::CodexResponses
-                } else {
-                    OpenAiApiKind::Responses
-                }
-            }
-            None => OpenAiApiKind::Responses,
-        },
+        None => explicit_endpoint
+            .and_then(OpenAiApiKind::from_endpoint)
+            .unwrap_or(OpenAiApiKind::Responses),
     };
 
     let raw_endpoint = explicit_endpoint.unwrap_or(match api_kind {
@@ -203,17 +198,12 @@ fn resolve_env_api_and_endpoint(
 
     let resolved_endpoint = match api_kind {
         OpenAiApiKind::Responses => raw_endpoint.to_owned(),
-        OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(raw_endpoint),
-        OpenAiApiKind::CodexResponses => {
-            if raw_endpoint.is_empty() {
-                String::new()
-            } else {
-                resolve_codex_responses_endpoint(raw_endpoint)
-            }
+        OpenAiApiKind::ChatCompletions | OpenAiApiKind::CodexResponses => {
+            api_kind.resolve_endpoint(raw_endpoint)
         }
     };
 
-    (api_kind, resolved_endpoint)
+    Ok((api_kind, resolved_endpoint))
 }
 
 /// Take the key from the value of the environment variable `name`.
@@ -261,7 +251,7 @@ mod tests {
     #[test]
     fn env_provider_resolves_codex_responses_endpoints_and_fails_closed_on_empty_endpoint() {
         assert_eq!(
-            resolve_env_api_and_endpoint(None, Some(OpenAiApiKind::CodexResponses)),
+            resolve_env_api_and_endpoint(None, Some(OpenAiApiKind::CodexResponses)).unwrap(),
             (
                 OpenAiApiKind::CodexResponses,
                 DEFAULT_CODEX_RESPONSES_ENDPOINT.to_owned(),
@@ -271,32 +261,39 @@ mod tests {
             resolve_env_api_and_endpoint(
                 Some("https://proxy.example.com/backend-api"),
                 Some(OpenAiApiKind::CodexResponses),
-            ),
+            )
+            .unwrap(),
             (
                 OpenAiApiKind::CodexResponses,
                 "https://proxy.example.com/backend-api/codex/responses".to_owned(),
             )
         );
         assert_eq!(
-            resolve_env_api_and_endpoint(Some("https://chatgpt.com/backend-api"), None),
+            resolve_env_api_and_endpoint(Some("https://chatgpt.com/backend-api"), None).unwrap(),
             (
                 OpenAiApiKind::CodexResponses,
                 DEFAULT_CODEX_RESPONSES_ENDPOINT.to_owned(),
             )
         );
         assert_eq!(
-            resolve_env_api_and_endpoint(Some("http://127.0.0.1:8080/codex/responses"), None),
+            resolve_env_api_and_endpoint(Some("http://127.0.0.1:8080/codex/responses"), None)
+                .unwrap(),
             (
                 OpenAiApiKind::CodexResponses,
                 "http://127.0.0.1:8080/codex/responses".to_owned(),
             )
         );
+        for api_override in [
+            None,
+            Some(OpenAiApiKind::Responses),
+            Some(OpenAiApiKind::ChatCompletions),
+            Some(OpenAiApiKind::CodexResponses),
+        ] {
+            let err = resolve_env_api_and_endpoint(Some("  "), api_override).unwrap_err();
+            assert!(err.contains("--endpoint"), "{err}");
+        }
         assert_eq!(
-            resolve_env_api_and_endpoint(Some("  "), Some(OpenAiApiKind::CodexResponses)),
-            (OpenAiApiKind::CodexResponses, String::new())
-        );
-        assert_eq!(
-            resolve_env_api_and_endpoint(None, None),
+            resolve_env_api_and_endpoint(None, None).unwrap(),
             (
                 OpenAiApiKind::Responses,
                 DEFAULT_OPENAI_RESPONSES_ENDPOINT.to_owned(),

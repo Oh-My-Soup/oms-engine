@@ -358,7 +358,8 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             session_id,
             None,
             Some(ws_instructions.clone()),
-        )?;
+        )?
+        .into_arc_provider();
 
         let provider_needs =
             provider_capabilities(&loaded.profile.endpoint_url, &loaded.profile.secret_handle)?;
