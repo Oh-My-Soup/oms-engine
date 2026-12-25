@@ -27,7 +27,7 @@
 //!    conservatively aborts back to `source = Active` with a strictly bumped `lease_epoch` (fencing
 //!    pre-move writers) and cleans/fences `dest = AbortedInbound` if coordinator remained `Pending`.
 //!
-//! A move that an older build prepared with a version 1 or 2 snapshot digest cannot continue and
+//! A move that an older build prepared with an older snapshot digest cannot continue and
 //! fails with [`SessionMoveError::OutdatedSnapshot`]. Recovery still aborts it, or rolls it
 //! forward if the older build had already recorded `Commit`.
 //!
@@ -42,6 +42,7 @@ mod abort;
 mod bundle;
 mod commit;
 mod coordinator;
+mod coordinator_schema;
 mod error;
 mod kernel_view;
 mod node_state;

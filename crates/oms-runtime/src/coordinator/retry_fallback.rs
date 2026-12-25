@@ -1,6 +1,5 @@
 //! Verus-verified [`oms_kernel::RetryController`] + ordered [`RetryFallbackChain`] governing
-//! bounded, strictly pre-delta provider retries and model/provider fallbacks (`[P0-09]`, `R9`,
-//! `R13`).
+//! bounded, strictly pre-delta provider retries and model/provider fallbacks (`R9`, `R13`).
 
 use std::{sync::Arc, time::Duration};
 
@@ -170,18 +169,52 @@ impl RetryFallbackChain {
             RetryDelayMode::Real => compute_backoff_delay(retry_index, None, &self.policy, 0.5),
         }
     }
+
+    /// Compute the delay before retry `retry_index` (0-based) for `error`, honoring any
+    /// structured server `Retry-After` duration.
+    ///
+    /// Returns `None` when the required delay exceeds `self.policy.max_delay()` or would push
+    /// `cumulative_wait` past `self.policy.max_total_wait()`, signalling the caller to fail fast
+    /// or move immediately to the next fallback candidate instead of clamping or sleeping past
+    /// the budget.
+    pub fn retry_delay_for_error(
+        &self,
+        retry_index: u32,
+        error: &SdkError,
+        cumulative_wait: Duration,
+    ) -> Option<Duration> {
+        let retry_after = match error {
+            SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+            _ => None,
+        };
+        let delay = compute_backoff_delay(retry_index, retry_after, &self.policy, 0.5);
+        if delay > self.policy.max_delay() {
+            return None;
+        }
+        if cumulative_wait.saturating_add(delay) > self.policy.max_total_wait() {
+            return None;
+        }
+        Some(delay)
+    }
 }
 
 /// Classify whether a pre-delta [`SdkError`] is a transient provider/transport failure eligible
 /// for bounded retry or fallback under [`RetryFallbackChain`].
 ///
-/// Fails closed on cancellations, fencing/epoch rejections, capability denials, contract errors,
-/// invalid arguments, and context-overflow errors (which are routed to overflow compaction).
+/// Uses structured [`SdkError`] variants rather than scraping free-form error text, failing
+/// closed on cancellations, fencing/epoch rejections, capability denials, contract errors,
+/// invalid arguments, unstructured `Wire`/`Internal` errors, and context-overflow errors (which
+/// are routed to overflow compaction).
 pub fn is_retryable_provider_error(error: &SdkError) -> bool {
     if is_context_overflow_error(error) {
         return false;
     }
     match error {
+        SdkError::ProviderRejected {
+            retryable,
+            context_overflow,
+            ..
+        } => *retryable && !*context_overflow,
         SdkError::TimedOut(_) | SdkError::ConnectionLost(_) => true,
         SdkError::Cancelled(_)
         | SdkError::CapabilityDenied(_)
@@ -190,38 +223,8 @@ pub fn is_retryable_provider_error(error: &SdkError) -> bool {
         | SdkError::InvalidArgument(_)
         | SdkError::Contract(_)
         | SdkError::MemoryDeleted(_)
-        | SdkError::NotFound(_) => false,
-        SdkError::Wire(wire_err) => matches_transient_provider_text(&wire_err.to_string()),
-        SdkError::Internal(msg) => matches_transient_provider_text(msg),
+        | SdkError::NotFound(_)
+        | SdkError::Wire(_)
+        | SdkError::Internal(_) => false,
     }
-}
-
-fn matches_transient_provider_text(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    let transient_markers = [
-        "408",
-        "424",
-        "429",
-        "500",
-        "502",
-        "503",
-        "504",
-        "529",
-        "rate limit",
-        "rate_limit",
-        "too many requests",
-        "overloaded",
-        "temporarily unavailable",
-        "service unavailable",
-        "bad gateway",
-        "gateway timeout",
-        "connection reset",
-        "broken pipe",
-        "timed out",
-        "timeout",
-        "transient",
-    ];
-    transient_markers
-        .iter()
-        .any(|marker| lower.contains(marker))
 }

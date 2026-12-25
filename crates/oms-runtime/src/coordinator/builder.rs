@@ -281,10 +281,14 @@ impl SessionCoordinatorBuilder {
     }
 
     /// Configure automatic, mid-turn tool-loop, manual-below-hysteresis, and overflow-recovery
-    /// compaction policy.
-    pub fn with_compaction_policy(mut self, policy: CompactionPolicyConfig) -> Self {
+    /// compaction policy, failing closed if the configuration is invalid.
+    pub fn with_compaction_policy(
+        mut self,
+        policy: CompactionPolicyConfig,
+    ) -> Result<Self, RuntimeError> {
+        policy.validate()?;
         self.compaction_policy = policy;
-        self
+        Ok(self)
     }
 
     /// Configure a custom [`CompactionSummarizer`] (such as [`ProviderCompactionSummarizer`] or

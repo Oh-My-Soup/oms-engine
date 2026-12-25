@@ -101,6 +101,7 @@ pub(super) fn glob_under_root(
         return Ok(HostFsGlobResponse {
             entries: Vec::new(),
             truncated: false,
+            skipped_entries: 0,
         });
     }
 
@@ -112,12 +113,19 @@ pub(super) fn glob_under_root(
         exclude_patterns: Vec::new(),
         respect_gitignore_names: true,
     };
+    let anchor = req.relative_path.as_str();
     let report = root
         .confined_root
-        .walk_confined(&walk_cfg)
+        .walk_confined_from(anchor, &walk_cfg)
         .map_err(map_fs_safe_error)?;
 
-    let anchor = req.relative_path.as_str();
+    let skipped_entries = u64::try_from(
+        report
+            .problems
+            .len()
+            .saturating_add(report.omitted_problems),
+    )
+    .unwrap_or(u64::MAX);
     let mut entries = Vec::new();
     let mut truncated = report.truncated;
 
@@ -142,7 +150,11 @@ pub(super) fn glob_under_root(
         });
     }
 
-    Ok(HostFsGlobResponse { entries, truncated })
+    Ok(HostFsGlobResponse {
+        entries,
+        truncated,
+        skipped_entries,
+    })
 }
 
 pub(super) fn grep_under_root(
@@ -161,6 +173,7 @@ pub(super) fn grep_under_root(
             matches: Vec::new(),
             truncated: false,
             files_scanned: 0,
+            skipped_entries: 0,
         });
     }
 
@@ -178,27 +191,42 @@ pub(super) fn grep_under_root(
     let mut files_scanned: u64 = 0;
     let mut truncated = false;
 
-    // Single-file target fast path when `relative_path` names a regular file directly.
+    // Validate non-root target up front so missing paths return `NotFound` and single-file
+    // targets scan directly without walking sibling directories.
     if !req.relative_path.is_root() {
-        if let Ok(info) = root.confined_root.stat_entry(req.relative_path.as_str()) {
-            if info.kind == EntryKind::File {
-                if info.size_bytes.unwrap_or(0) <= (max_file_bytes as u64) {
-                    files_scanned = 1;
-                    truncated = scan_single_file(
-                        root,
-                        &req.relative_path,
-                        max_file_bytes,
-                        &matcher,
-                        max_matches,
-                        &mut hits,
-                    )?;
+        let info = root
+            .confined_root
+            .stat_entry(req.relative_path.as_str())
+            .map_err(map_fs_safe_error)?;
+        if info.kind == EntryKind::File {
+            let mut skipped_entries = 0;
+            if info.size_bytes.unwrap_or(0) <= (max_file_bytes as u64) {
+                match scan_single_file(
+                    root,
+                    &req.relative_path,
+                    max_file_bytes,
+                    &matcher,
+                    max_matches,
+                    &mut hits,
+                )? {
+                    ScanFileOutcome::Scanned { hit_limit } => {
+                        files_scanned = 1;
+                        truncated = hit_limit;
+                    }
+                    ScanFileOutcome::SkippedUnreadable => {
+                        skipped_entries = 1;
+                    }
+                    ScanFileOutcome::SkippedNonText => {
+                        files_scanned = 1;
+                    }
                 }
-                return Ok(HostFsGrepResponse {
-                    matches: hits,
-                    truncated,
-                    files_scanned,
-                });
             }
+            return Ok(HostFsGrepResponse {
+                matches: hits,
+                truncated,
+                files_scanned,
+                skipped_entries,
+            });
         }
     }
 
@@ -210,13 +238,20 @@ pub(super) fn grep_under_root(
         exclude_patterns: Vec::new(),
         respect_gitignore_names: true,
     };
+    let anchor = req.relative_path.as_str();
     let report = root
         .confined_root
-        .walk_confined(&walk_cfg)
+        .walk_confined_from(anchor, &walk_cfg)
         .map_err(map_fs_safe_error)?;
     truncated |= report.truncated;
+    let mut skipped_entries = u64::try_from(
+        report
+            .problems
+            .len()
+            .saturating_add(report.omitted_problems),
+    )
+    .unwrap_or(u64::MAX);
 
-    let anchor = req.relative_path.as_str();
     let path_glob = req
         .path_glob
         .as_deref()
@@ -248,18 +283,27 @@ pub(super) fn grep_under_root(
         let Ok(rel_path) = RelativeResourcePath::parse(&walk_entry.rel_path) else {
             continue;
         };
-        files_scanned = files_scanned.saturating_add(1);
-        let hit_limit = scan_single_file(
+        match scan_single_file(
             root,
             &rel_path,
             max_file_bytes,
             &matcher,
             max_matches,
             &mut hits,
-        )?;
-        if hit_limit {
-            truncated = true;
-            break;
+        )? {
+            ScanFileOutcome::Scanned { hit_limit } => {
+                files_scanned = files_scanned.saturating_add(1);
+                if hit_limit {
+                    truncated = true;
+                    break;
+                }
+            }
+            ScanFileOutcome::SkippedUnreadable => {
+                skipped_entries = skipped_entries.saturating_add(1);
+            }
+            ScanFileOutcome::SkippedNonText => {
+                files_scanned = files_scanned.saturating_add(1);
+            }
         }
     }
 
@@ -267,7 +311,14 @@ pub(super) fn grep_under_root(
         matches: hits,
         truncated,
         files_scanned,
+        skipped_entries,
     })
+}
+
+enum ScanFileOutcome {
+    Scanned { hit_limit: bool },
+    SkippedUnreadable,
+    SkippedNonText,
 }
 
 fn scan_single_file(
@@ -277,24 +328,30 @@ fn scan_single_file(
     matcher: &GrepMatcher,
     max_matches: usize,
     out: &mut Vec<HostFsGrepMatch>,
-) -> Result<bool, SdkError> {
+) -> Result<ScanFileOutcome, SdkError> {
     let read = match root
         .confined_root
         .read_file_bounded(rel_path.as_str(), max_file_bytes)
     {
         Ok(bounded) => bounded,
-        // Skip files that disappeared or became unreadable during traversal.
-        Err(FsSafeError::NotFound { .. } | FsSafeError::NotARegularFile { .. }) => {
-            return Ok(false);
+        // Skip files that disappeared, are not regular files, became unreadable, or were swapped
+        // to symlinks during traversal so remaining files still report matches (`CS-33`).
+        Err(
+            FsSafeError::NotFound { .. }
+            | FsSafeError::NotARegularFile { .. }
+            | FsSafeError::PermissionDenied { .. }
+            | FsSafeError::SymlinkBlocked { .. },
+        ) => {
+            return Ok(ScanFileOutcome::SkippedUnreadable);
         }
         Err(err) => return Err(map_fs_safe_error(err)),
     };
     if read.bytes.contains(&0) {
         // Skip binary files cleanly.
-        return Ok(false);
+        return Ok(ScanFileOutcome::SkippedNonText);
     }
     let Ok(text) = std::str::from_utf8(&read.bytes) else {
-        return Ok(false);
+        return Ok(ScanFileOutcome::SkippedNonText);
     };
 
     for (line_idx, raw_line) in text.lines().enumerate() {
@@ -303,7 +360,7 @@ fn scan_single_file(
             continue;
         };
         if out.len() >= max_matches {
-            return Ok(true);
+            return Ok(ScanFileOutcome::Scanned { hit_limit: true });
         }
         out.push(HostFsGrepMatch {
             relative_path: rel_path.clone(),
@@ -312,7 +369,7 @@ fn scan_single_file(
             line_text: truncate_utf8(line, MAX_GREP_LINE_BYTES),
         });
     }
-    Ok(false)
+    Ok(ScanFileOutcome::Scanned { hit_limit: false })
 }
 
 enum GrepMatcher {

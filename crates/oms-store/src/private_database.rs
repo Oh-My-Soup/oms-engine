@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// How long to wait for a database that another connection has locked.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Pause between two attempts to switch a locked database to WAL mode.
 const BUSY_PAUSE: Duration = Duration::from_millis(5);
 
@@ -68,9 +68,9 @@ pub(crate) fn open(db_path: &Path, subject: &str) -> Result<Connection, StoreErr
 
     let conn = Connection::open(db_path)?;
     enable_wal(&conn)?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.execute_batch(
         "
-        PRAGMA busy_timeout = 5000;
         PRAGMA synchronous = FULL;
         PRAGMA fullfsync = ON;
         PRAGMA checkpoint_fullfsync = ON;

@@ -7,6 +7,7 @@ license = "MIT"
 description = "SQLite session store for OMS"
 
 [dependencies]
+oms-compaction-kernel = { path = "../oms-compaction-kernel" }
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-move-kernel = { path = "../oms-move-kernel" }
 oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }

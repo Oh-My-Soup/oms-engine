@@ -1,11 +1,71 @@
-//! Version, target paths and crate type read from `Cargo.toml`.
+//! Version, edition, target paths and crate type read from `Cargo.toml`.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
 use oms_contracts::RelativeResourcePath;
 use oms_platform_fs_safe::names::may_be_same_name;
 
+use super::rust_lexer::RustEdition;
 use crate::error::ProfileBuildError;
+
+/// Determine whether every target in the crate explicitly declares Rust edition 2021 or later in
+/// its own `Cargo.toml`.
+///
+/// Fails closed to [`RustEdition::Before2021`] when `[package].edition` is omitted (Cargo defaults
+/// to edition 2015), inherited via `edition.workspace = true` (since enclosing `[workspace].exclude`
+/// rules can redirect inheritance to an older outer workspace), older than 2021, or overridden to
+/// an older/unrecognized edition on any `[lib]`, `[[bin]]`, `[[example]]`, `[[test]]`, or
+/// `[[bench]]` target.
+pub(super) fn resolve_crate_edition(cargo_doc: &toml::Value) -> RustEdition {
+    let Some(package_tbl) = cargo_doc.get("package").and_then(toml::Value::as_table) else {
+        return RustEdition::Before2021;
+    };
+    let package_edition = package_tbl.get("edition").and_then(toml::Value::as_str);
+    if !package_edition.is_some_and(is_edition_2021_or_later) {
+        return RustEdition::Before2021;
+    }
+
+    if let Some(lib_val) = cargo_doc.get("lib") {
+        let Some(lib_tbl) = lib_val.as_table() else {
+            return RustEdition::Before2021;
+        };
+        if !target_edition_allows_raw_lifetimes(lib_tbl) {
+            return RustEdition::Before2021;
+        }
+    }
+
+    for section in ["bin", "example", "test", "bench"] {
+        if let Some(targets_val) = cargo_doc.get(section) {
+            let Some(targets) = targets_val.as_array() else {
+                return RustEdition::Before2021;
+            };
+            for target_val in targets {
+                let Some(target_tbl) = target_val.as_table() else {
+                    return RustEdition::Before2021;
+                };
+                if !target_edition_allows_raw_lifetimes(target_tbl) {
+                    return RustEdition::Before2021;
+                }
+            }
+        }
+    }
+
+    RustEdition::Edition2021OrLater
+}
+
+fn target_edition_allows_raw_lifetimes(target_tbl: &toml::map::Map<String, toml::Value>) -> bool {
+    match target_tbl.get("edition") {
+        None => true,
+        Some(toml::Value::String(edition)) => is_edition_2021_or_later(edition),
+        Some(_) => false,
+    }
+}
+
+fn is_edition_2021_or_later(edition: &str) -> bool {
+    edition.len() == 4
+        && edition.bytes().all(|byte| byte.is_ascii_digit())
+        && edition.parse::<u32>().is_ok_and(|year| year >= 2021)
+}
 
 pub(super) fn resolve_workspace_version(crate_dir: &Path) -> Option<String> {
     let mut cur = crate_dir.parent();
@@ -164,5 +224,37 @@ mod tests {
             root_of(custom, &["code/root.rs", "src/main.rs"]).as_deref(),
             Some("code/root.rs")
         );
+    }
+
+    #[test]
+    fn crate_edition_requires_explicit_2021_or_later_across_all_targets() {
+        let edition_of = |manifest: &str| {
+            let doc: toml::Value = toml::from_str(manifest).expect("parse manifest");
+            resolve_crate_edition(&doc)
+        };
+
+        for manifest in [
+            "[package]\nname = \"default-2015\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"ed-2015\"\nversion = \"0.1.0\"\nedition = \"2015\"\n",
+            "[package]\nname = \"ed-2018\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+            "[package]\nname = \"lib-override\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nedition = \"2018\"\n",
+            "[package]\nname = \"bin-override\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"a\"\nedition = \"2018\"\n",
+            "[package]\nname = \"bad-str\"\nversion = \"0.1.0\"\nedition = \"+2021\"\n",
+            "[package]\nname = \"root-ws\"\nversion = \"0.1.0\"\nedition.workspace = true\n[workspace.package]\nedition = \"2021\"\n",
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+        ] {
+            assert_eq!(edition_of(manifest), RustEdition::Before2021, "{manifest}");
+        }
+
+        for manifest in [
+            "[package]\nname = \"ed-2021\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"ed-2024\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ] {
+            assert_eq!(
+                edition_of(manifest),
+                RustEdition::Edition2021OrLater,
+                "{manifest}"
+            );
+        }
     }
 }

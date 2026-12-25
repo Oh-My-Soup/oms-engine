@@ -99,8 +99,14 @@ pub struct CatalogModel {
     pub thinking_efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_thinking_effort: Option<String>,
+    /// Explicit catalog marker indicating a compact, low-latency tier model suitable for
+    /// lightweight roles (`@smol`, `@commit`, `@title`, `@summary`).
     #[serde(default)]
-    pub pricing: ModelPricing,
+    pub small_fast: bool,
+    /// Known USD-per-million-token pricing rate card, or `None` when pricing is unknown for a
+    /// dynamically discovered model (never silently treated as `$0.00`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricing>,
     /// Optional OpenRouter/aggregator route suffix (e.g. `"nitro"`, `"free"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_suffix: Option<String>,
@@ -143,6 +149,18 @@ impl CatalogModel {
         self.capabilities.reasoning
     }
 
+    /// Compute exact micro-USD cost breakdown for `usage`, or `Ok(None)` when this model has no
+    /// known pricing rate card.
+    pub fn calculate_cost(
+        &self,
+        usage: oms_contracts::TokenUsage,
+    ) -> Result<Option<crate::pricing::CostBreakdown>, CatalogError> {
+        self.pricing
+            .as_ref()
+            .map(|pricing| crate::pricing::PricingCalculator::calculate(usage, pricing))
+            .transpose()
+    }
+
     /// Validate catalog invariants fail-closed.
     pub fn validate(&self) -> Result<(), CatalogError> {
         if self.provider.trim().is_empty() {
@@ -167,7 +185,9 @@ impl CatalogModel {
                 self.provider, self.id
             )));
         }
-        self.pricing.validate()?;
+        if let Some(pricing) = &self.pricing {
+            pricing.validate()?;
+        }
         Ok(())
     }
 }

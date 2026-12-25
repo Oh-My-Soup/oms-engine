@@ -246,7 +246,7 @@ pub(super) fn resolve_and_validate_directive_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tcb_audit::rust_lexer::tokenize;
+    use crate::tcb_audit::rust_lexer::{RustEdition, tokenize};
 
     #[test]
     fn directives_skip_comments_strings_and_other_attributes() {
@@ -262,7 +262,7 @@ fn check(options: &Options, include: bool) -> bool {
     include != (options.include) && include as usize == 1 && include_str!("../g.txt").is_empty()
 }
 "##;
-        let tokens = tokenize(sample).expect("tokenize sample");
+        let tokens = tokenize(sample, RustEdition::Edition2021OrLater).expect("tokenize sample");
         assert_eq!(extract_include_and_path_directives(&tokens), Ok(Vec::new()));
     }
 
@@ -274,7 +274,7 @@ fn check(options: &Options, include: bool) -> bool {
             "use std::include as load;",
             "m!(include !);",
         ] {
-            let tokens = tokenize(source).expect("tokenize macro");
+            let tokens = tokenize(source, RustEdition::Edition2021OrLater).expect("tokenize macro");
             assert!(
                 extract_include_and_path_directives(&tokens).is_err(),
                 "{source}"

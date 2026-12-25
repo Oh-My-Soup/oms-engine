@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     SqliteSessionStore,
     branch_copy::{copy_branch_tx, copy_branch_up_to_tx},
+    exchange_cut::ensure_valid_exchange_cut_tx,
     fork::has_branch_rows,
     lease::check_and_bump_fence_tx,
     pending_work::ensure_no_open_work,
@@ -154,6 +155,7 @@ impl SqliteSessionStore {
             ))
         })?;
         ensure_no_open_work(&tx, fence.session_id, fence.branch_id)?;
+        ensure_valid_exchange_cut_tx(&tx, fence.session_id, fence.branch_id, entry_id)?;
 
         let header = load_header_tx(&tx, session_id_i64)?;
         let new_branch_id = next_branch_id_tx(&tx, session_id_i64, header.active_branch_id)?;
@@ -367,6 +369,8 @@ fn next_branch_id_tx(
                  COALESCE((SELECT MAX(branch_id) FROM execution_journal WHERE session_id = ?1), 0),
                  COALESCE((SELECT MAX(branch_id) FROM injection_receipts WHERE session_id = ?1), 0),
                  COALESCE((SELECT MAX(branch_id) FROM branch_metadata WHERE session_id = ?1), 0),
+                 COALESCE((SELECT MAX(branch_id) FROM entry_labels WHERE session_id = ?1), 0),
+                 COALESCE((SELECT MAX(branch_id) FROM session_checkpoints WHERE session_id = ?1), 0),
                  COALESCE((SELECT MAX(branch_id) FROM context_reset_boundaries WHERE session_id = ?1), 0)
              )",
             params![session_id_i64],

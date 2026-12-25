@@ -1,5 +1,5 @@
 //! Durable session checkpoints, non-destructive branch rewind (`rewind_to_checkpoint` /
-//! `rewind_to_entry`), and in-place context clear (`/clear`) (`[P0-09]`).
+//! `rewind_to_entry`), and in-place context clear (`/clear`).
 
 use oms_contracts::{
     BranchId, EffectLifecycleState, EngineEvent, ExecutionContextScope, SessionId,
@@ -16,7 +16,6 @@ use super::{
 };
 use crate::error::RuntimeError;
 
-const CHECKPOINT_LABEL_PREFIX: &str = "checkpoint:";
 const MAX_CHECKPOINT_NAME_BYTES: usize = 128;
 
 /// Durable named checkpoint anchored at a canonical transcript `entry_id`.
@@ -91,17 +90,22 @@ impl SessionCoordinator {
             }),
         )?;
 
-        let label_text = format!("{CHECKPOINT_LABEL_PREFIX}{validated}");
+        let validated_for_store = validated.clone();
         let session_id = self.session_id;
         let branch_id = self.branch_id;
         let fence = self.storage_fence();
         let store = self.store.clone();
         self.needs_reconciliation = true;
-        let (entry_label, new_rev) = match tokio::task::spawn_blocking(move || {
-            store.set_entry_label_with_journal(&fence, entry_id, &label_text, journal_entry)
+        let (stored_checkpoint, new_rev) = match tokio::task::spawn_blocking(move || {
+            store.create_checkpoint_with_journal(
+                &fence,
+                &validated_for_store,
+                entry_id,
+                journal_entry,
+            )
         })
         .await
-        .map_err(|err| RuntimeError::Internal(format!("checkpoint label task failed: {err}")))
+        .map_err(|err| RuntimeError::Internal(format!("checkpoint create task failed: {err}")))
         {
             Ok(Ok(res)) => res,
             Ok(Err(sdk_err)) => {
@@ -120,7 +124,7 @@ impl SessionCoordinator {
             session_id,
             branch_id,
             entry_id,
-            created_at_unix_ms: entry_label.updated_at_unix_ms,
+            created_at_unix_ms: stored_checkpoint.created_at_unix_ms,
         })
     }
 
@@ -129,26 +133,23 @@ impl SessionCoordinator {
         let session_id = self.session_id;
         let branch_id = self.branch_id;
         let store = self.store.clone();
-        let labels =
-            tokio::task::spawn_blocking(move || store.list_entry_labels(&session_id, &branch_id))
+        let stored =
+            tokio::task::spawn_blocking(move || store.list_checkpoints(&session_id, &branch_id))
                 .await
                 .map_err(|err| {
                     RuntimeError::Internal(format!("checkpoint list task failed: {err}"))
                 })??;
 
-        let mut checkpoints = Vec::new();
-        for label in labels {
-            if let Some(name) = label.label.strip_prefix(CHECKPOINT_LABEL_PREFIX) {
-                checkpoints.push(CheckpointRecord {
-                    name: name.to_owned(),
-                    session_id: label.session_id,
-                    branch_id: label.branch_id,
-                    entry_id: label.entry_id,
-                    created_at_unix_ms: label.updated_at_unix_ms,
-                });
-            }
-        }
-        Ok(checkpoints)
+        Ok(stored
+            .into_iter()
+            .map(|checkpoint| CheckpointRecord {
+                name: checkpoint.name,
+                session_id: checkpoint.session_id,
+                branch_id: checkpoint.branch_id,
+                entry_id: checkpoint.entry_id,
+                created_at_unix_ms: checkpoint.created_at_unix_ms,
+            })
+            .collect())
     }
 
     /// Rewind cleanly to a previously named checkpoint by creating and activating a new rewind

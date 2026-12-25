@@ -1,5 +1,4 @@
-//! Independent verifier remediation tests covering Wave 0 runtime security & correctness
-//! invariants:
+//! Runtime security & correctness regression tests covering:
 //! - Scenario 10 stale-writer lease fencing on `/clear` and checkpoints
 //! - Secret redaction across compaction `focus`, builder ordering, checkpoints, rewind, and `/clear`
 //! - Pre-I/O lease/policy fencing for remote LLM compaction summarizers
@@ -359,7 +358,7 @@ async fn stale_writer_cannot_clear_context_or_create_checkpoint_after_lease_take
     assert!(matches!(cp_err, RuntimeError::StaleEpoch(_)));
     assert_eq!(
         store
-            .list_entry_labels(&SessionId::new(100), &BranchId::initial())
+            .list_checkpoints(&SessionId::new(100), &BranchId::initial())
             .unwrap()
             .len(),
         0
@@ -440,17 +439,17 @@ async fn compaction_focus_builder_order_checkpoints_rewind_and_clear_redact_secr
         "raw secret in focus must never be persisted in execution_journal"
     );
 
-    // 2. Checkpoint name containing secret must be redacted in entry_labels and execution_journal!
+    // 2. Checkpoint name containing secret must be redacted in session_checkpoints and execution_journal!
     let cp = coord
         .create_checkpoint(&format!("before-{secret}"))
         .await
         .unwrap();
     assert!(!cp.name.contains(secret));
     assert!(cp.name.contains("[REDACTED]"));
-    let labels = store
-        .list_entry_labels(&SessionId::new(101), &BranchId::initial())
+    let checkpoints = store
+        .list_checkpoints(&SessionId::new(101), &BranchId::initial())
         .unwrap();
-    assert!(labels.iter().all(|item| !item.label.contains(secret)));
+    assert!(checkpoints.iter().all(|item| !item.name.contains(secret)));
 
     // 3. Rewind reason containing secret must be redacted in branch_metadata!
     let rewound = coord
@@ -665,9 +664,13 @@ async fn pre_delta_retry_with_middleware_and_tool_loop_never_duplicates_or_sends
 
     // Step 0 attempt 1 fails pre-delta (marking initial middleware receipt DeliveryUnknown),
     // Step 0 attempt 2 succeeds with a tool call, and Step 1 finishes with final text.
-    provider.push_error_pre_delta(SdkError::Internal(
-        "HTTP 503 service unavailable".to_owned(),
-    ));
+    provider.push_error_pre_delta(SdkError::ProviderRejected {
+        status: 503,
+        retryable: true,
+        retry_after: None,
+        context_overflow: false,
+        message: "service unavailable".to_owned(),
+    });
     provider.push_tool_call(1, "echo_tool", json!({ "msg": "ping" }));
     provider.push_text("final answer after tool");
 
@@ -753,6 +756,7 @@ async fn post_turn_observed_tokens_and_low_threshold_auto_compaction_genuinely_c
         overflow_recovery_enabled: false,
         context_window_tokens: Some(1_000),
         default_mode: CompactionMode::LocalHandoff,
+        ..CompactionPolicyConfig::default()
     };
     let mut coord_a = SessionCoordinator::builder(
         config_for(1, 107),
@@ -760,6 +764,7 @@ async fn post_turn_observed_tokens_and_low_threshold_auto_compaction_genuinely_c
         Arc::clone(&provider_a) as Arc<dyn Provider>,
     )
     .with_compaction_policy(policy_a)
+    .unwrap()
     .create_session()
     .await
     .unwrap();
@@ -793,6 +798,7 @@ async fn post_turn_observed_tokens_and_low_threshold_auto_compaction_genuinely_c
         overflow_recovery_enabled: false,
         context_window_tokens: Some(1_000),
         default_mode: CompactionMode::LocalHandoff,
+        ..CompactionPolicyConfig::default()
     };
     // Seed history first with auto disabled, then enable low-threshold policy and call `maybe_auto_compact`.
     let mut coord_b = SessionCoordinator::builder(

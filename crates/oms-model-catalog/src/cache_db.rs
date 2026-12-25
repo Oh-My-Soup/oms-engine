@@ -1,6 +1,6 @@
 //! SQLite-backed dynamic model discovery cache (`models.db`) with configurable TTL and
 //! automatic invalidation whenever the compile-time bundled catalog's SHA-256 fingerprint
-//! changes (`[P0-06]`).
+//! changes.
 
 use std::{
     path::Path,
@@ -65,7 +65,13 @@ impl ModelCacheDb {
     ) -> Result<Self, CatalogError> {
         validate_cache_args(ttl_ms, bundled_fingerprint)?;
         let path = path.as_ref();
-        prepare_private_cache_file(path)?;
+        private::prepare_private_sqlite_file(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                CatalogError::InvalidArgument(err.to_string())
+            } else {
+                CatalogError::Io(err)
+            }
+        })?;
 
         let conn = Connection::open_with_flags(
             path,
@@ -83,11 +89,7 @@ impl ModelCacheDb {
         .map_err(sqlite_err)?;
 
         let cache = Self::init_connection(conn, ttl_ms, bundled_fingerprint.to_owned())?;
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort post-open permission hardening on models.db"
-        )]
-        let _ = private::restrict_existing(path);
+        private::harden_sqlite_db_files(path).map_err(CatalogError::Io)?;
         Ok(cache)
     }
 
@@ -376,39 +378,6 @@ fn validate_cache_args(ttl_ms: u64, bundled_fingerprint: &str) -> Result<(), Cat
         ));
     }
     Ok(())
-}
-
-fn prepare_private_cache_file(path: &Path) -> Result<(), CatalogError> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(CatalogError::InvalidArgument(format!(
-                "refusing to open symlinked model cache `{}`",
-                path.display()
-            )));
-        }
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            match std::fs::symlink_metadata(parent) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(CatalogError::InvalidArgument(format!(
-                        "refusing model cache inside symlinked directory `{}`",
-                        parent.display()
-                    )));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    private::create_dir_all(parent)?;
-                }
-                Err(error) => return Err(CatalogError::Io(error)),
-            }
-        }
-    }
-    match private::create_new_file(path) {
-        Ok(_file) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(CatalogError::Io(error)),
-    }
 }
 
 fn u64_to_i64(value: u64, field: &str) -> Result<i64, CatalogError> {

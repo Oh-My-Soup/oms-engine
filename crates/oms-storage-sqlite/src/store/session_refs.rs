@@ -1,6 +1,6 @@
 //! Fail-closed session reference resolution (`resolve_session_ref`) supporting exact UUID,
 //! unique UUID prefix, explicit `session:<id>`, numeric ID, and unique title prefix/substring
-//! matching (`[P0-09]`).
+//! matching.
 
 use oms_contracts::SessionId;
 use serde::{Deserialize, Serialize};

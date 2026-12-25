@@ -9,7 +9,7 @@ use super::{
     commit::{commit_dest_move_in, finalize_source_moved_out},
     coordinator::TwoPhaseMoveCoordinator,
     error::SessionMoveError,
-    node_state::inspect_node_session_state,
+    node_state::{NodeRole, coordinator_ids_compatible, inspect_node_session_state},
     prepare::{freeze_source, prepare_dest_move_in_checked},
 };
 use crate::{schema::MoveState, store::SqliteSessionStore};
@@ -70,10 +70,16 @@ pub fn execute_two_phase_session_move(
     dest_node_id: NodeId,
     new_dest_writer: EngineId,
 ) -> Result<CompletedSessionMoveReport, SessionMoveError> {
+    let coordinator_id = coordinator.coordinator_id();
     let observed = inspect_node_session_state(source, session_id, false)?
         .ok_or(SessionMoveError::SessionNotFound(session_id))?;
     let source_is_frozen = observed.move_state == MoveState::PreparingMove
-        && observed.move_tx_id == Some(tx_id.as_u64());
+        && observed.move_tx_id == Some(tx_id.as_u64())
+        && observed.move_meta.as_ref().is_some_and(|meta| {
+            meta.role == NodeRole::Source
+                && meta.active_tx_id == Some(tx_id.as_u64())
+                && coordinator_ids_compatible(meta.coordinator_id.as_deref(), Some(coordinator_id))
+        });
     // Recovery finds the frozen session through the coordinator, so the coordinator has to know
     // about it first.
     coordinator.claim_move_tx(
@@ -92,6 +98,7 @@ pub fn execute_two_phase_session_move(
         source_node_id,
         dest_node_id,
         Some(observed.lease_epoch),
+        Some(coordinator_id),
     )?;
     let registered = coordinator.register_pending_move(&prepared_src)?;
     let staged_dest_prepare_epoch = if registered.decision == CoordinatorDecision::Commit {
@@ -339,6 +346,14 @@ mod tests {
             if version < SnapshotVersion::V3 {
                 prepared.bundle.id_counters = None;
             }
+            if version < SnapshotVersion::V5 {
+                prepared.bundle.pinned = false;
+                prepared.bundle.session_uuid = None;
+                prepared.bundle.branch_metadata.clear();
+                prepared.bundle.entry_labels.clear();
+                prepared.bundle.checkpoints.clear();
+                prepared.bundle.reset_boundaries.clear();
+            }
             let old_digest = prepared.bundle.compute_digest(version).unwrap();
             let old_hex = hex::encode(old_digest.as_bytes());
             prepared.bundle.snapshot_digest_bytes = *old_digest.as_bytes();
@@ -526,5 +541,88 @@ mod tests {
         ));
         assert_eq!(old.source.move_state(SESSION).unwrap(), MoveState::MovedOut);
         assert_eq!(old.dest.move_state(SESSION).unwrap(), MoveState::Active);
+    }
+
+    #[test]
+    fn foreign_coordinator_cannot_hijack_or_abort_inflight_tx_with_same_number() {
+        let source = SqliteSessionStore::open_in_memory().unwrap();
+        let dest = SqliteSessionStore::open_in_memory().unwrap();
+        let coord1 = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        let coord2 = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        assert_ne!(coord1.coordinator_id(), coord2.coordinator_id());
+
+        create_session(&source);
+        let tx_1 = coord1
+            .reserve_next_move_tx(SESSION, SOURCE_NODE, DEST_NODE)
+            .unwrap();
+        assert_eq!(tx_1, MoveTxId::new(1));
+        let prep_src = freeze_source(
+            &source,
+            tx_1,
+            SESSION,
+            SOURCE_NODE,
+            DEST_NODE,
+            None,
+            Some(coord1.coordinator_id()),
+        )
+        .unwrap();
+        coord1.register_pending_move(&prep_src).unwrap();
+        prepare_dest_move_in_checked(&coord1, &dest, tx_1, &prep_src.bundle).unwrap();
+
+        // Coordinator 2 also allocates tx_id = 1, but must not be able to commit, finalize,
+        // execute, or abort Coordinator 1's in-flight move.
+        let foreign_tx_1 = coord2
+            .reserve_next_move_tx(SESSION, SOURCE_NODE, DEST_NODE)
+            .unwrap();
+        assert_eq!(foreign_tx_1, MoveTxId::new(1));
+
+        assert!(matches!(
+            coord2.record_commit_decision(&source, &dest, foreign_tx_1, SESSION, DEST_WRITER),
+            Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch))
+        ));
+        assert!(matches!(
+            execute_two_phase_session_move(
+                &coord2,
+                &source,
+                &dest,
+                foreign_tx_1,
+                SESSION,
+                SOURCE_NODE,
+                DEST_NODE,
+                DEST_WRITER,
+            ),
+            Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch))
+        ));
+        // Aborting Coordinator 2's unused Reserved tx_1 must leave Coordinator 1's prepared nodes
+        // untouched, and a third coordinator without a row cannot find Coordinator 1's active tx.
+        abort_two_phase_move(&coord2, &source, &dest, foreign_tx_1, SOURCE_WRITER).unwrap();
+        let coord3 = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+        assert!(matches!(
+            abort_two_phase_move(&coord3, &source, &dest, tx_1, SOURCE_WRITER),
+            Err(SessionMoveError::TransactionNotFound(1))
+        ));
+        assert_eq!(
+            source.move_state(SESSION).unwrap(),
+            MoveState::PreparingMove
+        );
+        assert_eq!(
+            dest.move_state(SESSION).unwrap(),
+            MoveState::PreparedInbound
+        );
+
+        // Coordinator 1 completes its own in-flight tx_1 cleanly.
+        execute_two_phase_session_move(
+            &coord1,
+            &source,
+            &dest,
+            tx_1,
+            SESSION,
+            SOURCE_NODE,
+            DEST_NODE,
+            DEST_WRITER,
+        )
+        .expect("owning coordinator 1 must still finish its in-flight tx_1");
+        assert_eq!(source.move_state(SESSION).unwrap(), MoveState::MovedOut);
+        assert_eq!(dest.move_state(SESSION).unwrap(), MoveState::Active);
     }
 }

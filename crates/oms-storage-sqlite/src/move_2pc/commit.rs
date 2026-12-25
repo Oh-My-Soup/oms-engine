@@ -14,7 +14,8 @@ use super::{
     error::SessionMoveError,
     kernel_view::{ensure_lease_epoch, ensure_machine_inv},
     node_state::{
-        NodeRole, RecordedTxOutcome, check_tx_not_completed_or_superseded_conn,
+        NodeRole, RecordedTxOutcome, bind_node_meta_coordinator_if_missing_tx,
+        check_tx_not_completed_or_superseded_conn, coordinator_ids_compatible,
         inspect_node_session_state, load_node_move_meta_conn, record_node_tx_outcome_tx,
     },
     snapshot::{compute_session_snapshot_from_conn, has_outdated_snapshot_digest},
@@ -108,12 +109,14 @@ pub fn commit_dest_move_in(
     let obs_epoch = i64_to_u64(epoch_i64, "lease_epoch")?;
     let move_state = MoveState::from_db_str(&move_state_str)?;
 
+    let coordinator_id = coordinator.coordinator_id();
     let meta = load_node_move_meta_conn(&tx, session_id_i64)?
         .ok_or(SessionMoveError::Kernel(MoveKernelError::TxMismatch))?;
     if meta.role != NodeRole::Destination
         || meta.local_node_id != coord_rec.dest_node_id
         || meta.active_tx_id != Some(tx_id.as_u64())
         || meta.peer_node_id != Some(coord_rec.source_node_id)
+        || !coordinator_ids_compatible(meta.coordinator_id.as_deref(), Some(coordinator_id))
     {
         return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
     }
@@ -184,10 +187,14 @@ pub fn commit_dest_move_in(
         ));
     }
 
-    check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id)?;
+    check_tx_not_completed_or_superseded_conn(&tx, session_id, tx_id, Some(coordinator_id))?;
 
-    let (staged_rev, staged_digest) =
-        compute_session_snapshot_from_conn(&tx, session_id, SnapshotVersion::CURRENT)?;
+    let (staged_rev, staged_digest) = compute_session_snapshot_from_conn(
+        &tx,
+        session_id,
+        SnapshotVersion::CURRENT,
+        meta.blob_scope_grants.as_ref(),
+    )?;
     if staged_rev != coord_rec.expected_revision {
         return Err(SessionMoveError::RevisionMismatch {
             session_id,
@@ -198,7 +205,12 @@ pub fn commit_dest_move_in(
     // A commit decided by an older build cannot be aborted, so refusing its outdated digest would
     // leave the session without a writable copy. Verify the staged rows against it.
     if staged_digest != coord_rec.snapshot_digest
-        && !has_outdated_snapshot_digest(&tx, session_id, &coord_rec.snapshot_digest)?
+        && !has_outdated_snapshot_digest(
+            &tx,
+            session_id,
+            &coord_rec.snapshot_digest,
+            meta.blob_scope_grants.as_ref(),
+        )?
     {
         return Err(SessionMoveError::DigestMismatch {
             context: format!("commit_dest verification for session {session_id}"),
@@ -285,7 +297,14 @@ pub fn commit_dest_move_in(
         ));
     }
 
-    record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::Committed)?;
+    bind_node_meta_coordinator_if_missing_tx(&tx, session_id_i64, coordinator_id)?;
+    record_node_tx_outcome_tx(
+        &tx,
+        session_id,
+        coordinator_id,
+        tx_id,
+        RecordedTxOutcome::Committed,
+    )?;
 
     tx.commit().map_err(sqlite_err)?;
     drop(conn);
@@ -333,6 +352,7 @@ pub fn finalize_source_moved_out(
     }
     coordinator.ensure_not_superseded_by_newer_commit(tx_id, session_id)?;
 
+    let coordinator_id = coordinator.coordinator_id();
     let dst_obs = inspect_node_session_state(dest, session_id, false)?.ok_or(
         SessionMoveError::Kernel(MoveKernelError::InvalidPhaseTransition),
     )?;
@@ -342,6 +362,7 @@ pub fn finalize_source_moved_out(
     if dst_meta.role != NodeRole::Destination
         || dst_meta.local_node_id != coord_rec.dest_node_id
         || dst_meta.active_tx_id != Some(tx_id.as_u64())
+        || !coordinator_ids_compatible(dst_meta.coordinator_id.as_deref(), Some(coordinator_id))
     {
         return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
     }
@@ -376,6 +397,7 @@ pub fn finalize_source_moved_out(
         || src_meta.local_node_id != coord_rec.source_node_id
         || src_meta.active_tx_id != Some(tx_id.as_u64())
         || src_meta.peer_node_id != Some(coord_rec.dest_node_id)
+        || !coordinator_ids_compatible(src_meta.coordinator_id.as_deref(), Some(coordinator_id))
     {
         return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
     }
@@ -459,7 +481,14 @@ pub fn finalize_source_moved_out(
         if changed != 1 {
             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
         }
-        record_node_tx_outcome_tx(&tx, session_id, tx_id, RecordedTxOutcome::MovedOut)?;
+        bind_node_meta_coordinator_if_missing_tx(&tx, session_id_i64, coordinator_id)?;
+        record_node_tx_outcome_tx(
+            &tx,
+            session_id,
+            coordinator_id,
+            tx_id,
+            RecordedTxOutcome::MovedOut,
+        )?;
     }
 
     tx.commit().map_err(sqlite_err)?;
