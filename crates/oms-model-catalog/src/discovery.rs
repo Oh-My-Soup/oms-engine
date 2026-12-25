@@ -14,8 +14,10 @@ use oms_provider_openai::{
 };
 use oms_security_runtime::LiveEpochFence;
 use serde_json::{Map, Value};
+use url::Url;
 
 use crate::{
+    bundled::normalize_provider_id,
     compat_presets::find_openai_compat_preset,
     credentials::{
         ResolvedApiKey, ResolvedProfileMetadata, register_brokered_profile,
@@ -393,27 +395,42 @@ where
     };
 
     let preset = find_openai_compat_preset(provider_id);
-    let raw_base_url = provider_val
-        .get("baseUrl")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| preset.as_ref().map(|entry| entry.base_url))
-        .ok_or_else(|| {
-            OpenAiError::InvalidConfig(format!(
-                "provider `{provider_id}` in models.yml is missing a non-empty `baseUrl`"
-            ))
-        })?;
+    let raw_base_url = match provider_val.get("baseUrl") {
+        None | Some(Value::Null) => {
+            preset.as_ref().map(|entry| entry.base_url).ok_or_else(|| {
+                OpenAiError::InvalidConfig(format!(
+                    "provider `{provider_id}` in models.yml is missing a non-empty `baseUrl`"
+                ))
+            })?
+        }
+        Some(Value::String(raw_url)) => {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() {
+                return Err(OpenAiError::InvalidConfig(format!(
+                    "provider `{provider_id}` in models.yml `baseUrl` must not be empty"
+                )));
+            }
+            trimmed
+        }
+        Some(_) => {
+            return Err(OpenAiError::InvalidConfig(format!(
+                "provider `{provider_id}` in models.yml `baseUrl` must be a string"
+            )));
+        }
+    };
     let validated_base_url = validate_catalog_base_url(provider_id, raw_base_url)
         .map_err(|error| OpenAiError::InvalidConfig(error.to_string()))?;
     let base_url = validated_base_url.as_str();
 
-    let api_str = model_val
-        .get("api")
-        .and_then(Value::as_str)
-        .or_else(|| provider_val.get("api").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let provider_api_str = parse_optional_api_str(
+        &format!("provider `{provider_id}`"),
+        provider_val.get("api"),
+    )?;
+    let model_api_str = parse_optional_api_str(
+        &format!("model `{provider_id}/{model_id}`"),
+        model_val.get("api"),
+    )?;
+    let api_str = model_api_str.or(provider_api_str);
 
     let api_kind = parse_api_kind(api_str, base_url)?;
     let endpoint_url = match api_kind {
@@ -493,12 +510,17 @@ where
     let explicit_api = env_lookup("OMS_OPENAI_API")
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let api_kind = parse_api_kind(
-        explicit_api.as_deref(),
-        explicit_base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_ENV_OPENAI_BASE_URL),
-    )?;
+    let is_codex_provider = normalize_provider_id(&provider_id) == "openai-codex";
+    let api_kind = if explicit_api.is_none() && is_codex_provider {
+        OpenAiApiKind::CodexResponses
+    } else {
+        parse_api_kind(
+            explicit_api.as_deref(),
+            explicit_base_url
+                .as_deref()
+                .unwrap_or(DEFAULT_ENV_OPENAI_BASE_URL),
+        )?
+    };
     let base_url = explicit_base_url.unwrap_or_else(|| match api_kind {
         OpenAiApiKind::CodexResponses => DEFAULT_CODEX_BASE_URL.to_owned(),
         OpenAiApiKind::ChatCompletions | OpenAiApiKind::Responses => {
@@ -513,7 +535,12 @@ where
         OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(&base_url),
     };
 
-    let is_official_openai = base_url.contains("api.openai.com");
+    let is_official_openai = Url::parse(&base_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+    });
     let compat = if is_official_openai {
         ChatCompletionsCompat::strict_openai().with_supports_reasoning_effort(true)
     } else {
@@ -538,6 +565,28 @@ where
         ResolvedApiKey::secret(api_key),
         epochs,
     )
+}
+
+fn parse_optional_api_str<'a>(
+    scope: &str,
+    raw: Option<&'a Value>,
+) -> Result<Option<&'a str>, OpenAiError> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw_api)) => {
+            let trimmed = raw_api.trim();
+            if trimmed.is_empty() {
+                Err(OpenAiError::InvalidConfig(format!(
+                    "{scope} `api` must be a non-empty string"
+                )))
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(_) => Err(OpenAiError::InvalidConfig(format!(
+            "{scope} `api` must be a non-empty string"
+        ))),
+    }
 }
 
 fn parse_strict_positive_u64_value(

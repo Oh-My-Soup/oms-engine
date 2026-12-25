@@ -62,7 +62,9 @@ pub use effort::{
     gemini_25_thinking_budget, supported_efforts_for_model,
 };
 pub use error::CatalogError;
-pub use multi_api::{CatalogApiKind, CustomCatalogEntry};
+pub use multi_api::{
+    CatalogApiKind, CustomCatalogEntry, redact_url_for_debug, validate_catalog_base_url,
+};
 pub use presets::{
     MAX_MODEL_PRESETS, MAX_PRESETS_FILE_BYTES, ModelPresetRegistry, ResolvedModelPreset,
 };

@@ -95,6 +95,11 @@ pub fn compute_crate_tcb_digest(crate_dir: &Path) -> Result<String, ProfileBuild
 
 /// Perform a full source-tree Merkle SHA-256 & compile-time execution boundary audit on `crate_dir`.
 pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildError> {
+    // Strip trailing separators and `.` segments so POSIX §4.13 trailing-slash resolution cannot
+    // dereference a symlinked crate root (`<symlink>/` or `<symlink>/.`).
+    let normalized_dir: PathBuf = crate_dir.components().collect();
+    let crate_dir = normalized_dir.as_path();
+
     // 1. Reject store archive filenames immediately (before/regardless of extraction).
     if has_store_archive_suffix(crate_dir) {
         return Err(
@@ -111,7 +116,7 @@ pub fn audit_crate_tcb(crate_dir: &Path) -> Result<CrateTcbAudit, ProfileBuildEr
         Ok(meta) => meta,
         Err(error) => return Err(ProfileBuildError::io(crate_dir, error)),
     };
-    if dir_meta.file_type().is_symlink() {
+    if dir_meta.file_type().is_symlink() || fs::read_link(crate_dir).is_ok() {
         return Err(ProfileBuildError::SymlinkRejected {
             path: crate_dir.to_path_buf(),
         });

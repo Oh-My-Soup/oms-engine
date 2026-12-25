@@ -238,11 +238,16 @@ pub(crate) fn split_model_and_effort(
 }
 
 pub(crate) fn infer_default_thinking_effort(model_val: &Value) -> String {
-    let reasoning = model_val
-        .get("reasoning")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !reasoning {
+    let explicit_reasoning = model_val.get("reasoning").and_then(Value::as_bool);
+    if explicit_reasoning == Some(false) {
+        return "none".to_owned();
+    }
+    let efforts_val = model_val
+        .pointer("/thinking/efforts")
+        .or_else(|| model_val.get("thinkingEfforts"))
+        .and_then(Value::as_array);
+    let has_non_empty_efforts = efforts_val.is_some_and(|arr| !arr.is_empty());
+    if !explicit_reasoning.unwrap_or(false) && !has_non_empty_efforts {
         return "none".to_owned();
     }
     if let Some(default_effort) = model_val
@@ -254,16 +259,18 @@ pub(crate) fn infer_default_thinking_effort(model_val: &Value) -> String {
     {
         return default_effort.to_ascii_lowercase();
     }
-    if let Some(efforts) = model_val
-        .pointer("/thinking/efforts")
-        .and_then(Value::as_array)
-    {
-        let strs: Vec<&str> = efforts.iter().filter_map(Value::as_str).collect();
-        if strs.contains(&"high") {
+    if let Some(efforts) = efforts_val {
+        let strs: Vec<&str> = efforts
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect();
+        if strs.iter().any(|value| value.eq_ignore_ascii_case("high")) {
             return "high".to_owned();
         }
         if let Some(last) = strs.last() {
-            return (*last).to_owned();
+            return last.to_ascii_lowercase();
         }
     }
     "high".to_owned()

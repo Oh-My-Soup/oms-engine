@@ -104,8 +104,8 @@ fn main() -> ExitCode {
 async fn dispatch(cli: Cli) -> CliResult<()> {
     let json_output = cli.json;
     match cli.command {
-        None => cmd_tui(TuiArgs::default()).await,
-        Some(Commands::Tui(args)) => cmd_tui(args).await,
+        None => Box::pin(cmd_tui(TuiArgs::default())).await,
+        Some(Commands::Tui(args)) => Box::pin(cmd_tui(args)).await,
         Some(Commands::Store { command }) => dispatch_store(&command, json_output).await,
         Some(Commands::Profile { command }) => match command {
             ProfileCommands::Show(args) => profile_commands::show(

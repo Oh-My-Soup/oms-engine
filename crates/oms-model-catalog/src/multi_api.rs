@@ -11,9 +11,10 @@ use std::{
 
 use oms_provider_openai::{ChatCompletionsCompat, OpenAiApiKind, is_official_codex_endpoint};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use url::{Host, Url};
 
+pub(crate) use self::overrides::merge_model_override_json;
 use self::overrides::{apply_model_override_value, parse_catalog_model_from_value};
 use crate::{
     bundled::{CatalogModel, ModelCapabilities, bundled_catalog, normalize_provider_id},
@@ -164,16 +165,14 @@ impl fmt::Debug for CustomCatalogEntry {
     }
 }
 
-/// Validate a catalog `baseUrl` fail-closed (`CS-34`, `CS-54`):
+/// Validate a catalog `baseUrl` or endpoint override fail-closed (`CS-34`, `CS-54`):
 /// - Must parse as a valid absolute URL with a host and no fragment.
 /// - Must NOT embed userinfo (`username`/`password`).
+/// - Must NOT contain a query string.
 /// - Must use `https://`, except `http://` is permitted strictly for loopback hosts
 ///   (`localhost`, `127.0.0.0/8`, `::1`).
 /// - Must NOT target link-local, unspecified, multicast, broadcast, or cloud-metadata SSRF hosts.
-pub(crate) fn validate_catalog_base_url(
-    provider_id: &str,
-    raw_url: &str,
-) -> Result<String, CatalogError> {
+pub fn validate_catalog_base_url(provider_id: &str, raw_url: &str) -> Result<String, CatalogError> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return Err(CatalogError::InvalidArgument(format!(
@@ -328,17 +327,21 @@ fn is_forbidden_ssrf_ipv6(ip: Ipv6Addr) -> bool {
         let v4 = ipv4_from_segments(segments[6], segments[7]);
         return is_forbidden_ssrf_ipv4(v4);
     }
-    // NAT64 well-known (`64:ff9b::/96`) and local-use (`64:ff9b:1::/48`)
+    // NAT64 well-known (`64:ff9b::/96`, RFC 6052)
     let is_nat64_well_known = segments[0] == 0x0064
         && segments[1] == 0xff9b
         && segments[2] == 0
         && segments[3] == 0
         && segments[4] == 0
         && segments[5] == 0;
-    let is_nat64_local = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
-    if is_nat64_well_known || is_nat64_local {
+    if is_nat64_well_known {
         let v4 = ipv4_from_segments(segments[6], segments[7]);
         return is_forbidden_ssrf_ipv4(v4) || v4.is_loopback();
+    }
+    // NAT64 local-use (`64:ff9b:1::/48`, RFC 8215): non-globally-routable local translation
+    // prefix allowing arbitrary RFC 6052 `/48`, `/56`, `/64`, and `/96` embedded-IPv4 layouts.
+    if segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001 {
+        return true;
     }
     // 6to4 (`2002::/16`)
     if segments[0] == 0x2002 {
@@ -368,7 +371,9 @@ fn is_azure_openai_url(raw_url: &str) -> bool {
         })
 }
 
-fn redact_url_for_debug(raw: &str) -> String {
+/// Redact embedded credentials, query parameters, and fragments from a URL before printing it in
+/// `Debug` output or diagnostics.
+pub fn redact_url_for_debug(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(mut url) => {
             if (!url.username().is_empty() || url.password().is_some())
@@ -683,111 +688,6 @@ impl ModelCatalog {
             .ok_or_else(|| CatalogError::ModelNotFound {
                 selector: raw.to_owned(),
             })
-    }
-}
-
-pub(crate) fn merge_model_override_json(
-    base_model: &Value,
-    provider_val: &Value,
-    model_id: &str,
-) -> Result<Value, oms_provider_openai::OpenAiError> {
-    overrides::validate_model_json_value(model_id, base_model)
-        .map_err(|error| oms_provider_openai::OpenAiError::InvalidConfig(error.to_string()))?;
-
-    let overrides_map = match provider_val.get("modelOverrides") {
-        None | Some(Value::Null) => return Ok(base_model.clone()),
-        Some(Value::Object(map)) => map,
-        Some(_) => {
-            return Err(oms_provider_openai::OpenAiError::InvalidConfig(
-                "`modelOverrides` must be a mapping".to_owned(),
-            ));
-        }
-    };
-    let aliases: Vec<&str> = base_model
-        .get("aliases")
-        .and_then(Value::as_array)
-        .map_or_default(|items| items.iter().filter_map(Value::as_str).collect());
-
-    let mut matching_overrides: Vec<&Map<String, Value>> = Vec::new();
-    for (key, val) in overrides_map {
-        let trimmed = key.trim();
-        let matches = trimmed.eq_ignore_ascii_case(model_id)
-            || aliases
-                .iter()
-                .any(|alias| alias.trim().eq_ignore_ascii_case(trimmed));
-        if !matches {
-            continue;
-        }
-        let Some(override_obj) = val.as_object() else {
-            return Err(oms_provider_openai::OpenAiError::InvalidConfig(format!(
-                "modelOverrides.`{trimmed}` must be a mapping"
-            )));
-        };
-        overrides::validate_model_json_value(trimmed, val)
-            .map_err(|error| oms_provider_openai::OpenAiError::InvalidConfig(error.to_string()))?;
-        matching_overrides.push(override_obj);
-    }
-    if matching_overrides.is_empty() {
-        return Ok(base_model.clone());
-    }
-
-    let mut merged = match base_model {
-        Value::Object(map) => map.clone(),
-        _ => {
-            return Err(oms_provider_openai::OpenAiError::InvalidConfig(format!(
-                "model `{model_id}` entry must be a mapping"
-            )));
-        }
-    };
-    for override_obj in matching_overrides {
-        for (key, value) in override_obj {
-            if matches!(key.as_str(), "compat" | "cost" | "pricing") {
-                if value.is_null() {
-                    merged.insert(key.clone(), Value::Null);
-                    continue;
-                }
-                let Some(ov_sub) = value.as_object() else {
-                    return Err(oms_provider_openai::OpenAiError::InvalidConfig(format!(
-                        "model override `{key}` for `{model_id}` must be a mapping"
-                    )));
-                };
-                let mut sub_map = merged
-                    .get(key)
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                for (sub_key, sub_val) in ov_sub {
-                    sub_map.insert(sub_key.clone(), sub_val.clone());
-                }
-                merged.insert(key.clone(), Value::Object(sub_map));
-            } else {
-                if let Some(sibling) = paired_model_alias_key(key.as_str()) {
-                    if value.is_null() && merged.contains_key(sibling) {
-                        continue;
-                    }
-                    merged.remove(sibling);
-                }
-                merged.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    let result = Value::Object(merged);
-    overrides::validate_model_json_value(model_id, &result)
-        .map_err(|error| oms_provider_openai::OpenAiError::InvalidConfig(error.to_string()))?;
-    Ok(result)
-}
-
-fn paired_model_alias_key(key: &str) -> Option<&'static str> {
-    match key {
-        "contextWindow" => Some("context_window_tokens"),
-        "context_window_tokens" => Some("contextWindow"),
-        "maxTokens" => Some("max_output_tokens"),
-        "max_output_tokens" => Some("maxTokens"),
-        "toolUse" => Some("tool_use"),
-        "tool_use" => Some("toolUse"),
-        "cachePersistence" => Some("cache_persistence"),
-        "cache_persistence" => Some("cachePersistence"),
-        _ => None,
     }
 }
 

@@ -10,7 +10,10 @@ use oms_contracts::ArtifactDigest;
 use oms_platform_fs_safe::ConfinedRoot;
 use serde::{Deserialize, Serialize};
 
-use super::bundle::{AssembleOptions, AssembledProfileReport, assemble_profile_bundle_with_kind};
+use super::{
+    bundle::{AssembleOptions, AssembledProfileReport, assemble_profile_bundle_with_kind},
+    output_files::strip_trailing_separators,
+};
 use crate::{
     attestation::{TcbBuildAttestation, canonical_json_bytes},
     error::ProfileBuildError,
@@ -342,15 +345,16 @@ pub fn assemble_operational_runtime_profile(
     output_dir: &Path,
     options: &AssembleOptions,
 ) -> Result<OperationalProfileReport, ProfileBuildError> {
+    let clean_output_dir = strip_trailing_separators(output_dir);
     let assembled = assemble_profile_bundle_with_kind(
         profile,
         opt_in,
-        output_dir,
+        &clean_output_dir,
         ProfileBuildKind::OperationalRuntime,
         options,
     )?;
-    let manifest_path = output_dir.join(OPERATIONAL_MANIFEST_FILENAME);
-    let root = ConfinedRoot::open(output_dir).map_err(|error| ProfileBuildError::Io {
+    let manifest_path = clean_output_dir.join(OPERATIONAL_MANIFEST_FILENAME);
+    let root = ConfinedRoot::open(&clean_output_dir).map_err(|error| ProfileBuildError::Io {
         path: output_dir.to_path_buf(),
         reason: format!("failed to confine output directory: {error}"),
     })?;

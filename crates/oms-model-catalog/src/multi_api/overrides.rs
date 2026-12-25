@@ -224,6 +224,8 @@ pub(super) fn apply_model_override_value(
 
     let mut thinking_efforts_override: Option<Vec<String>> = None;
     let mut thinking_default_override: Option<String> = None;
+    let mut has_nested_thinking_efforts = false;
+    let mut has_nested_thinking_default = false;
 
     if let Some(thinking_val) = obj.get("thinking") {
         if !thinking_val.is_null() {
@@ -243,12 +245,14 @@ pub(super) fn apply_model_override_value(
                         }
                     }
                     "efforts" => {
+                        has_nested_thinking_efforts = true;
                         if !tval.is_null() {
                             thinking_efforts_override =
                                 Some(parse_string_list_lower("thinking.efforts", tval)?);
                         }
                     }
                     "default" => {
+                        has_nested_thinking_default = true;
                         if !tval.is_null() {
                             let Some(eff) =
                                 tval.as_str().map(str::trim).filter(|val| !val.is_empty())
@@ -276,6 +280,12 @@ pub(super) fn apply_model_override_value(
             thinking_efforts_override =
                 Some(parse_string_list_lower("thinkingEfforts", efforts_val)?);
         }
+        if has_nested_thinking_efforts {
+            return Err(CatalogError::InvalidArgument(
+                "model fields `thinking.efforts` and `thinkingEfforts` cannot both be specified"
+                    .to_owned(),
+            ));
+        }
     }
     if let Some(efforts) = thinking_efforts_override {
         model.thinking_efforts = efforts;
@@ -296,6 +306,12 @@ pub(super) fn apply_model_override_value(
                 ));
             };
             thinking_default_override = Some(eff.to_ascii_lowercase());
+        }
+        if has_nested_thinking_default {
+            return Err(CatalogError::InvalidArgument(
+                "model fields `thinking.default` and `defaultThinkingEffort` cannot both be specified"
+                    .to_owned(),
+            ));
         }
     }
     if let Some(default_effort) = thinking_default_override {
@@ -332,14 +348,29 @@ pub(super) fn apply_model_override_value(
         }
     }
 
-    if let Some(cost_val) = obj.get("cost") {
-        if !cost_val.is_null() {
-            apply_pricing_override(&mut model.pricing, cost_val)?;
+    match (obj.get("cost"), obj.get("pricing")) {
+        (None, None) => {}
+        (Some(cost_val), None) => {
+            if !cost_val.is_null() {
+                apply_pricing_override(&mut model.pricing, cost_val)?;
+            }
         }
-    }
-    if let Some(pricing_val) = obj.get("pricing") {
-        if !pricing_val.is_null() {
-            apply_pricing_override(&mut model.pricing, pricing_val)?;
+        (None, Some(pricing_val)) => {
+            if !pricing_val.is_null() {
+                apply_pricing_override(&mut model.pricing, pricing_val)?;
+            }
+        }
+        (Some(cost_val), Some(pricing_val)) => {
+            let mut probe = model.pricing;
+            if !cost_val.is_null() {
+                apply_pricing_override(&mut probe, cost_val)?;
+            }
+            if !pricing_val.is_null() {
+                apply_pricing_override(&mut probe, pricing_val)?;
+            }
+            return Err(CatalogError::InvalidArgument(
+                "model fields `cost` and `pricing` cannot both be specified".to_owned(),
+            ));
         }
     }
     Ok(())
@@ -394,7 +425,8 @@ fn parse_string_list_lower(field: &str, value: &Value) -> Result<Vec<String>, Ca
 }
 
 /// Merge a partial or full `cost` / `pricing` override object onto `pricing` without wiping
-/// untouched fields, failing closed on unknown keys or non-numeric values (`CS-33`, `CS-34`).
+/// untouched fields, failing closed on unknown keys, duplicate sub-aliases, or non-numeric
+/// values (`CS-33`, `CS-34`).
 fn apply_pricing_override(pricing: &mut ModelPricing, value: &Value) -> Result<(), CatalogError> {
     let Some(obj) = value.as_object() else {
         return Err(CatalogError::InvalidArgument(
@@ -402,19 +434,30 @@ fn apply_pricing_override(pricing: &mut ModelPricing, value: &Value) -> Result<(
         ));
     };
     let mut updated = *pricing;
+    let mut seen_input: Option<&str> = None;
+    let mut seen_output: Option<&str> = None;
+    let mut seen_cache_read: Option<&str> = None;
+    let mut seen_cache_write: Option<&str> = None;
+    let mut seen_long_ctx_threshold: Option<&str> = None;
+    let mut seen_long_ctx_multiplier: Option<&str> = None;
+
     for (key, val) in obj {
         match key.as_str() {
             "input" | "input_usd_per_mtok" | "inputUsdPerMtok" => {
                 updated.input_usd_per_mtok = parse_finite_f64(key, val)?;
+                record_unique_pricing_alias(&mut seen_input, key)?;
             }
             "output" | "output_usd_per_mtok" | "outputUsdPerMtok" => {
                 updated.output_usd_per_mtok = parse_finite_f64(key, val)?;
+                record_unique_pricing_alias(&mut seen_output, key)?;
             }
             "cacheRead" | "cache_read" | "cache_read_usd_per_mtok" | "cacheReadUsdPerMtok" => {
                 updated.cache_read_usd_per_mtok = parse_finite_f64(key, val)?;
+                record_unique_pricing_alias(&mut seen_cache_read, key)?;
             }
             "cacheWrite" | "cache_write" | "cache_write_usd_per_mtok" | "cacheWriteUsdPerMtok" => {
                 updated.cache_write_usd_per_mtok = parse_finite_f64(key, val)?;
+                record_unique_pricing_alias(&mut seen_cache_write, key)?;
             }
             "longContextThreshold" | "long_context_threshold" => {
                 updated.long_context_threshold = if val.is_null() {
@@ -427,6 +470,7 @@ fn apply_pricing_override(pricing: &mut ModelPricing, value: &Value) -> Result<(
                     })?;
                     Some(threshold)
                 };
+                record_unique_pricing_alias(&mut seen_long_ctx_threshold, key)?;
             }
             "longContextMultiplier" | "long_context_multiplier" => {
                 updated.long_context_multiplier = if val.is_null() {
@@ -434,6 +478,7 @@ fn apply_pricing_override(pricing: &mut ModelPricing, value: &Value) -> Result<(
                 } else {
                     Some(parse_finite_f64(key, val)?)
                 };
+                record_unique_pricing_alias(&mut seen_long_ctx_multiplier, key)?;
             }
             unknown => {
                 return Err(CatalogError::InvalidArgument(format!(
@@ -444,6 +489,19 @@ fn apply_pricing_override(pricing: &mut ModelPricing, value: &Value) -> Result<(
     }
     updated.validate()?;
     *pricing = updated;
+    Ok(())
+}
+
+fn record_unique_pricing_alias<'a>(
+    slot: &mut Option<&'a str>,
+    key: &'a str,
+) -> Result<(), CatalogError> {
+    if let Some(prev) = *slot {
+        return Err(CatalogError::InvalidArgument(format!(
+            "pricing fields `{prev}` and `{key}` cannot both be specified"
+        )));
+    }
+    *slot = Some(key);
     Ok(())
 }
 
@@ -459,4 +517,206 @@ fn parse_finite_f64(field: &str, val: &Value) -> Result<f64, CatalogError> {
         )));
     }
     Ok(num)
+}
+
+pub(crate) fn merge_model_override_json(
+    base_model: &Value,
+    provider_val: &Value,
+    model_id: &str,
+) -> Result<Value, oms_provider_openai::OpenAiError> {
+    validate_model_json_value(model_id, base_model)
+        .map_err(|error| oms_provider_openai::OpenAiError::InvalidConfig(error.to_string()))?;
+
+    let overrides_map = match provider_val.get("modelOverrides") {
+        None | Some(Value::Null) => return Ok(base_model.clone()),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            return Err(oms_provider_openai::OpenAiError::InvalidConfig(
+                "`modelOverrides` must be a mapping".to_owned(),
+            ));
+        }
+    };
+    let aliases: Vec<&str> = base_model
+        .get("aliases")
+        .and_then(Value::as_array)
+        .map_or_default(|items| items.iter().filter_map(Value::as_str).collect());
+
+    let mut matching_overrides: Vec<&Map<String, Value>> = Vec::new();
+    for (key, val) in overrides_map {
+        let trimmed = key.trim();
+        let matches = trimmed.eq_ignore_ascii_case(model_id)
+            || aliases
+                .iter()
+                .any(|alias| alias.trim().eq_ignore_ascii_case(trimmed));
+        if !matches {
+            continue;
+        }
+        let Some(override_obj) = val.as_object() else {
+            return Err(oms_provider_openai::OpenAiError::InvalidConfig(format!(
+                "modelOverrides.`{trimmed}` must be a mapping"
+            )));
+        };
+        validate_model_json_value(trimmed, val)
+            .map_err(|error| oms_provider_openai::OpenAiError::InvalidConfig(error.to_string()))?;
+        matching_overrides.push(override_obj);
+    }
+    if matching_overrides.is_empty() {
+        return Ok(base_model.clone());
+    }
+
+    let mut merged = match base_model {
+        Value::Object(map) => map.clone(),
+        _ => {
+            return Err(oms_provider_openai::OpenAiError::InvalidConfig(format!(
+                "model `{model_id}` entry must be a mapping"
+            )));
+        }
+    };
+    for override_obj in matching_overrides {
+        for (key, value) in override_obj {
+            // Top-level `null` preserves the base model's value, matching `catalog_models()`.
+            if value.is_null() {
+                continue;
+            }
+            match key.as_str() {
+                "compat" => {
+                    let Some(ov_sub) = value.as_object() else {
+                        return Err(oms_provider_openai::OpenAiError::InvalidConfig(format!(
+                            "model override `compat` for `{model_id}` must be a mapping"
+                        )));
+                    };
+                    let mut sub_map = merged
+                        .get("compat")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (sub_key, sub_val) in ov_sub {
+                        sub_map.insert(sub_key.clone(), sub_val.clone());
+                    }
+                    merged.insert("compat".to_owned(), Value::Object(sub_map));
+                }
+                "cost" | "pricing" => {
+                    let Some(ov_sub) = value.as_object() else {
+                        return Err(oms_provider_openai::OpenAiError::InvalidConfig(format!(
+                            "model override `{key}` for `{model_id}` must be a mapping"
+                        )));
+                    };
+                    let existing_cost = merged.remove("cost");
+                    let existing_pricing = merged.remove("pricing");
+                    let mut sub_map = existing_cost
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .or_else(|| existing_pricing.as_ref().and_then(Value::as_object))
+                        .cloned()
+                        .unwrap_or_default();
+                    for (sub_key, sub_val) in ov_sub {
+                        for sibling in pricing_alias_group(sub_key.as_str()) {
+                            sub_map.remove(*sibling);
+                        }
+                        sub_map.insert(sub_key.clone(), sub_val.clone());
+                    }
+                    merged.insert(key.clone(), Value::Object(sub_map));
+                }
+                "thinking" => {
+                    let Some(ov_sub) = value.as_object() else {
+                        return Err(oms_provider_openai::OpenAiError::InvalidConfig(format!(
+                            "model override `thinking` for `{model_id}` must be a mapping"
+                        )));
+                    };
+                    let mut sub_map = merged
+                        .get("thinking")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (sub_key, sub_val) in ov_sub {
+                        if sub_val.is_null() {
+                            continue;
+                        }
+                        if sub_key == "efforts" {
+                            merged.remove("thinkingEfforts");
+                        } else if sub_key == "default" {
+                            merged.remove("defaultThinkingEffort");
+                        }
+                        sub_map.insert(sub_key.clone(), sub_val.clone());
+                    }
+                    merged.insert("thinking".to_owned(), Value::Object(sub_map));
+                }
+                "thinkingEfforts" => {
+                    remove_nested_thinking_key(&mut merged, "efforts");
+                    merged.insert(key.clone(), value.clone());
+                }
+                "defaultThinkingEffort" => {
+                    remove_nested_thinking_key(&mut merged, "default");
+                    merged.insert(key.clone(), value.clone());
+                }
+                _ => {
+                    if let Some(sibling) = paired_model_alias_key(key.as_str()) {
+                        merged.remove(sibling);
+                    }
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    let result = Value::Object(merged);
+    validate_model_json_value(model_id, &result)
+        .map_err(|error| oms_provider_openai::OpenAiError::InvalidConfig(error.to_string()))?;
+    Ok(result)
+}
+
+fn remove_nested_thinking_key(merged: &mut Map<String, Value>, nested_key: &str) {
+    let should_remove_thinking = match merged.get_mut("thinking") {
+        Some(Value::Object(thinking_map)) => {
+            thinking_map.remove(nested_key);
+            thinking_map.is_empty()
+        }
+        _ => false,
+    };
+    if should_remove_thinking {
+        merged.remove("thinking");
+    }
+}
+
+fn paired_model_alias_key(key: &str) -> Option<&'static str> {
+    match key {
+        "contextWindow" => Some("context_window_tokens"),
+        "context_window_tokens" => Some("contextWindow"),
+        "maxTokens" => Some("max_output_tokens"),
+        "max_output_tokens" => Some("maxTokens"),
+        "toolUse" => Some("tool_use"),
+        "tool_use" => Some("toolUse"),
+        "cachePersistence" => Some("cache_persistence"),
+        "cache_persistence" => Some("cachePersistence"),
+        _ => None,
+    }
+}
+
+fn pricing_alias_group(key: &str) -> &'static [&'static str] {
+    match key {
+        "input" | "input_usd_per_mtok" | "inputUsdPerMtok" => {
+            &["input", "input_usd_per_mtok", "inputUsdPerMtok"]
+        }
+        "output" | "output_usd_per_mtok" | "outputUsdPerMtok" => {
+            &["output", "output_usd_per_mtok", "outputUsdPerMtok"]
+        }
+        "cacheRead" | "cache_read" | "cache_read_usd_per_mtok" | "cacheReadUsdPerMtok" => &[
+            "cacheRead",
+            "cache_read",
+            "cache_read_usd_per_mtok",
+            "cacheReadUsdPerMtok",
+        ],
+        "cacheWrite" | "cache_write" | "cache_write_usd_per_mtok" | "cacheWriteUsdPerMtok" => &[
+            "cacheWrite",
+            "cache_write",
+            "cache_write_usd_per_mtok",
+            "cacheWriteUsdPerMtok",
+        ],
+        "longContextThreshold" | "long_context_threshold" => {
+            &["longContextThreshold", "long_context_threshold"]
+        }
+        "longContextMultiplier" | "long_context_multiplier" => {
+            &["longContextMultiplier", "long_context_multiplier"]
+        }
+        _ => &[],
+    }
 }

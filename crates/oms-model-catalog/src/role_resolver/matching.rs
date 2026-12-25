@@ -54,20 +54,27 @@ pub(super) fn split_openrouter_upstream_pin(
     let Some((before, after)) = raw.rsplit_once('@') else {
         return Ok((raw, None));
     };
+    let trimmed_before = before.trim();
     let upstream = after.trim();
-    // Preserve Vertex revision suffixes (`claude-sonnet-4-6@default` or `@20251001`) when not OpenRouter.
-    let lowered_before = before.to_ascii_lowercase();
-    let is_vertex_revision = (lowered_before.starts_with("vertex/")
-        || lowered_before.starts_with("google-vertex/"))
-        && (upstream.eq_ignore_ascii_case("default")
-            || (upstream.len() == 8 && upstream.bytes().all(|byte| byte.is_ascii_digit())));
-    if is_vertex_revision {
+    if trimmed_before.is_empty() {
         return Ok((raw, None));
     }
 
-    if before.trim().is_empty() {
-        return Ok((raw, None));
+    // Preserve Vertex revision suffixes (`@default` or `@YYYYMMDD`) for canonical/aliased Vertex
+    // providers (`vertex/`, `google-vertex/`, `vertex-ai/`, `vertexai/`) and bare Vertex model IDs
+    // (unless the selector explicitly carries an OpenRouter route suffix such as `:nitro`).
+    let is_vertex_revision_tag = upstream.eq_ignore_ascii_case("default")
+        || (upstream.len() == 8 && upstream.bytes().all(|byte| byte.is_ascii_digit()));
+    if is_vertex_revision_tag {
+        let is_vertex_context = match trimmed_before.split_once('/') {
+            Some((prov_raw, _)) => normalize_provider_id(prov_raw) == "vertex",
+            None => split_openrouter_route_suffix(trimmed_before).1.is_none(),
+        };
+        if is_vertex_context {
+            return Ok((raw, None));
+        }
     }
+
     if upstream.is_empty()
         || upstream.len() > MAX_UPSTREAM_PIN_LEN
         || !upstream
@@ -78,7 +85,7 @@ pub(super) fn split_openrouter_upstream_pin(
             "invalid upstream pin `@{upstream}` in model selector"
         )));
     }
-    Ok((before.trim(), Some(upstream.to_ascii_lowercase())))
+    Ok((trimmed_before, Some(upstream.to_ascii_lowercase())))
 }
 
 pub(super) fn split_thinking_suffix(raw: &str) -> (&str, Option<String>) {

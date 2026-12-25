@@ -3,12 +3,15 @@
 //! changes (`[P0-06]`).
 
 use std::{
-    path::Path,
-    sync::{Arc, Mutex},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use oms_platform_user::private;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::{
     bundled::{CatalogModel, bundled_catalog_fingerprint, normalize_provider_id},
@@ -22,6 +25,13 @@ pub const DEFAULT_MODEL_CACHE_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
 pub const MAX_CACHED_MODELS_PER_PROVIDER: usize = 2_048;
 
 const META_KEY_BUNDLED_FINGERPRINT: &str = "bundled_catalog_fingerprint";
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const BUSY_PAUSE: Duration = Duration::from_millis(5);
+const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
+
+/// Serialized process lock guarding private cache file creation so closing a file descriptor
+/// never drops POSIX locks held by a concurrent SQLite handle in the same process.
+static CREATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// SQLite-backed `models.db` cache for dynamically discovered provider models.
 ///
@@ -64,30 +74,29 @@ impl ModelCacheDb {
         bundled_fingerprint: &str,
     ) -> Result<Self, CatalogError> {
         validate_cache_args(ttl_ms, bundled_fingerprint)?;
-        let path = path.as_ref();
-        prepare_private_cache_file(path)?;
+        let raw_path = path.as_ref();
+        let path = prepare_private_cache_file(raw_path)?;
 
         let conn = Connection::open_with_flags(
-            path,
+            &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(sqlite_err)?;
 
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(sqlite_err)?;
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(sqlite_err)?;
+        let mode = enable_wal(&conn).map_err(sqlite_err)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(CatalogError::CacheDb(format!(
+                "failed to enable WAL mode for model cache database; got `{mode}`"
+            )));
+        }
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")
+            .map_err(sqlite_err)?;
 
         let cache = Self::init_connection(conn, ttl_ms, bundled_fingerprint.to_owned())?;
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "best-effort post-open permission hardening on models.db"
-        )]
-        let _ = private::restrict_existing(path);
+        harden_sqlite_sidecars(&path)?;
         Ok(cache)
     }
 
@@ -378,37 +387,139 @@ fn validate_cache_args(ttl_ms: u64, bundled_fingerprint: &str) -> Result<(), Cat
     Ok(())
 }
 
-fn prepare_private_cache_file(path: &Path) -> Result<(), CatalogError> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(CatalogError::InvalidArgument(format!(
-                "refusing to open symlinked model cache `{}`",
-                path.display()
-            )));
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+fn has_trailing_separator(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy();
+    raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\'))
+}
+
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn check_optional_regular_sqlite_path(path: &Path, label: &str) -> Result<bool, CatalogError> {
+    let inspect_path = strip_trailing_separators(path);
+    match std::fs::symlink_metadata(&inspect_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || std::fs::read_link(&inspect_path).is_ok() {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "refusing symlinked {label} `{}`",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(CatalogError::InvalidArgument(format!(
+                    "refusing non-regular {label} `{}`",
+                    path.display()
+                )));
+            }
+            Ok(true)
         }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(CatalogError::Io(error)),
     }
-    if let Some(parent) = path.parent() {
+}
+
+fn prepare_private_cache_file(raw_path: &Path) -> Result<PathBuf, CatalogError> {
+    let inspect_path = strip_trailing_separators(raw_path);
+    if inspect_path.as_os_str().is_empty() {
+        return Err(CatalogError::InvalidArgument(
+            "model cache database path must not be empty".to_owned(),
+        ));
+    }
+
+    if let Some(parent) = inspect_path.parent() {
         if !parent.as_os_str().is_empty() {
-            match std::fs::symlink_metadata(parent) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(CatalogError::InvalidArgument(format!(
-                        "refusing model cache inside symlinked directory `{}`",
-                        parent.display()
-                    )));
+            let inspect_parent = strip_trailing_separators(parent);
+            match std::fs::symlink_metadata(&inspect_parent) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || std::fs::read_link(&inspect_parent).is_ok()
+                    {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "refusing model cache inside symlinked directory `{}`",
+                            parent.display()
+                        )));
+                    }
+                    if !meta.is_dir() {
+                        return Err(CatalogError::InvalidArgument(format!(
+                            "model cache parent path `{}` is not a directory",
+                            parent.display()
+                        )));
+                    }
                 }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    private::create_dir_all(parent)?;
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    private::create_dir_all(&inspect_parent)?;
                 }
                 Err(error) => return Err(CatalogError::Io(error)),
             }
+            private::check_owner_only(&inspect_parent).map_err(|error| {
+                CatalogError::InvalidArgument(format!(
+                    "untrusted model cache directory `{}`: {error}",
+                    inspect_parent.display()
+                ))
+            })?;
         }
     }
-    match private::create_new_file(path) {
-        Ok(_file) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+
+    let _exists = check_optional_regular_sqlite_path(&inspect_path, "model cache database")?;
+    if has_trailing_separator(raw_path) {
+        return Err(CatalogError::InvalidArgument(format!(
+            "refusing non-regular model cache database path `{}` with trailing separator",
+            raw_path.display()
+        )));
+    }
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        let sidecar = sidecar_path(&inspect_path, suffix);
+        let _sidecar_exists =
+            check_optional_regular_sqlite_path(&sidecar, "model cache database sidecar")?;
+    }
+
+    let _guard = CREATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    match private::create_new_file(&inspect_path).map(drop) {
+        Ok(()) => Ok(inspect_path),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let _still_regular =
+                check_optional_regular_sqlite_path(&inspect_path, "model cache database")?;
+            Ok(inspect_path)
+        }
         Err(error) => Err(CatalogError::Io(error)),
     }
+}
+
+fn harden_sqlite_sidecars(path: &Path) -> Result<(), CatalogError> {
+    let _regular = check_optional_regular_sqlite_path(path, "model cache database")?;
+    private::restrict_existing(path)?;
+    for suffix in SQLITE_SIDECAR_SUFFIXES {
+        let sidecar = sidecar_path(path, suffix);
+        if check_optional_regular_sqlite_path(&sidecar, "model cache database sidecar")? {
+            private::restrict_existing(&sidecar)?;
+        }
+    }
+    Ok(())
+}
+
+fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
+    let start = Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
+            Err(error) if is_locked(&error) && start.elapsed() < BUSY_TIMEOUT => {
+                thread::sleep(BUSY_PAUSE);
+            }
+            switched => return switched,
+        }
+    }
+}
+
+fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 fn u64_to_i64(value: u64, field: &str) -> Result<i64, CatalogError> {

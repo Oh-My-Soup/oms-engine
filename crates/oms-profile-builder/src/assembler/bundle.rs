@@ -8,7 +8,10 @@ use std::{
 use ed25519_dalek::SigningKey;
 
 use super::{
-    binary_check::{BinaryVerifyContext, compile_and_verify_profile_binary},
+    binary_check::{
+        AuditedCrateExpectation, BinaryVerifyContext, GeneratedFileExpectation,
+        compile_and_verify_profile_binary,
+    },
     codegen::{CodegenModuleEntry, render_cargo_toml, render_main_rs},
     confined_artifact::validate_confined_artifact,
     operational::{
@@ -17,8 +20,8 @@ use super::{
         WorkspaceCargoProfileSpec,
     },
     output_files::{
-        canonicalize_rejecting_symlink, ensure_dir_not_symlink, write_file_rejecting_symlink,
-        write_readonly_artifact_rejecting_symlink,
+        canonicalize_rejecting_symlink, ensure_dir_not_symlink, strip_trailing_separators,
+        write_file_rejecting_symlink, write_readonly_artifact_rejecting_symlink,
     },
     toolchain::query_rustc_version,
 };
@@ -33,7 +36,7 @@ use crate::{
         PROFILE_SCHEMA_VERSION, ProfileBuildKind, ProfileSpec, ProfileTransport,
         RegistrationAdapterKind,
     },
-    tcb_audit::audit_crate_tcb,
+    tcb_audit::{audit_crate_tcb, sha256_hex},
 };
 
 /// Configuration options for [`assemble_profile_bundle`].
@@ -170,8 +173,29 @@ pub fn assemble_profile_bundle_with_kind(
     let (oms_contracts_dir, oms_contracts_sha) =
         audit_core_tcb_crate(&contracts_crates_dir, "oms-contracts")?;
     let (oms_sdk_dir, oms_sdk_sha) = audit_core_tcb_crate(&contracts_crates_dir, "oms-sdk")?;
-    let (_oms_kernel_dir, verus_kernel_tree_sha256) =
+    let (oms_kernel_dir, verus_kernel_tree_sha256) =
         audit_core_tcb_crate(&engine_crates_dir, "oms-kernel")?;
+
+    let mut audited_crates: Vec<AuditedCrateExpectation> = vec![
+        AuditedCrateExpectation {
+            module_id: "core/oms-contracts".to_owned(),
+            crate_name: "oms-contracts".to_owned(),
+            source_dir: oms_contracts_dir.clone(),
+            expected_tree_sha256: oms_contracts_sha.clone(),
+        },
+        AuditedCrateExpectation {
+            module_id: "core/oms-sdk".to_owned(),
+            crate_name: "oms-sdk".to_owned(),
+            source_dir: oms_sdk_dir.clone(),
+            expected_tree_sha256: oms_sdk_sha.clone(),
+        },
+        AuditedCrateExpectation {
+            module_id: "core/oms-kernel".to_owned(),
+            crate_name: "oms-kernel".to_owned(),
+            source_dir: oms_kernel_dir,
+            expected_tree_sha256: verus_kernel_tree_sha256.clone(),
+        },
+    ];
 
     let mut core_tcb_crates = BTreeMap::new();
     core_tcb_crates.insert("oms-contracts".to_owned(), oms_contracts_sha);
@@ -194,6 +218,12 @@ pub fn assemble_profile_bundle_with_kind(
     if profile.link_oms_runtime {
         let (oms_runtime_dir, oms_runtime_sha) =
             audit_core_tcb_crate(&engine_crates_dir, "oms-runtime")?;
+        audited_crates.push(AuditedCrateExpectation {
+            module_id: "core/oms-runtime".to_owned(),
+            crate_name: "oms-runtime".to_owned(),
+            source_dir: oms_runtime_dir.clone(),
+            expected_tree_sha256: oms_runtime_sha.clone(),
+        });
         core_tcb_crates.insert("oms-runtime".to_owned(), oms_runtime_sha);
         cargo_path_deps.insert("oms-runtime".to_owned(), oms_runtime_dir);
         logical_dep_coords.insert(
@@ -211,6 +241,12 @@ pub fn assemble_profile_bundle_with_kind(
             "oms-daemon",
         ] {
             let (crate_dir, crate_sha) = audit_core_tcb_crate(&engine_crates_dir, crate_name)?;
+            audited_crates.push(AuditedCrateExpectation {
+                module_id: format!("core/{crate_name}"),
+                crate_name: crate_name.to_owned(),
+                source_dir: crate_dir.clone(),
+                expected_tree_sha256: crate_sha.clone(),
+            });
             core_tcb_crates.insert(crate_name.to_owned(), crate_sha);
             cargo_path_deps.insert(crate_name.to_owned(), crate_dir);
             logical_dep_coords.insert(
@@ -249,12 +285,21 @@ pub fn assemble_profile_bundle_with_kind(
                         )));
                     }
                 } else {
-                    cargo_path_deps.insert(verified.audit.crate_name.clone(), canonical_crate_dir);
+                    cargo_path_deps.insert(
+                        verified.audit.crate_name.clone(),
+                        canonical_crate_dir.clone(),
+                    );
                     logical_dep_coords.insert(
                         verified.audit.crate_name.clone(),
                         format!("static-module/{}", verified.audit.crate_name),
                     );
                 }
+                audited_crates.push(AuditedCrateExpectation {
+                    module_id: module.module_id.clone(),
+                    crate_name: verified.audit.crate_name.clone(),
+                    source_dir: canonical_crate_dir,
+                    expected_tree_sha256: verified.audit.tree_sha256.clone(),
+                });
                 linked_static_crate_idents
                     .insert(verified.audit.crate_name.clone(), crate_ident.clone());
 
@@ -369,12 +414,18 @@ pub fn assemble_profile_bundle_with_kind(
                     )));
                 }
             } else {
-                cargo_path_deps.insert("oms-model-catalog".to_owned(), catalog_dir);
+                cargo_path_deps.insert("oms-model-catalog".to_owned(), catalog_dir.clone());
                 logical_dep_coords.insert(
                     "oms-model-catalog".to_owned(),
                     "oms-engine/crates/oms-model-catalog".to_owned(),
                 );
             }
+            audited_crates.push(AuditedCrateExpectation {
+                module_id: "core/oms-model-catalog".to_owned(),
+                crate_name: "oms-model-catalog".to_owned(),
+                source_dir: catalog_dir,
+                expected_tree_sha256: catalog_sha.clone(),
+            });
             core_tcb_crates.insert("oms-model-catalog".to_owned(), catalog_sha);
             linked_operational_crate_idents.push("oms_model_catalog".to_owned());
         }
@@ -473,18 +524,43 @@ pub fn assemble_profile_bundle_with_kind(
         &attestation.attestation_sha256,
     )?;
 
-    // 6. Emit files cleanly into `output_dir` (rejecting symlinked output directories/files).
+    // 6. Emit files cleanly into `output_dir` (rejecting symlinked output directories/files,
+    //    including POSIX trailing-slash paths such as `<symlink>/`).
     ensure_dir_not_symlink(output_dir)?;
-    let src_dir = output_dir.join("src");
+    let clean_output_dir = strip_trailing_separators(output_dir);
+    let src_dir = clean_output_dir.join("src");
     ensure_dir_not_symlink(&src_dir)?;
 
-    let cargo_toml_path = output_dir.join("Cargo.toml");
+    let cargo_toml_path = clean_output_dir.join("Cargo.toml");
     let main_rs_path = src_dir.join("main.rs");
-    let attestation_path = output_dir.join("TCB_BUILD_ATTESTATION.json");
+    let attestation_path = clean_output_dir.join("TCB_BUILD_ATTESTATION.json");
+
+    let mut generated_files = vec![
+        GeneratedFileExpectation {
+            label: "TCB_BUILD_ATTESTATION.json".to_owned(),
+            path: attestation_path.clone(),
+            expected_sha256: sha256_hex(attestation_json.as_bytes()),
+        },
+        GeneratedFileExpectation {
+            label: "Cargo.toml".to_owned(),
+            path: cargo_toml_path.clone(),
+            expected_sha256: sha256_hex(cargo_toml_text.as_bytes()),
+        },
+        GeneratedFileExpectation {
+            label: "src/main.rs".to_owned(),
+            path: main_rs_path.clone(),
+            expected_sha256: sha256_hex(main_rs_text.as_bytes()),
+        },
+    ];
 
     write_file_rejecting_symlink(&attestation_path, attestation_json.as_bytes())?;
     if let Some(manifest_json) = operational_manifest_json {
-        let manifest_path = output_dir.join(OPERATIONAL_MANIFEST_FILENAME);
+        let manifest_path = clean_output_dir.join(OPERATIONAL_MANIFEST_FILENAME);
+        generated_files.push(GeneratedFileExpectation {
+            label: OPERATIONAL_MANIFEST_FILENAME.to_owned(),
+            path: manifest_path.clone(),
+            expected_sha256: sha256_hex(manifest_json.as_bytes()),
+        });
         write_file_rejecting_symlink(&manifest_path, manifest_json.as_bytes())?;
     }
     write_file_rejecting_symlink(&cargo_toml_path, cargo_toml_text.as_bytes())?;
@@ -492,10 +568,10 @@ pub fn assemble_profile_bundle_with_kind(
 
     let mut bundled_artifact_paths = Vec::with_capacity(staged_artifacts.len());
     if !staged_artifacts.is_empty() {
-        let base_bundle_dir = output_dir.join("bundled_artifacts");
+        let base_bundle_dir = clean_output_dir.join("bundled_artifacts");
         ensure_dir_not_symlink(&base_bundle_dir)?;
         for artifact in &staged_artifacts {
-            let dest_path = output_dir.join(&artifact.rel_path);
+            let dest_path = clean_output_dir.join(&artifact.rel_path);
             if let Some(parent) = dest_path.parent() {
                 ensure_dir_not_symlink(parent)?;
             }
@@ -508,17 +584,20 @@ pub fn assemble_profile_bundle_with_kind(
         }
     }
 
-    // 7. Optionally compile the generated binary crate and verify `--print-attestation`,
-    //    `--list-modules`, `--describe`, and `--print-runtime-manifest`.
+    // 7. Optionally compile the generated binary crate, re-verify all audited TCB source trees
+    //    and generated files against TOCTOU mutation before and after `cargo build`, and verify
+    //    `--print-attestation`, `--list-modules`, `--describe`, and `--print-runtime-manifest`.
     let compiled_binary_path = if options.compile_binary {
         let bin_path = compile_and_verify_profile_binary(&BinaryVerifyContext {
             profile,
             build_kind,
             cargo_toml_path: &cargo_toml_path,
-            output_dir,
+            output_dir: &clean_output_dir,
             expected_attestation: &attestation,
             expected_operational_manifest: operational_manifest.as_ref(),
             expected_entries: &codegen_entries,
+            audited_crates: &audited_crates,
+            generated_files: &generated_files,
             options,
         })?;
         Some(bin_path)
@@ -527,7 +606,7 @@ pub fn assemble_profile_bundle_with_kind(
     };
 
     Ok(AssembledProfileReport {
-        output_dir: output_dir.to_path_buf(),
+        output_dir: clean_output_dir,
         cargo_toml_path,
         main_rs_path,
         attestation_path,

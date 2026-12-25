@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use oms_contracts::{CapabilitySpec, NetworkProtocol, RedirectPolicy, SecretHandleId, SessionId};
-use oms_model_catalog::LoadedLiveModelProfile;
+use oms_model_catalog::{LoadedLiveModelProfile, redact_url_for_debug, validate_catalog_base_url};
 use oms_provider_openai::{
     AnyOpenAiProvider, CodexResponsesProvider, OpenAiApiKind, OpenAiChatCompletionsProvider,
     OpenAiResponsesProvider, ThinkingCallback, resolve_chat_completions_endpoint,
@@ -44,11 +44,9 @@ pub(crate) fn apply_catalog_overrides(
         return Ok(());
     }
 
-    let base_candidate = if let Some(explicit) = endpoint_override
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        explicit.to_owned()
+    let base_candidate = if let Some(explicit) = endpoint_override {
+        validate_catalog_base_url(&loaded.profile.provider_id, explicit)
+            .map_err(|error| format!("invalid --endpoint override: {error}"))?
     } else {
         let trimmed = loaded.profile.endpoint_url.trim().trim_end_matches('/');
         trimmed
@@ -67,7 +65,10 @@ pub(crate) fn apply_catalog_overrides(
 
     if resolved_url != loaded.profile.endpoint_url {
         loaded.retarget_endpoint(&resolved_url).map_err(|error| {
-            format!("failed to use overridden endpoint `{resolved_url}`: {error}")
+            format!(
+                "failed to use overridden endpoint `{}`: {error}",
+                redact_url_for_debug(&resolved_url)
+            )
         })?;
     }
 
@@ -80,10 +81,18 @@ pub(crate) fn provider_capabilities(
     endpoint_url: &str,
     secret_handle: &SecretHandleId,
 ) -> CliResult<Vec<CapabilitySpec>> {
-    let parsed = Url::parse(endpoint_url)
-        .map_err(|error| format!("invalid provider endpoint URL `{endpoint_url}`: {error}"))?;
-    let origin = canonical_origin(&parsed)
-        .map_err(|error| format!("invalid provider endpoint origin `{endpoint_url}`: {error}"))?;
+    let parsed = Url::parse(endpoint_url).map_err(|error| {
+        format!(
+            "invalid provider endpoint URL `{}`: {error}",
+            redact_url_for_debug(endpoint_url)
+        )
+    })?;
+    let origin = canonical_origin(&parsed).map_err(|error| {
+        format!(
+            "invalid provider endpoint origin `{}`: {error}",
+            redact_url_for_debug(endpoint_url)
+        )
+    })?;
     Ok(vec![
         CapabilitySpec::NetworkConnect {
             origin: origin.clone(),
@@ -267,5 +276,39 @@ mod tests {
             loaded.profile.endpoint_url,
             "https://proxy.example.com/backend-api/v1/responses"
         );
+    }
+
+    #[test]
+    fn catalog_endpoint_override_blocks_ssrf_and_redacts_secrets_in_errors() {
+        let mut loaded = load_live_model_from_yaml_strs(
+            Some("modelRoles:\n  default: local/mock\n"),
+            "providers:\n  local:\n    baseUrl: \"http://127.0.0.1:1/v1\"\n    api: openai-completions\n    apiKey: \"sk-override-test\"\n    models:\n      - id: mock\n",
+            None,
+            None,
+        )
+        .unwrap();
+        let original = loaded.profile.endpoint_url.clone();
+
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "http://api.example.com/v1",
+            "https://u:secretpass-cli@api.example.com/v1",
+            "https://api.example.com/v1?api_key=sk-query-cli",
+        ] {
+            let err = apply_catalog_overrides(&mut loaded, Some(bad), None)
+                .expect_err("unsafe CLI --endpoint override must fail closed");
+            assert!(!err.contains("secretpass-cli"), "leaked password: {err}");
+            assert!(!err.contains("sk-query-cli"), "leaked query secret: {err}");
+            assert_eq!(loaded.profile.endpoint_url, original);
+        }
+
+        let cap_err = provider_capabilities(
+            "https://u:secretpass-cli@api.example.com/v1?api_key=sk-query-cli",
+            &loaded.profile.secret_handle,
+        )
+        .expect_err("userinfo endpoint must fail closed in provider_capabilities");
+        assert!(!cap_err.contains("secretpass-cli"), "{cap_err}");
+        assert!(!cap_err.contains("sk-query-cli"), "{cap_err}");
     }
 }

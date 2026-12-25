@@ -883,3 +883,242 @@ providers:
     assert_eq!(loaded.profile.context_window_tokens, 256_000);
     assert_eq!(loaded.profile.max_output_tokens, 16_384);
 }
+
+#[test]
+fn model_overrides_honor_default_thinking_effort_deep_merge_thinking_preserve_null_and_reject_alias_duplicates()
+ {
+    // 1. Overriding a curated preset reasoning model via `defaultThinkingEffort` updates
+    //    `profile.thinking_effort` in the live loader just like `catalog_models()`.
+    let deepseek_override_yaml = r#"
+providers:
+  deepseek:
+    apiKey: "sk-0123456789"
+    modelOverrides:
+      deepseek-reasoner:
+        defaultThinkingEffort: low
+"#;
+    let ds_cat = ModelCatalog::parse_yaml(None, deepseek_override_yaml).unwrap();
+    let ds_entry = ds_cat
+        .resolve_catalog_entry(Some("deepseek/deepseek-reasoner"))
+        .unwrap();
+    assert_eq!(
+        ds_entry.model.default_thinking_effort.as_deref(),
+        Some("low")
+    );
+    let ds_loaded = load_live_model_from_yaml_strs(
+        None,
+        deepseek_override_yaml,
+        Some("deepseek/deepseek-reasoner"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ds_loaded.profile.thinking_effort, "low");
+
+    // 2. `thinkingEfforts` without explicit `reasoning: true` still infers reasoning effort.
+    let efforts_only_yaml = r#"
+providers:
+  own:
+    baseUrl: https://own.example/v1
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+        thinkingEfforts: [low, medium]
+"#;
+    let efforts_loaded =
+        load_live_model_from_yaml_strs(None, efforts_only_yaml, Some("own/m1"), None).unwrap();
+    assert_eq!(efforts_loaded.profile.thinking_effort, "medium");
+
+    // 3. Duplicate/conflicting alias pairs for thinking, cost/pricing, and pricing sub-aliases
+    //    must fail closed in BOTH `catalog_models()` and `load_live_model_from_yaml_strs()`.
+    for (label, fields_yaml) in [
+        (
+            "thinking_efforts_duplicate",
+            "thinking:\n          efforts: [low]\n        thinkingEfforts: [high]",
+        ),
+        (
+            "thinking_default_duplicate",
+            "thinking:\n          default: low\n        defaultThinkingEffort: high",
+        ),
+        (
+            "cost_and_pricing_duplicate",
+            "cost:\n          input: 1.0\n        pricing:\n          input: 2.0",
+        ),
+        (
+            "cost_null_and_pricing_duplicate",
+            "cost: null\n        pricing:\n          input: 2.0",
+        ),
+        (
+            "pricing_input_subalias_duplicate",
+            "cost:\n          input: 2.0\n          input_usd_per_mtok: 10.0",
+        ),
+        (
+            "pricing_output_subalias_duplicate",
+            "cost:\n          output: 2.0\n          outputUsdPerMtok: 10.0",
+        ),
+        (
+            "pricing_cache_read_subalias_duplicate",
+            "cost:\n          cacheRead: 0.1\n          cache_read_usd_per_mtok: 0.5",
+        ),
+        (
+            "pricing_cache_write_subalias_duplicate",
+            "cost:\n          cacheWrite: 0.2\n          cache_write: 0.6",
+        ),
+        (
+            "pricing_long_ctx_threshold_subalias_duplicate",
+            "cost:\n          longContextThreshold: 100000\n          long_context_threshold: 200000",
+        ),
+        (
+            "pricing_long_ctx_multiplier_subalias_duplicate",
+            "cost:\n          longContextMultiplier: 1.5\n          long_context_multiplier: 2.0",
+        ),
+    ] {
+        let model_yaml = format!(
+            "providers:\n  own:\n    baseUrl: https://own.example/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: m1\n        {fields_yaml}\n"
+        );
+        assert!(
+            ModelCatalog::parse_yaml(None, &model_yaml)
+                .unwrap()
+                .catalog_models()
+                .is_err(),
+            "{label}: catalog_models() must reject duplicate aliases"
+        );
+        assert!(
+            load_live_model_from_yaml_strs(None, &model_yaml, Some("own/m1"), None).is_err(),
+            "{label}: live loader must reject duplicate aliases"
+        );
+    }
+
+    // 4. Merging `{ cost: { input: 2.0 } }` over `{ cost: { input_usd_per_mtok: 10.0 } }` (and
+    //    `pricing` over `cost`) clears the replaced sibling key instead of reverting via
+    //    alphabetical BTreeMap order or triggering a false duplicate-alias rejection.
+    let pricing_merge_yaml = r#"
+providers:
+  own:
+    baseUrl: https://own.example/v1
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+        cost:
+          input_usd_per_mtok: 10.0
+          output_usd_per_mtok: 30.0
+    modelOverrides:
+      m1:
+        cost:
+          input: 2.0
+"#;
+    let pricing_cat = ModelCatalog::parse_yaml(None, pricing_merge_yaml).unwrap();
+    let pricing_entry = pricing_cat.resolve_catalog_entry(Some("own/m1")).unwrap();
+    assert!((pricing_entry.model.pricing.input_usd_per_mtok - 2.0).abs() < 1e-9);
+    assert!((pricing_entry.model.pricing.output_usd_per_mtok - 30.0).abs() < 1e-9);
+    load_live_model_from_yaml_strs(None, pricing_merge_yaml, Some("own/m1"), None)
+        .expect("live loader clears replaced pricing sub-alias during merge");
+
+    let cross_pricing_yaml = r#"
+providers:
+  own:
+    baseUrl: https://own.example/v1
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+        cost:
+          input_usd_per_mtok: 10.0
+          output_usd_per_mtok: 30.0
+    modelOverrides:
+      m1:
+        pricing:
+          input: 4.0
+"#;
+    let cross_entry = ModelCatalog::parse_yaml(None, cross_pricing_yaml)
+        .unwrap()
+        .resolve_catalog_entry(Some("own/m1"))
+        .unwrap();
+    assert!((cross_entry.model.pricing.input_usd_per_mtok - 4.0).abs() < 1e-9);
+    assert!((cross_entry.model.pricing.output_usd_per_mtok - 30.0).abs() < 1e-9);
+    load_live_model_from_yaml_strs(None, cross_pricing_yaml, Some("own/m1"), None)
+        .expect("live loader merges pricing override onto base cost without alias collision");
+
+    // 5. `contextWindow: null` in `modelOverrides` preserves base `contextWindow: 500000`, and
+    //    `thinking: { default: low }` deep-merges to preserve `thinking.efforts`.
+    let null_and_thinking_merge_yaml = r#"
+providers:
+  own:
+    baseUrl: https://own.example/v1
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+        contextWindow: 500000
+        maxTokens: 32000
+        thinking:
+          efforts: [low, medium]
+          default: medium
+    modelOverrides:
+      m1:
+        contextWindow: null
+        thinking:
+          default: low
+"#;
+    let nt_entry = ModelCatalog::parse_yaml(None, null_and_thinking_merge_yaml)
+        .unwrap()
+        .resolve_catalog_entry(Some("own/m1"))
+        .unwrap();
+    assert_eq!(nt_entry.model.context_window_tokens, 500_000);
+    assert_eq!(nt_entry.model.thinking_efforts, vec!["low", "medium"]);
+    assert_eq!(
+        nt_entry.model.default_thinking_effort.as_deref(),
+        Some("low")
+    );
+
+    let nt_loaded =
+        load_live_model_from_yaml_strs(None, null_and_thinking_merge_yaml, Some("own/m1"), None)
+            .unwrap();
+    assert_eq!(nt_loaded.profile.context_window_tokens, 500_000);
+    assert_eq!(nt_loaded.profile.thinking_effort, "low");
+
+    // Deep-merging `thinking: { mode: adaptive }` preserves `thinking.efforts` so effort inference
+    // still sees the model as a reasoning model with `medium`.
+    let mode_only_yaml = r#"
+providers:
+  own:
+    baseUrl: https://own.example/v1
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+        thinking:
+          efforts: [low, medium]
+    modelOverrides:
+      m1:
+        thinking:
+          mode: adaptive
+"#;
+    let mode_loaded =
+        load_live_model_from_yaml_strs(None, mode_only_yaml, Some("own/m1"), None).unwrap();
+    assert_eq!(mode_loaded.profile.thinking_effort, "medium");
+}
+
+#[test]
+fn nat64_local_use_prefix_rejects_all_rfc6052_embedded_ipv4_layouts() {
+    for bad_url in [
+        // RFC 6052 /48 encoding of 169.254.169.254 with non-link-local suffix 0101:0101
+        "https://[64:ff9b:1:a9fe:a9:fe00:0101:0101]/v1",
+        // RFC 6052 /56 encoding of 169.254.169.254 with non-link-local suffix 0101:0101
+        "https://[64:ff9b:1:00a9:00fe:a9fe:0101:0101]/v1",
+        // RFC 6052 /64 encoding of 169.254.169.254 with non-link-local suffix
+        "https://[64:ff9b:1:0000:00a9:fea9:fe00:0101]/v1",
+        // RFC 6052 /96 encoding inside RFC 8215 local-use prefix
+        "https://[64:ff9b:1::169.254.169.254]/v1",
+        "https://[64:ff9b:1::1.1.1.1]/v1",
+    ] {
+        assert!(
+            oms_model_catalog::validate_catalog_base_url("custom", bad_url).is_err(),
+            "validate_catalog_base_url must reject RFC 8215 NAT64 local-use URL `{bad_url}`"
+        );
+        let yaml = format!(
+            "providers:\n  custom:\n    baseUrl: \"{bad_url}\"\n    models:\n      - id: m1\n"
+        );
+        let parsed = ModelCatalog::parse_yaml(None, &yaml).unwrap();
+        assert!(
+            parsed.catalog_models().is_err(),
+            "catalog_models must reject RFC 8215 NAT64 local-use URL `{bad_url}`"
+        );
+    }
+}

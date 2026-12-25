@@ -469,3 +469,120 @@ fn operational_runtime_compiles_binary_and_verifies_print_runtime_manifest_end_t
     assert_eq!(printed_manifest, report.manifest);
     assert!(!printed_manifest.interactive_agent_loop);
 }
+
+#[cfg(unix)]
+#[test]
+fn trailing_slash_symlink_paths_are_rejected_for_output_dir_and_source_crates() {
+    use std::os::unix::fs::symlink;
+
+    use oms_profile_builder::{assemble_profile_bundle, audit_crate_tcb};
+
+    let scratch = TempDir::new().unwrap();
+    let real_out = scratch.path().join("real_out");
+    fs::create_dir_all(&real_out).unwrap();
+    let symlink_out = scratch.path().join("symlink_out");
+    symlink(&real_out, &symlink_out).unwrap();
+
+    let profile = operational_profile("symlink_guard", "oms_symlink_guard");
+    let opt_in = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "symlink_guard".to_owned(),
+        approved_by: "secops@oms.local".to_owned(),
+        approved_modules: Vec::new(),
+    };
+
+    for trailing in [
+        PathBuf::from(format!("{}/", symlink_out.display())),
+        PathBuf::from(format!("{}/.", symlink_out.display())),
+    ] {
+        let bundle_err =
+            assemble_profile_bundle(&profile, &opt_in, &trailing, &AssembleOptions::default())
+                .expect_err(
+                    "assemble_profile_bundle must reject trailing-slash symlink output_dir",
+                );
+        assert!(
+            matches!(bundle_err, ProfileBuildError::SymlinkRejected { .. }),
+            "expected SymlinkRejected for {}, got {bundle_err:?}",
+            trailing.display()
+        );
+
+        let ops_err = assemble_operational_runtime_profile(
+            &profile,
+            &opt_in,
+            &trailing,
+            &AssembleOptions::default(),
+        )
+        .expect_err(
+            "assemble_operational_runtime_profile must reject trailing-slash symlink output_dir",
+        );
+        assert!(
+            matches!(ops_err, ProfileBuildError::SymlinkRejected { .. }),
+            "expected SymlinkRejected for {}, got {ops_err:?}",
+            trailing.display()
+        );
+        assert!(
+            fs::read_dir(&real_out).unwrap().next().is_none(),
+            "symlink target directory must remain completely empty"
+        );
+    }
+
+    // Symlinked `source_path` with trailing `/` must fail closed in both `audit_crate_tcb` and
+    // profile assembly.
+    let real_crate = scratch.path().join("real_crate");
+    fs::create_dir_all(real_crate.join("src")).unwrap();
+    fs::write(
+        real_crate.join("Cargo.toml"),
+        "[package]\nname = \"real_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(real_crate.join("src/lib.rs"), "#![forbid(unsafe_code)]\n").unwrap();
+    let digest = compute_crate_tcb_digest(&real_crate).unwrap();
+
+    let symlink_crate = scratch.path().join("symlink_crate");
+    symlink(&real_crate, &symlink_crate).unwrap();
+    let symlink_crate_trailing = PathBuf::from(format!("{}/", symlink_crate.display()));
+
+    let audit_err = audit_crate_tcb(&symlink_crate_trailing)
+        .expect_err("audit_crate_tcb must reject trailing-slash symlink crate");
+    assert!(matches!(
+        audit_err,
+        ProfileBuildError::SymlinkRejected { .. }
+    ));
+
+    let mut static_profile = operational_profile("symlink_crate_prof", "oms_symlink_crate_prof");
+    static_profile.tools.push(ProfileModuleSpec {
+        module_id: "oms/symlink-tool".to_owned(),
+        crate_name: Some("real_crate".to_owned()),
+        source_path: symlink_crate_trailing,
+        transport: ProfileTransport::TrustedStatic,
+        expected_tree_sha256: digest.clone(),
+        rust_constructor_expr: None,
+        registration_adapter: RegistrationAdapterKind::CrateLink,
+    });
+    let static_opt_in = TcbOptInManifest {
+        opt_in_schema_version: TCB_OPT_IN_SCHEMA_VERSION.to_owned(),
+        profile_name: "symlink_crate_prof".to_owned(),
+        approved_by: "secops@oms.local".to_owned(),
+        approved_modules: vec![TcbApprovalEntry {
+            profile_name: None,
+            module_id: "oms/symlink-tool".to_owned(),
+            crate_name: "real_crate".to_owned(),
+            approved_tree_sha256: digest,
+            allow_build_script: false,
+            build_script_sha256: None,
+            allow_proc_macro: false,
+            allow_unsafe_in_tcb: false,
+            approved_constructor_expr: None,
+            justification: None,
+        }],
+    };
+    let good_out = scratch.path().join("good_out");
+    let asm_err = assemble_profile_bundle(
+        &static_profile,
+        &static_opt_in,
+        &good_out,
+        &AssembleOptions::default(),
+    )
+    .expect_err("profile assembly must reject trailing-slash symlink source_path");
+    assert!(matches!(asm_err, ProfileBuildError::SymlinkRejected { .. }));
+}

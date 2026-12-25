@@ -14,7 +14,7 @@ use url::Url;
 
 use crate::{
     compat_presets::find_openai_compat_preset,
-    multi_api::is_loopback_url,
+    multi_api::{is_loopback_url, validate_catalog_base_url},
     profile::{LoadedLiveModelProfile, ResolvedLiveModelProfile},
 };
 
@@ -236,10 +236,10 @@ pub(crate) fn bound_secret_entry(
     endpoint_url: &str,
     api_key: String,
 ) -> Result<BrokerSecretEntry, OpenAiError> {
-    let parsed_url = Url::parse(endpoint_url).map_err(|error| {
-        OpenAiError::InvalidConfig(format!(
-            "invalid resolved endpoint URL `{endpoint_url}`: {error}"
-        ))
+    let validated_url = validate_catalog_base_url(&profile.provider_id, endpoint_url)
+        .map_err(|error| OpenAiError::InvalidConfig(error.to_string()))?;
+    let parsed_url = Url::parse(&validated_url).map_err(|error| {
+        OpenAiError::InvalidConfig(format!("invalid resolved endpoint URL: {error}"))
     })?;
     let origin = canonical_origin(&parsed_url)?;
     let entry = BrokerSecretEntry::new(
