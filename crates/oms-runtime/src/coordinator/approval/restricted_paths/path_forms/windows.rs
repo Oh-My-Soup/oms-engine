@@ -116,6 +116,17 @@ fn unclear_unless_text<'a>(rest: &str) -> PathForm<'a> {
 
 fn is_text(path: &str) -> bool {
     path.contains(|character: char| character.is_control() || FORBIDDEN.contains(&character))
+        || has_question_punctuation(path)
+}
+
+/// A `?` followed by whitespace (such as `"what? secrets/key"`) is prose punctuation rather than a
+/// Windows wildcard path.
+fn has_question_punctuation(path: &str) -> bool {
+    path.match_indices('?').any(|(index, _)| {
+        path.get(index.saturating_add(1)..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(char::is_whitespace)
+    })
 }
 
 #[cfg(test)]
@@ -133,7 +144,11 @@ mod tests {
             "secrets/*",
             r"secrets\*.pem",
             r"secrets\?.key",
+            "s*/key.txt",
+            r"s?\key.txt",
+            r"?ecrets\key.txt",
             r"C:\Users\me\ws\secrets\*.txt",
+            r"C:\Users\me\ws\s*\key.txt",
             r"D:\keys\*",
             "/c/Users/me/ws/secrets/*",
         ] {
@@ -148,7 +163,13 @@ mod tests {
             PathForm::Unclear
         ));
 
-        for text in ["// see secrets/key", "a\nb/c", "x: y/z", "<a href=\"/b\">"] {
+        for text in [
+            "// see secrets/key",
+            "a\nb/c",
+            "what? secrets/key",
+            "x: y/z",
+            "<a href=\"/b\">",
+        ] {
             assert!(
                 matches!(plain_forms(text, Some(&root)), PathForm::NoPath),
                 "non-path text `{text}` should stay NoPath"
