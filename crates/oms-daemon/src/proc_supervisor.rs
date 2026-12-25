@@ -49,6 +49,9 @@ pub const MAX_SUPERVISED_UNITS: usize = 128;
 /// Hard upper bound on restart backoff duration (30 seconds).
 pub const MAX_RESTART_BACKOFF_MS: u64 = 30_000;
 
+/// Hard upper bound on readiness probe timeouts (1 hour, `CS-36`/`CS-37`).
+pub const MAX_READINESS_PROBE_TIMEOUT_MS: u64 = 3_600_000;
+
 /// Maximum byte length of a supervised `unit_id`.
 pub const MAX_UNIT_ID_LEN: usize = 64;
 
@@ -539,10 +542,10 @@ fn validate_unit_id(unit_id: &str) -> Result<(), DaemonError> {
 }
 
 fn validate_probe_timeout(timeout_ms: u64) -> Result<(), DaemonError> {
-    if timeout_ms == 0 {
-        return Err(DaemonError::InvalidArgument(
-            "readiness probe timeout_ms must be >= 1".to_owned(),
-        ));
+    if timeout_ms == 0 || timeout_ms > MAX_READINESS_PROBE_TIMEOUT_MS {
+        return Err(DaemonError::InvalidArgument(format!(
+            "readiness probe timeout_ms must be in 1..={MAX_READINESS_PROBE_TIMEOUT_MS}"
+        )));
     }
     Ok(())
 }

@@ -21,8 +21,8 @@ use tokio::{
 use crate::{
     error::DaemonError,
     proc_supervisor::{
-        MAX_SINGLE_LOG_LINE_BYTES, ProcUnitSpec, ProcUnitStatus, ReadinessProbe, UnitRuntimeState,
-        compile_bounded_regex, now_unix_ms,
+        MAX_READINESS_PROBE_TIMEOUT_MS, MAX_SINGLE_LOG_LINE_BYTES, ProcUnitSpec, ProcUnitStatus,
+        ReadinessProbe, UnitRuntimeState, compile_bounded_regex, now_unix_ms,
     },
 };
 
@@ -145,7 +145,9 @@ pub(crate) async fn supervise_unit_loop(
         ReadinessProbe::None => None,
         ReadinessProbe::TcpPort { timeout_ms, .. }
         | ReadinessProbe::LogRegex { timeout_ms, .. }
-        | ReadinessProbe::Both { timeout_ms, .. } => Some(*timeout_ms),
+        | ReadinessProbe::Both { timeout_ms, .. } => {
+            Some((*timeout_ms).clamp(1, MAX_READINESS_PROBE_TIMEOUT_MS))
+        }
     };
     let child_env = build_child_env(&spec);
     let mut attempt: u32 = 0;
@@ -231,6 +233,35 @@ pub(crate) async fn supervise_unit_loop(
             _ => None,
         };
 
+        #[cfg(unix)]
+        let event = tokio::select! {
+            biased;
+            () = wait_stop_signal(&mut stop_rx) => RunEvent::Stopped,
+            () = wait_readiness_deadline(probe_timeout_ms, ready_rx) => {
+                RunEvent::ReadinessTimedOut(probe_timeout_ms.unwrap_or(0))
+            }
+            waited = tree.wait() => {
+                RunEvent::Exited(waited.ok().and_then(|status| status.code()))
+            }
+        };
+
+        #[cfg(windows)]
+        let event = tokio::select! {
+            biased;
+            () = wait_stop_signal(&mut stop_rx) => RunEvent::Stopped,
+            () = wait_readiness_deadline(probe_timeout_ms, ready_rx) => {
+                RunEvent::ReadinessTimedOut(probe_timeout_ms.unwrap_or(0))
+            }
+            () = wait_leader_exit_windows(child_pid) => {
+                // Terminate the Job Object BEFORE reaping the leader so any surviving
+                // grandchildren are killed while GetExitCodeProcess still reports the leader's
+                // true exit code.
+                let code = tree.kill().await.ok().and_then(|status| status.code());
+                RunEvent::Exited(code)
+            }
+        };
+
+        #[cfg(not(any(unix, windows)))]
         let event = tokio::select! {
             biased;
             () = wait_stop_signal(&mut stop_rx) => RunEvent::Stopped,
@@ -275,6 +306,16 @@ pub(crate) async fn supervise_unit_loop(
                 return;
             }
             RunEvent::Exited(exit_code) => {
+                // Kill any grandchildren that outlived the exited unit leader before draining
+                // pipes so orphaned background helpers cannot linger or block log EOF.
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup of any surviving grandchildren in the exited process group"
+                    )]
+                    let _ = oms_confinement::kill_process_group(pid);
+                }
                 drain_or_abort_readers(stdout_task, stderr_task).await;
                 if *stop_rx.borrow() {
                     mark_unit_stopped(&state, exit_code);
@@ -433,10 +474,8 @@ fn spawn_tcp_probe(
     ready_tx: watch::Sender<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let deadline = Instant::now()
-            .checked_add(probe_timeout)
-            .unwrap_or_else(Instant::now);
-        while Instant::now() < deadline {
+        let started = Instant::now();
+        while started.elapsed() < probe_timeout {
             if *stop_rx.borrow() {
                 return;
             }
@@ -460,6 +499,16 @@ fn spawn_tcp_probe(
             }
         }
     })
+}
+
+#[cfg(windows)]
+async fn wait_leader_exit_windows(child_pid: Option<u32>) {
+    let Some(pid) = child_pid else {
+        return;
+    };
+    while oms_confinement::process_is_running(pid) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 async fn wait_stop_signal(stop_rx: &mut watch::Receiver<bool>) {

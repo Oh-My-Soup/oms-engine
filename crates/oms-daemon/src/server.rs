@@ -129,7 +129,7 @@ pub struct DaemonServerHandle {
     services: DaemonServices,
     shutdown_tx: watch::Sender<bool>,
     closed_rx: watch::Receiver<bool>,
-    accept_task: JoinHandle<()>,
+    accept_task: Option<JoinHandle<()>>,
 }
 
 impl DaemonServerHandle {
@@ -155,9 +155,23 @@ impl DaemonServerHandle {
         clippy::let_underscore_must_use,
         reason = "the accept loop may already have ended"
     )]
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = self.accept_task.await;
+        if let Some(task) = self.accept_task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for DaemonServerHandle {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "drop cannot propagate errors and the accept loop may already have exited"
+    )]
+    fn drop(&mut self) {
+        // Explicitly signal shutdown so dropping the handle stops the server even when
+        // `idle_watchdog` holds a cloned `shutdown_tx`.
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -286,7 +300,7 @@ impl DaemonServer {
             services,
             shutdown_tx,
             closed_rx,
-            accept_task,
+            accept_task: Some(accept_task),
         }
     }
 }

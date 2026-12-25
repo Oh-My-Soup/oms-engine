@@ -11,9 +11,12 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(not(windows))]
 use oms_confinement::ProcessTree;
 use oms_platform_user::{data_home, home_dir, private};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use tokio::process::Child;
 use tokio::{process::Command, sync::watch, task::JoinHandle, time::Instant};
 
 use crate::{
@@ -333,27 +336,25 @@ impl DaemonAutoSpawnBuilder {
         }
 
         let mut cmd = self.build_command()?;
-        let mut tree = ProcessTree::spawn(&mut cmd).map_err(|error| {
+        let mut child = AutoSpawnedDaemon::spawn(&mut cmd).map_err(|error| {
             DaemonError::Io(format!(
                 "failed to auto-spawn daemon `{}`: {error}",
                 self.config.executable.display()
             ))
         })?;
 
-        let deadline = Instant::now()
-            .checked_add(self.config.startup_timeout)
-            .unwrap_or_else(Instant::now);
-        while Instant::now() < deadline {
+        let started = Instant::now();
+        while started.elapsed() < self.config.startup_timeout {
             if let Ok(mut client) = DaemonClient::connect(&self.config.socket_path).await {
                 if client.ping().await.is_ok() {
-                    tree.detach().map_err(|error| {
+                    child.detach().map_err(|error| {
                         DaemonError::Io(format!("failed to detach auto-spawned daemon: {error}"))
                     })?;
                     return Ok(client);
                 }
             }
 
-            if let Some(exit_status) = tree.try_wait().map_err(|error| {
+            if let Some(exit_status) = child.try_wait().map_err(|error| {
                 DaemonError::Io(format!(
                     "failed to poll auto-spawned daemon status: {error}"
                 ))
@@ -373,12 +374,70 @@ impl DaemonAutoSpawnBuilder {
             tokio::time::sleep(AUTO_SPAWN_POLL_INTERVAL).await;
         }
 
-        let _killed = tree.kill().await;
+        let _killed = child.kill().await;
         Err(DaemonError::Io(format!(
             "auto-spawned daemon did not answer Ping on `{}` within {}ms",
             self.config.socket_path.display(),
             self.config.startup_timeout.as_millis()
         )))
+    }
+}
+
+/// Platform-native handle for an auto-spawned background daemon.
+///
+/// On Unix, wraps [`ProcessTree`] for process-group isolation and cleanup on startup timeout.
+/// On Windows, spawns directly via [`Command::spawn`] so `CREATE_NEW_PROCESS_GROUP |
+/// CREATE_NO_WINDOW` configured in [`DaemonAutoSpawnBuilder::build_command`] is preserved rather
+/// than overwritten by `ProcessTree::spawn`.
+struct AutoSpawnedDaemon {
+    #[cfg(not(windows))]
+    inner: ProcessTree,
+    #[cfg(windows)]
+    inner: Child,
+}
+
+impl AutoSpawnedDaemon {
+    fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                inner: ProcessTree::spawn(cmd)?,
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: cmd.spawn()?,
+            })
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.inner.try_wait()
+    }
+
+    fn detach(self) -> std::io::Result<()> {
+        #[cfg(not(windows))]
+        {
+            self.inner.detach()
+        }
+        #[cfg(windows)]
+        {
+            drop(self.inner);
+            Ok(())
+        }
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        #[cfg(not(windows))]
+        {
+            let _status = self.inner.kill().await?;
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            self.inner.kill().await
+        }
     }
 }
 

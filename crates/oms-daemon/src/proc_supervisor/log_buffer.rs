@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     fs::{File, OpenOptions},
     io::{ErrorKind, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use oms_platform_user::private;
@@ -170,7 +170,58 @@ fn verify_same_inode(_path: &Path, _file: &File) -> Result<(), DaemonError> {
     Ok(())
 }
 
+fn reject_ancestor_symlinks_and_parent_traversal(dir: &Path) -> Result<(), DaemonError> {
+    if dir.as_os_str().is_empty() {
+        return Err(DaemonError::InvalidArgument(
+            "unit log directory must not be empty".to_owned(),
+        ));
+    }
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(DaemonError::Io(format!(
+                "refusing parent traversal in unit log directory `{}`",
+                dir.display()
+            )));
+        }
+        prefix.push(component.as_os_str());
+        if matches!(component, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(DaemonError::Io(format!(
+                        "refusing to traverse symlinked ancestor `{}` for unit log directory `{}`",
+                        prefix.display(),
+                        dir.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(DaemonError::Io(format!(
+                        "unit log directory component `{}` is not a directory",
+                        prefix.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(DaemonError::Io(format!(
+                    "failed to inspect unit log ancestor `{}`: {error}",
+                    prefix.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ensure_non_symlink_dir(dir: &Path) -> Result<(), DaemonError> {
+    reject_ancestor_symlinks_and_parent_traversal(dir)?;
     let meta = std::fs::symlink_metadata(dir).map_err(|error| {
         DaemonError::Io(format!(
             "failed to inspect log directory `{}`: {error}",
@@ -250,12 +301,14 @@ impl RotatingLogBuffer {
         let max_file_bytes = (clamped_total / 2).max(1);
         let (current_file, current_file_bytes) = match &log_dir {
             Some(dir) => {
+                reject_ancestor_symlinks_and_parent_traversal(dir)?;
                 private::create_dir_all(dir).map_err(|error| {
                     DaemonError::Io(format!(
                         "failed to create private unit log directory `{}`: {error}",
                         dir.display()
                     ))
                 })?;
+                ensure_non_symlink_dir(dir)?;
                 private::restrict_existing(dir).map_err(|error| {
                     DaemonError::Io(format!(
                         "failed to enforce private permissions on unit log directory `{}`: {error}",
@@ -368,21 +421,11 @@ impl RotatingLogBuffer {
         let previous = dir.join(PREVIOUS_LOG_FILENAME);
 
         let active_exists = ensure_optional_regular_file(&active)?;
-        let previous_exists = ensure_optional_regular_file(&previous)?;
+        let _previous_exists = ensure_optional_regular_file(&previous)?;
 
-        if previous_exists {
-            match std::fs::remove_file(&previous) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(DaemonError::Io(format!(
-                        "failed to remove previous unit log `{}`: {error}",
-                        previous.display()
-                    )));
-                }
-            }
-        }
-
+        // Replace `output.previous.log` atomically via `oms_platform_user::rename` (which uses
+        // `MOVEFILE_REPLACE_EXISTING` + open-file retry on Windows) without pre-unlinking
+        // `output.previous.log`, so a failed rename never loses the prior rotated log.
         if active_exists {
             oms_platform_user::rename(&active, &previous).map_err(|error| {
                 DaemonError::Io(format!(

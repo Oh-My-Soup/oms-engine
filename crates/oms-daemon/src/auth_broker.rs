@@ -538,6 +538,10 @@ impl CredentialRefresher for UnavailableRefresher {
 struct BrokerInner {
     etag: u64,
     credentials: BTreeMap<String, StoredCredential>,
+    /// Monotonic per-credential mutation counter bumped on every `upsert_credential` so an
+    /// in-flight refresh on a replaced/revoked credential cannot overwrite or cool down the new
+    /// credential on lock re-entry.
+    generations: BTreeMap<String, u64>,
     /// The latest cooldown of each credential. It counts only while the credential is blocked.
     cooldowns: BTreeMap<String, Cooldown>,
 }
@@ -604,6 +608,7 @@ impl AuthBrokerService {
             inner: Mutex::new(BrokerInner {
                 etag: 1,
                 credentials: BTreeMap::new(),
+                generations: BTreeMap::new(),
                 cooldowns: BTreeMap::new(),
             }),
             refresh_locks: Mutex::new(BTreeMap::new()),
@@ -642,13 +647,26 @@ impl AuthBrokerService {
             )));
         }
         let etag = next_etag(guard.etag)?;
+        let next_generation = guard
+            .generations
+            .get(&input.credential_id)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                DaemonError::Internal(format!(
+                    "credential `{}` generation counter exhausted",
+                    input.credential_id
+                ))
+            })?;
         let existing_refresh_count = guard
             .credentials
             .get(&input.credential_id)
             .map_or(0, |credential| credential.refresh_count);
 
+        let cred_id = input.credential_id.clone();
         guard.credentials.insert(
-            input.credential_id.clone(),
+            cred_id.clone(),
             StoredCredential {
                 credential_id: input.credential_id,
                 provider: input.provider,
@@ -664,6 +682,8 @@ impl AuthBrokerService {
                 refresh_count: existing_refresh_count,
             },
         );
+        guard.generations.insert(cred_id.clone(), next_generation);
+        guard.cooldowns.remove(&cred_id);
         guard.etag = etag;
         Ok(etag)
     }
@@ -756,15 +776,18 @@ impl AuthBrokerService {
         let flight_lock = self.per_credential_lock(credential_id).await;
         let _flight_guard = flight_lock.lock().await;
 
-        // Snapshot credential under a brief lock, then drop `self.inner` before awaiting I/O.
-        let cred_snapshot = {
+        // Snapshot credential and its generation counter under a brief lock, then drop
+        // `self.inner` before awaiting I/O.
+        let (cred_snapshot, expected_generation) = {
             let guard = self.inner.lock().await;
             let _check_etag = next_etag(guard.etag)?;
-            guard
+            let cred = guard
                 .credentials
                 .get(credential_id)
                 .cloned()
-                .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?
+                .ok_or_else(|| DaemonError::CredentialNotFound(credential_id.to_owned()))?;
+            let generation = guard.generations.get(credential_id).copied().unwrap_or(0);
+            (cred, generation)
         };
 
         let refresh_result = tokio::time::timeout(
@@ -790,8 +813,15 @@ impl AuthBrokerService {
             }
         };
 
-        // Re-acquire global lock briefly to commit the refresh outcome or cooldown.
+        // Re-acquire global lock briefly and verify the credential generation did not advance
+        // while the refresh was in flight so a stale/revoked refresh can NEVER overwrite or
+        // cool down a newly upserted credential.
         let mut guard = self.inner.lock().await;
+        if guard.generations.get(credential_id).copied() != Some(expected_generation) {
+            return Err(DaemonError::RefreshFailed(format!(
+                "credential `{credential_id}` was modified concurrently during refresh"
+            )));
+        }
         let etag = next_etag(guard.etag)?;
 
         let refreshed = match outcome {

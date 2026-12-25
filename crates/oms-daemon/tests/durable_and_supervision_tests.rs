@@ -935,3 +935,226 @@ fn state_store_fails_closed_on_corrupt_high_water_epoch_and_wal_symlinks() {
         );
     }
 }
+
+#[tokio::test]
+async fn readiness_probe_rejects_unbounded_timeout_and_dropping_idle_server_handle_stops_daemon() {
+    // 1. Unbounded ReadinessProbe timeout_ms (e.g. u64::MAX) must fail validation fail-closed.
+    let spec = ProcUnitSpec {
+        unit_id: "probe-overflow".to_owned(),
+        scope_label: None,
+        program: "echo".to_owned(),
+        args: vec!["hi".to_owned()],
+        cwd: None,
+        env: BTreeMap::new(),
+        log_dir: None,
+        readiness: ReadinessProbe::TcpPort {
+            host: "127.0.0.1".to_owned(),
+            port: 9,
+            timeout_ms: u64::MAX,
+        },
+        restart_policy: UnitRestartPolicy::Never,
+    };
+    let err = spec
+        .validate()
+        .expect_err("u64::MAX readiness timeout must fail closed");
+    assert!(matches!(err, DaemonError::InvalidArgument(_)), "{err:?}");
+
+    // 2. Dropping DaemonServerHandle with idle_timeout = Some(...) must still shut down the server
+    //    promptly instead of leaking accept_task / socket / idle_watchdog.
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("drop-idle.sock");
+    let server = DaemonServer::bind(&sock, DaemonServices::for_user()).unwrap();
+    let handle = server.spawn_with_idle_timeout(Some(Duration::from_secs(3600)));
+
+    let mut client = DaemonClient::connect(&sock).await.unwrap();
+    client.ping().await.unwrap();
+    drop(client);
+
+    // Drop the handle (NOT calling shutdown().await) and confirm the server shuts down promptly.
+    drop(handle);
+    let mut stopped = false;
+    for _ in 0..40 {
+        if DaemonClient::connect(&sock).await.is_err() {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        stopped,
+        "dropping DaemonServerHandle with idle_timeout=Some(_) must shut down the server"
+    );
+}
+
+#[tokio::test]
+async fn auth_broker_prevents_stale_refresh_from_overwriting_or_cooling_down_concurrently_upserted_credential()
+ {
+    use tokio::sync::Notify;
+
+    struct BarrierRefresher {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        outcome: std::sync::Mutex<Option<RefreshOutcome>>,
+    }
+
+    #[async_trait]
+    impl CredentialRefresher for BarrierRefresher {
+        async fn refresh(&self, _req: RefreshRequest) -> Result<RefreshOutcome, DaemonError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(self.outcome.lock().unwrap().take().unwrap())
+        }
+    }
+
+    for (case_label, stale_outcome) in [
+        (
+            "stale_token_overwrite",
+            RefreshOutcome::Refreshed(RefreshedTokenResult {
+                new_access_token: "stale-revoked-access-token".to_owned(),
+                new_expires_at_unix_ms: Some(1_000),
+                rotated_refresh_token: Some("stale-rt".to_owned()),
+            }),
+        ),
+        (
+            "stale_cooldown_poison",
+            RefreshOutcome::Cooldown {
+                retry_after_ms: 60_000,
+                reason: "revoked token rate limit".to_owned(),
+            },
+        ),
+    ] {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let refresher = Arc::new(BarrierRefresher {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            outcome: std::sync::Mutex::new(Some(stale_outcome)),
+        });
+        let broker = Arc::new(AuthBrokerService::new(refresher));
+        broker
+            .upsert_credential(StoredCredentialInput {
+                credential_id: "acct-1".to_owned(),
+                provider: "openai".to_owned(),
+                account_label: Some("old-label".to_owned()),
+                access_token: Some("old-access".to_owned()),
+                expires_at_unix_ms: Some(100),
+                refresh_token: Some("revoked-rt".to_owned()),
+                client_secret: None,
+                dpop_private_key: None,
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+
+        let broker_bg = Arc::clone(&broker);
+        let refresh_task =
+            tokio::spawn(async move { broker_bg.request_refresh("acct-1", 500).await });
+
+        entered.notified().await;
+
+        // Concurrently replace the revoked credential with fresh credentials.
+        broker
+            .upsert_credential(StoredCredentialInput {
+                credential_id: "acct-1".to_owned(),
+                provider: "openai".to_owned(),
+                account_label: Some("fresh-label".to_owned()),
+                access_token: Some("fresh-valid-token".to_owned()),
+                expires_at_unix_ms: Some(9_999_999),
+                refresh_token: Some("fresh-rt".to_owned()),
+                client_secret: None,
+                dpop_private_key: None,
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+
+        release.notify_one();
+        let refresh_res = refresh_task.await.unwrap();
+        assert!(
+            matches!(refresh_res, Err(DaemonError::RefreshFailed(_))),
+            "{case_label}: stale in-flight refresh must fail closed on generation mismatch"
+        );
+
+        let AuthSnapshotResponse::Snapshot(snap) = broker.snapshot(None, 600).await else {
+            panic!("expected full snapshot");
+        };
+        assert_eq!(snap.credentials.len(), 1);
+        let entry = &snap.credentials[0];
+        assert_eq!(entry.account_label.as_deref(), Some("fresh-label"));
+        assert_eq!(entry.expires_at_unix_ms, Some(9_999_999));
+        assert!(
+            entry.blocked_until_unix_ms.is_none(),
+            "{case_label}: stale refresh must not put freshly upserted credential on cooldown"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rotating_log_buffer_rejects_ancestor_symlink_and_exited_unit_kills_grandchildren() {
+    let tmp = tempfile::tempdir().unwrap();
+    let real_target = tmp.path().join("outside-target");
+    std::fs::create_dir_all(&real_target).unwrap();
+    let sym_root = tmp.path().join("sym-log-root");
+    std::os::unix::fs::symlink(&real_target, &sym_root).unwrap();
+
+    // 1. RotatingLogBuffer::new must reject symlinked ancestor/default_log_root before create_dir_all.
+    let nested_under_symlink = sym_root.join("unit-a");
+    assert!(
+        RotatingLogBuffer::new(Some(nested_under_symlink), 4096).is_err(),
+        "RotatingLogBuffer::new must refuse symlinked ancestor directory"
+    );
+
+    // 2. When a unit leader exits leaving a background grandchild alive, the supervisor must kill
+    //    the remaining process group so the grandchild does not outlive the unit.
+    let pid_file = tmp.path().join("grandchild.pid");
+    let script = format!(
+        "sleep 30 >/dev/null 2>&1 & echo $! > \"{}\"; exit 0",
+        pid_file.display()
+    );
+    let supervisor = ProcUnitSupervisor::new();
+    supervisor
+        .start_unit(ProcUnitSpec {
+            unit_id: "leader-with-grandchild".to_owned(),
+            scope_label: None,
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            cwd: None,
+            env: BTreeMap::new(),
+            log_dir: None,
+            readiness: ReadinessProbe::None,
+            restart_policy: UnitRestartPolicy::Never,
+        })
+        .unwrap();
+
+    // Wait for unit leader to settle as Stopped.
+    let mut settled = false;
+    for _ in 0..80 {
+        if let Some(snap) = supervisor.inspect_unit("leader-with-grandchild") {
+            if snap.status == ProcUnitStatus::Stopped {
+                settled = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(settled, "unit leader should exit and settle cleanly");
+
+    let gc_pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut gc_dead = false;
+    for _ in 0..40 {
+        if !oms_confinement::process_is_running(gc_pid) {
+            gc_dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        gc_dead,
+        "grandchild process {gc_pid} must be killed when unit leader exits"
+    );
+}
