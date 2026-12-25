@@ -774,7 +774,7 @@ async fn session_notes_survive_compaction_redact_secrets_and_inject_into_provide
         .add_session_note(SessionNote {
             id: note_id.clone(),
             body: "Always run cargo test; never leak sk-live-supersecret99999 or Bearer secret_token_abcdef".to_owned(),
-            created_at_ms: 1_750_000_000_000,
+            created_at_unix_ms: 1_750_000_000_000,
             pinned: true,
         })
         .await
@@ -1384,7 +1384,7 @@ async fn speculative_compaction_invalidates_on_policy_epoch_or_note_mutation_and
         .add_session_note(SessionNote {
             id: SessionNoteId::new("post-spec-note").unwrap(),
             body: "Added after speculative compaction started".to_owned(),
-            created_at_ms: 1_750_000_000_001,
+            created_at_unix_ms: 1_750_000_000_001,
             pinned: true,
         })
         .await

@@ -93,7 +93,8 @@ impl RestrictedPaths<'_> {
 
         let touches = |target: &LexicalPath| {
             folders.iter().any(|folder| {
-                folder.may_contain(target) || (must_name_path && target.may_contain(folder))
+                folder.may_contain(target, true)
+                    || (must_name_path && target.may_contain(folder, true))
             })
         };
         named().any(|path| {
@@ -156,11 +157,13 @@ fn is_path_in_folder(
         Parsed::Unclear => return true,
         Parsed::NoPath => return false,
     };
+    let match_wildcards = path.contains(SEPARATORS) && !path.chars().any(char::is_whitespace);
     folders.iter().any(|folder| {
         // In a restricted workspace every word would be a path.
         let is_path = path.contains(SEPARATORS) || !folder.contains_root(root);
         targets.iter().any(|target| {
-            (is_path && folder.contains(target)) || (or_around && target.contains(folder))
+            (is_path && folder.contains(target, match_wildcards))
+                || (or_around && target.contains(folder, match_wildcards))
         })
     })
 }
@@ -264,7 +267,7 @@ impl LexicalPath {
             .then_some(Self { absolute, clean })
     }
 
-    fn contains(&self, target: &Self) -> bool {
+    fn contains(&self, target: &Self, match_wildcards: bool) -> bool {
         if self.absolute != target.absolute {
             return false;
         }
@@ -276,10 +279,10 @@ impl LexicalPath {
             let Some(name) = names.next() else {
                 return false;
             };
-            if is_globstar(name) {
+            if match_wildcards && is_globstar(name) {
                 return true;
             }
-            if !segment_may_match(folder, name) {
+            if !segment_may_match(folder, name, match_wildcards) {
                 return false;
             }
         }
@@ -288,12 +291,12 @@ impl LexicalPath {
 
     /// Like [`Self::contains`], but `true` for an absolute target and a folder of a workspace whose
     /// place is not known.
-    fn may_contain(&self, target: &Self) -> bool {
-        self.contains(target) || (target.absolute && !self.absolute)
+    fn may_contain(&self, target: &Self, match_wildcards: bool) -> bool {
+        self.contains(target, match_wildcards) || (target.absolute && !self.absolute)
     }
 
     fn contains_root(&self, root: Option<&str>) -> bool {
-        Self::resolve("", root).is_some_and(|root| self.contains(&root))
+        Self::resolve("", root).is_some_and(|root| self.contains(&root, false))
     }
 }
 
@@ -304,14 +307,18 @@ fn is_globstar(segment: &str) -> bool {
 
 /// Whether two non-empty path segments may refer to the same folder name.
 ///
-/// Any segment containing `*` or `?` counts as potentially matching every non-empty folder name.
-fn segment_may_match(folder: &str, name: &str) -> bool {
+/// When `match_wildcards` is set, any segment containing `*`, `?`, `[`, or `{` counts as
+/// potentially matching every non-empty folder name.
+fn segment_may_match(folder: &str, name: &str, match_wildcards: bool) -> bool {
     may_be_same_name(folder, name)
-        || (!folder.is_empty() && !name.is_empty() && (has_wildcard(name) || has_wildcard(folder)))
+        || (match_wildcards
+            && !folder.is_empty()
+            && !name.is_empty()
+            && (has_wildcard(name) || has_wildcard(folder)))
 }
 
 fn has_wildcard(segment: &str) -> bool {
-    segment.contains(['*', '?'])
+    segment.contains(['*', '?', '[', '{'])
 }
 
 #[cfg(test)]
@@ -656,6 +663,8 @@ mod tests {
                 "?ecrets/key.txt",
                 "*/key.txt",
                 "**/key.txt",
+                "{secrets,src}/key.txt",
+                "[s]ecrets/key.txt",
                 "secrets/*",
                 "secrets/?.pem",
             ] {
@@ -712,6 +721,21 @@ mod tests {
         assert!(restricted.restrict(&[], &[], &json!({ "path": "s*" }), true));
         assert!(restricted.restrict(&[], &[], &json!({ "path": "s?" }), true));
         assert!(!restricted.restrict(&[], &[], &json!({ "path": "lib" }), true));
+
+        // Non-path arguments containing wildcards/punctuation without a path separator or with
+        // whitespace must not trigger false positives when a folder below workspace is restricted.
+        for workspace_root in [None, Some("/ws")] {
+            for safe_args in [
+                json!({ "path": "src/main.rs", "pattern": "fn .*" }),
+                json!({ "path": "src/main.rs", "content": "let x = parse(input)?;" }),
+                json!({ "query": "how does this work?" }),
+            ] {
+                assert!(
+                    !is_restricted_in(workspace_root, &["secrets"], &safe_args),
+                    "non-path text must not match restricted folder: root={workspace_root:?} args={safe_args}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -750,7 +774,7 @@ mod tests {
             assert!(
                 targets
                     .iter()
-                    .any(|target| folders.iter().any(|folder| folder.contains(target))),
+                    .any(|target| folders.iter().any(|folder| folder.contains(target, true))),
                 "Windows wildcard path `{raw}` must match restricted folder"
             );
         }
@@ -765,7 +789,7 @@ mod tests {
             assert!(
                 !targets
                     .iter()
-                    .any(|target| folders.iter().any(|folder| folder.contains(target))),
+                    .any(|target| folders.iter().any(|folder| folder.contains(target, true))),
                 "Windows non-matching path `{raw}` must not match restricted folder"
             );
         }

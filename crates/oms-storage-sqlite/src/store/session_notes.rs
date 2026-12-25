@@ -27,7 +27,7 @@ impl SqliteSessionStore {
     ) -> Result<(SessionNote, u64), SdkError> {
         note.validate()?;
         let sid_i64 = u64_to_i64(fence.session_id.as_u64(), "session_id")?;
-        let created_i64 = u64_to_i64(note.created_at_ms, "created_at_ms")?;
+        let created_i64 = u64_to_i64(note.created_at_unix_ms, "created_at_unix_ms")?;
         let pinned_i64 = i64::from(note.pinned);
 
         let mut conn = self.lock_conn()?;
@@ -181,7 +181,7 @@ pub(crate) fn insert_session_note_strict_tx(
     note: &SessionNote,
 ) -> Result<(), SdkError> {
     note.validate()?;
-    let created_i64 = u64_to_i64(note.created_at_ms, "created_at_ms")?;
+    let created_i64 = u64_to_i64(note.created_at_unix_ms, "created_at_unix_ms")?;
     let pinned_i64 = i64::from(note.pinned);
     tx.execute(
         "INSERT INTO session_notes (session_id, note_id, body, created_at_ms, pinned)

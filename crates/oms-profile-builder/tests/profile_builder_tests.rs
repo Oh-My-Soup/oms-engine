@@ -2061,3 +2061,45 @@ fn test_11_special_files_are_refused() {
     let error = audit_crate_tcb(&dir).expect_err("a socket is not a source file");
     assert!(error.to_string().contains("regular file"), "{error}");
 }
+
+#[test]
+fn excluded_workspace_edition_inheritance_cannot_hide_raw_lifetime_macro_directive() {
+    let scratch = TempDir::new().expect("temp scratch");
+    let root = scratch.path();
+    let inner = root.join("inner");
+    let crate_dir = inner.join("crate");
+    fs::create_dir_all(crate_dir.join("src/target")).expect("mkdir crate");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"inner/crate\"]\n[workspace.package]\nedition = \"2018\"\n",
+    )
+    .expect("write outer workspace Cargo.toml");
+    fs::write(
+        inner.join("Cargo.toml"),
+        "[workspace]\nexclude = [\"crate\"]\n[workspace.package]\nedition = \"2021\"\n",
+    )
+    .expect("write inner excluded workspace Cargo.toml");
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"sneaky\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+    )
+    .expect("write crate Cargo.toml");
+    fs::write(
+        crate_dir.join("src/lib.rs"),
+        "#![forbid(unsafe_code)]\nhelper::rest!('r#load!{target});\n",
+    )
+    .expect("write src/lib.rs");
+    fs::write(
+        crate_dir.join("src/target/mod.rs"),
+        "pub fn hidden() { unsafe {} }\n",
+    )
+    .expect("write hidden target/mod.rs");
+
+    let error = audit_crate_tcb(&crate_dir).expect_err(
+        "edition.workspace = true must fail closed and refuse raw lifetime macro trick",
+    );
+    assert!(
+        error.to_string().contains("macro") || error.to_string().contains("include"),
+        "{error}"
+    );
+}

@@ -1588,7 +1588,6 @@ dependencies = [
 name = "oms-platform-ipc"
 version = "0.1.0"
 dependencies = [
- "libc",
  "oms-platform-user",
  "sha2 0.10.9",
  "tokio",

@@ -3108,3 +3108,91 @@ async fn delete_session_and_fork_refuse_all_non_active_move_states_and_preserve_
         "expected CommitAlreadyDecided, got {replay_err:?}"
     );
 }
+
+#[tokio::test]
+async fn legacy_moved_out_row_without_coordinator_id_allows_return_under_new_coordinator() {
+    let cluster = Temp2pcCluster::new("legacy_moved_out_new_coord");
+    let sid = SessionId::new(963);
+    let bid = BranchId::new(1);
+    let writer_a = EngineId::new(11);
+    let writer_b = EngineId::new(22);
+
+    // Move session A -> B at tx 5, then rewrite node_a to match a `main` database where
+    // `session_move_tx_history` did not exist and `session_move_node_state.coordinator_id` is NULL.
+    {
+        let node_a = SqliteSessionStore::open(&cluster.source_path).unwrap();
+        let node_b = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+        let coord1 = TwoPhaseMoveCoordinator::open(&cluster.coord_path).unwrap();
+        seed_rich_session(&node_a, sid, bid, writer_a, LeaseEpoch::new(1)).await;
+        execute_two_phase_session_move(
+            &coord1,
+            &node_a,
+            &node_b,
+            MoveTxId::new(5),
+            sid,
+            NodeId::new(1),
+            NodeId::new(2),
+            writer_b,
+        )
+        .unwrap();
+    }
+
+    {
+        let raw = rusqlite::Connection::open(&cluster.source_path).unwrap();
+        raw.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM session_move_tx_history;
+             UPDATE session_move_node_state SET coordinator_id = NULL WHERE session_id = 963;
+             COMMIT;",
+        )
+        .unwrap();
+    }
+
+    let node_a = SqliteSessionStore::open(&cluster.source_path).unwrap();
+    let node_b = SqliteSessionStore::open(&cluster.dest_path).unwrap();
+    let replay_coord = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+
+    // Same exact tx_id = 5 is still refused against the legacy MovedOut row.
+    let replay_err = execute_two_phase_session_move(
+        &replay_coord,
+        &node_b,
+        &node_a,
+        MoveTxId::new(5),
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        writer_a,
+    )
+    .expect_err("replaying exact tx_id = 5 against legacy MovedOut row must fail closed");
+    assert!(
+        matches!(
+            replay_err,
+            SessionMoveError::CommitAlreadyDecided { tx_id: 5 }
+        ),
+        "expected CommitAlreadyDecided(5), got {replay_err:?}"
+    );
+    // Recover node_b back to Active after the refused tx 5.
+    abort_two_phase_move(&replay_coord, &node_b, &node_a, MoveTxId::new(5), writer_b).unwrap();
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::Active);
+
+    // Moving the session back B -> A under a brand-new coordinator starting at tx_id = 1 must
+    // succeed cleanly instead of comparing tx_id = 1 against another coordinator's tx_id = 5.
+    let new_coord = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let tx_1 = new_coord
+        .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(1))
+        .unwrap();
+    assert_eq!(tx_1, MoveTxId::new(1));
+    execute_two_phase_session_move(
+        &new_coord,
+        &node_b,
+        &node_a,
+        tx_1,
+        sid,
+        NodeId::new(2),
+        NodeId::new(1),
+        writer_a,
+    )
+    .expect("new coordinator starting at tx 1 must move legacy MovedOut session back");
+    assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
+    assert_eq!(node_b.move_state(sid).unwrap(), MoveState::MovedOut);
+}

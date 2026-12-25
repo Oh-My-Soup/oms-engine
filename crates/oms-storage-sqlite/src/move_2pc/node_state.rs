@@ -346,7 +346,7 @@ pub(super) fn check_tx_not_completed_or_superseded_conn(
             .query_row(
                 "SELECT MAX(tx_id) FROM session_move_tx_history
                  WHERE session_id = ?1
-                   AND (coordinator_id = ?2 OR coordinator_id = '')
+                   AND coordinator_id = ?2
                    AND outcome IN ('Committed', 'MovedOut')",
                 params![session_id_i64, cid],
                 |row| row.get(0),

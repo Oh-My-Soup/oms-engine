@@ -428,7 +428,10 @@ impl CompactionSummarizer for ProviderCompactionSummarizer {
             CompactionMode::Handoff => {
                 "You are an OMS session handoff summarizer. Produce a concise, high-signal continuation handoff brief in Markdown covering: Objective, Completed Work, Key Decisions, Active Files & Artifacts, Open Questions/Risks, and Immediate Next Steps. Preserve exact identifiers, paths, commands, and constraints."
             }
-            CompactionMode::Soft | CompactionMode::LocalHandoff | CompactionMode::Shake => {
+            CompactionMode::Soft
+            | CompactionMode::LocalHandoff
+            | CompactionMode::Shake
+            | CompactionMode::Remote => {
                 "You are an OMS transcript compaction summarizer. Summarize the earlier conversation span into a concise, accurate continuation brief preserving goals, decisions, modified files, tool outcomes, exact identifiers, and pending tasks."
             }
         };

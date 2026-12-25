@@ -312,7 +312,7 @@ async fn session_notes_redacts_pem_blocks_auth_headers_underscore_secrets_and_tr
         .add_session_note(SessionNote {
             id: SessionNoteId::new("pem-terminated").unwrap(),
             body: rsa_pem.to_owned(),
-            created_at_ms: 1_760_000_000_001,
+            created_at_unix_ms: 1_760_000_000_001,
             pinned: true,
         })
         .await
@@ -328,7 +328,7 @@ async fn session_notes_redacts_pem_blocks_auth_headers_underscore_secrets_and_tr
         .add_session_note(SessionNote {
             id: SessionNoteId::new("pem-unterminated").unwrap(),
             body: unterminated_pem.to_owned(),
-            created_at_ms: 1_760_000_000_002,
+            created_at_unix_ms: 1_760_000_000_002,
             pinned: false,
         })
         .await
@@ -350,7 +350,7 @@ async fn session_notes_redacts_pem_blocks_auth_headers_underscore_secrets_and_tr
         .add_session_note(SessionNote {
             id: SessionNoteId::new("auth-headers").unwrap(),
             body: auth_body.to_owned(),
-            created_at_ms: 1_760_000_000_003,
+            created_at_unix_ms: 1_760_000_000_003,
             pinned: false,
         })
         .await
@@ -366,7 +366,7 @@ async fn session_notes_redacts_pem_blocks_auth_headers_underscore_secrets_and_tr
         .add_session_note(SessionNote {
             id: SessionNoteId::new("env-secrets").unwrap(),
             body: env_body.to_owned(),
-            created_at_ms: 1_760_000_000_004,
+            created_at_unix_ms: 1_760_000_000_004,
             pinned: false,
         })
         .await
@@ -1320,7 +1320,7 @@ async fn session_notes_redacts_quoted_and_escaped_json_prefixed_secret_keys() {
         .add_session_note(SessionNote {
             id: SessionNoteId::new("quoted-prefixed-secrets").unwrap(),
             body: payload.to_owned(),
-            created_at_ms: 1_760_000_000_500,
+            created_at_unix_ms: 1_760_000_000_500,
             pinned: true,
         })
         .await

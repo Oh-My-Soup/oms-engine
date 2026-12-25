@@ -440,7 +440,7 @@ pub(super) fn compute_canonical_snapshot_digest(
         for note in sorted_notes {
             hash_bytes(&mut hasher, note.id.as_str().as_bytes());
             hash_bytes(&mut hasher, note.body.as_bytes());
-            hash_u64(&mut hasher, note.created_at_ms);
+            hash_u64(&mut hasher, note.created_at_unix_ms);
             hasher.update([u8::from(note.pinned)]);
         }
     }

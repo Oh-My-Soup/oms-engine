@@ -30,8 +30,9 @@ impl ScopedHttpCredentialBroker {
     ///
     /// When `streaming` is `true`, the timeout bounds connection/response-header wait (and each
     /// subsequent chunk read) rather than cutting off long streaming generations mid-flight.
-    pub(super) async fn send_authorized_request(
+    pub(super) async fn send_authorized_request_with_client(
         &self,
+        client: &reqwest::Client,
         mut req: HttpBrokerRequest,
         streaming: bool,
     ) -> Result<AuthorizedResponse, SdkError> {
@@ -69,7 +70,7 @@ impl ScopedHttpCredentialBroker {
             };
             self.validate_epochs(&req)?;
 
-            let mut builder = self.client.request(hop.method.clone(), hop.url.clone());
+            let mut builder = client.request(hop.method.clone(), hop.url.clone());
             if !streaming {
                 builder = builder.timeout(timeout);
             }
@@ -131,7 +132,7 @@ impl ScopedHttpCredentialBroker {
         }
     }
 
-    fn validate_epochs(&self, req: &HttpBrokerRequest) -> Result<(), SdkError> {
+    pub(super) fn validate_epochs(&self, req: &HttpBrokerRequest) -> Result<(), SdkError> {
         self.epochs
             .validate(req.lease_epoch, req.policy_epoch, req.capability_epoch)
     }

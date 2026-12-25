@@ -646,11 +646,18 @@ fn prepare_dest_move_in_inner(
             }
             MoveState::MovedOut => {
                 if let Some(meta) = &existing_meta {
-                    if coordinator_ids_compatible(meta.coordinator_id.as_deref(), coordinator_id)
-                        && meta
-                            .active_tx_id
-                            .is_some_and(|moved_tx| tx_id.as_u64() <= moved_tx)
-                    {
+                    let is_replay = match (meta.coordinator_id.as_deref(), coordinator_id) {
+                        (Some(recorded), Some(expected)) => {
+                            recorded == expected
+                                && meta
+                                    .active_tx_id
+                                    .is_some_and(|moved_tx| tx_id.as_u64() <= moved_tx)
+                        }
+                        // A legacy row without a coordinator ID cannot establish cross-coordinator
+                        // transaction ordering; only refuse the exact same transaction ID.
+                        (None, _) | (_, None) => meta.active_tx_id == Some(tx_id.as_u64()),
+                    };
+                    if is_replay {
                         return Err(SessionMoveError::CommitAlreadyDecided {
                             tx_id: tx_id.as_u64(),
                         });

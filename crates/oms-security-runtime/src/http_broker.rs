@@ -10,7 +10,7 @@
 //!   origins, segment-bounded path prefixes, and the [`CredentialBounds`](crate::CredentialBounds)
 //!   of the secret: provider instance and account, methods, widest redirect policy and expiry.
 //! - Implicit redirects disabled (`reqwest::redirect::Policy::none()`) with explicit per-hop
-//!   [`RedirectPolicy`](oms_contracts::RedirectPolicy) enforcement and secret-scope
+//!   [`RedirectPolicy`] enforcement and secret-scope
 //!   reauthorization. Credential headers that a caller has set itself are not sent on to another
 //!   origin.
 //! - An error after a request may have reached the server is `TimedOut` or `ConnectionLost`, never
@@ -21,15 +21,17 @@
 use std::{
     collections::HashMap,
     fmt,
+    net::SocketAddr,
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, SecretHandleId};
+use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
 use reqwest::Response;
 use tokio::sync::mpsc;
+use url::{Host, Url};
 
 use self::request::{AuthorizedResponse, lost_response};
 use crate::{
@@ -278,13 +280,146 @@ impl ScopedHttpCredentialBroker {
 #[async_trait]
 impl HttpCredentialBroker for ScopedHttpCredentialBroker {
     async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        let authorized = self
+            .send_authorized_request_with_client(&self.client, req, false)
+            .await?;
+        self.read_bounded_response(authorized).await
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        // Validate live epoch fence BEFORE any URL/address inspection or client construction.
+        self.validate_epochs(&req)?;
+
+        if pinned_addrs.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "execute_http_pinned requires at least one pinned socket address".to_owned(),
+            ));
+        }
+
+        if matches!(
+            req.redirect_policy,
+            RedirectPolicy::AllowListedOrigins { .. }
+        ) {
+            return Err(SdkError::CapabilityDenied(
+                "execute_http_pinned denies cross-origin redirect policies because pinned socket addresses only cover the initial host"
+                    .to_owned(),
+            ));
+        }
+
+        let url = Url::parse(&req.url).map_err(|err| {
+            SdkError::InvalidArgument(
+                self.scrub_diagnostic(&format!("invalid HTTP request URL: {err}")),
+            )
+        })?;
+        let _origin = canonical_origin(&url)?;
+        let expected_port = url.port_or_known_default().ok_or_else(|| {
+            SdkError::InvalidArgument("URL is missing a resolvable port".to_owned())
+        })?;
+        let host = url
+            .host()
+            .ok_or_else(|| SdkError::InvalidArgument("URL is missing a host".to_owned()))?;
+
+        validate_pinned_addrs(&host, expected_port, pinned_addrs)?;
+
+        let mut client_builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Host::Domain(domain) = host {
+            client_builder = client_builder.resolve_to_addrs(domain, pinned_addrs);
+        }
+        let pinned_client = client_builder.build().map_err(|err| {
+            SdkError::Internal(self.scrub_diagnostic(&format!(
+                "failed to construct pinned HTTP broker client: {err}"
+            )))
+        })?;
+
+        let authorized = self
+            .send_authorized_request_with_client(&pinned_client, req, false)
+            .await?;
+        self.read_bounded_response(authorized).await
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        let AuthorizedResponse {
+            response,
+            headers,
+            final_url,
+            redirect_count,
+            timeout,
+        } = self
+            .send_authorized_request_with_client(&self.client, req, true)
+            .await?;
+        let status = response.status().as_u16();
+        let (tx, chunks) = mpsc::channel(STREAM_QUEUE_CHUNKS);
+        tokio::spawn(self.clone().forward_chunks(response, timeout, tx));
+        Ok(HttpBrokerStreamResponse {
+            status,
+            headers,
+            final_url,
+            redirect_count,
+            chunks,
+        })
+    }
+}
+
+fn validate_pinned_addrs(
+    host: &Host<&str>,
+    expected_port: u16,
+    pinned_addrs: &[SocketAddr],
+) -> Result<(), SdkError> {
+    for addr in pinned_addrs {
+        if addr.ip().is_unspecified() {
+            return Err(SdkError::InvalidArgument(format!(
+                "pinned socket address '{addr}' must not use an unspecified IP"
+            )));
+        }
+        if addr.port() != expected_port {
+            return Err(SdkError::InvalidArgument(format!(
+                "pinned socket address '{addr}' port {} does not match request URL port {expected_port}",
+                addr.port()
+            )));
+        }
+        match host {
+            Host::Ipv4(ip4) if addr.ip() != std::net::IpAddr::V4(*ip4) => {
+                return Err(SdkError::InvalidArgument(format!(
+                    "pinned socket address '{addr}' does not match IPv4 literal URL host '{ip4}'"
+                )));
+            }
+            Host::Ipv6(ip6) if addr.ip() != std::net::IpAddr::V6(*ip6) => {
+                return Err(SdkError::InvalidArgument(format!(
+                    "pinned socket address '{addr}' does not match IPv6 literal URL host '{ip6}'"
+                )));
+            }
+            Host::Domain("") => {
+                return Err(SdkError::InvalidArgument(
+                    "URL domain host must not be empty".to_owned(),
+                ));
+            }
+            Host::Domain(_) | Host::Ipv4(_) | Host::Ipv6(_) => {}
+        }
+    }
+    Ok(())
+}
+
+impl ScopedHttpCredentialBroker {
+    async fn read_bounded_response(
+        &self,
+        authorized: AuthorizedResponse,
+    ) -> Result<HttpBrokerResponse, SdkError> {
         let AuthorizedResponse {
             mut response,
             headers,
             final_url,
             redirect_count,
             ..
-        } = self.send_authorized_request(req, false).await?;
+        } = authorized;
 
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|err| {
@@ -310,31 +445,6 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
         })
     }
 
-    async fn execute_http_stream(
-        &self,
-        req: HttpBrokerRequest,
-    ) -> Result<HttpBrokerStreamResponse, SdkError> {
-        let AuthorizedResponse {
-            response,
-            headers,
-            final_url,
-            redirect_count,
-            timeout,
-        } = self.send_authorized_request(req, true).await?;
-        let status = response.status().as_u16();
-        let (tx, chunks) = mpsc::channel(STREAM_QUEUE_CHUNKS);
-        tokio::spawn(self.clone().forward_chunks(response, timeout, tx));
-        Ok(HttpBrokerStreamResponse {
-            status,
-            headers,
-            final_url,
-            redirect_count,
-            chunks,
-        })
-    }
-}
-
-impl ScopedHttpCredentialBroker {
     /// Pass on the body of `response` chunk by chunk, until it ends, fails, is too long, or nobody
     /// wants it any more.
     async fn forward_chunks(
@@ -592,6 +702,150 @@ mod tests {
             !broker_pre
                 .scrub_diagnostic(&format!("big={oversized}"))
                 .contains(&oversized)
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_http_pinned_routes_to_pinned_socket_and_rejects_empty_or_mismatched_addrs() {
+        use std::collections::BTreeMap;
+
+        use oms_contracts::{CapabilityEpoch, LeaseEpoch, PolicyEpoch};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npinned-ok";
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            req_text
+        });
+
+        let origin = format!("http://pinned-dns-target.invalid:{}", local_addr.port());
+        let url = format!("{origin}/v1/search");
+        let secret_val = "sk-pinned-broker-secret-12345678";
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        broker
+            .register_secret(
+                BrokerSecretEntry::new(
+                    SecretHandleId::new("pinned-search-key").unwrap(),
+                    secret_val,
+                    vec![origin],
+                    vec!["/v1".to_owned()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        let make_req = |target_url: String, redirect_policy: RedirectPolicy| HttpBrokerRequest {
+            method: "GET".to_owned(),
+            url: target_url,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret_handle: Some(SecretHandleId::new("pinned-search-key").unwrap()),
+            credential_header: Some("x-api-key".to_owned()),
+            credential_prefix: None,
+            credential_scope: None,
+            redirect_policy,
+            timeout_ms: 5_000,
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        };
+
+        // 1. Empty pinned_addrs fails closed without performing unpinned OS DNS lookup.
+        let empty_err = broker
+            .execute_http_pinned(make_req(url.clone(), RedirectPolicy::DenyAll), &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(empty_err, SdkError::InvalidArgument(_)),
+            "{empty_err:?}"
+        );
+
+        // 2. Port mismatch fails closed before any network I/O.
+        let wrong_port =
+            SocketAddr::from(([127, 0, 0, 1], local_addr.port().wrapping_add(1).max(1)));
+        let port_err = broker
+            .execute_http_pinned(
+                make_req(url.clone(), RedirectPolicy::DenyAll),
+                &[wrong_port],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(port_err, SdkError::InvalidArgument(_)),
+            "{port_err:?}"
+        );
+
+        // 3. Unspecified IP fails closed.
+        let unspec = SocketAddr::from(([0, 0, 0, 0], local_addr.port()));
+        let unspec_err = broker
+            .execute_http_pinned(make_req(url.clone(), RedirectPolicy::DenyAll), &[unspec])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(unspec_err, SdkError::InvalidArgument(_)),
+            "{unspec_err:?}"
+        );
+
+        // 4. IP literal host mismatch fails closed.
+        let ip_literal_url = format!("http://127.0.0.1:{}/v1/search", local_addr.port());
+        let mismatched_ip = SocketAddr::from(([127, 0, 0, 2], local_addr.port()));
+        let ip_err = broker
+            .execute_http_pinned(
+                make_req(ip_literal_url, RedirectPolicy::DenyAll),
+                &[mismatched_ip],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(ip_err, SdkError::InvalidArgument(_)), "{ip_err:?}");
+
+        // 5. Cross-origin redirect policy fails closed for pinned dispatch.
+        let redirect_err = broker
+            .execute_http_pinned(
+                make_req(
+                    url.clone(),
+                    RedirectPolicy::AllowListedOrigins {
+                        origins: vec!["https://other.example.com".to_owned()],
+                    },
+                ),
+                &[local_addr],
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(redirect_err, SdkError::CapabilityDenied(_)),
+            "{redirect_err:?}"
+        );
+
+        // 6. Valid pinned address connects directly to our local TCP server for an unresolvable
+        //    `.invalid` hostname and injects the scoped secret header.
+        let reply = broker
+            .execute_http_pinned(make_req(url, RedirectPolicy::DenyAll), &[local_addr])
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"pinned-ok");
+
+        let raw_http = server_task.await.unwrap();
+        let lower = raw_http.to_ascii_lowercase();
+        assert!(
+            lower.contains(&format!(
+                "host: pinned-dns-target.invalid:{}",
+                local_addr.port()
+            )),
+            "expected pinned Host header, got:\n{raw_http}"
+        );
+        assert!(
+            raw_http.contains(&format!("x-api-key: {secret_val}")),
+            "expected injected secret header on pinned request, got:\n{raw_http}"
         );
     }
 }
