@@ -13,11 +13,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::{ModelRole, ModelRoleSlug, TokenUsage};
 use oms_model_catalog::{
-    BUNDLED_PROVIDERS, CatalogError, DEFAULT_MODEL_CACHE_TTL_MS, ModelCacheDb, ModelMatchKind,
-    ModelPricing, ModelRoleResolver, ModelRoutingPolicy, OFFICIAL_PROVIDERS, PricingCalculator,
-    bundled_catalog, bundled_catalog_fingerprint, parse_anthropic_models_response,
-    parse_bedrock_models_response, parse_google_models_response, parse_ollama_tags_response,
-    parse_openai_models_response, parse_provider_discovery_response,
+    BUNDLED_PROVIDERS, CatalogError, CatalogModel, DEFAULT_MODEL_CACHE_TTL_MS, ModelCacheDb,
+    ModelMatchKind, ModelPricing, ModelRoleResolver, ModelRoutingPolicy, OFFICIAL_PROVIDERS,
+    PricingCalculator, bundled_catalog, bundled_catalog_fingerprint,
+    parse_anthropic_models_response, parse_bedrock_models_response, parse_google_models_response,
+    parse_ollama_tags_response, parse_openai_models_response, parse_provider_discovery_response,
 };
 use serde_json::json;
 
@@ -659,4 +659,175 @@ fn openai_discovery_filters_non_chat_models_and_unknown_pricing_sorts_last_witho
         pro_vs_haiku.resolve("@smol").unwrap().model.id,
         "claude-haiku-4-5"
     );
+}
+
+/// The only model that is found in a response with just `model`.
+fn discover_one(provider: &str, model: &serde_json::Value) -> CatalogModel {
+    let payload = serde_json::to_vec(&json!({ "data": [model] })).unwrap();
+    parse_openai_models_response(provider, &payload)
+        .unwrap()
+        .remove(0)
+}
+
+#[test]
+fn live_prices_keep_the_long_context_tier_of_the_catalog() {
+    let discovered = discover_one(
+        "openrouter",
+        &json!({
+            "id": "anthropic/claude-sonnet-4-6",
+            "pricing": { "prompt": "0.000004", "completion": "0.000016" }
+        }),
+    );
+    let pricing = discovered.pricing.unwrap();
+    assert!((pricing.input_usd_per_mtok - 4.0).abs() < 1e-9);
+    assert!((pricing.cache_read_usd_per_mtok - 0.3).abs() < 1e-9);
+    assert_eq!(pricing.long_context_threshold, Some(200_000));
+    assert_eq!(pricing.long_context_multiplier, Some(2.0));
+}
+
+#[test]
+fn bedrock_models_that_do_not_write_text_are_left_out() {
+    let payload = serde_json::to_vec(&json!({
+        "modelSummaries": [
+            { "modelId": "acme.embed", "inputModalities": ["TEXT"], "outputModalities": ["EMBEDDING"] },
+            { "modelId": "acme.chat", "inputModalities": ["TEXT"], "outputModalities": ["TEXT"] },
+            { "modelId": "acme.unknown" }
+        ]
+    }))
+    .unwrap();
+    let models = parse_bedrock_models_response(&payload).unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+    assert_eq!(ids, ["acme.chat", "acme.unknown"]);
+}
+
+#[test]
+fn a_discovered_model_gets_no_prices_of_another_model() {
+    // Shorthands of the catalog for `gpt-5.4` and `gpt-5.4-mini`, but models of their own upstream.
+    for id in ["gpt-5", "gpt-5-mini"] {
+        let discovered = discover_one("openai", &json!({ "id": id }));
+        assert_eq!(discovered.display_name, id);
+        assert_eq!(discovered.pricing, None, "{id}");
+    }
+
+    // Other spellings of the ID still get their record.
+    for (provider, id) in [
+        ("openai", "gpt-4.1-2025-04-14"),
+        ("openrouter", "anthropic/claude-sonnet-4.6"),
+        ("github-copilot", "claude-sonnet-4.6"),
+    ] {
+        let discovered = discover_one(provider, &json!({ "id": id }));
+        assert_eq!(discovered.id, id);
+        assert!(discovered.pricing.is_some(), "{provider}/{id}");
+    }
+    let vertex = parse_google_models_response(
+        "vertex",
+        br#"{"publisherModels":[{"name":"publishers/anthropic/models/claude-sonnet-4-6"}]}"#,
+    )
+    .unwrap();
+    assert!(vertex[0].pricing.is_some());
+}
+
+#[test]
+fn a_list_of_modalities_replaces_those_of_the_catalog() {
+    let id = "google/gemini-2.5-pro";
+    let unlisted = discover_one("openrouter", &json!({ "id": id }));
+    assert!(unlisted.supports_vision() && unlisted.supports_audio());
+
+    let text_only = discover_one(
+        "openrouter",
+        &json!({ "id": id, "architecture": { "input_modalities": ["text"] } }),
+    );
+    assert!(text_only.capabilities.text);
+    assert!(!text_only.supports_vision() && !text_only.supports_audio());
+}
+
+#[test]
+fn vertex_revisions_work_with_an_effort_and_every_provider_spelling() {
+    let resolver = ModelRoleResolver::from_bundled(ModelRoutingPolicy::default());
+    for provider in ["vertex", "google-vertex", "vertex-ai", "vertexai"] {
+        let plain = resolver
+            .resolve(&format!("{provider}/claude-sonnet-4-6@default"))
+            .unwrap();
+        assert_eq!(
+            plain.model.qualified_id(),
+            "vertex/claude-sonnet-4-6@default"
+        );
+        assert_eq!(plain.upstream_pin, None);
+
+        let with_effort = resolver
+            .resolve(&format!("{provider}/claude-sonnet-4-6@default:high"))
+            .unwrap();
+        assert_eq!(with_effort.model.id, "claude-sonnet-4-6@default");
+        assert_eq!(with_effort.thinking_effort.as_deref(), Some("high"));
+    }
+}
+
+#[test]
+fn a_listed_openrouter_route_is_used_as_it_is() {
+    let paid = discover_one(
+        "openrouter",
+        &json!({ "id": "acme/chat", "pricing": { "prompt": "0.000001", "completion": "0.000002" } }),
+    );
+    let free = discover_one(
+        "openrouter",
+        &json!({ "id": "acme/chat:free", "pricing": { "prompt": "0", "completion": "0" } }),
+    );
+
+    for models in [vec![free.clone()], vec![paid, free]] {
+        let resolver = ModelRoleResolver::new(models, ModelRoutingPolicy::default());
+        for selector in ["openrouter/acme/chat:free", "chat:free"] {
+            let selected = resolver.resolve(selector).unwrap();
+            assert_eq!(selected.model.id, "acme/chat:free", "{selector}");
+        }
+        let selected = resolver.resolve("openrouter/acme/chat:free").unwrap();
+        assert!(selected.model.pricing.unwrap().is_zero_cost());
+        assert_eq!(selected.route_suffix.as_deref(), Some("free"));
+    }
+}
+
+#[test]
+fn a_denied_model_is_denied_in_every_spelling_of_its_revision() {
+    let mut policy = ModelRoutingPolicy::default();
+    policy.enabled_models = vec!["openai/gpt-4.1-mini".to_owned()];
+    let resolver = ModelRoleResolver::from_bundled(policy);
+    for selector in ["openai/gpt-4.1", "openai/gpt-4-1", "gpt-4.1", "gpt-4-1"] {
+        let outcome = resolver.resolve(selector);
+        assert!(
+            matches!(outcome, Err(CatalogError::PolicyDenied(_))),
+            "{selector}: {outcome:?}"
+        );
+    }
+    // Azure has a denied model with the same ID.
+    let allowed = resolver.resolve("gpt-4-1-mini").unwrap();
+    assert_eq!(allowed.model.qualified_id(), "openai/gpt-4.1-mini");
+}
+
+#[test]
+fn an_allowlist_can_name_a_single_openrouter_route() {
+    let route = "openrouter/deepseek/deepseek-r1:free";
+    let mut only_route = ModelRoutingPolicy::default();
+    only_route.enabled_models = vec![route.to_owned()];
+    let mut base_model = ModelRoutingPolicy::default();
+    base_model.enabled_models = vec!["openrouter/deepseek/deepseek-r1".to_owned()];
+
+    for policy in [only_route.clone(), base_model.merge_project(&only_route)] {
+        let resolver = ModelRoleResolver::from_bundled(policy);
+        let selected = resolver.resolve(route).unwrap();
+        assert_eq!(selected.model.id, "deepseek/deepseek-r1:free");
+        for denied in [
+            "openrouter/deepseek/deepseek-r1",
+            "openrouter/deepseek/deepseek-r1:nitro",
+        ] {
+            let outcome = resolver.resolve(denied);
+            assert!(
+                matches!(outcome, Err(CatalogError::PolicyDenied(_))),
+                "{denied}: {outcome:?}"
+            );
+        }
+    }
+
+    let mut other = ModelRoutingPolicy::default();
+    other.enabled_models = vec!["openrouter/anthropic/*".to_owned()];
+    let refused = ModelRoleResolver::from_bundled(other.merge_project(&only_route)).resolve(route);
+    assert!(matches!(refused, Err(CatalogError::PolicyDenied(_))));
 }

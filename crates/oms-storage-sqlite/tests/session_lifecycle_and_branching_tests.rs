@@ -20,8 +20,8 @@ use oms_contracts::{
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
     MoveTxId, NodeId, SessionMoveBundle, SessionMoveError, SessionRefError, SqliteSessionStore,
-    TwoPhaseMoveCoordinator, execute_two_phase_session_move, prepare_dest_move_in,
-    prepare_source_move_out, session_blob_scope,
+    TwoPhaseMoveCoordinator, abort_two_phase_move, execute_two_phase_session_move,
+    prepare_dest_move_in, prepare_source_move_out, session_blob_scope,
 };
 use rusqlite::Connection;
 use semver::Version;
@@ -1555,4 +1555,193 @@ async fn delete_session_records_tombstone_preserves_move_history_and_never_reuse
         .await
         .unwrap();
     assert_eq!(returned.len(), 1);
+}
+
+/// A directory for database files that is removed at the end of the test.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("oms_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+#[test]
+fn a_session_that_is_being_moved_keeps_its_pin_and_uuid() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = create_test_session(&source, 80);
+    let uuid = source.session_uuid(&sid).unwrap();
+    let tx_id = MoveTxId::new(40);
+    let bundle = prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2))
+        .unwrap()
+        .bundle;
+    prepare_dest_move_in(&dest, tx_id, &bundle).unwrap();
+
+    for store in [&source, &dest] {
+        assert!(matches!(
+            store.set_session_pin(&sid, true),
+            Err(SdkError::FenceConflict(_))
+        ));
+        assert!(matches!(
+            store.set_session_uuid(&sid, "deadbeef-0000-4000-8000-000000000001"),
+            Err(SdkError::FenceConflict(_))
+        ));
+        assert!(!store.is_session_pinned(&sid).unwrap());
+        assert_eq!(store.session_uuid(&sid).unwrap(), uuid);
+    }
+    assert!(matches!(
+        source.set_session_pin(&SessionId::new(81), true),
+        Err(SdkError::NotFound(_))
+    ));
+}
+
+#[test]
+fn an_aborted_move_gives_the_uuid_of_the_session_back() {
+    let dir = TempDir::new("aborted_move_uuid");
+    let dest_path = dir.0.join("dest.sqlite3");
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open(&dest_path).unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let (here, there) = (NodeId::new(1), NodeId::new(2));
+
+    let first = create_test_session(&source, 82);
+    let uuid = source.session_uuid(&first).unwrap();
+    let tx_id = MoveTxId::new(41);
+    let prepared = prepare_source_move_out(&source, tx_id, first, here, there).unwrap();
+    coordinator.register_pending_move(&prepared).unwrap();
+    prepare_dest_move_in(&dest, tx_id, &prepared.bundle).unwrap();
+    abort_two_phase_move(&coordinator, &source, &dest, tx_id, WRITER).unwrap();
+
+    source
+        .set_session_uuid(&first, "deadbeef-0000-4000-8000-000000000002")
+        .unwrap();
+    let second = create_test_session(&source, 83);
+    source.set_session_uuid(&second, &uuid).unwrap();
+
+    // Opening a database gives a UUID to each session without one.
+    drop(dest);
+    let dest = SqliteSessionStore::open(&dest_path).unwrap();
+    let tx_id = MoveTxId::new(42);
+    let prepared = prepare_source_move_out(&source, tx_id, second, here, there).unwrap();
+    prepare_dest_move_in(&dest, tx_id, &prepared.bundle).unwrap();
+
+    drop(dest);
+    let dest = SqliteSessionStore::open(&dest_path).unwrap();
+    assert_eq!(dest.resolve_session_ref(&uuid).unwrap().session_id, second);
+}
+
+#[tokio::test]
+async fn a_cut_after_an_unanswered_tool_call_is_refused_wherever_the_call_is() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = create_test_session(&store, 84);
+    append_text_entry(&store, sid, MAIN_BRANCH, 1, MessageRole::User, "go").await;
+    append_blocks_entry(
+        &store,
+        sid,
+        MAIN_BRANCH,
+        2,
+        MessageRole::Assistant,
+        vec![host_tool_call(7, "never_answered")],
+    )
+    .await;
+    append_text_entry(&store, sid, MAIN_BRANCH, 3, MessageRole::Assistant, "bye").await;
+
+    let fence = current_fence(&store, sid, MAIN_BRANCH).await;
+    let cuts = [
+        store.branch_from_entry(&fence, 3, None).map(drop),
+        store.branch_with_summary(&fence, 3, "sum", None).map(drop),
+        store
+            .fork_from_entry(sid, MAIN_BRANCH, 3, SessionId::new(85), None, None)
+            .map(drop),
+    ];
+    for cut in cuts {
+        assert!(matches!(cut, Err(SdkError::InvalidArgument(_))), "{cut:?}");
+    }
+    store.branch_from_entry(&fence, 1, None).unwrap();
+}
+
+#[tokio::test]
+async fn an_import_refuses_a_reset_that_would_hide_later_messages() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = create_test_session(&source, 86);
+    append_text_entry(&source, sid, MAIN_BRANCH, 1, MessageRole::User, "hello").await;
+    let fence = current_fence(&source, sid, MAIN_BRANCH).await;
+    source.insert_reset_boundary(&fence, "clear").unwrap();
+    let exported = source.export_jsonl_v4(sid).unwrap();
+    assert!(exported.contains("\"after_entry_id\":1"));
+
+    let import = |text: &str| {
+        SqliteSessionStore::open_in_memory()
+            .unwrap()
+            .import_jsonl_v4(text, WRITER, LeaseEpoch::new(1))
+    };
+    import(&exported).unwrap();
+    let hiding = exported.replace("\"after_entry_id\":1", "\"after_entry_id\":2");
+    assert!(import(&hiding).is_err());
+}
+
+#[test]
+fn prompt_history_search_ignores_the_case_of_all_letters() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    store
+        .record_prompt_history(None, "\u{c9}TUDE 100%_done")
+        .unwrap();
+    store.record_prompt_history(None, "etude").unwrap();
+    for query in ["\u{c9}TUDE", "\u{e9}tude", "100%_D"] {
+        let hits = store.search_prompt_history(query, 10).unwrap();
+        assert_eq!(hits.len(), 1, "{query}");
+    }
+    assert_eq!(store.search_prompt_history("TUDE", 1).unwrap().len(), 1);
+}
+
+/// Every commit of the writer clears the context and adds one message, so a reader must always see
+/// exactly one.
+#[tokio::test]
+async fn the_active_transcript_comes_from_one_state_of_the_database() {
+    let dir = TempDir::new("active_transcript_snapshot");
+    let path = dir.0.join("sessions.sqlite3");
+    let store = SqliteSessionStore::open(&path).unwrap();
+    let sid = create_test_session(&store, 87);
+    append_text_entry(&store, sid, MAIN_BRANCH, 1, MessageRole::User, "hello").await;
+
+    let writer = std::thread::spawn(move || {
+        let mut conn = Connection::open(path).unwrap();
+        conn.execute_batch("PRAGMA synchronous = OFF; PRAGMA busy_timeout = 5000;")
+            .unwrap();
+        for entry_id in 1..2_000 {
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO context_reset_boundaries
+                    (session_id, branch_id, after_entry_id, reason, created_at)
+                 VALUES (87, 1, ?1, 'clear', 1)",
+                [entry_id],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO canonical_transcript
+                    (session_id, branch_id, entry_id, parent_seq, parent_entry_id, message_json, created_at)
+                 SELECT session_id, branch_id, entry_id + 1, seq, entry_id, message_json, created_at
+                 FROM canonical_transcript WHERE session_id = 87 AND entry_id = ?1",
+                [entry_id],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+    });
+    while !writer.is_finished() {
+        let active = store
+            .load_active_transcript_since_reset(&sid, &MAIN_BRANCH)
+            .unwrap();
+        assert_eq!(active.len(), 1);
+    }
+    writer.join().unwrap();
 }

@@ -157,24 +157,18 @@ impl SessionCoordinator {
             focus: focus.map(str::to_owned),
             force_below_hysteresis: true,
         };
-        // Even if manual below-hysteresis is disabled, overflow recovery must be able to shrink.
-        let prev_allow = self.compaction_policy.allow_manual_below_hysteresis;
-        self.compaction_policy.allow_manual_below_hysteresis = true;
+        // Not the entry point for callers, because overflow recovery must be able to shrink even if
+        // the policy forbids manual compaction below hysteresis.
         let outcome = self
-            .compact_session_with_options_cancellable(req.clone(), cancel.clone())
+            .compact_with_configured_summarizer(req.clone(), cancel.clone())
             .await;
         if let Err(err) = &outcome {
             if !matches!(err, RuntimeError::Cancelled) && tightened_limit < context_limit_tokens {
                 // Retry against full `context_limit_tokens` if tightened target was infeasible for protected spans.
                 req.context_limit_tokens = context_limit_tokens;
-                let retry_outcome = self
-                    .compact_session_with_options_cancellable(req, cancel)
-                    .await;
-                self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
-                return retry_outcome;
+                return self.compact_with_configured_summarizer(req, cancel).await;
             }
         }
-        self.compaction_policy.allow_manual_below_hysteresis = prev_allow;
         outcome
     }
 

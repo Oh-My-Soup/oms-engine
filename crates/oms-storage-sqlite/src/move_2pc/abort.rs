@@ -460,10 +460,12 @@ fn clean_and_mark_dest_aborted_inbound(
             MoveState::PreparedInbound | MoveState::AbortedInbound
         ) {
             purge_session_child_rows_and_blobs_tx(&tx, session_id)?;
+            // The session stays on the source, which can give its UUID to another session.
             let changed = tx
                 .execute(
                     "UPDATE sessions
-                     SET move_state = 'AbortedInbound', lease_valid = 0, move_tx_id = ?2
+                     SET move_state = 'AbortedInbound', lease_valid = 0, move_tx_id = ?2,
+                         session_uuid = NULL
                      WHERE session_id = ?1
                        AND move_state IN ('PreparedInbound', 'AbortedInbound')
                        AND (move_tx_id = ?2 OR move_tx_id IS NULL)",

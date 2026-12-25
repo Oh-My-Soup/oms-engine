@@ -8,7 +8,7 @@ use std::{
 use oms_contracts::{
     AuthorizationDomain, BatchId, BranchId, CapabilitySpec, EffectId, EngineEvent, EngineId,
     ExecutionContextScope, LogicalCallId, ModelRequestOptions, RunId, SESSION_SCHEMA_VERSION,
-    SessionHeader, SessionId, TurnId,
+    SessionHeader, SessionId, TokenUsage, TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator,
@@ -440,10 +440,12 @@ impl SessionCoordinatorBuilder {
                 if !capabilities.is_empty() {
                     summarizer = summarizer.with_capabilities(capabilities);
                 }
-                if let Some(model) = spec.model_override.or(target_model) {
-                    if !model.trim().is_empty() {
-                        summarizer = summarizer.with_model_override(model);
-                    }
+                let model_override = spec
+                    .model_override
+                    .filter(|model| !model.trim().is_empty())
+                    .or(target_model);
+                if let Some(model) = model_override {
+                    summarizer = summarizer.with_model_override(model);
                 }
                 if let Some(redactor) = self.redactor.clone() {
                     summarizer = summarizer.with_redactor(redactor);
@@ -488,6 +490,7 @@ impl SessionCoordinatorBuilder {
             host_caps,
             compaction_policy: self.compaction_policy,
             compaction_summarizer,
+            summary_usage: TokenUsage::default(),
             handoff_compaction_hook: self.handoff_compaction_hook,
             retry_fallback_chain: self.retry_fallback_chain,
             context_reset_after_entry_id: 0,

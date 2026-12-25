@@ -797,6 +797,8 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
         }
     }
 
+    validate_reset_cutoffs(&transcript_entries, &reset_boundaries)?;
+
     Ok(ParsedV4Document {
         envelope,
         blobs,
@@ -810,6 +812,36 @@ pub(super) fn parse_and_validate_v4(jsonl_v4: &str) -> Result<ParsedV4Document, 
         checkpoints,
         reset_boundaries,
     })
+}
+
+/// New messages get entry IDs above the last one of their branch. A cutoff behind that entry would
+/// hide them from the model.
+fn validate_reset_cutoffs(
+    transcript: &[TranscriptArenaRow],
+    boundaries: &[ResetBoundary],
+) -> Result<(), JsonlMigrationError> {
+    let mut last_entries: HashMap<u64, u64> = HashMap::new();
+    for row in transcript {
+        let last = last_entries.entry(row.branch_id.as_u64()).or_default();
+        *last = row.entry_id.max(*last);
+    }
+
+    for boundary in boundaries {
+        let last = last_entries
+            .get(&boundary.branch_id.as_u64())
+            .copied()
+            .unwrap_or(0);
+        if boundary.after_entry_id > last {
+            return Err(JsonlMigrationError::InvalidFormat {
+                line: 1,
+                reason: format!(
+                    "reset boundary after entry {} is behind the last entry {last} of branch {}",
+                    boundary.after_entry_id, boundary.branch_id
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_text(line: usize, field: &str, text: &str) -> Result<(), JsonlMigrationError> {
