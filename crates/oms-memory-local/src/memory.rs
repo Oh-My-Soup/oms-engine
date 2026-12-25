@@ -560,6 +560,18 @@ impl LocalMemorySystem {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
+        // Cover any retained exchange timestamps already persisted in this scope (e.g. a rapid
+        // post-erasure turn stamped at `erased_at + 1` within the same wall-clock millisecond).
+        let max_scope_created: Option<i64> = tx
+            .query_row(
+                "SELECT MAX(MAX(retained_at, COALESCE(CAST(json_extract(record_json, '$.created_at_unix_ms') AS INTEGER), 0)))
+                 FROM retained_exchanges WHERE scope_key = ?1",
+                params![skey],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err)?;
+        let mut deleted_at_i64 = deleted_at_i64.max(max_scope_created.unwrap_or(0));
+
         tx.execute(
             "DELETE FROM memory_notes WHERE scope_key = ?1",
             params![skey],
@@ -578,6 +590,15 @@ impl LocalMemorySystem {
         {
             let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
             let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
+            let max_session_created: Option<i64> = tx
+                .query_row(
+                    "SELECT MAX(MAX(retained_at, COALESCE(CAST(json_extract(record_json, '$.created_at_unix_ms') AS INTEGER), 0)))
+                     FROM retained_exchanges WHERE session_id = ?1 AND branch_id = ?2",
+                    params![sid_i64, bid_i64],
+                    |row| row.get(0),
+                )
+                .map_err(sqlite_err)?;
+            deleted_at_i64 = deleted_at_i64.max(max_session_created.unwrap_or(0));
             tx.execute(
                 "DELETE FROM retained_exchanges WHERE session_id = ?1 AND branch_id = ?2",
                 params![sid_i64, bid_i64],
@@ -593,7 +614,8 @@ impl LocalMemorySystem {
         tx.execute(
             "INSERT INTO deleted_scopes (scope_key, scope_json, deleted_at)
              VALUES (?1, ?2, ?3)
-             ON CONFLICT(scope_key) DO UPDATE SET deleted_at = excluded.deleted_at",
+             ON CONFLICT(scope_key) DO UPDATE
+                 SET deleted_at = MAX(deleted_scopes.deleted_at, excluded.deleted_at)",
             params![skey, scope_json, deleted_at_i64],
         )
         .map_err(sqlite_err)?;

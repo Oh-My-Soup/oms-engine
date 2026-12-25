@@ -132,6 +132,9 @@ pub struct SessionCoordinator {
     pub(super) crash_hook: Option<CrashFaultPoint>,
     pub(super) pre_tool_io_hook: Option<PreToolIoHook>,
     pub(super) revoked_scopes: Vec<ExecutionContextScope>,
+    /// Strictly post-erasure millisecond floor so exchanges created immediately after
+    /// `erase_memory_scope` within the same wall-clock millisecond sort strictly after `erased_at`.
+    pub(super) post_erasure_timestamp_floor_ms: u64,
 
     pub(super) transcript: Vec<CanonicalMessage>,
     pub(super) active_compacted_transcript: Option<Vec<CanonicalMessage>>,
@@ -162,6 +165,12 @@ pub struct SessionCoordinator {
 }
 
 impl SessionCoordinator {
+    /// Wall-clock unix millisecond timestamp clamped above any prior in-session memory erasure
+    /// floor so rapid post-erasure turns never collide with `erased_at` in the same millisecond.
+    pub(super) fn current_timestamp_unix_ms(&self) -> u64 {
+        now_unix_ms().max(self.post_erasure_timestamp_floor_ms)
+    }
+
     /// Start constructing a [`SessionCoordinator`] via [`SessionCoordinatorBuilder`].
     pub fn builder(
         config: SessionCoordinatorConfig,

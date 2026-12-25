@@ -11,12 +11,14 @@
     reason = "test code"
 )]
 
+#[cfg(unix)]
+use std::time::Instant;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -25,13 +27,17 @@ use oms_daemon::{
     AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DaemonAutoSpawnBuilder,
     DaemonClient, DaemonError, DaemonLockFile, DaemonServer, DaemonServices, DaemonStateStore,
     IdleExitController, LeaseHolder, MAX_ACTIVE_MUTEXES, MAX_STORED_CREDENTIALS,
-    MAX_TRANSCRIPT_TITLE_BYTES, MoveState, MutexRegistry, ProcUnitSpec, ProcUnitStatus,
-    ProcUnitSupervisor, ProviderRefresherRouter, ReadinessProbe, RefreshOutcome, RefreshRequest,
-    RefreshedTokenResult, RotatingLogBuffer, StoredCredentialInput, TranscriptBroker,
-    TranscriptIndexEntry, UnitRestartPolicy, daemon_socket_path_in, resolve_daemon_dir,
+    MAX_TRANSCRIPT_TITLE_BYTES, MoveState, MutexRegistry, ProcUnitSpec, ProviderRefresherRouter,
+    ReadinessProbe, RefreshOutcome, RefreshRequest, RefreshedTokenResult, RotatingLogBuffer,
+    StoredCredentialInput, TranscriptBroker, TranscriptIndexEntry, UnitRestartPolicy,
+    daemon_socket_path_in, resolve_daemon_dir,
 };
+#[cfg(unix)]
+use oms_daemon::{ProcUnitStatus, ProcUnitSupervisor};
 use serde_json::json;
-use tokio::{net::TcpListener, sync::Notify};
+#[cfg(unix)]
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 fn sample_holder(engine: u64, pid: u32) -> LeaseHolder {
     LeaseHolder {

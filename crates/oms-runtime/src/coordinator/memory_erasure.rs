@@ -122,6 +122,12 @@ impl SessionCoordinator {
         if let Some(memory) = &self.memory {
             memory.delete_scope(scope).await?;
         }
+        // Advance the coordinator's post-erasure timestamp floor by 1 ms so exchanges created
+        // immediately after erasure within the same wall-clock millisecond strictly exceed
+        // `erased_at` while pre-erasure records with `created_at <= erased_at` remain blocked.
+        self.post_erasure_timestamp_floor_ms = self
+            .post_erasure_timestamp_floor_ms
+            .max(super::session::now_unix_ms().saturating_add(1));
         Ok(erasure.erased_receipts)
     }
 }

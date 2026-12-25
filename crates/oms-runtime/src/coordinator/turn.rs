@@ -324,7 +324,7 @@ impl SessionCoordinator {
             content: vec![ContentBlock::Text {
                 text: user_prompt.to_owned(),
             }],
-            created_at_unix_ms: now_unix_ms(),
+            created_at_unix_ms: self.current_timestamp_unix_ms(),
             injection_receipts: Vec::new(),
         };
         let user_journal = self.make_journal_entry(
@@ -869,7 +869,7 @@ impl SessionCoordinator {
             turn_id,
             role: MessageRole::Assistant,
             content: redacted_content,
-            created_at_unix_ms: now_unix_ms(),
+            created_at_unix_ms: self.current_timestamp_unix_ms(),
             injection_receipts: adopted_receipts.clone(),
         };
         let retention_records = self.build_retention_records(

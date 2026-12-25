@@ -479,6 +479,7 @@ impl SessionCoordinatorBuilder {
             crash_hook: self.crash_hook,
             pre_tool_io_hook: self.pre_tool_io_hook,
             revoked_scopes: Vec::new(),
+            post_erasure_timestamp_floor_ms: 0,
             transcript: Vec::new(),
             active_compacted_transcript: None,
             session_start_memory_retrieved: false,
