@@ -642,6 +642,9 @@ impl SessionCoordinator {
         };
         let mut output = summarizer.summarize(summary_req).await?;
         output.summary_text = self.redact_str(&output.summary_text);
+        if let Some(artifact) = output.structured_artifact.take() {
+            output.structured_artifact = Some(self.redact_json_value(artifact));
+        }
 
         if let Some(hook) = &self.handoff_compaction_hook {
             let ctx = HandoffCompactionContext {
@@ -682,9 +685,6 @@ impl SessionCoordinator {
             }
         }
 
-        if let Some(artifact) = output.structured_artifact.take() {
-            output.structured_artifact = Some(self.redact_json_value(artifact));
-        }
         Ok(output)
     }
 

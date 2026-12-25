@@ -1284,3 +1284,189 @@ async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_
         "retry_last_turn after a Developer recovery notice must not duplicate User message"
     );
 }
+
+#[tokio::test]
+async fn session_notes_redacts_quoted_and_escaped_json_prefixed_secret_keys() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new("notes-json-redaction-provider", Vec::new());
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(630),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .create_session()
+            .await
+            .unwrap();
+
+    let payload = concat!(
+        "{\"openai_api_key\": \"live_secret_9999\"}\n",
+        "{\"db_password\": \"MyPassword1234\"}\n",
+        "{\"service_token\": \"tok_secret_8888\"}\n",
+        "{\"userApiKey\": \"live_secret_9999\"}\n",
+        "{\"dbPassword\": \"MyPassword1234\"}\n",
+        r#"{\"userApiKey\": \"live_secret_9999\"}"#,
+        "\n",
+        r#"{\"openai_api_key\": \"live_secret_9999\"}"#,
+        "\n",
+        "{'my_secret': 'val_secret_7777'}\n",
+        "{\"service-api-key\": \"hyphen_secret_6666\"}\n",
+        "{\"token_count\": \"12345\", \"password_hint\": \"fluffy_dog\"}",
+    );
+
+    let saved = coord
+        .add_session_note(SessionNote {
+            id: SessionNoteId::new("quoted-prefixed-secrets").unwrap(),
+            body: payload.to_owned(),
+            created_at_ms: 1_760_000_000_500,
+            pinned: true,
+        })
+        .await
+        .unwrap();
+
+    for secret in [
+        "live_secret_9999",
+        "MyPassword1234",
+        "tok_secret_8888",
+        "val_secret_7777",
+        "hyphen_secret_6666",
+    ] {
+        assert!(
+            !saved.body.contains(secret),
+            "prefixed quoted/escaped JSON secret `{secret}` leaked in note body:\n{}",
+            saved.body
+        );
+    }
+    assert!(saved.body.contains("\"openai_api_key\": \"[REDACTED]\""));
+    assert!(saved.body.contains("\"db_password\": \"[REDACTED]\""));
+    assert!(saved.body.contains("\"service_token\": \"[REDACTED]\""));
+    assert!(saved.body.contains("\"userApiKey\": \"[REDACTED]\""));
+    assert!(saved.body.contains("\"dbPassword\": \"[REDACTED]\""));
+    assert!(saved.body.contains(r#"\"userApiKey\": \"[REDACTED]\""#));
+    assert!(saved.body.contains(r#"\"openai_api_key\": \"[REDACTED]\""#));
+    assert!(saved.body.contains("'my_secret': '[REDACTED]'"));
+    assert!(saved.body.contains("\"service-api-key\": \"[REDACTED]\""));
+    // Non-secret control keys must remain intact.
+    assert!(saved.body.contains("\"token_count\": \"12345\""));
+    assert!(saved.body.contains("\"password_hint\": \"fluffy_dog\""));
+
+    // Reading back via list_notes is idempotent and preserves clean redaction.
+    let listed = coord.list_session_notes().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].body, saved.body);
+}
+
+#[tokio::test]
+async fn direct_compaction_redacts_structured_artifact_before_invoking_handoff_hook() {
+    struct DirectArtifactSummarizer {
+        secret: String,
+    }
+
+    #[async_trait]
+    impl CompactionSummarizer for DirectArtifactSummarizer {
+        async fn summarize(
+            &self,
+            req: CompactionSummaryRequest,
+        ) -> Result<CompactionSummaryOutput, RuntimeError> {
+            Ok(CompactionSummaryOutput {
+                summary_text: format!("direct summary containing {}", self.secret),
+                mode: req.mode,
+                structured_artifact: Some(json!({
+                    "handoff": format!("carry {}", self.secret),
+                    "nested": [{ "secret_val": self.secret }]
+                })),
+                usage: Some(TokenUsage::default()),
+            })
+        }
+    }
+
+    struct InspectDirectHook {
+        seen_summaries: Mutex<Vec<CompactionSummaryOutput>>,
+    }
+
+    #[async_trait]
+    impl HandoffCompactionHook for InspectDirectHook {
+        async fn before_commit_compaction(
+            &self,
+            ctx: &HandoffCompactionContext,
+        ) -> Result<HandoffCompactionDecision, RuntimeError> {
+            self.seen_summaries
+                .lock()
+                .unwrap()
+                .push(ctx.summary.clone());
+            Ok(HandoffCompactionDecision::Accept)
+        }
+    }
+
+    let secret = "sk-direct-hook-artifact-secret-44556677";
+    let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+        "direct-hook-secret",
+        secret.as_bytes().to_vec(),
+        b"[REDACTED]".to_vec(),
+    )])
+    .unwrap();
+    let hook = Arc::new(InspectDirectHook {
+        seen_summaries: Mutex::new(Vec::new()),
+    });
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let provider = ScriptedProvider::new(
+        "direct-compaction-provider",
+        vec![
+            ok_text_step(&"turn one context ".repeat(30)),
+            ok_text_step(&"turn two context ".repeat(30)),
+            ok_text_step(&"turn three context ".repeat(30)),
+        ],
+    );
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        SessionId::new(631),
+        BranchId::new(1),
+        "gpt-5-mini",
+    );
+    let mut coord =
+        SessionCoordinator::builder(cfg, store, Arc::clone(&provider) as Arc<dyn Provider>)
+            .with_redactor(redactor)
+            .with_compaction_policy(CompactionPolicyConfig {
+                allow_manual_below_hysteresis: true,
+                ..CompactionPolicyConfig::default()
+            })
+            .with_compaction_summarizer(Arc::new(DirectArtifactSummarizer {
+                secret: secret.to_owned(),
+            }))
+            .with_handoff_compaction_hook(Arc::clone(&hook) as Arc<dyn HandoffCompactionHook>)
+            .create_session()
+            .await
+            .unwrap();
+
+    coord.run_turn("first turn").await.unwrap();
+    coord.run_turn("second turn").await.unwrap();
+    coord.run_turn("third turn").await.unwrap();
+
+    let result = coord
+        .compact_session_with_options(CompactionRequest::handoff(4_000))
+        .await
+        .unwrap();
+
+    let seen = hook.seen_summaries.lock().unwrap();
+    assert_eq!(seen.len(), 1, "HandoffCompactionHook must run once");
+    assert!(
+        !seen[0].summary_text.contains(secret),
+        "hook must not see raw secret in summary_text: {}",
+        seen[0].summary_text
+    );
+    let hook_artifact_json = serde_json::to_string(&seen[0].structured_artifact).unwrap();
+    assert!(
+        !hook_artifact_json.contains(secret),
+        "hook must see only redacted structured_artifact, got: {hook_artifact_json}"
+    );
+    assert!(
+        hook_artifact_json.contains("[REDACTED]"),
+        "expected redacted sentinel in hook structured_artifact: {hook_artifact_json}"
+    );
+
+    let result_artifact_json = serde_json::to_string(&result.structured_artifact).unwrap();
+    assert!(!result_artifact_json.contains(secret));
+    assert!(result_artifact_json.contains("[REDACTED]"));
+}
