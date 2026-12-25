@@ -761,6 +761,12 @@ pub(crate) fn merge_model_override_json(
                 }
                 merged.insert(key.clone(), Value::Object(sub_map));
             } else {
+                if let Some(sibling) = paired_model_alias_key(key.as_str()) {
+                    if value.is_null() && merged.contains_key(sibling) {
+                        continue;
+                    }
+                    merged.remove(sibling);
+                }
                 merged.insert(key.clone(), value.clone());
             }
         }
@@ -769,6 +775,20 @@ pub(crate) fn merge_model_override_json(
     overrides::validate_model_json_value(model_id, &result)
         .map_err(|error| oms_provider_openai::OpenAiError::InvalidConfig(error.to_string()))?;
     Ok(result)
+}
+
+fn paired_model_alias_key(key: &str) -> Option<&'static str> {
+    match key {
+        "contextWindow" => Some("context_window_tokens"),
+        "context_window_tokens" => Some("contextWindow"),
+        "maxTokens" => Some("max_output_tokens"),
+        "max_output_tokens" => Some("maxTokens"),
+        "toolUse" => Some("tool_use"),
+        "tool_use" => Some("toolUse"),
+        "cachePersistence" => Some("cache_persistence"),
+        "cache_persistence" => Some("cachePersistence"),
+        _ => None,
+    }
 }
 
 fn find_existing_entry_key(

@@ -540,6 +540,28 @@ where
     )
 }
 
+fn parse_strict_positive_u64_value(
+    field: &str,
+    raw: &Value,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Option<u64>, OpenAiError> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(num) = raw.as_u64() else {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "model `{provider_id}/{model_id}` field `{field}` must be a positive integer"
+        )));
+    };
+    if num == 0 {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "model `{provider_id}/{model_id}` field `{field}` must be greater than 0"
+        )));
+    }
+    Ok(Some(num))
+}
+
 fn parse_strict_positive_u64(
     model_val: &Value,
     primary: &str,
@@ -548,23 +570,28 @@ fn parse_strict_positive_u64(
     provider_id: &str,
     model_id: &str,
 ) -> Result<u64, OpenAiError> {
-    let Some(raw) = model_val.get(primary).or_else(|| model_val.get(alternate)) else {
-        return Ok(default_value);
-    };
-    if raw.is_null() {
-        return Ok(default_value);
+    match (model_val.get(primary), model_val.get(alternate)) {
+        (None, None) => Ok(default_value),
+        (Some(raw), None) => {
+            Ok(
+                parse_strict_positive_u64_value(primary, raw, provider_id, model_id)?
+                    .unwrap_or(default_value),
+            )
+        }
+        (None, Some(raw)) => {
+            Ok(
+                parse_strict_positive_u64_value(alternate, raw, provider_id, model_id)?
+                    .unwrap_or(default_value),
+            )
+        }
+        (Some(prim), Some(alt)) => {
+            parse_strict_positive_u64_value(primary, prim, provider_id, model_id)?;
+            parse_strict_positive_u64_value(alternate, alt, provider_id, model_id)?;
+            Err(OpenAiError::InvalidConfig(format!(
+                "model `{provider_id}/{model_id}` cannot specify both `{primary}` and `{alternate}`"
+            )))
+        }
     }
-    let Some(num) = raw.as_u64() else {
-        return Err(OpenAiError::InvalidConfig(format!(
-            "model `{provider_id}/{model_id}` field `{primary}` must be a positive integer"
-        )));
-    };
-    if num == 0 {
-        return Err(OpenAiError::InvalidConfig(format!(
-            "model `{provider_id}/{model_id}` field `{primary}` must be greater than 0"
-        )));
-    }
-    Ok(num)
 }
 
 #[cfg(test)]

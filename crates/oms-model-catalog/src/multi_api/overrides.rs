@@ -44,28 +44,40 @@ pub(super) fn parse_catalog_model_from_value(
     Ok(model)
 }
 
-fn parse_positive_u64_field(
-    obj: &Map<String, Value>,
-    primary: &str,
-    alternate: &str,
-) -> Result<Option<u64>, CatalogError> {
-    let Some(val) = obj.get(primary).or_else(|| obj.get(alternate)) else {
-        return Ok(None);
-    };
+fn parse_positive_u64_value(field: &str, val: &Value) -> Result<Option<u64>, CatalogError> {
     if val.is_null() {
         return Ok(None);
     }
     let Some(num) = val.as_u64() else {
         return Err(CatalogError::InvalidArgument(format!(
-            "`{primary}` must be a positive integer"
+            "`{field}` must be a positive integer"
         )));
     };
     if num == 0 {
         return Err(CatalogError::InvalidArgument(format!(
-            "`{primary}` must be greater than 0"
+            "`{field}` must be greater than 0"
         )));
     }
     Ok(Some(num))
+}
+
+fn parse_positive_u64_field(
+    obj: &Map<String, Value>,
+    primary: &str,
+    alternate: &str,
+) -> Result<Option<u64>, CatalogError> {
+    match (obj.get(primary), obj.get(alternate)) {
+        (None, None) => Ok(None),
+        (Some(val), None) => parse_positive_u64_value(primary, val),
+        (None, Some(val)) => parse_positive_u64_value(alternate, val),
+        (Some(prim), Some(alt)) => {
+            parse_positive_u64_value(primary, prim)?;
+            parse_positive_u64_value(alternate, alt)?;
+            Err(CatalogError::InvalidArgument(format!(
+                "model fields `{primary}` and `{alternate}` cannot both be specified"
+            )))
+        }
+    }
 }
 
 pub(super) fn apply_model_override_value(
@@ -333,23 +345,34 @@ pub(super) fn apply_model_override_value(
     Ok(())
 }
 
+fn parse_strict_bool_value(field: &str, val: &Value) -> Result<Option<bool>, CatalogError> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    val.as_bool().map(Some).ok_or_else(|| {
+        CatalogError::InvalidArgument(format!("model field `{field}` must be a boolean"))
+    })
+}
+
 fn parse_strict_bool_field(
     obj: &Map<String, Value>,
     primary: &str,
     alternate: Option<&str>,
 ) -> Result<Option<bool>, CatalogError> {
-    let val = obj
-        .get(primary)
-        .or_else(|| alternate.and_then(|alt| obj.get(alt)));
-    let Some(val) = val else {
-        return Ok(None);
-    };
-    if val.is_null() {
-        return Ok(None);
+    let primary_val = obj.get(primary);
+    let alternate_entry = alternate.and_then(|alt| obj.get(alt).map(|val| (alt, val)));
+    match (primary_val, alternate_entry) {
+        (None, None) => Ok(None),
+        (Some(val), None) => parse_strict_bool_value(primary, val),
+        (None, Some((alt, val))) => parse_strict_bool_value(alt, val),
+        (Some(prim), Some((alt, alt_val))) => {
+            parse_strict_bool_value(primary, prim)?;
+            parse_strict_bool_value(alt, alt_val)?;
+            Err(CatalogError::InvalidArgument(format!(
+                "model fields `{primary}` and `{alt}` cannot both be specified"
+            )))
+        }
     }
-    val.as_bool().map(Some).ok_or_else(|| {
-        CatalogError::InvalidArgument(format!("model field `{primary}` must be a boolean"))
-    })
 }
 
 fn parse_string_list_lower(field: &str, value: &Value) -> Result<Vec<String>, CatalogError> {

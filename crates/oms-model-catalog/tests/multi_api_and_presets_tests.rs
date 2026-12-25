@@ -773,3 +773,113 @@ presets:
 ";
     assert!(ModelPresetRegistry::from_yaml_str(unknown_preset_yaml).is_err());
 }
+
+#[test]
+fn model_overrides_validate_both_alias_keys_and_reject_duplicate_or_mistyped_aliases() {
+    // 1. Mistyped alternate keys and duplicate/conflicting camelCase + snake_case pairs must fail
+    //    closed in both `catalog_models()` and `load_live_model_from_yaml_strs()`.
+    for (label, fields_yaml) in [
+        (
+            "mistyped_tool_use_with_valid_primary",
+            "toolUse: true\n        tool_use: \"bad\"",
+        ),
+        (
+            "mistyped_cache_persistence_with_valid_primary",
+            "cachePersistence: false\n        cache_persistence: \"bad\"",
+        ),
+        (
+            "mistyped_context_window_tokens_with_null_primary",
+            "contextWindow: null\n        context_window_tokens: \"bad\"",
+        ),
+        (
+            "zero_max_output_tokens_with_null_primary",
+            "maxTokens: null\n        max_output_tokens: 0",
+        ),
+        (
+            "null_primary_masking_valid_alternate_context_window",
+            "contextWindow: null\n        context_window_tokens: 128000",
+        ),
+        (
+            "null_primary_masking_valid_alternate_tool_use",
+            "toolUse: null\n        tool_use: false",
+        ),
+        (
+            "conflicting_duplicate_tool_use_aliases",
+            "toolUse: true\n        tool_use: false",
+        ),
+        (
+            "duplicate_identical_tool_use_aliases",
+            "toolUse: true\n        tool_use: true",
+        ),
+        (
+            "conflicting_duplicate_context_window_aliases",
+            "contextWindow: 128000\n        context_window_tokens: 256000",
+        ),
+        (
+            "conflicting_duplicate_max_tokens_aliases",
+            "maxTokens: 8192\n        max_output_tokens: 16384",
+        ),
+    ] {
+        let model_entry_yaml = format!(
+            "providers:\n  own:\n    baseUrl: https://own.example/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: m1\n        {fields_yaml}\n"
+        );
+        assert!(
+            ModelCatalog::parse_yaml(None, &model_entry_yaml)
+                .unwrap()
+                .catalog_models()
+                .is_err(),
+            "{label}: expected catalog_models() to reject model entry"
+        );
+        assert!(
+            load_live_model_from_yaml_strs(None, &model_entry_yaml, Some("own/m1"), None).is_err(),
+            "{label}: expected live loader to reject model entry"
+        );
+
+        let override_yaml = format!(
+            "providers:\n  own:\n    baseUrl: https://own.example/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: m1\n    modelOverrides:\n      m1:\n        {fields_yaml}\n"
+        );
+        assert!(
+            ModelCatalog::parse_yaml(None, &override_yaml)
+                .unwrap()
+                .catalog_models()
+                .is_err(),
+            "{label}: expected catalog_models() to reject modelOverrides"
+        );
+        assert!(
+            load_live_model_from_yaml_strs(None, &override_yaml, Some("own/m1"), None).is_err(),
+            "{label}: expected live loader to reject modelOverrides"
+        );
+    }
+
+    // 2. Single snake_case alternate keys alone remain valid, and overriding a camelCase base key
+    //    with its snake_case alias in `modelOverrides` cleanly replaces the base value.
+    let snake_override_yaml = r#"
+providers:
+  own:
+    baseUrl: https://own.example/v1
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+        contextWindow: 64000
+        maxTokens: 4096
+        toolUse: true
+        cachePersistence: false
+    modelOverrides:
+      m1:
+        context_window_tokens: 256000
+        max_output_tokens: 16384
+        tool_use: false
+        cache_persistence: true
+"#;
+    let catalog = ModelCatalog::parse_yaml(None, snake_override_yaml).unwrap();
+    let entry = catalog.resolve_catalog_entry(Some("own/m1")).unwrap();
+    assert_eq!(entry.model.context_window_tokens, 256_000);
+    assert_eq!(entry.model.max_output_tokens, 16_384);
+    assert!(!entry.model.capabilities.tool_use);
+    assert!(entry.model.capabilities.cache_persistence);
+
+    let loaded =
+        load_live_model_from_yaml_strs(None, snake_override_yaml, Some("own/m1"), None).unwrap();
+    assert_eq!(loaded.profile.context_window_tokens, 256_000);
+    assert_eq!(loaded.profile.max_output_tokens, 16_384);
+}
