@@ -7,7 +7,7 @@ mod project_move;
 mod retention;
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -16,6 +16,7 @@ use database::{
     configure_and_init, harden_sqlite_db_files, prepare_private_sqlite_file, sqlite_err,
     truncate_wal,
 };
+pub(crate) use maintenance::Phase2NoteIdentity;
 pub use maintenance::{MemoryDiagnosticsReport, MemoryIndexRebuildReport, MemoryMaintenanceStats};
 use oms_contracts::{
     ArtifactDigest, BlobRef, BranchId, ContentDigest, ExecutionContextScope, ModuleId,
@@ -92,24 +93,15 @@ impl LocalMemorySystem {
 
     /// Open a file-backed `LocalMemorySystem` with an explicit [`ModuleIdentity`] and [`TrustClass`].
     ///
-    /// Only this user can open the database file, and a symlinked path is refused.
+    /// Only this user can open the database file, and symlinked paths or parent directories are
+    /// refused fail-closed with [`SdkError::CapabilityDenied`].
     pub fn open_with_identity(
         path: impl AsRef<Path>,
         identity: ModuleIdentity,
         trust_class: TrustClass,
     ) -> Result<Self, SdkError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.is_dir() {
-                private::create_dir_all(parent).map_err(|error| {
-                    SdkError::Internal(format!(
-                        "failed to create parent directory `{}`: {error}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
-
+        ensure_non_symlink_parent_dir(path)?;
         prepare_private_sqlite_file(path)?;
 
         let conn = Connection::open_with_flags(
@@ -371,80 +363,9 @@ impl LocalMemorySystem {
 
     /// List all notes in `scope`, ordered deterministically by `(priority DESC, note_key ASC)`.
     pub fn list_notes(&self, scope: &ExecutionContextScope) -> Result<Vec<MemoryNote>, SdkError> {
-        self.list_notes_with_optional_limit(scope, None)
-    }
-
-    /// List at most `limit` notes in `scope` directly via SQL `LIMIT` (`CS-37`).
-    pub(crate) fn list_notes_bounded(
-        &self,
-        scope: &ExecutionContextScope,
-        limit: usize,
-    ) -> Result<Vec<MemoryNote>, SdkError> {
-        self.list_notes_with_optional_limit(scope, Some(limit))
-    }
-
-    fn list_notes_with_optional_limit(
-        &self,
-        scope: &ExecutionContextScope,
-        limit: Option<usize>,
-    ) -> Result<Vec<MemoryNote>, SdkError> {
         let skey = scope_key(scope);
         let conn = self.lock_conn()?;
-        let limit_i64 = limit.map_or(-1i64, |val| i64::try_from(val).unwrap_or(i64::MAX));
-        let mut stmt = conn
-            .prepare(
-                "SELECT scope_json, note_key, content, placement, priority, content_digest, blob_ref, created_at, updated_at
-                 FROM memory_notes
-                 WHERE scope_key = ?1
-                 ORDER BY priority DESC, note_key ASC
-                 LIMIT ?2",
-            )
-            .map_err(sqlite_err)?;
-
-        let rows = stmt
-            .query_map(params![skey, limit_i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-
-        let mut notes = Vec::new();
-        for row in rows {
-            let (
-                scope_json,
-                key,
-                content,
-                placement_str,
-                priority_i64,
-                digest_hex,
-                blob_ref_str,
-                created_i64,
-                updated_i64,
-            ) = row.map_err(sqlite_err)?;
-            notes.push(MemoryNote {
-                scope: serde_json::from_str(&scope_json)
-                    .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?,
-                key,
-                content,
-                placement: region_from_db(&placement_str)?,
-                priority: i32::try_from(priority_i64)
-                    .map_err(|_| SdkError::Internal(format!("corrupt priority: {priority_i64}")))?,
-                content_digest: ContentDigest::from_hex(&digest_hex)?,
-                blob_ref: BlobRef::new(blob_ref_str)?,
-                created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
-                updated_at_unix_ms: i64_to_u64(updated_i64, "updated_at")?,
-            });
-        }
-        Ok(notes)
+        load_notes_conn(&conn, &skey, None)
     }
 
     /// Load the raw content bytes for a contribution [`BlobRef`] produced by this memory store,
@@ -620,10 +541,13 @@ impl LocalMemorySystem {
         )
         .map_err(sqlite_err)?;
         // The clock can have been set back since the last deletion, which must stay in force.
+        // Advance `erasure_gen` monotonically so even same-millisecond repeated erasures are
+        // detected by in-flight async Phase 2 consolidation checks.
         tx.execute(
-            "INSERT INTO scope_erasures (scope_key, erased_at) VALUES (?1, ?2)
+            "INSERT INTO scope_erasures (scope_key, erased_at, erasure_gen) VALUES (?1, ?2, 1)
              ON CONFLICT(scope_key) DO UPDATE
-                 SET erased_at = MAX(scope_erasures.erased_at, excluded.erased_at)",
+                 SET erased_at = MAX(scope_erasures.erased_at, excluded.erased_at),
+                     erasure_gen = scope_erasures.erasure_gen + 1",
             params![skey, deleted_at_i64],
         )
         .map_err(sqlite_err)?;
@@ -685,6 +609,146 @@ impl MemorySystem for LocalMemorySystem {
 /// Canonical deterministic scope key string for [`ExecutionContextScope`].
 pub fn scope_key(scope: &ExecutionContextScope) -> String {
     scope.scope_key()
+}
+
+/// Reject symlinked parent directories (including trailing `/` or `/.` segments on POSIX) even
+/// when `parent.is_dir()` would follow the symlink, and create missing private parent directories.
+fn ensure_non_symlink_parent_dir(path: &Path) -> Result<(), SdkError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let inspect_parent: PathBuf = parent.components().collect();
+    if inspect_parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+
+    match std::fs::symlink_metadata(&inspect_parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "refusing SQLite database inside symlinked directory `{}`",
+                    parent.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "SQLite database parent `{}` is not a directory",
+                    parent.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            for ancestor in inspect_parent.ancestors().skip(1) {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                #[cfg(target_os = "macos")]
+                if matches!(ancestor.to_str(), Some("/tmp" | "/var" | "/etc")) {
+                    continue;
+                }
+                match std::fs::symlink_metadata(ancestor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(SdkError::CapabilityDenied(format!(
+                                "refusing SQLite database inside symlinked ancestor directory `{}`",
+                                ancestor.display()
+                            )));
+                        }
+                        if !meta.is_dir() {
+                            return Err(SdkError::CapabilityDenied(format!(
+                                "SQLite database ancestor `{}` is not a directory",
+                                ancestor.display()
+                            )));
+                        }
+                        break;
+                    }
+                    Err(anc_err) if anc_err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(anc_err) => {
+                        return Err(SdkError::Internal(format!(
+                            "failed to stat ancestor directory `{}`: {anc_err}",
+                            ancestor.display()
+                        )));
+                    }
+                }
+            }
+            private::create_dir_all(&inspect_parent).map_err(|error| {
+                SdkError::Internal(format!(
+                    "failed to create parent directory `{}`: {error}",
+                    parent.display()
+                ))
+            })
+        }
+        Err(error) => Err(SdkError::Internal(format!(
+            "failed to stat parent directory `{}`: {error}",
+            parent.display()
+        ))),
+    }
+}
+
+pub(super) fn load_notes_conn(
+    conn: &Connection,
+    skey: &str,
+    limit: Option<usize>,
+) -> Result<Vec<MemoryNote>, SdkError> {
+    let limit_i64 = limit.map_or(-1i64, |val| i64::try_from(val).unwrap_or(i64::MAX));
+    let mut stmt = conn
+        .prepare(
+            "SELECT scope_json, note_key, content, placement, priority, content_digest, blob_ref, created_at, updated_at
+             FROM memory_notes
+             WHERE scope_key = ?1
+             ORDER BY priority DESC, note_key ASC
+             LIMIT ?2",
+        )
+        .map_err(sqlite_err)?;
+
+    let rows = stmt
+        .query_map(params![skey, limit_i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    let mut notes = Vec::new();
+    for row in rows {
+        let (
+            scope_json,
+            key,
+            content,
+            placement_str,
+            priority_i64,
+            digest_hex,
+            blob_ref_str,
+            created_i64,
+            updated_i64,
+        ) = row.map_err(sqlite_err)?;
+        notes.push(MemoryNote {
+            scope: serde_json::from_str(&scope_json)
+                .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?,
+            key,
+            content,
+            placement: region_from_db(&placement_str)?,
+            priority: i32::try_from(priority_i64)
+                .map_err(|_| SdkError::Internal(format!("corrupt priority: {priority_i64}")))?,
+            content_digest: ContentDigest::from_hex(&digest_hex)?,
+            blob_ref: BlobRef::new(blob_ref_str)?,
+            created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
+            updated_at_unix_ms: i64_to_u64(updated_i64, "updated_at")?,
+        });
+    }
+    Ok(notes)
 }
 
 fn prune_orphaned_blobs_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), SdkError> {

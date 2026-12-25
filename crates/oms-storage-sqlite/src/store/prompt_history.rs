@@ -125,8 +125,8 @@ impl SqliteSessionStore {
         collect_prompt_rows(rows)
     }
 
-    /// Search cross-session prompt history by case-insensitive literal substring match, newest
-    /// first. Escapes SQLite `LIKE` wildcards (`%`, `_`, `\`) cleanly.
+    /// Search cross-session prompt history by Unicode-aware case-insensitive literal substring
+    /// match, newest first. Special characters (`%`, `_`, `\`) match literally.
     pub fn search_prompt_history(
         &self,
         query: &str,
@@ -136,24 +136,44 @@ impl SqliteSessionStore {
         if trimmed.is_empty() {
             return self.list_prompt_history(limit, 0);
         }
-        let escaped = escape_like_pattern(&trimmed.to_lowercase());
-        let like_pattern = format!("%{escaped}%");
-        let limit_i64 = i64::try_from(limit.min(HARD_MAX_PROMPT_HISTORY_ROWS)).unwrap_or(i64::MAX);
+        let effective_limit = limit.min(HARD_MAX_PROMPT_HISTORY_ROWS);
+        if effective_limit == 0 {
+            return Ok(Vec::new());
+        }
+        let needle_lower = trimmed.to_lowercase();
 
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, session_id, prompt_text, created_at
                  FROM prompt_history
-                 WHERE LOWER(prompt_text) LIKE ?1 ESCAPE '\\'
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?2",
+                 ORDER BY created_at DESC, id DESC",
             )
             .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![like_pattern, limit_i64], read_prompt_row)
-            .map_err(sqlite_err)?;
-        collect_prompt_rows(rows)
+        let rows = stmt.query_map([], read_prompt_row).map_err(sqlite_err)?;
+
+        // Bundled SQLite `LOWER()`/`LIKE` fold ASCII only (no ICU); perform symmetric Unicode
+        // lowercase substring matching in Rust over the bounded `prompt_history` table.
+        let mut matched = Vec::new();
+        for row in rows {
+            let (id_i64, sid_opt, prompt_text, created_i64) = row.map_err(sqlite_err)?;
+            if !prompt_text.to_lowercase().contains(&needle_lower) {
+                continue;
+            }
+            let session_id = sid_opt
+                .map(|val| i64_to_u64(val, "session_id").map(SessionId::new))
+                .transpose()?;
+            matched.push(PromptHistoryEntry {
+                id: i64_to_u64(id_i64, "id")?,
+                session_id,
+                prompt_text,
+                created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
+            });
+            if matched.len() >= effective_limit {
+                break;
+            }
+        }
+        Ok(matched)
     }
 }
 
@@ -180,15 +200,4 @@ fn collect_prompt_rows(
         });
     }
     Ok(out)
-}
-
-fn escape_like_pattern(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }

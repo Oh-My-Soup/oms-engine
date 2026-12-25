@@ -182,6 +182,14 @@ impl LocalMemorySystem {
             ],
         )
         .map_err(sqlite_err)?;
+        // A post-erasure exchange (`created_at_unix_ms > deleted_at`) reactivates `skey` so
+        // `consolidate_scope` can drain it; `scope_erasures` remains intact as the permanent
+        // pre-deletion filter for any older in-flight exchanges.
+        tx.execute(
+            "DELETE FROM deleted_scopes WHERE scope_key = ?1",
+            params![skey],
+        )
+        .map_err(sqlite_err)?;
         remove_oldest_payloads(&tx, &skey, MAX_RETAINED_BYTES_PER_SCOPE)?;
 
         tx.commit().map_err(sqlite_err)?;

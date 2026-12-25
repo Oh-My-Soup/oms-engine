@@ -13,7 +13,9 @@ use super::{
     branches::{BranchMetadata, insert_branch_metadata_tx},
     pending_work::ensure_no_open_work,
 };
-use crate::schema::{deterministic_session_uuid, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64};
+use crate::schema::{
+    MoveState, deterministic_session_uuid, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64,
+};
 
 /// Parent fork lineage metadata recorded on a session created via
 /// [`SqliteSessionStore::fork_session`].
@@ -158,18 +160,29 @@ impl SqliteSessionStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        // 1. Verify parent_session_id exists.
-        let parent_row: Option<(String, Option<String>)> = tx
+        // 1. Verify parent_session_id exists and is Active (`move_state.permits_mutation()`).
+        //    Refuse fail-closed for non-Active states (`Frozen`, `PreparingMove`, `MovedOut`,
+        //    `PreparedInbound`, `AbortedInbound`) so uncommitted or moved-out snapshots cannot be
+        //    activated as a fresh `Active` child session.
+        let parent_row: Option<(String, Option<String>, String)> = tx
             .query_row(
-                "SELECT header_json, title FROM sessions WHERE session_id = ?1",
+                "SELECT header_json, title, move_state FROM sessions WHERE session_id = ?1",
                 params![parent_sid_i64],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(sqlite_err)?;
-        let (parent_header_json, parent_title) = parent_row.ok_or_else(|| {
-            SdkError::NotFound(format!("parent session {parent_session_id} not found"))
-        })?;
+        let (parent_header_json, parent_title, parent_move_state_str) =
+            parent_row.ok_or_else(|| {
+                SdkError::NotFound(format!("parent session {parent_session_id} not found"))
+            })?;
+        let parent_move_state = MoveState::from_db_str(&parent_move_state_str)?;
+        if !parent_move_state.permits_mutation() {
+            return Err(SdkError::FenceConflict(format!(
+                "cannot fork parent session {parent_session_id} while move_state is {}",
+                parent_move_state.as_str()
+            )));
+        }
         let parent_header: SessionHeader = serde_json::from_str(&parent_header_json)
             .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
 

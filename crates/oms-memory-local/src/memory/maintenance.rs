@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    LocalMemorySystem, database::sqlite_err, i64_to_u64, now_unix_ms, prune_orphaned_blobs_tx,
-    scope_key, u64_to_i64,
+    LocalMemorySystem, MemoryNote, database::sqlite_err, i64_to_u64, load_notes_conn, now_unix_ms,
+    prune_orphaned_blobs_tx, scope_key, u64_to_i64,
 };
 
 /// Maximum tokens indexed per individual memory note (`CS-37`).
@@ -84,6 +84,23 @@ pub(crate) struct StoredRolloutSummary {
     pub(crate) source_created_at_ms: u64,
     pub(crate) summary_text: String,
     pub(crate) consolidated: bool,
+}
+
+/// Point-in-time snapshot of Phase 2 inputs captured inside one consistent read transaction so
+/// `verify_phase2_inputs_valid` can detect concurrent scope erasure, note deletion/modification,
+/// or rollout/session erasure across async `MemorySummarizer::consolidate(...).await`.
+#[derive(Debug, Clone)]
+pub(crate) struct Phase2Snapshot {
+    pub(crate) active_notes: Vec<MemoryNote>,
+    pub(crate) stored_rollouts: Vec<StoredRolloutSummary>,
+    pub(crate) target_erasure_state: Option<(i64, i64)>,
+}
+
+/// Immutable unredacted note identity captured before redaction for post-await verification.
+#[derive(Debug, Clone)]
+pub(crate) struct Phase2NoteIdentity {
+    pub(crate) key: String,
+    pub(crate) content_digest: ContentDigest,
 }
 
 impl LocalMemorySystem {
@@ -591,47 +608,80 @@ impl LocalMemorySystem {
         Ok(true)
     }
 
-    /// Load up to `limit` rollout summaries for Phase 2 consolidation, prioritizing unconsolidated
-    /// (`consolidated = 0`) and newest rows FIRST so scopes with >256 rollouts never starve or
-    /// livelock. Returned rows are ordered deterministically (chronological ascending).
-    pub(crate) fn load_rollout_summaries(
+    /// Atomically snapshot active notes, bounded rollout summaries, and the target scope's
+    /// `scope_erasures` state inside a single consistent WAL read transaction before Phase 2 async
+    /// summarization begins.
+    pub(crate) fn load_phase2_snapshot(
         &self,
         scope: &ExecutionContextScope,
-        limit: usize,
-    ) -> Result<Vec<StoredRolloutSummary>, SdkError> {
+        max_notes: usize,
+        max_rollouts: usize,
+    ) -> Result<Phase2Snapshot, SdkError> {
         let skey = scope_key(scope);
-        let bounded_limit = limit.min(MAX_ROLLOUT_QUERY_LIMIT);
+        let bounded_limit = max_rollouts.min(MAX_ROLLOUT_QUERY_LIMIT);
         let limit_i64 = i64::try_from(bounded_limit).unwrap_or(i64::MAX);
-        let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT rollout_key, session_id, branch_id, source_created_at, summary_text, consolidated, created_at
-                 FROM memory_rollouts
-                 WHERE scope_key = ?1
-                 ORDER BY consolidated ASC, created_at DESC, rollout_key DESC
-                 LIMIT ?2",
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sqlite_err)?;
+
+        let target_deleted: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM deleted_scopes WHERE scope_key = ?1",
+                params![skey],
+                |row| row.get(0),
             )
+            .optional()
             .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![skey, limit_i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-        let mut raw_rows = Vec::new();
-        for row in rows {
-            raw_rows.push(row.map_err(sqlite_err)?);
+        if target_deleted.is_some() {
+            return Err(SdkError::MemoryDeleted(format!(
+                "memory scope `{skey}` was deleted during consolidation"
+            )));
         }
+
+        let target_erasure_state: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT erased_at, erasure_gen FROM scope_erasures WHERE scope_key = ?1",
+                params![skey],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+
+        let active_notes = load_notes_conn(&tx, &skey, Some(max_notes))?;
+
+        let raw_rows: Vec<(String, i64, i64, i64, String, i64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rollout_key, session_id, branch_id, source_created_at, summary_text, consolidated, created_at
+                     FROM memory_rollouts
+                     WHERE scope_key = ?1
+                     ORDER BY consolidated ASC, created_at DESC, rollout_key DESC
+                     LIMIT ?2",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(params![skey, limit_i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<_, _>>().map_err(sqlite_err)?
+        };
+
+        tx.commit().map_err(sqlite_err)?;
+
+        let mut sorted_rows = raw_rows;
         // Sort selected window chronologically ascending for stable Markdown rendering.
-        raw_rows.sort_by(|left, right| left.6.cmp(&right.6).then_with(|| left.0.cmp(&right.0)));
-        let mut out = Vec::with_capacity(raw_rows.len());
+        sorted_rows.sort_by(|left, right| left.6.cmp(&right.6).then_with(|| left.0.cmp(&right.0)));
+        let mut stored_rollouts = Vec::with_capacity(sorted_rows.len());
         for (
             rollout_key,
             sid_i64,
@@ -640,9 +690,9 @@ impl LocalMemorySystem {
             summary_text,
             consolidated_i64,
             _,
-        ) in raw_rows
+        ) in sorted_rows
         {
-            out.push(StoredRolloutSummary {
+            stored_rollouts.push(StoredRolloutSummary {
                 rollout_key,
                 session_id: SessionId::new(i64_to_u64(sid_i64, "session_id")?),
                 branch_id: BranchId::new(i64_to_u64(bid_i64, "branch_id")?),
@@ -651,15 +701,24 @@ impl LocalMemorySystem {
                 consolidated: consolidated_i64 != 0,
             });
         }
-        Ok(out)
+
+        Ok(Phase2Snapshot {
+            active_notes,
+            stored_rollouts,
+            target_erasure_state,
+        })
     }
 
     /// Verify inside a single read snapshot right before Phase 2 writes `MEMORY.md`/`learned.md`
-    /// that neither `scope` nor ANY contributing rollout or originating `Session` scope was
-    /// concurrently deleted/erased while async summarization was in flight.
+    /// that neither `scope` (via `deleted_scopes` OR `scope_erasures`), ANY snapshotted active
+    /// note (via `delete_note` / `update_note` / `delete_scope`), nor ANY contributing rollout or
+    /// originating `Session` scope was concurrently deleted/erased while async summarization was
+    /// in flight.
     pub(crate) fn verify_phase2_inputs_valid(
         &self,
         scope: &ExecutionContextScope,
+        snapshot_target_erasure: Option<(i64, i64)>,
+        note_identities: &[Phase2NoteIdentity],
         rollouts: &[StoredRolloutSummary],
     ) -> Result<(), SdkError> {
         let skey = scope_key(scope);
@@ -682,6 +741,46 @@ impl LocalMemorySystem {
             )));
         }
 
+        let current_erasure: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT erased_at, erasure_gen FROM scope_erasures WHERE scope_key = ?1",
+                params![skey],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if current_erasure != snapshot_target_erasure {
+            return Err(SdkError::MemoryDeleted(format!(
+                "memory scope `{skey}` was erased concurrently during Phase 2 consolidation"
+            )));
+        }
+
+        for note in note_identities {
+            let current_digest: Option<String> = tx
+                .query_row(
+                    "SELECT content_digest FROM memory_notes WHERE scope_key = ?1 AND note_key = ?2",
+                    params![skey, note.key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sqlite_err)?;
+            match current_digest {
+                None => {
+                    return Err(SdkError::MemoryDeleted(format!(
+                        "contributing memory note `{}` in scope `{skey}` was deleted concurrently during Phase 2 consolidation",
+                        note.key
+                    )));
+                }
+                Some(digest_hex) if digest_hex != note.content_digest.as_hex() => {
+                    return Err(SdkError::MemoryDeleted(format!(
+                        "contributing memory note `{}` in scope `{skey}` was modified concurrently during Phase 2 consolidation",
+                        note.key
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+
         for rollout in rollouts {
             let still_exists: Option<i64> = tx
                 .query_row(
@@ -697,13 +796,18 @@ impl LocalMemorySystem {
                     rollout.rollout_key
                 )));
             }
+            let source_created_i64 = u64_to_i64(rollout.source_created_at_ms, "source_created_at")?;
+            if current_erasure.is_some_and(|(erased_at, _)| erased_at >= source_created_i64) {
+                return Err(SdkError::MemoryDeleted(format!(
+                    "memory scope `{skey}` erasure supersedes contributing rollout `{}`",
+                    rollout.rollout_key
+                )));
+            }
             if rollout.session_id.as_u64() > 0 {
                 let session_key = scope_key(&ExecutionContextScope::Session {
                     session_id: rollout.session_id,
                     branch_id: rollout.branch_id,
                 });
-                let source_created_i64 =
-                    u64_to_i64(rollout.source_created_at_ms, "source_created_at")?;
                 let session_erased: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM scope_erasures WHERE scope_key = ?1 AND erased_at >= ?2

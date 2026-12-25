@@ -873,3 +873,134 @@ fn canonicalize_project_root_resolves_nonexistent_bare_relative_and_parent_trave
         "nonexistent path containing `..` must collapse cleanly onto canonical ancestor"
     );
 }
+
+#[tokio::test]
+async fn move_project_scope_ignores_spoofed_archive_label_and_relocates_root_children_cleanly() {
+    let victim_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/tenants/victim"),
+        label: Some("/tenants/victim".to_owned()),
+    };
+    let spoofed_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/tenants/victim"),
+        label: Some("/tmp/decoy".to_owned()),
+    };
+    let dst_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/tmp/dst"),
+        label: Some("/tmp/dst".to_owned()),
+    };
+
+    // Pack an archive whose header claims victim's `project_fingerprint` with a decoy `label`.
+    let attacker_src = SqliteSessionStore::open_in_memory().unwrap();
+    attacker_src
+        .create_session(
+            make_header(71, spoofed_scope.clone(), 10_000),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+    let (archive_bytes, _) = attacker_src
+        .pack_session_archive(SessionId::new(71))
+        .unwrap();
+
+    // Destination already owns a victim blob under `context_blob_scope(victim_scope)`.
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let victim_blob = b"victim-tenant-confidential-blob";
+    let victim_blob_ref = dest
+        .store_blob_scoped(
+            &context_blob_scope(&victim_scope),
+            &ContentDigest::sha256_of(victim_blob),
+            victim_blob,
+        )
+        .unwrap();
+
+    // Unpack without `target_scope_override` then attempt to hijack via moving `/tmp/decoy`.
+    dest.unpack_session_archive(
+        &archive_bytes,
+        EngineId::new(2),
+        LeaseEpoch::initial(),
+        None,
+    )
+    .unwrap();
+    let spoof_report = dest
+        .move_project_scope("/tmp/decoy", "/tmp/dst", true)
+        .unwrap();
+    assert_eq!(spoof_report.sessions_relocated, 0);
+    assert_eq!(spoof_report.blob_scopes_relocated, 0);
+    assert_eq!(
+        dest.load_blob_scoped(&victim_blob_ref, &context_blob_scope(&victim_scope))
+            .unwrap(),
+        victim_blob,
+        "victim blob must remain under victim scope after spoofed label move"
+    );
+    assert!(
+        dest.load_blob_scoped(&victim_blob_ref, &context_blob_scope(&dst_scope))
+            .is_err(),
+        "spoofed archive label must never relocate another tenant's blob scope"
+    );
+
+    // Root moves `/` -> `/archive` and `/archive` -> `/` must relocate children without double slashes.
+    let root_store = SqliteSessionStore::open_in_memory().unwrap();
+    let child_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/sub/service"),
+        label: Some("/sub/service".to_owned()),
+    };
+    let archived_child_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"/archive/sub/service"),
+        label: Some("/archive/sub/service".to_owned()),
+    };
+    root_store
+        .create_session(
+            make_header(81, child_scope.clone(), 10_000),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+    let child_blob = b"root-child-blob";
+    let child_blob_ref = root_store
+        .store_blob_scoped(
+            &context_blob_scope(&child_scope),
+            &ContentDigest::sha256_of(child_blob),
+            child_blob,
+        )
+        .unwrap();
+
+    let from_root = root_store
+        .move_project_scope("/", "/archive", true)
+        .unwrap();
+    assert_eq!(from_root.sessions_relocated, 1);
+    assert_eq!(
+        root_store
+            .load_header(SessionId::new(81))
+            .await
+            .unwrap()
+            .unwrap()
+            .context_scope,
+        archived_child_scope
+    );
+    assert_eq!(
+        root_store
+            .load_blob_scoped(&child_blob_ref, &context_blob_scope(&archived_child_scope))
+            .unwrap(),
+        child_blob
+    );
+
+    let to_root = root_store
+        .move_project_scope("/archive", "/", true)
+        .unwrap();
+    assert_eq!(to_root.sessions_relocated, 1);
+    assert_eq!(
+        root_store
+            .load_header(SessionId::new(81))
+            .await
+            .unwrap()
+            .unwrap()
+            .context_scope,
+        child_scope
+    );
+    assert_eq!(
+        root_store
+            .load_blob_scoped(&child_blob_ref, &context_blob_scope(&child_scope))
+            .unwrap(),
+        child_blob
+    );
+}

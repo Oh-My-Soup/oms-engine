@@ -725,3 +725,59 @@ async fn resolve_session_ref_prioritizes_exact_numeric_id_over_short_uuid_prefix
         Err(SessionRefError::NotFound { .. })
     ));
 }
+
+#[tokio::test]
+async fn resolve_session_ref_and_prompt_history_fold_unicode_case_symmetrically() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid_uber = create_test_session(&store, 41);
+    let sid_cafe = create_test_session(&store, 42);
+
+    let fence_uber = current_fence(&store, sid_uber, MAIN_BRANCH).await;
+    store.update_title(&fence_uber, "Über auth").unwrap();
+    let fence_cafe = current_fence(&store, sid_cafe, MAIN_BRANCH).await;
+    store
+        .update_title(&fence_cafe, "Éclair café notes")
+        .unwrap();
+
+    // Non-ASCII uppercase/lowercase prefix and substring queries must match symmetrically.
+    for query in ["Über", "über", "ÜBER", "Über auth", "über auth"] {
+        assert_eq!(
+            store.resolve_session_ref(query).unwrap().session_id,
+            sid_uber,
+            "resolve_session_ref failed for Unicode query `{query}`"
+        );
+    }
+    for query in ["Éclair", "éclair", "CAFÉ", "café"] {
+        assert_eq!(
+            store.resolve_session_ref(query).unwrap().session_id,
+            sid_cafe,
+            "resolve_session_ref failed for Unicode query `{query}`"
+        );
+    }
+
+    // Prompt history search must handle non-ASCII Unicode case folding and literal `%`/`_`/`\`.
+    store
+        .record_prompt_history(Some(sid_uber), "Über config 100% ready")
+        .unwrap();
+    store
+        .record_prompt_history(Some(sid_cafe), "Fix café_route\\path handler")
+        .unwrap();
+
+    for query in ["Über", "über", "ÜBER", "über config 100%"] {
+        let hits = store.search_prompt_history(query, 10).unwrap();
+        assert_eq!(hits.len(), 1, "expected 1 hit for Unicode query `{query}`");
+        assert_eq!(hits[0].prompt_text, "Über config 100% ready");
+    }
+    for query in ["CAFÉ_ROUTE\\PATH", "café_route\\path"] {
+        let hits = store.search_prompt_history(query, 10).unwrap();
+        assert_eq!(hits.len(), 1, "expected 1 hit for query `{query}`");
+        assert_eq!(hits[0].prompt_text, "Fix café_route\\path handler");
+    }
+    assert!(
+        store
+            .search_prompt_history("caféXroute", 10)
+            .unwrap()
+            .is_empty(),
+        "underscore in prompt history search must match literally"
+    );
+}

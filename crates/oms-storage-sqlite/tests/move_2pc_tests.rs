@@ -2927,3 +2927,184 @@ async fn legacy_tx_history_without_coordinator_id_migrates_and_preserves_replay_
     assert_eq!(node_a.move_state(sid).unwrap(), MoveState::Active);
     assert_eq!(node_b.move_state(sid).unwrap(), MoveState::MovedOut);
 }
+
+#[tokio::test]
+async fn delete_session_and_fork_refuse_all_non_active_move_states_and_preserve_tx_history() {
+    let node_a = SqliteSessionStore::open_in_memory().unwrap();
+    let node_b = SqliteSessionStore::open_in_memory().unwrap();
+    let coord = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let bid = BranchId::new(1);
+    let writer_a = EngineId::new(11);
+    let writer_b = EngineId::new(22);
+
+    // 1. Frozen session: both delete_session and fork_* must fail with FenceConflict.
+    let sid_frozen = SessionId::new(970);
+    seed_rich_session(&node_a, sid_frozen, bid, writer_a, LeaseEpoch::new(1)).await;
+    let frozen_hdr = node_a.load_header(sid_frozen).await.unwrap().unwrap();
+    let freeze_fence = StorageFence {
+        session_id: sid_frozen,
+        branch_id: bid,
+        writer_id: writer_a,
+        expected_rev: frozen_hdr.revision,
+        expected_lease_epoch: frozen_hdr.lease_epoch,
+    };
+    node_a
+        .set_move_state(sid_frozen, &freeze_fence, true)
+        .unwrap();
+    assert_eq!(node_a.move_state(sid_frozen).unwrap(), MoveState::Frozen);
+    assert!(matches!(
+        node_a.delete_session(&sid_frozen),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        node_a.fork_session(sid_frozen, bid, SessionId::new(9701), None),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        node_a.fork_from_entry(sid_frozen, bid, 1, SessionId::new(9702), None, None),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        node_a.fork_session_during_turn(sid_frozen, bid, SessionId::new(9703), None),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(
+        node_a
+            .load_header(SessionId::new(9701))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. PreparingMove (source) and PreparedInbound (dest): both delete_session and fork_* fail.
+    let sid_staged = SessionId::new(971);
+    seed_rich_session(&node_a, sid_staged, bid, writer_a, LeaseEpoch::new(1)).await;
+    let tx_stage = coord
+        .reserve_next_move_tx(sid_staged, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    let prep = prepare_source_move_out(
+        &node_a,
+        tx_stage,
+        sid_staged,
+        NodeId::new(1),
+        NodeId::new(2),
+    )
+    .unwrap();
+    coord.register_pending_move(&prep).unwrap();
+    prepare_dest_move_in(&node_b, tx_stage, &prep.bundle).unwrap();
+    assert_eq!(
+        node_a.move_state(sid_staged).unwrap(),
+        MoveState::PreparingMove
+    );
+    assert_eq!(
+        node_b.move_state(sid_staged).unwrap(),
+        MoveState::PreparedInbound
+    );
+
+    for (store, child_base) in [(&node_a, 9710u64), (&node_b, 9720u64)] {
+        assert!(matches!(
+            store.delete_session(&sid_staged),
+            Err(SdkError::FenceConflict(_))
+        ));
+        assert!(matches!(
+            store.fork_session(sid_staged, bid, SessionId::new(child_base), None),
+            Err(SdkError::FenceConflict(_))
+        ));
+        assert!(matches!(
+            store.fork_from_entry(
+                sid_staged,
+                bid,
+                1,
+                SessionId::new(child_base + 1),
+                None,
+                None
+            ),
+            Err(SdkError::FenceConflict(_))
+        ));
+        assert!(matches!(
+            store.fork_session_during_turn(sid_staged, bid, SessionId::new(child_base + 2), None),
+            Err(SdkError::FenceConflict(_))
+        ));
+        assert!(
+            store
+                .load_header(SessionId::new(child_base))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 3. AbortedInbound on destination: delete_session and fork_* must fail and preserve tombstone.
+    abort_two_phase_move(&coord, &node_a, &node_b, tx_stage, writer_a).unwrap();
+    assert_eq!(
+        node_b.move_state(sid_staged).unwrap(),
+        MoveState::AbortedInbound
+    );
+    assert!(matches!(
+        node_b.delete_session(&sid_staged),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        node_b.fork_session(sid_staged, bid, SessionId::new(9730), None),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert_eq!(
+        node_b.move_state(sid_staged).unwrap(),
+        MoveState::AbortedInbound
+    );
+
+    // 4. MovedOut on source: delete_session and fork_* must fail, preserving tombstone and
+    //    `session_move_tx_history` so neither `create_session` nor replayed `prepare_dest_move_in`
+    //    can resurrect the moved-out session ID.
+    let sid_moved = SessionId::new(972);
+    seed_rich_session(&node_a, sid_moved, bid, writer_a, LeaseEpoch::new(1)).await;
+    let tx_commit = coord
+        .reserve_next_move_tx(sid_moved, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    let prep_commit = prepare_source_move_out(
+        &node_a,
+        tx_commit,
+        sid_moved,
+        NodeId::new(1),
+        NodeId::new(2),
+    )
+    .unwrap();
+    coord.register_pending_move(&prep_commit).unwrap();
+    prepare_dest_move_in(&node_b, tx_commit, &prep_commit.bundle).unwrap();
+    coord
+        .record_commit_decision(&node_a, &node_b, tx_commit, sid_moved, writer_b)
+        .unwrap();
+    commit_dest_move_in(&coord, &node_b, tx_commit, sid_moved, writer_b).unwrap();
+    finalize_source_moved_out(&coord, &node_a, &node_b, tx_commit, sid_moved).unwrap();
+    assert_eq!(node_a.move_state(sid_moved).unwrap(), MoveState::MovedOut);
+
+    assert!(matches!(
+        node_a.delete_session(&sid_moved),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        node_a.fork_session(sid_moved, bid, SessionId::new(9740), None),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        node_a.fork_from_entry(sid_moved, bid, 1, SessionId::new(9741), None, None),
+        Err(SdkError::FenceConflict(_))
+    ));
+    assert!(matches!(
+        node_a.fork_session_during_turn(sid_moved, bid, SessionId::new(9742), None),
+        Err(SdkError::FenceConflict(_))
+    ));
+
+    // Tombstone and tx history remain intact: create_session and replayed prepare_dest_move_in fail!
+    let moved_header = node_a.load_header(sid_moved).await.unwrap().unwrap();
+    assert!(matches!(
+        node_a.create_session(moved_header, writer_a, LeaseEpoch::new(9)),
+        Err(SdkError::FenceConflict(_))
+    ));
+    let replay_err = prepare_dest_move_in(&node_a, tx_commit, &prep_commit.bundle)
+        .expect_err("replayed prepare_dest_move_in on MovedOut source must stay blocked");
+    assert!(
+        matches!(replay_err, SessionMoveError::CommitAlreadyDecided { .. }),
+        "expected CommitAlreadyDecided, got {replay_err:?}"
+    );
+}

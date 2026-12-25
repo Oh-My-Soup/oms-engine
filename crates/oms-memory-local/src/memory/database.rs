@@ -38,7 +38,9 @@ fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
 /// Refuse a symlinked database or symlinked SQLite sidecars (`-wal`, `-shm`, `-journal`), and
 /// create a missing database for this user alone before SQLite opens it.
 pub(super) fn prepare_private_sqlite_file(path: &Path) -> Result<(), SdkError> {
-    match std::fs::symlink_metadata(path) {
+    // Strip trailing slashes and `.` segments so POSIX `lstat` inspects symlinks directly.
+    let inspect_path: PathBuf = path.components().collect();
+    match std::fs::symlink_metadata(&inspect_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(SdkError::CapabilityDenied(format!(
                 "refusing to open symlinked SQLite database `{}`",
@@ -254,7 +256,8 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
          -- exchanges from before the deletion out, which can still be on their way.
          CREATE TABLE IF NOT EXISTS scope_erasures (
              scope_key   TEXT PRIMARY KEY,
-             erased_at   INTEGER NOT NULL
+             erased_at   INTEGER NOT NULL,
+             erasure_gen INTEGER NOT NULL DEFAULT 1
          );
 
          -- Phase 1 rollout consolidation outputs tracked per retained exchange idempotency key.
@@ -285,7 +288,32 @@ pub(super) fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<
     )
     .map_err(sqlite_err)?;
     add_retained_content_columns(conn)?;
+    add_scope_erasures_gen_column(conn)?;
     add_memory_rollouts_session_columns(conn)
+}
+
+/// Migrate older `scope_erasures` tables to carry a monotonic `erasure_gen` counter so even
+/// same-millisecond repeated `delete_scope` calls are distinguishable during async Phase 2 checks.
+fn add_scope_erasures_gen_column(conn: &Connection) -> Result<(), SdkError> {
+    let tx =
+        Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sqlite_err)?;
+    let columns: Vec<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(scope_erasures)")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<_, _>>().map_err(sqlite_err)?
+    };
+    if !columns.iter().any(|existing| existing == "erasure_gen") {
+        tx.execute(
+            "ALTER TABLE scope_erasures ADD COLUMN erasure_gen INTEGER NOT NULL DEFAULT 1",
+            [],
+        )
+        .map_err(sqlite_err)?;
+    }
+    tx.commit().map_err(sqlite_err)
 }
 
 /// Migrate older `memory_rollouts` tables to track originating `(session_id, branch_id)` and

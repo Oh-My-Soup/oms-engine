@@ -45,11 +45,14 @@ pub struct EntryLabel {
 }
 
 impl SqliteSessionStore {
-    /// Cleanly delete a session, all its dependent rows, and any scoped blobs that are no longer
-    /// referenced by any other session scope in a single atomic `BEGIN IMMEDIATE` transaction.
+    /// Cleanly delete an active session, all its dependent rows, and any scoped blobs that are no
+    /// longer referenced by any other session scope in a single atomic `BEGIN IMMEDIATE`
+    /// transaction.
     ///
-    /// Refuses fail-closed to delete a session actively mid-2PC move (`PreparingMove` or
-    /// `PreparedInbound`). Shared blobs still authorized for another session/fork are preserved.
+    /// Refuses fail-closed to delete any session whose [`MoveState`] does not permit mutation
+    /// (`Frozen`, `PreparingMove`, `MovedOut`, `PreparedInbound`, `AbortedInbound`), preserving
+    /// tombstones and monotonic 2PC replay-protection history (`session_move_tx_history`). Shared
+    /// blobs still authorized for another session/fork are preserved.
     pub fn delete_session(&self, session_id: &SessionId) -> Result<DeletedSessionReport, SdkError> {
         let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
         let sess_scope = session_blob_scope(*session_id);
@@ -74,12 +77,9 @@ impl SqliteSessionStore {
             )));
         };
         let move_state = MoveState::from_db_str(&move_state_str)?;
-        if matches!(
-            move_state,
-            MoveState::PreparingMove | MoveState::PreparedInbound
-        ) {
+        if !move_state.permits_mutation() {
             return Err(SdkError::FenceConflict(format!(
-                "cannot delete session {session_id} while 2PC move_state is {}",
+                "cannot delete session {session_id} while move_state is {}",
                 move_state.as_str()
             )));
         }
@@ -101,6 +101,8 @@ impl SqliteSessionStore {
 
         // Deleting from `sessions` cascades across transcript, journal, receipts, retention,
         // replay attachments, branch_metadata, entry_labels, and context_reset_boundaries.
+        // `session_move_tx_history` is intentionally preserved so delayed 2PC replays can never
+        // resurrect a session ID after deletion.
         tx.execute(
             "DELETE FROM sessions WHERE session_id = ?1",
             params![sid_i64],
@@ -108,11 +110,6 @@ impl SqliteSessionStore {
         .map_err(sqlite_err)?;
         tx.execute(
             "DELETE FROM session_move_node_state WHERE session_id = ?1",
-            params![sid_i64],
-        )
-        .map_err(sqlite_err)?;
-        tx.execute(
-            "DELETE FROM session_move_tx_history WHERE session_id = ?1",
             params![sid_i64],
         )
         .map_err(sqlite_err)?;

@@ -66,6 +66,9 @@ impl LocalMemorySystem {
                 }
                 let scope: ExecutionContextScope = serde_json::from_str(&scope_json)
                     .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?;
+                if scope_key(&scope) != skey {
+                    continue;
+                }
                 if let Some(updated_scope) = relocate_context_scope(
                     &scope,
                     &old_trimmed,
@@ -244,12 +247,14 @@ impl LocalMemorySystem {
                 .map_err(sqlite_err)?;
             }
 
-            // `scope_erasures`: strictly preserve `MAX(erased_at)` tombstone on collision!
+            // `scope_erasures`: strictly preserve `MAX(erased_at)` tombstone and advance
+            // `erasure_gen` on collision!
             tx.execute(
-                "INSERT INTO scope_erasures (scope_key, erased_at)
-                 SELECT ?1, erased_at FROM scope_erasures WHERE scope_key = ?2
+                "INSERT INTO scope_erasures (scope_key, erased_at, erasure_gen)
+                 SELECT ?1, erased_at, erasure_gen FROM scope_erasures WHERE scope_key = ?2
                  ON CONFLICT(scope_key) DO UPDATE SET
-                     erased_at = MAX(scope_erasures.erased_at, excluded.erased_at)",
+                     erased_at = MAX(scope_erasures.erased_at, excluded.erased_at),
+                     erasure_gen = scope_erasures.erasure_gen + excluded.erasure_gen",
                 params![new_key, stage_key],
             )
             .map_err(sqlite_err)?;
@@ -410,14 +415,56 @@ fn normalize_raw_project_root(raw: &str) -> Result<String, SdkError> {
         ));
     }
     let normalized = trimmed.trim_end_matches(['/', '\\']);
-    if normalized.is_empty()
-        || (normalized.len() == 2
-            && normalized.as_bytes().get(1) == Some(&b':')
-            && (trimmed.ends_with('/') || trimmed.ends_with('\\')))
+    if normalized.is_empty() {
+        Ok(if trimmed.starts_with('\\') {
+            "\\".to_owned()
+        } else {
+            "/".to_owned()
+        })
+    } else if normalized.len() == 2
+        && normalized.as_bytes().get(1) == Some(&b':')
+        && normalized
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && (trimmed.ends_with('/') || trimmed.ends_with('\\'))
     {
-        Ok(trimmed.to_owned())
+        let sep = if trimmed.ends_with('\\') { '\\' } else { '/' };
+        Ok(format!("{normalized}{sep}"))
     } else {
         Ok(normalized.to_owned())
+    }
+}
+
+fn relocate_nested_path(lbl_norm: &str, old_root: &str, new_root: &str) -> Option<String> {
+    let (sep, rel) = if old_root.ends_with(['/', '\\']) {
+        let rest = lbl_norm.strip_prefix(old_root)?;
+        if rest.is_empty() || rest.starts_with(['/', '\\']) {
+            return None;
+        }
+        let old_sep = if old_root.ends_with('\\') { '\\' } else { '/' };
+        (old_sep, rest)
+    } else {
+        let rest = lbl_norm.strip_prefix(old_root)?;
+        let sep = rest.chars().next().filter(|&ch| ch == '/' || ch == '\\')?;
+        let rel = rest.get(1..)?;
+        if rel.is_empty() {
+            return None;
+        }
+        (sep, rel)
+    };
+
+    if new_root.ends_with(['/', '\\']) {
+        Some(format!("{new_root}{rel}"))
+    } else {
+        let join_sep = if new_root.contains('\\') && !new_root.contains('/') {
+            '\\'
+        } else if new_root.contains('/') && !new_root.contains('\\') {
+            '/'
+        } else {
+            sep
+        };
+        Some(format!("{new_root}{join_sep}{rel}"))
     }
 }
 
@@ -436,22 +483,26 @@ fn relocate_context_scope(
     };
 
     if let Some(lbl) = label {
-        let lbl_norm = lbl.trim_end_matches(['/', '\\']);
-        if lbl_norm == old_root {
-            return Some(ExecutionContextScope::Project {
-                project_fingerprint: ContentDigest::sha256_of(new_root.as_bytes()),
-                label: Some(new_root.to_owned()),
-            });
-        }
-        if let Some(suffix) = lbl_norm
-            .strip_prefix(old_root)
-            .filter(|rest| rest.starts_with('/') || rest.starts_with('\\'))
-        {
-            let relocated = format!("{new_root}{suffix}");
-            return Some(ExecutionContextScope::Project {
-                project_fingerprint: ContentDigest::sha256_of(relocated.as_bytes()),
-                label: Some(relocated),
-            });
+        if let Ok(lbl_norm) = normalize_raw_project_root(lbl) {
+            // Bind label matching cryptographically to `project_fingerprint` so a spoofed `label`
+            // can never hijack another tenant's `project:<fingerprint>` memory rows on move.
+            let verified_label = *project_fingerprint
+                == ContentDigest::sha256_of(lbl_norm.as_bytes())
+                || *project_fingerprint == ContentDigest::sha256_of(lbl.as_bytes());
+            if verified_label {
+                if lbl_norm == old_root {
+                    return Some(ExecutionContextScope::Project {
+                        project_fingerprint: ContentDigest::sha256_of(new_root.as_bytes()),
+                        label: Some(new_root.to_owned()),
+                    });
+                }
+                if let Some(relocated) = relocate_nested_path(&lbl_norm, old_root, new_root) {
+                    return Some(ExecutionContextScope::Project {
+                        project_fingerprint: ContentDigest::sha256_of(relocated.as_bytes()),
+                        label: Some(relocated),
+                    });
+                }
+            }
         }
     }
 
@@ -463,4 +514,73 @@ fn relocate_context_scope(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relocate_context_scope_rejects_spoofed_label_and_handles_posix_and_windows_roots() {
+        let victim_fp = ContentDigest::sha256_of(b"/tenants/victim");
+        let decoy_fp = ContentDigest::sha256_of(b"/ws/decoy");
+        let spoofed = ExecutionContextScope::Project {
+            project_fingerprint: victim_fp,
+            label: Some("/ws/decoy".to_owned()),
+        };
+        assert_eq!(
+            relocate_context_scope(&spoofed, "/ws/decoy", "/ws/dst", &decoy_fp),
+            None
+        );
+
+        let posix_child = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"/sub/deep"),
+            label: Some("/sub/deep".to_owned()),
+        };
+        let moved_from_root = relocate_context_scope(
+            &posix_child,
+            "/",
+            "/archive",
+            &ContentDigest::sha256_of(b"/"),
+        );
+        assert_eq!(
+            moved_from_root,
+            Some(ExecutionContextScope::Project {
+                project_fingerprint: ContentDigest::sha256_of(b"/archive/sub/deep"),
+                label: Some("/archive/sub/deep".to_owned()),
+            })
+        );
+        let moved_to_root = relocate_context_scope(
+            moved_from_root.as_ref().unwrap_or(&posix_child),
+            "/archive",
+            "/",
+            &ContentDigest::sha256_of(b"/archive"),
+        );
+        assert_eq!(moved_to_root, Some(posix_child));
+
+        let win_child = ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(br"C:\sub\deep"),
+            label: Some(r"C:\sub\deep".to_owned()),
+        };
+        let win_from_root = relocate_context_scope(
+            &win_child,
+            r"C:\",
+            r"D:\archive",
+            &ContentDigest::sha256_of(br"C:\"),
+        );
+        assert_eq!(
+            win_from_root,
+            Some(ExecutionContextScope::Project {
+                project_fingerprint: ContentDigest::sha256_of(br"D:\archive\sub\deep"),
+                label: Some(r"D:\archive\sub\deep".to_owned()),
+            })
+        );
+        let win_to_root = relocate_context_scope(
+            win_from_root.as_ref().unwrap_or(&win_child),
+            r"D:\archive",
+            r"C:\",
+            &ContentDigest::sha256_of(br"D:\archive"),
+        );
+        assert_eq!(win_to_root, Some(win_child));
+    }
 }

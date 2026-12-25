@@ -59,18 +59,19 @@ impl SqliteSessionStore {
         }
 
         let candidates = self.load_all_ref_candidates()?;
-        let lower = trimmed.to_ascii_lowercase();
+        let ascii_lower = trimmed.to_ascii_lowercase();
+        let unicode_lower = trimmed.to_lowercase();
 
         // Tier 1: Exact UUID match.
         if let Some(exact_uuid) = candidates
             .iter()
-            .find(|cand| cand.session_uuid.eq_ignore_ascii_case(&lower))
+            .find(|cand| cand.session_uuid.eq_ignore_ascii_case(&ascii_lower))
         {
             return Ok(exact_uuid.clone());
         }
 
         // Tier 2: Explicit `session:<id>` reference.
-        if let Some(raw_id) = lower.strip_prefix("session:") {
+        if let Some(raw_id) = ascii_lower.strip_prefix("session:") {
             if let Ok(parsed_id) = raw_id.parse::<u64>() {
                 if let Some(found) = candidates
                     .iter()
@@ -86,8 +87,8 @@ impl SqliteSessionStore {
 
         // Tier 3: Exact canonical numeric SessionId (no leading zeros so hex prefixes like `0001`
         // fall through to UUID prefix matching instead of shadowing `SessionId(1)`).
-        if !lower.starts_with('0') {
-            if let Ok(numeric_id) = lower.parse::<u64>() {
+        if !ascii_lower.starts_with('0') {
+            if let Ok(numeric_id) = ascii_lower.parse::<u64>() {
                 if let Some(found) = candidates
                     .iter()
                     .find(|cand| cand.session_id.as_u64() == numeric_id)
@@ -98,10 +99,10 @@ impl SqliteSessionStore {
         }
 
         // Tier 4: Unique UUID prefix match (>= 4 hex digits / hyphens).
-        if is_uuid_prefix_shape(&lower) {
+        if is_uuid_prefix_shape(&ascii_lower) {
             let uuid_matches: Vec<SessionRefCandidate> = candidates
                 .iter()
-                .filter(|cand| cand.session_uuid.starts_with(&lower))
+                .filter(|cand| cand.session_uuid.starts_with(&ascii_lower))
                 .cloned()
                 .collect();
             match uuid_matches.len() {
@@ -120,13 +121,13 @@ impl SqliteSessionStore {
             }
         }
 
-        // Tier 5: Title prefix match (case-insensitive).
+        // Tier 5: Title prefix match (Unicode case-insensitive).
         let title_prefix_matches: Vec<SessionRefCandidate> = candidates
             .iter()
             .filter(|cand| {
                 cand.title
                     .as_deref()
-                    .is_some_and(|title| title.to_lowercase().starts_with(&lower))
+                    .is_some_and(|title| title.to_lowercase().starts_with(&unicode_lower))
             })
             .cloned()
             .collect();
@@ -145,13 +146,13 @@ impl SqliteSessionStore {
             _ => {}
         }
 
-        // Tier 6: Title substring match (case-insensitive).
+        // Tier 6: Title substring match (Unicode case-insensitive).
         let title_sub_matches: Vec<SessionRefCandidate> = candidates
             .iter()
             .filter(|cand| {
                 cand.title
                     .as_deref()
-                    .is_some_and(|title| title.to_lowercase().contains(&lower))
+                    .is_some_and(|title| title.to_lowercase().contains(&unicode_lower))
             })
             .cloned()
             .collect();

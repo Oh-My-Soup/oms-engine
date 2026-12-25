@@ -27,7 +27,7 @@ pub use self::redaction::{
 };
 use crate::memory::{
     LocalMemorySystem, MemoryDiagnosticsReport, MemoryIndexRebuildReport, MemoryMaintenanceStats,
-    MemoryNote, scope_key,
+    MemoryNote, Phase2NoteIdentity, scope_key,
 };
 
 /// Canonical filename for consolidated long-term memory markdown.
@@ -341,22 +341,24 @@ impl LocalMemoryConsolidator {
             }
         }
 
-        // Re-check scope deletion before Phase 2 I/O in case a deletion raced with Phase 1.
-        if self.memory.is_scope_deleted(scope)? {
-            return Err(SdkError::MemoryDeleted(format!(
-                "memory scope `{}` was deleted during consolidation",
-                scope_key(scope)
-            )));
-        }
-
-        // Phase 2: Consolidate active notes + Phase 1 rollout summaries into per-scope markdown.
-        let active_notes = self
-            .memory
-            .list_notes_bounded(scope, MAX_PHASE2_ACTIVE_NOTES)?;
-        let stored_rollouts = self
-            .memory
-            .load_rollout_summaries(scope, MAX_PHASE2_ROLLOUT_INPUTS)?;
-        let unconsolidated_keys: Vec<String> = stored_rollouts
+        // Phase 2: Snapshot active notes, Phase 1 rollout summaries, and target erasure state in
+        // a single read transaction before async summarization so any concurrent erasure, note
+        // deletion, or note modification is detected before writing per-scope markdown.
+        let snapshot = self.memory.load_phase2_snapshot(
+            scope,
+            MAX_PHASE2_ACTIVE_NOTES,
+            MAX_PHASE2_ROLLOUT_INPUTS,
+        )?;
+        let note_identities: Vec<Phase2NoteIdentity> = snapshot
+            .active_notes
+            .iter()
+            .map(|note| Phase2NoteIdentity {
+                key: note.key.clone(),
+                content_digest: note.content_digest.clone(),
+            })
+            .collect();
+        let unconsolidated_keys: Vec<String> = snapshot
+            .stored_rollouts
             .iter()
             .filter(|row| !row.consolidated)
             .map(|row| row.rollout_key.clone())
@@ -364,7 +366,8 @@ impl LocalMemoryConsolidator {
 
         // Redact BOTH `note.key` AND `note.content`, and re-redact ALL `rollout_summaries`,
         // BEFORE passing anything to a pluggable/outbound `MemorySummarizer` (`CS-55`).
-        let sanitized_notes: Vec<MemoryNote> = active_notes
+        let sanitized_notes: Vec<MemoryNote> = snapshot
+            .active_notes
             .into_iter()
             .map(|mut note| {
                 let (clean_key, key_hits) = self.redactor.redact(&note.key);
@@ -377,7 +380,8 @@ impl LocalMemoryConsolidator {
                 note
             })
             .collect();
-        let rollout_summaries: Vec<String> = stored_rollouts
+        let rollout_summaries: Vec<String> = snapshot
+            .stored_rollouts
             .iter()
             .map(|row| {
                 let (clean_summary, summary_hits) = self.redactor.redact(&row.summary_text);
@@ -395,11 +399,16 @@ impl LocalMemoryConsolidator {
             })
             .await?;
 
-        // Re-check BOTH target scope AND every contributing rollout / Session scope right before
-        // writing files on disk so a concurrent session erasure during async summarization can
-        // never resurrect deleted session content into `MEMORY.md` / `learned.md`.
-        self.memory
-            .verify_phase2_inputs_valid(scope, &stored_rollouts)?;
+        // Re-check target scope (both `deleted_scopes` and `scope_erasures`), every snapshotted
+        // active note, and every contributing rollout / Session scope right before writing files
+        // on disk so a concurrent erasure or deletion during async summarization can never
+        // resurrect deleted content into `MEMORY.md` / `learned.md`.
+        self.memory.verify_phase2_inputs_valid(
+            scope,
+            snapshot.target_erasure_state,
+            &note_identities,
+            &snapshot.stored_rollouts,
+        )?;
 
         let (redacted_memory_md, mem_hits) = self.redactor.redact(&consolidated.memory_md);
         let (redacted_learned_md, learned_hits) = self.redactor.redact(&consolidated.learned_md);
