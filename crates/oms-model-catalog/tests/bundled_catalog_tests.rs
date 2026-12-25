@@ -172,6 +172,48 @@ fn model_cache_db_enforces_ttl_and_auto_invalidates_on_fingerprint_change() {
 }
 
 #[test]
+fn an_older_build_neither_lists_nor_overwrites_the_cache_of_a_newer_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("models.db");
+    let models = bundled_catalog().models_for_provider("openai");
+    let open = |fingerprint| {
+        ModelCacheDb::open_with_fingerprint(&db_path, DEFAULT_MODEL_CACHE_TTL_MS, fingerprint)
+            .unwrap()
+    };
+    let older = open("fp-v1");
+    let newer = open("fp-v2");
+
+    older
+        .put_provider_models("openai", &models, 1_000, None)
+        .unwrap();
+    assert_eq!(newer.get_provider_models("openai", 1_001).unwrap(), None);
+
+    newer
+        .put_provider_models("openai", &models, 1_000, None)
+        .unwrap();
+    assert_eq!(newer.list_cached_providers(1_001).unwrap(), ["openai"]);
+    assert_eq!(older.list_cached_providers(1_001).unwrap(), [] as [&str; 0]);
+}
+
+#[test]
+fn a_model_whose_supported_parameters_lack_tools_cannot_use_tools() {
+    let payload = serde_json::to_vec(&json!({
+        "data": [
+            { "id": "acme/no-tools", "supported_parameters": ["temperature"] },
+            { "id": "acme/tools", "supported_parameters": ["tools"] },
+            { "id": "acme/unknown" }
+        ]
+    }))
+    .unwrap();
+    let tool_use: Vec<bool> = parse_openai_models_response("openrouter", &payload)
+        .unwrap()
+        .iter()
+        .map(|model| model.capabilities.tool_use)
+        .collect();
+    assert_eq!(tool_use, [false, true, true]);
+}
+
+#[test]
 fn discovery_parsers_decode_all_official_provider_payload_formats() {
     // 1. OpenRouter `/v1/models` with per-token pricing and modalities.
     let openrouter_payload = serde_json::to_vec(&json!({

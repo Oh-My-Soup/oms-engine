@@ -450,8 +450,7 @@ impl SessionCoordinator {
         let provider = spec.provider;
         let fallback_caps = if spec.kind == ProviderCallKind::CompactionSummary
             && spec.capabilities.is_empty()
-            && (provider.provider_id() != self.provider.provider_id()
-                || self.provider_capabilities.is_empty())
+            && self.provider_capabilities.is_empty()
         {
             Some(default_provider_summarizer_capabilities(
                 provider.provider_id(),
@@ -463,8 +462,6 @@ impl SessionCoordinator {
             spec.capabilities.as_slice()
         } else if let Some(ref baseline) = fallback_caps {
             baseline.as_slice()
-        } else if provider.provider_id() == self.provider.provider_id() {
-            self.provider_capabilities.as_slice()
         } else {
             spec.capabilities.as_slice()
         };

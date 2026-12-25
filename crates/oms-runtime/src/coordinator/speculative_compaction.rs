@@ -588,20 +588,18 @@ impl SessionCoordinator {
                 };
                 let _plan_json = seal_plan(&mut plan)?;
 
-                let fallback_caps = if dispatch.capabilities.is_empty()
-                    && (prov_id != self.provider.provider_id()
-                        || self.provider_capabilities.is_empty())
-                {
-                    Some(default_provider_summarizer_capabilities(prov_id)?)
-                } else {
-                    None
-                };
+                let fallback_caps =
+                    if dispatch.capabilities.is_empty() && self.provider_capabilities.is_empty() {
+                        Some(default_provider_summarizer_capabilities(prov_id)?)
+                    } else {
+                        None
+                    };
                 let effective_caps = if !dispatch.capabilities.is_empty() {
                     dispatch.capabilities.as_slice()
                 } else if let Some(ref baseline) = fallback_caps {
                     baseline.as_slice()
                 } else {
-                    self.provider_capabilities.as_slice()
+                    dispatch.capabilities.as_slice()
                 };
 
                 // Enforce kernel provider admission (NetworkConnect / SecretUse) BEFORE launching

@@ -627,7 +627,10 @@ impl SessionCoordinator {
                 Err(error) => {
                     let was_cancelled =
                         cancel.is_cancelled() || matches!(error, SdkError::Cancelled(_));
-                    let record_res = self
+                    // Only the paths that send another request need this result. The others return
+                    // the provider error, and the next run reconciles a call without a terminal
+                    // entry.
+                    let record_failure_result = self
                         .record_provider_failure(
                             call,
                             &error,
@@ -656,12 +659,9 @@ impl SessionCoordinator {
                         return Err(RuntimeError::from(error));
                     }
 
-                    // Propagate lease/storage failures from recording the failed attempt before
-                    // attempting ANY retry or fallback (`R13`).
-                    record_res?;
-
                     // Bounded pre-delta turn-recovery retry when monitor aborted a thinking loop.
                     if let Some(detection) = stream_outcome.thinking_loop_detection {
+                        record_failure_result?;
                         if let Some(sched) = self.try_prepare_recovery_retry(
                             &mut run.recovery_budget,
                             &mut run.contributions,
@@ -683,6 +683,7 @@ impl SessionCoordinator {
 
                     // Bounded pre-delta turn-recovery retry when monitor aborted a stalled stream.
                     if stream_outcome.stream_stalled {
+                        record_failure_result?;
                         if let Some(sched) = self.try_prepare_recovery_retry(
                             &mut run.recovery_budget,
                             &mut run.contributions,
@@ -706,6 +707,7 @@ impl SessionCoordinator {
                         && is_context_overflow_error(&error)
                     {
                         if let Some(window) = self.compaction_policy.context_window_tokens {
+                            record_failure_result?;
                             overflow_recovered = true;
                             publish_event(
                                 &self.event_tx,
@@ -774,6 +776,7 @@ impl SessionCoordinator {
                         };
 
                         if let Some((next_candidate, delay, is_fallback)) = chosen {
+                            record_failure_result?;
                             publish_event(
                                 &self.event_tx,
                                 EngineEvent::Warning {

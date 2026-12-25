@@ -40,6 +40,9 @@ impl std::fmt::Debug for FallbackTarget {
 
 impl FallbackTarget {
     /// Construct a fallback target bound to `model` and `provider`.
+    ///
+    /// It declares no capabilities. A session with provider capabilities refuses to call it until
+    /// [`Self::with_capabilities`] declares what it needs.
     pub fn new(model: impl Into<String>, provider: Arc<dyn Provider>) -> Self {
         Self {
             model: model.into(),

@@ -19,7 +19,7 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
-    MoveTxId, NodeId, SessionMoveError, SessionRefError, SqliteSessionStore,
+    MoveTxId, NodeId, SessionMoveBundle, SessionMoveError, SessionRefError, SqliteSessionStore,
     TwoPhaseMoveCoordinator, execute_two_phase_session_move, prepare_dest_move_in,
     prepare_source_move_out, session_blob_scope,
 };
@@ -1108,7 +1108,7 @@ async fn branch_and_fork_refuse_mid_exchange_cuts_and_unanswered_tool_calls() {
 }
 
 #[tokio::test]
-async fn move_v5_and_jsonl_v4_preserve_pin_uuid_branch_meta_labels_checkpoints_and_resets() {
+async fn move_v4_and_jsonl_v4_preserve_pin_uuid_branch_meta_labels_checkpoints_and_resets() {
     let source = SqliteSessionStore::open_in_memory().unwrap();
     let sid = create_test_session(&source, 60);
     append_text_entry(&source, sid, MAIN_BRANCH, 1, MessageRole::User, "pre-1").await;
@@ -1215,8 +1215,8 @@ async fn move_v5_and_jsonl_v4_preserve_pin_uuid_branch_meta_labels_checkpoints_a
     assert_eq!(v4_active.len(), 2);
     assert_eq!(v4_active[0].entry_id, 3);
 
-    // 2. Distributed 2PC Move V5 into a destination store that already has another session's
-    //    reset boundary (verifying V5 digest ignores physical SQLite AUTOINCREMENT `seq` offsets).
+    // 2. Distributed 2PC Move V4 into a destination store that already has another session's
+    //    reset boundary (verifying V4 digest ignores physical SQLite AUTOINCREMENT `seq` offsets).
     let move_dest = SqliteSessionStore::open_in_memory().unwrap();
     let dest_other = create_test_session(&move_dest, 1);
     append_text_entry(
@@ -1281,7 +1281,7 @@ async fn move_v5_and_jsonl_v4_preserve_pin_uuid_branch_meta_labels_checkpoints_a
     assert_eq!(move_active.len(), 2);
     assert_eq!(move_active[0].entry_id, 3);
 
-    // 3. Tampering with V5 metadata (e.g., `pinned` or `checkpoints`) fails closed on digest check.
+    // 3. Tampering with V4 metadata (e.g., `pinned` or `checkpoints`) fails closed on digest check.
     let tamper_src = SqliteSessionStore::open_in_memory().unwrap();
     let tamper_sid = create_test_session(&tamper_src, 61);
     tamper_src.set_session_pin(&tamper_sid, true).unwrap();
@@ -1300,6 +1300,62 @@ async fn move_v5_and_jsonl_v4_preserve_pin_uuid_branch_meta_labels_checkpoints_a
         prepare_dest_move_in(&tamper_dest, MoveTxId::new(10), &tampered_bundle),
         Err(SessionMoveError::DigestMismatch { .. })
     ));
+}
+
+#[tokio::test]
+async fn imports_and_moves_refuse_texts_that_the_store_would_not_create() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = create_test_session(&source, 62);
+    append_text_entry(&source, sid, MAIN_BRANCH, 1, MessageRole::User, "hello").await;
+    let fence = current_fence(&source, sid, MAIN_BRANCH).await;
+    source.set_entry_label(&fence, 1, "the-label").unwrap();
+    let fence = current_fence(&source, sid, MAIN_BRANCH).await;
+    source
+        .create_checkpoint(&fence, "the-checkpoint", 1)
+        .unwrap();
+    let fence = current_fence(&source, sid, MAIN_BRANCH).await;
+    source.insert_reset_boundary(&fence, "the-reason").unwrap();
+
+    let exported = source.export_jsonl_v4(sid).unwrap();
+    let tx_id = MoveTxId::new(20);
+    let prepared =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    let bundle_json = serde_json::to_string(&prepared.bundle).unwrap();
+
+    for text in ["the-label", "the-checkpoint", "the-reason"] {
+        for bad in [
+            "x".repeat(257),
+            "nul\0byte".to_owned(),
+            " padded ".to_owned(),
+        ] {
+            let quoted = format!("\"{text}\"");
+            let replacement = serde_json::to_string(&bad).unwrap();
+            assert!(exported.contains(&quoted), "{text}");
+            assert!(bundle_json.contains(&quoted), "{text}");
+
+            let imported = SqliteSessionStore::open_in_memory()
+                .unwrap()
+                .import_jsonl_v4(
+                    &exported.replace(&quoted, &replacement),
+                    WRITER,
+                    LeaseEpoch::new(1),
+                );
+            assert!(imported.is_err(), "import took {bad:?} for {text}");
+
+            // The digest is right, so only the check of the text can refuse the bundle.
+            let mut bundle: SessionMoveBundle =
+                serde_json::from_str(&bundle_json.replace(&quoted, &replacement)).unwrap();
+            let digest = bundle.compute_canonical_digest().unwrap();
+            bundle.snapshot_digest_bytes = *digest.as_bytes();
+            bundle.snapshot_digest_hex = hex::encode(digest.as_bytes());
+            let dest = SqliteSessionStore::open_in_memory().unwrap();
+            let moved = prepare_dest_move_in(&dest, tx_id, &bundle);
+            assert!(
+                matches!(moved, Err(SessionMoveError::InvalidBundle(_))),
+                "move of {bad:?} for {text}: {moved:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

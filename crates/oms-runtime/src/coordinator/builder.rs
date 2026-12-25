@@ -204,7 +204,9 @@ impl SessionCoordinatorBuilder {
     /// provider configuration. The kernel checks these before every request.
     ///
     /// Only `NetworkConnect` and `SecretUse` are admitted. With an empty list only the plan and
-    /// the epochs of a request are checked.
+    /// the epochs of a request are checked. With any other list, fallback targets and summarizers
+    /// with a provider of their own must declare their capabilities too, or their requests fail
+    /// with [`RuntimeError::CapabilityDenied`].
     pub fn with_provider_capabilities(mut self, capabilities: Vec<CapabilitySpec>) -> Self {
         self.provider_capabilities = capabilities;
         self

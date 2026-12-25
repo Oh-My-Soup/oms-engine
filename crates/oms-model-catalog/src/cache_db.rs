@@ -138,14 +138,7 @@ impl ModelCacheDb {
         )
         .map_err(sqlite_err)?;
 
-        let stored_fp: Option<String> = tx
-            .query_row(
-                "SELECT meta_value FROM cache_meta WHERE meta_key = ?1",
-                params![META_KEY_BUNDLED_FINGERPRINT],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
+        let stored_fp = stored_fingerprint(&tx)?;
 
         if stored_fp.as_deref() != Some(bundled_fingerprint.as_str()) {
             // Bundled catalog changed: automatically invalidate stale cached snapshots!
@@ -180,6 +173,9 @@ impl ModelCacheDb {
 
     /// Store a provider's discovered models atomically, replacing any previous cached snapshot
     /// for that provider.
+    ///
+    /// Stores nothing if another build has taken over the file with a different bundled catalog.
+    /// That build would otherwise read rows that were enriched from this older catalog.
     pub fn put_provider_models(
         &self,
         provider_id: &str,
@@ -222,6 +218,9 @@ impl ModelCacheDb {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
+        if stored_fingerprint(&tx)?.as_deref() != Some(self.bundled_fingerprint.as_str()) {
+            return Ok(());
+        }
 
         tx.execute(
             "DELETE FROM discovered_models WHERE provider_id = ?1",
@@ -271,15 +270,7 @@ impl ModelCacheDb {
         }
 
         let conn = self.lock_conn()?;
-        let stored_fp: Option<String> = conn
-            .query_row(
-                "SELECT meta_value FROM cache_meta WHERE meta_key = ?1",
-                params![META_KEY_BUNDLED_FINGERPRINT],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sqlite_err)?;
-        if stored_fp.as_deref() != Some(self.bundled_fingerprint.as_str()) {
+        if stored_fingerprint(&conn)?.as_deref() != Some(self.bundled_fingerprint.as_str()) {
             return Ok(None);
         }
 
@@ -351,9 +342,16 @@ impl ModelCacheDb {
     }
 
     /// List canonical provider IDs that have at least one unexpired cached entry at `now_unix_ms`.
+    ///
+    /// The list is empty when [`Self::get_provider_models`] would return nothing because the stored
+    /// bundled catalog fingerprint no longer matches [`Self::bundled_fingerprint`].
     pub fn list_cached_providers(&self, now_unix_ms: u64) -> Result<Vec<String>, CatalogError> {
         let now_i64 = u64_to_i64(now_unix_ms, "now_unix_ms")?;
         let conn = self.lock_conn()?;
+        if stored_fingerprint(&conn)?.as_deref() != Some(self.bundled_fingerprint.as_str()) {
+            return Ok(Vec::new());
+        }
+
         let mut stmt = conn
             .prepare(
                 "SELECT DISTINCT provider_id
@@ -373,6 +371,16 @@ impl ModelCacheDb {
             .lock()
             .map_err(|_| CatalogError::CacheDb("model cache mutex poisoned".to_owned()))
     }
+}
+
+fn stored_fingerprint(conn: &Connection) -> Result<Option<String>, CatalogError> {
+    conn.query_row(
+        "SELECT meta_value FROM cache_meta WHERE meta_key = ?1",
+        params![META_KEY_BUNDLED_FINGERPRINT],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sqlite_err)
 }
 
 fn validate_cache_args(ttl_ms: u64, bundled_fingerprint: &str) -> Result<(), CatalogError> {

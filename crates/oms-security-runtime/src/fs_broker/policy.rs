@@ -181,22 +181,32 @@ pub(super) fn validate_root_directory(
     Ok(dir_canon)
 }
 
+/// Dangling links followed for one protected path. The limit only ends a cycle of links.
+const MAX_DANGLING_LINKS: usize = 40;
+
 /// Canonicalize `path` with [`oms_platform_user::canonicalize`] (resolving symlinks and stripping
-/// Windows `\\?\` verbatim prefixes), or when `path` does not yet exist on disk, canonicalize its
-/// longest existing ancestor and replay the remaining non-existent components with `.` and `..`
-/// normalized.
+/// Windows `\\?\` verbatim prefixes), or when `path` does not yet exist on disk, follow its
+/// dangling links, canonicalize the longest existing ancestor and replay the remaining
+/// non-existent components with `.` and `..` normalized.
 fn canonicalize_existing_or_ancestor(path: &Path) -> PathBuf {
     if let Ok(canon) = canonicalize(path) {
         return canon;
     }
 
-    let absolute = if path.is_absolute() {
+    let mut absolute = if path.is_absolute() {
         shell_path(path)
     } else if let Ok(cwd) = std::env::current_dir() {
         shell_path(&cwd.join(path))
     } else {
         shell_path(path)
     };
+
+    for _ in 0..MAX_DANGLING_LINKS {
+        let Some(target) = follow_dangling_link(&absolute) else {
+            break;
+        };
+        absolute = target;
+    }
 
     if let Ok(canon) = canonicalize(&absolute) {
         return canon;
@@ -216,6 +226,24 @@ fn canonicalize_existing_or_ancestor(path: &Path) -> PathBuf {
     }
 
     replay_components(PathBuf::new(), absolute.components())
+}
+
+/// Replace the last dangling link in `path` with its target. The target has to be protected before
+/// it exists, because OMS creates it through the link later. Returns `None` if no part of `path`
+/// is a dangling link.
+fn follow_dangling_link(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        if canonicalize(ancestor).is_ok() {
+            return None;
+        }
+
+        if let Ok(target) = fs::read_link(ancestor) {
+            let suffix = path.strip_prefix(ancestor).ok()?;
+            let target = ancestor.parent()?.join(target);
+            return Some(shell_path(&target.join(suffix)));
+        }
+    }
+    None
 }
 
 fn replay_components<'path>(

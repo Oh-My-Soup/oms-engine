@@ -21,7 +21,7 @@ use crate::{
     },
     store::{
         BranchMetadata, EntryLabel, ResetBoundary, SessionIdCounters, StoredCheckpoint,
-        StoredReplayAttachment,
+        StoredReplayAttachment, validate_stored_text,
     },
     transcript_arena::TranscriptArenaRow,
 };
@@ -717,16 +717,7 @@ pub(crate) fn parse_and_validate_v4_with_external_blobs(
                     }
                     .into());
                 }
-                if line.record.label.trim().is_empty()
-                    || line.record.label.bytes().any(|byte| byte == 0)
-                {
-                    return Err(JsonlMigrationError::InvalidFormat {
-                        line: line_no,
-                        reason: "entry label text must be non-empty and contain no NUL bytes"
-                            .to_owned(),
-                    }
-                    .into());
-                }
+                validate_text(line_no, "entry label", &line.record.label)?;
                 if !seen_entry_labels.insert((line.record.branch_id.as_u64(), line.record.entry_id))
                 {
                     return Err(JsonlMigrationError::InvalidFormat {
@@ -765,16 +756,7 @@ pub(crate) fn parse_and_validate_v4_with_external_blobs(
                     }
                     .into());
                 }
-                if line.record.name.trim().is_empty()
-                    || line.record.name.bytes().any(|byte| byte == 0)
-                {
-                    return Err(JsonlMigrationError::InvalidFormat {
-                        line: line_no,
-                        reason: "checkpoint name must be non-empty and contain no NUL bytes"
-                            .to_owned(),
-                    }
-                    .into());
-                }
+                validate_text(line_no, "checkpoint name", &line.record.name)?;
                 if !seen_checkpoints
                     .insert((line.record.branch_id.as_u64(), line.record.name.clone()))
                 {
@@ -814,16 +796,7 @@ pub(crate) fn parse_and_validate_v4_with_external_blobs(
                     }
                     .into());
                 }
-                if line.record.reason.trim().is_empty()
-                    || line.record.reason.bytes().any(|byte| byte == 0)
-                {
-                    return Err(JsonlMigrationError::InvalidFormat {
-                        line: line_no,
-                        reason: "reset boundary reason must be non-empty and contain no NUL bytes"
-                            .to_owned(),
-                    }
-                    .into());
-                }
+                validate_text(line_no, "reset reason", &line.record.reason)?;
                 reset_boundaries.push(line.record);
             }
 
@@ -921,5 +894,12 @@ pub(crate) fn parse_and_validate_v4_with_external_blobs(
         entry_labels,
         checkpoints,
         reset_boundaries,
+    })
+}
+
+fn validate_text(line: usize, field: &str, text: &str) -> Result<(), JsonlMigrationError> {
+    validate_stored_text(field, text).map_err(|error| JsonlMigrationError::InvalidFormat {
+        line,
+        reason: error.to_string(),
     })
 }

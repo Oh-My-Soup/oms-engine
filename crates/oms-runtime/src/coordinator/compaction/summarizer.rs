@@ -165,6 +165,9 @@ pub enum HandoffCompactionDecision {
 
 /// Hook invoked prior to committing a compaction or handoff epoch so extensions or frontends
 /// can inspect, augment, or veto handoff summaries.
+///
+/// The future is dropped if the compaction is cancelled. It has no timeout, because a frontend may
+/// ask the user.
 #[async_trait]
 pub trait HandoffCompactionHook: Send + Sync {
     async fn before_commit_compaction(
@@ -439,6 +442,8 @@ impl ProviderCompactionSummarizer {
 
     /// Declare provider capabilities (`NetworkConnect` / `SecretUse`) evaluated by kernel
     /// admission before issuing outbound summarization requests (`R13`).
+    ///
+    /// A session that declares capabilities for its own provider requires them here as well.
     pub fn with_capabilities(mut self, capabilities: Vec<CapabilitySpec>) -> Self {
         self.capabilities = capabilities;
         self
