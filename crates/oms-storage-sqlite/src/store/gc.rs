@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use oms_contracts::{LeaseEpoch, SessionHeader, SessionId};
+use oms_contracts::{LeaseEpoch, ReplayAttachment, SessionHeader, SessionId};
 use oms_sdk::SdkError;
 use rusqlite::{Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     SqliteSessionStore,
     blobs::{
-        COLLECTION_GRACE_MS, referenced_blobs_tx, release_blob_scope_tx, session_id_from_blob_scope,
+        COLLECTION_GRACE_MS, referenced_blobs_excluding_journal_replays_tx, referenced_blobs_tx,
+        release_blob_scope_tx, session_id_from_blob_scope,
     },
 };
 use crate::schema::{
@@ -184,7 +185,7 @@ impl SqliteSessionStore {
                 let sid_i64 = u64_to_i64(info.session_id.as_u64(), "session_id")?;
                 let scope = session_blob_scope(info.session_id);
 
-                let replay_refs: Vec<String> = {
+                let mut unique_replay_refs: BTreeSet<String> = {
                     let mut stmt = tx
                         .prepare("SELECT payload_ref FROM replay_attachments WHERE session_id = ?1")
                         .map_err(sqlite_err)?;
@@ -193,7 +194,36 @@ impl SqliteSessionStore {
                         .map_err(sqlite_err)?;
                     rows.collect::<Result<_, _>>().map_err(sqlite_err)?
                 };
-                if replay_refs.is_empty() {
+                // Also include replay payload refs embedded in `execution_journal`
+                // (`payload_json.turn_result.replay_attachments`) from real runtime turns.
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT attachments FROM (
+                                 SELECT json_extract(entry_json, '$.payload_json.turn_result.replay_attachments')
+                                     AS attachments
+                                 FROM execution_journal
+                                 WHERE session_id = ?1
+                             )
+                             WHERE attachments IS NOT NULL",
+                        )
+                        .map_err(sqlite_err)?;
+                    let rows = stmt
+                        .query_map(params![sid_i64], |row| row.get::<_, String>(0))
+                        .map_err(sqlite_err)?;
+                    for row in rows {
+                        let json_arr = row.map_err(sqlite_err)?;
+                        if let Ok(attachments) =
+                            serde_json::from_str::<Vec<ReplayAttachment>>(&json_arr)
+                        {
+                            for attachment in attachments {
+                                unique_replay_refs
+                                    .insert(attachment.payload_ref.as_str().to_owned());
+                            }
+                        }
+                    }
+                }
+                if unique_replay_refs.is_empty() {
                     continue;
                 }
 
@@ -206,6 +236,31 @@ impl SqliteSessionStore {
                 report.stripped_replay_attachments = report
                     .stripped_replay_attachments
                     .saturating_add(deleted_rows);
+
+                // Exclude `payload_json.turn_result.replay_attachments` inside `execution_journal`
+                // while still preserving any blob referenced by canonical transcript, tool outputs,
+                // request plans, receipts, or retention records.
+                let still_referenced =
+                    referenced_blobs_excluding_journal_replays_tx(&tx, sid_i64, &scope)?;
+                let mut releasable_refs = Vec::new();
+                for blob_ref in unique_replay_refs {
+                    if !still_referenced.contains(&blob_ref) {
+                        let scope_existed: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM blob_scopes WHERE blob_ref = ?1 AND session_scope = ?2)",
+                                params![blob_ref, scope],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .map_err(sqlite_err)?
+                            != 0;
+                        if scope_existed {
+                            releasable_refs.push(blob_ref);
+                        }
+                    }
+                }
+                if deleted_rows == 0 && releasable_refs.is_empty() {
+                    continue;
+                }
 
                 // Bump lease_epoch & revision and invalidate continuation_json so no stale writer
                 // or previous_response_id can reference stripped replay attachments (R13).
@@ -240,31 +295,15 @@ impl SqliteSessionStore {
                 )
                 .map_err(sqlite_err)?;
 
-                // Release any replay payload blob no longer referenced by other session tables.
-                let still_referenced = referenced_blobs_tx(&tx, sid_i64, &scope)?;
-                let unique_replay_refs: BTreeSet<String> = replay_refs.into_iter().collect();
-                for blob_ref in unique_replay_refs {
-                    if !still_referenced.contains(&blob_ref) {
-                        let scope_existed: bool = tx
-                            .query_row(
-                                "SELECT EXISTS(SELECT 1 FROM blob_scopes WHERE blob_ref = ?1 AND session_scope = ?2)",
-                                params![blob_ref, scope],
-                                |row| row.get::<_, i64>(0),
-                            )
-                            .map_err(sqlite_err)?
-                            != 0;
-                        if scope_existed {
-                            report.unreferenced_blob_scopes_removed =
-                                report.unreferenced_blob_scopes_removed.saturating_add(1);
-                            if let Some(freed) = release_blob_scope_tx(&tx, &blob_ref, &scope)? {
-                                report.unreferenced_blobs_removed =
-                                    report.unreferenced_blobs_removed.saturating_add(1);
-                                report.freed_blob_bytes =
-                                    report.freed_blob_bytes.saturating_add(freed);
-                                report.stripped_replay_bytes =
-                                    report.stripped_replay_bytes.saturating_add(freed);
-                            }
-                        }
+                for blob_ref in releasable_refs {
+                    report.unreferenced_blob_scopes_removed =
+                        report.unreferenced_blob_scopes_removed.saturating_add(1);
+                    if let Some(freed) = release_blob_scope_tx(&tx, &blob_ref, &scope)? {
+                        report.unreferenced_blobs_removed =
+                            report.unreferenced_blobs_removed.saturating_add(1);
+                        report.freed_blob_bytes = report.freed_blob_bytes.saturating_add(freed);
+                        report.stripped_replay_bytes =
+                            report.stripped_replay_bytes.saturating_add(freed);
                     }
                 }
             }

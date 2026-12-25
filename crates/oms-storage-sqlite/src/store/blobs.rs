@@ -10,7 +10,10 @@ use crate::schema::{MoveState, now_unix_ms, sqlite_err, u64_to_i64, verify_diges
 mod collection;
 
 pub use collection::BlobCollection;
-pub(super) use collection::{COLLECTION_GRACE_MS, referenced_blobs_tx, release_blob_scope_tx};
+pub(super) use collection::{
+    COLLECTION_GRACE_MS, referenced_blobs_excluding_journal_replays_tx, referenced_blobs_tx,
+    release_blob_scope_tx,
+};
 
 impl SqliteSessionStore {
     /// Persist a scoped immutable content blob after verifying `SHA-256(bytes) == digest`.

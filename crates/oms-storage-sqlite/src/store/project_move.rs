@@ -15,8 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use oms_contracts::{
@@ -47,16 +46,27 @@ pub struct ProjectMoveReport {
 
 /// Canonicalize a project root path consistently with `oms_store::project_context_scope` (`CS-48`).
 ///
-/// If the full path exists on disk, resolves it via `oms_platform_user::canonicalize`.
-/// If the target does not exist yet (such as a move destination or virtual path), canonicalizes
-/// its longest existing ancestor directory and re-appends the remaining relative suffix.
+/// Resolves relative paths against the current working directory first, resolves existing paths
+/// via `oms_platform_user::canonicalize`, and normalizes non-existent targets (including bare
+/// relative names and `..`/`.` segments) by walking components left-to-right while canonicalizing
+/// every existing prefix.
 pub fn canonicalize_project_root(raw: &str) -> Result<String, SdkError> {
     let raw_norm = normalize_raw_project_root(raw)?;
     let path = Path::new(&raw_norm);
-    let resolved = if let Ok(canon) = canonicalize(path) {
+    let abs_path = if path.is_relative() {
+        let cwd = std::env::current_dir().map_err(|error| {
+            SdkError::Internal(format!(
+                "failed to resolve current directory for relative project root `{raw_norm}`: {error}"
+            ))
+        })?;
+        shell_path(&cwd.join(path))
+    } else {
+        shell_path(path)
+    };
+    let resolved = if let Ok(canon) = canonicalize(&abs_path) {
         canon
     } else {
-        canonicalize_via_existing_ancestor(path).unwrap_or_else(|| shell_path(path))
+        canonicalize_components_left_to_right(&abs_path)
     };
     let text = resolved.to_str().ok_or_else(|| {
         SdkError::InvalidArgument(format!(
@@ -67,24 +77,30 @@ pub fn canonicalize_project_root(raw: &str) -> Result<String, SdkError> {
     normalize_raw_project_root(text)
 }
 
-fn canonicalize_via_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut suffix_parts: Vec<OsString> = Vec::new();
-    let mut cursor = path;
-    loop {
-        if let Ok(canon) = canonicalize(cursor) {
-            let mut out = canon;
-            for part in suffix_parts.into_iter().rev() {
-                out.push(part);
+fn canonicalize_components_left_to_right(abs_path: &Path) -> PathBuf {
+    let mut current = PathBuf::new();
+    for component in abs_path.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = canonicalize(&current) {
+                    current = canon;
+                }
+                if current.file_name().is_some() {
+                    current.pop();
+                }
             }
-            return Some(out);
-        }
-        let name = cursor.file_name()?.to_os_string();
-        suffix_parts.push(name);
-        cursor = cursor.parent()?;
-        if cursor.as_os_str().is_empty() {
-            return None;
+            Component::Normal(part) => {
+                current.push(part);
+                if let Ok(canon) = canonicalize(&current) {
+                    current = canon;
+                }
+            }
         }
     }
+    shell_path(&current)
 }
 
 struct SessionRowInfo {
@@ -485,7 +501,11 @@ fn normalize_raw_project_root(raw: &str) -> Result<String, SdkError> {
         ));
     }
     let stripped = trimmed.trim_end_matches(['/', '\\']);
-    if stripped.is_empty() {
+    if stripped.is_empty()
+        || (stripped.len() == 2
+            && stripped.as_bytes().get(1) == Some(&b':')
+            && (trimmed.ends_with('/') || trimmed.ends_with('\\')))
+    {
         Ok(trimmed.to_owned())
     } else {
         Ok(stripped.to_owned())

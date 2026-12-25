@@ -45,10 +45,11 @@ impl Drop for TestTempDir {
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use oms_contracts::{
-    BranchId, CanonicalMessage, ContentBlock, ContentDigest, EngineId, ExecutionContextScope,
-    LeaseEpoch, MAX_SESSION_NOTES, MessageRole, ModuleId, ProviderAccountAffinity,
-    ReplayAttachment, ReplayCompatibilityKey, ReplayMode, SESSION_SCHEMA_VERSION, SessionHeader,
-    SessionId, SessionNote, SessionNoteId, StorageFence, TurnId,
+    BranchId, CanonicalMessage, ContentBlock, ContentDigest, EffectLifecycleState, EngineId,
+    ExecutionContextScope, JournalEntry, LeaseEpoch, MAX_SESSION_NOTES, MessageRole, ModuleId,
+    ProviderAccountAffinity, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
+    SESSION_SCHEMA_VERSION, SessionHeader, SessionId, SessionNote, SessionNoteId, StorageFence,
+    TurnId,
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
@@ -708,4 +709,167 @@ fn session_notes_crud_enforces_storage_fence_move_state_ordering_and_max_limit()
     let (cleared, _next_rev) = store.clear_session_notes(&fence(rev, 1)).unwrap();
     assert_eq!(cleared, MAX_SESSION_NOTES);
     assert_eq!(store.list_session_notes(sid).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn strip_replay_payloads_reclaims_blobs_referenced_by_journal_turn_result_while_preserving_shared_blobs()
+ {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let sid = SessionId::new(901);
+    store
+        .create_session(
+            make_header(901, ExecutionContextScope::UserGlobal, 1_000),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+
+    let scope = session_blob_scope(sid);
+    let replay_only_bytes = b"large encrypted provider replay attachment payload 1234567890";
+    let shared_bytes = b"payload referenced by both transcript and replay attachment";
+    let replay_only_digest = ContentDigest::sha256_of(replay_only_bytes);
+    let shared_digest = ContentDigest::sha256_of(shared_bytes);
+    let replay_only_ref = store
+        .store_blob_scoped(&scope, &replay_only_digest, replay_only_bytes)
+        .unwrap();
+    let shared_ref = store
+        .store_blob_scoped(&scope, &shared_digest, shared_bytes)
+        .unwrap();
+
+    let make_att = |payload_ref: oms_contracts::BlobRef| ReplayAttachment {
+        owner: ModuleId::new("oms-provider-openai").unwrap(),
+        format_version: Version::new(0, 1, 0),
+        scope: "reasoning".to_owned(),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"base"),
+        compatibility_key: ReplayCompatibilityKey {
+            provider_impl: "oms-provider-openai".to_owned(),
+            api_family: "responses".to_owned(),
+            endpoint: "https://api.openai.com/v1/responses".to_owned(),
+            account_scope: ProviderAccountAffinity::new("acct-1").unwrap(),
+            model_compat_class: "gpt-5".to_owned(),
+            encoding_rev: "v1".to_owned(),
+        },
+        payload_ref,
+        replay_mode: ReplayMode::SignedBlock,
+    };
+    let replay_only_att = make_att(replay_only_ref.clone());
+    let shared_att = make_att(shared_ref.clone());
+
+    // Embed `turn_result.replay_attachments` inside `execution_journal.entry_json` exactly like
+    // real runtime turns (`provider_call.rs`), and reference `shared_ref` in canonical_transcript.
+    let provider_response_entry = JournalEntry {
+        journal_seq: 1,
+        session_id: sid,
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        effect_id: None,
+        logical_call_id: None,
+        state: EffectLifecycleState::Completed,
+        payload_digest: ContentDigest::sha256_of(b"provider_response_received"),
+        payload_json: serde_json::json!({
+            "kind": "provider_response_received",
+            "turn_result": {
+                "response_id": "resp-1",
+                "assistant_content": [{ "type": "text", "text": "done" }],
+                "tool_calls": [],
+                "finish_reason": "stop",
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cached_input_tokens": 0,
+                    "reasoning_tokens": 0
+                },
+                "replay_attachments": [replay_only_att, shared_att],
+                "continuation": null
+            }
+        }),
+        recorded_at_unix_ms: 1_050,
+    };
+    let assistant_msg = CanonicalMessage {
+        entry_id: 1,
+        parent_entry_id: None,
+        turn_id: TurnId::initial(),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::Text {
+            text: format!("retains reference to {}", shared_ref.as_str()),
+        }],
+        created_at_unix_ms: 1_050,
+        injection_receipts: Vec::new(),
+    };
+
+    let commit = oms_storage_sqlite::GroupedExchangeCommit {
+        fence: StorageFence {
+            session_id: sid,
+            branch_id: BranchId::initial(),
+            writer_id: EngineId::new(1),
+            expected_rev: 0,
+            expected_lease_epoch: LeaseEpoch::initial(),
+        },
+        terminal_journal_entries: vec![provider_response_entry],
+        canonical_messages: vec![assistant_msg],
+        adopted_injection_ids: Vec::new(),
+        retention_records: Vec::new(),
+        replay_attachments: vec![replay_only_att, shared_att],
+        continuation_update: None,
+        id_counters: None,
+    };
+    store.commit_grouped_exchange_atomic(commit).unwrap();
+
+    let report = store
+        .garbage_collect_at(
+            &GarbageCollectOptions {
+                dry_run: false,
+                strip_replay_payloads: true,
+                archive_older_than_days: None,
+                checkpoint_wal: false,
+                blob_grace_period_ms: 0,
+                active_leased_sessions: BTreeSet::new(),
+            },
+            2_000,
+        )
+        .unwrap();
+
+    assert_eq!(report.stripped_replay_attachments, 2);
+    assert_eq!(
+        report.stripped_replay_bytes,
+        replay_only_bytes.len() as u64,
+        "replay-only blob must be reclaimed even when named in execution_journal.entry_json"
+    );
+    assert!(
+        store.load_blob_scoped(&replay_only_ref, &scope).is_err(),
+        "replay-only blob bytes must be deleted from storage"
+    );
+    assert_eq!(
+        store.load_blob_scoped(&shared_ref, &scope).unwrap(),
+        shared_bytes,
+        "blob still referenced by canonical_transcript must be preserved"
+    );
+}
+
+#[test]
+fn canonicalize_project_root_resolves_nonexistent_bare_relative_and_parent_traversal_paths() {
+    let cwd = oms_platform_user::canonicalize(&std::env::current_dir().unwrap()).unwrap();
+    let expected_bare = cwd.join("nonexistent-bare-rel-proj");
+    let resolved_bare =
+        oms_storage_sqlite::canonicalize_project_root("nonexistent-bare-rel-proj").unwrap();
+    assert_eq!(
+        resolved_bare,
+        expected_bare.to_str().unwrap(),
+        "bare relative nonexistent path must resolve against canonical current_dir"
+    );
+
+    let tmp = TestTempDir::new("oms-storage-canon-dotdot");
+    let canon_tmp = oms_platform_user::canonicalize(tmp.path()).unwrap();
+    let dotdot_input = format!(
+        "{}/missing-a/missing-b/../final-proj",
+        tmp.path().to_str().unwrap()
+    );
+    let resolved_dotdot = oms_storage_sqlite::canonicalize_project_root(&dotdot_input).unwrap();
+    let expected_dotdot = canon_tmp.join("missing-a").join("final-proj");
+    assert_eq!(
+        resolved_dotdot,
+        expected_dotdot.to_str().unwrap(),
+        "nonexistent path containing `..` must collapse cleanly onto canonical ancestor"
+    );
 }
