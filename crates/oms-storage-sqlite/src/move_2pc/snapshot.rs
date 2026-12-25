@@ -34,7 +34,8 @@ use crate::{
         BranchMetadata, EntryLabel, ResetBoundary, SessionIdCounters, StoredCheckpoint,
         StoredReplayAttachment, advance_id_counters_tx, insert_injection_receipt_for_effect_tx,
         insert_replay_attachment_tx, load_replay_attachment_rows_conn,
-        load_stored_id_counters_conn, validate_id_counters, verify_blob_persisted_tx,
+        load_stored_id_counters_conn, validate_id_counters, validate_stored_text,
+        verify_blob_persisted_tx,
     },
     transcript_arena::{TranscriptArenaRow, load_transcript_arena_conn},
 };
@@ -626,15 +627,12 @@ pub(super) fn stage_session_lifecycle_metadata_tx(
     }
 
     for label in entry_labels {
-        if label.session_id != session_id
-            || label.branch_id.as_u64() == 0
-            || label.entry_id == 0
-            || label.label.trim().is_empty()
-        {
+        if label.session_id != session_id || label.branch_id.as_u64() == 0 || label.entry_id == 0 {
             return Err(SessionMoveError::InvalidBundle(format!(
                 "invalid entry_label row for session {session_id}"
             )));
         }
+        validate_text("entry label", &label.label)?;
         insert_entry_label_row_tx(tx, label)?;
     }
 
@@ -642,30 +640,33 @@ pub(super) fn stage_session_lifecycle_metadata_tx(
         if checkpoint.session_id != session_id
             || checkpoint.branch_id.as_u64() == 0
             || checkpoint.entry_id == 0
-            || checkpoint.name.trim().is_empty()
         {
             return Err(SessionMoveError::InvalidBundle(format!(
                 "invalid checkpoint row for session {session_id}"
             )));
         }
+        validate_text("checkpoint name", &checkpoint.name)?;
         insert_checkpoint_row_tx(tx, checkpoint)?;
     }
 
     let mut ordered_boundaries: Vec<&ResetBoundary> = reset_boundaries.iter().collect();
     ordered_boundaries.sort_by_key(|boundary| (boundary.branch_id.as_u64(), boundary.seq));
     for boundary in ordered_boundaries {
-        if boundary.session_id != session_id
-            || boundary.branch_id.as_u64() == 0
-            || boundary.reason.trim().is_empty()
-        {
+        if boundary.session_id != session_id || boundary.branch_id.as_u64() == 0 {
             return Err(SessionMoveError::InvalidBundle(format!(
                 "invalid reset_boundary row for session {session_id}"
             )));
         }
+        validate_text("reset reason", &boundary.reason)?;
         insert_reset_boundary_row_tx(tx, boundary)?;
     }
 
     Ok(())
+}
+
+fn validate_text(field: &str, text: &str) -> Result<(), SessionMoveError> {
+    validate_stored_text(field, text)
+        .map_err(|error| SessionMoveError::InvalidBundle(error.to_string()))
 }
 
 pub(super) fn purge_session_child_rows_and_blobs_tx(

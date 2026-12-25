@@ -246,6 +246,18 @@ impl HandoffCompactionHook for TestCompactionHook {
     }
 }
 
+struct HangingCompactionHook;
+
+#[async_trait]
+impl HandoffCompactionHook for HangingCompactionHook {
+    async fn before_commit_compaction(
+        &self,
+        _ctx: &HandoffCompactionContext,
+    ) -> Result<HandoffCompactionDecision, RuntimeError> {
+        std::future::pending().await
+    }
+}
+
 fn base_config(session_id: u64) -> SessionCoordinatorConfig {
     SessionCoordinatorConfig::new(
         EngineId::new(1),
@@ -989,6 +1001,77 @@ async fn compaction_summarization_honors_cancel_signal_and_summary_timeout() {
             .iter()
             .any(|entry| entry.payload_json["kind"] == json!("compaction_summary"))
     );
+}
+
+#[tokio::test]
+async fn cancelling_a_compaction_does_not_wait_for_its_hook() {
+    let provider = ScriptedProvider::new("hanging-hook-prov");
+    provider.push_text("one");
+    provider.push_text("two");
+    let mut coord = SessionCoordinator::builder(
+        base_config(40),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .with_handoff_compaction_hook(Arc::new(HangingCompactionHook))
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("alpha").await.unwrap();
+    coord.run_turn("beta").await.unwrap();
+
+    let (cancel_tx, cancel) = CancelSignal::channel();
+    let compaction = coord
+        .compact_session_with_options_cancellable(CompactionRequest::local_handoff(50_000), cancel);
+    let cancel_soon = async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        cancel_tx.send(true).unwrap();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(compaction, cancel_soon)
+    })
+    .await
+    .expect("the cancellation must end the compaction");
+    assert!(matches!(outcome, Err(RuntimeError::Cancelled)));
+}
+
+#[tokio::test]
+async fn no_summary_is_bought_if_the_protected_messages_leave_no_room_for_it() {
+    let provider = ScriptedProvider::new("no-room-main");
+    let summary_provider = ScriptedProvider::new("no-room-sum");
+    provider.push_text("short answer");
+    provider.push_text(&"protected tail ".repeat(100));
+    summary_provider.push_text("a summary that nobody can use");
+    let mut coord = SessionCoordinator::builder(
+        base_config(41),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        Arc::clone(&provider) as Arc<dyn Provider>,
+    )
+    .with_provider_compaction_summarizer(
+        Some(FallbackTarget::new(
+            "summary-model",
+            Arc::clone(&summary_provider) as Arc<dyn Provider>,
+        )),
+        None,
+    )
+    .create_session()
+    .await
+    .unwrap();
+    coord.run_turn("alpha").await.unwrap();
+    coord.run_turn("beta").await.unwrap();
+
+    let refused = coord
+        .compact_session_with_options(CompactionRequest::handoff(100))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible)
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(summary_provider.seen_plans().len(), 0);
 }
 
 #[tokio::test]

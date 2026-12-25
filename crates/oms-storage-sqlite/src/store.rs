@@ -74,7 +74,7 @@ pub use session_management::{
     DeletedSessionReport, EntryLabel, MAX_SESSION_LABEL_BYTES, ResetBoundary,
 };
 pub(crate) use session_management::{
-    ensure_session_not_deleted_for_move_in_tx, ensure_session_not_deleted_tx,
+    ensure_session_not_deleted_for_move_in_tx, ensure_session_not_deleted_tx, validate_stored_text,
 };
 pub use session_refs::{SessionRefCandidate, SessionRefError};
 pub use session_summaries::{BranchSummary, SessionSummary};

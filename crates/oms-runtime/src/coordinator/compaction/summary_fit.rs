@@ -38,6 +38,12 @@ impl SessionCoordinator {
             return Ok((retained, None));
         };
         let retained_tokens: u64 = retained.iter().map(estimate_message_tokens).sum();
+        if !dropped_notice_fits(dropped, retained_tokens, request.context_limit_tokens) {
+            // No summary can fit next to the retained messages, so do not pay for one.
+            return Err(RuntimeError::Kernel(
+                KernelError::CompactionBudgetInfeasible,
+            ));
+        }
         let ceiling = request.context_limit_tokens.saturating_mul(4) / 5;
         let remaining_budget = ceiling.saturating_sub(retained_tokens);
 
@@ -62,9 +68,7 @@ impl SessionCoordinator {
             &mut generated,
         )?;
 
-        let mut out = Vec::with_capacity(retained.len().saturating_add(1));
-        out.push(summary_msg);
-        out.extend(retained);
+        let out = insert_summary_in_order(summary_msg, retained);
         Ok((out, Some(generated)))
     }
 
@@ -148,15 +152,7 @@ impl SessionCoordinator {
         }
 
         // 3. Last resort: concise one-line notice citing the dropped entry range.
-        let last_dropped_id = dropped
-            .last()
-            .map_or(first_dropped.entry_id, |msg| msg.entry_id);
-        let short_note = format!(
-            "[compacted {} msgs: {}..={}]",
-            dropped.len(),
-            first_dropped.entry_id,
-            last_dropped_id
-        );
+        let short_note = dropped_notice(dropped, first_dropped);
         let note_msg = build_summary_canonical_message(
             &short_note,
             first_dropped.entry_id,
@@ -171,6 +167,52 @@ impl SessionCoordinator {
             KernelError::CompactionBudgetInfeasible,
         ))
     }
+}
+
+/// The shortest text that stands for `dropped`.
+fn dropped_notice(dropped: &[CanonicalMessage], first_dropped: &CanonicalMessage) -> String {
+    let last_dropped_id = dropped
+        .last()
+        .map_or(first_dropped.entry_id, |msg| msg.entry_id);
+    format!(
+        "[compacted {} msgs: {}..={}]",
+        dropped.len(),
+        first_dropped.entry_id,
+        last_dropped_id
+    )
+}
+
+/// Whether the budget has room for the retained messages and at least the notice for `dropped`.
+pub(super) fn dropped_notice_fits(
+    dropped: &[CanonicalMessage],
+    retained_tokens: u64,
+    context_limit_tokens: u64,
+) -> bool {
+    let notice_tokens = dropped.first().map_or(0, |first_dropped| {
+        estimate_message_tokens(&build_summary_canonical_message(
+            &dropped_notice(dropped, first_dropped),
+            first_dropped.entry_id,
+            first_dropped.turn_id,
+        ))
+    });
+    fits_hysteresis_budget(
+        retained_tokens.saturating_add(notice_tokens),
+        context_limit_tokens,
+    )
+}
+
+/// Put the summary where the first message that it replaces stood. System messages at the start stay
+/// first, as providers expect, and the entry IDs stay in order.
+pub(super) fn insert_summary_in_order(
+    summary_msg: CanonicalMessage,
+    mut retained: Vec<CanonicalMessage>,
+) -> Vec<CanonicalMessage> {
+    let position = retained
+        .iter()
+        .position(|msg| msg.entry_id > summary_msg.entry_id)
+        .unwrap_or(retained.len());
+    retained.insert(position, summary_msg);
+    retained
 }
 
 pub(super) fn build_summary_canonical_message(

@@ -641,6 +641,17 @@ pub(crate) fn ensure_session_not_deleted_for_move_in_tx(
     Ok(())
 }
 
+/// Check a label, checkpoint name or reset reason that another store has written. The calls that
+/// create these texts trim them first, so padding is refused too, or it would get around the limit.
+pub(crate) fn validate_stored_text(field: &str, text: &str) -> Result<(), SdkError> {
+    if validate_bounded_text(field, text)? != text {
+        return Err(SdkError::InvalidArgument(format!(
+            "{field} must not start or end with whitespace"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_bounded_text(field: &str, raw: &str) -> Result<String, SdkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
