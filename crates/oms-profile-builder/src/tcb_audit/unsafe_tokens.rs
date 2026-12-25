@@ -1,11 +1,11 @@
 //! Checks for `unsafe` and the `unsafe_code` lint in tokenized source.
 
-use super::rust_lexer::{Token, split_group, tokenize};
+use super::rust_lexer::{RustEdition, Token, split_group, tokenize};
 
 /// Check whether a raw Rust expression string contains an `unsafe` token or `allow(unsafe_code)`,
 /// or cannot be split into tokens.
 pub(crate) fn expr_contains_unsafe(expr: &str) -> bool {
-    let Ok(tokens) = tokenize(expr) else {
+    let Ok(tokens) = tokenize(expr, RustEdition::Before2021) else {
         return true;
     };
     contains_unsafe_keyword_token(&tokens) || contains_allow_or_expect_unsafe(&tokens)
@@ -116,7 +116,7 @@ pub fn tricky<'a, 'static_like>(input: &'a str) -> &'a str {
     input
 }
 "###;
-        let tokens = tokenize(sample).expect("tokenize sample");
+        let tokens = tokenize(sample, RustEdition::Edition2021OrLater).expect("tokenize sample");
         assert!(contains_crate_forbid_unsafe(&tokens));
         assert!(!contains_allow_or_expect_unsafe(&tokens));
         assert!(!contains_unsafe_keyword_token(&tokens));
@@ -128,7 +128,7 @@ pub fn tricky<'a, 'static_like>(input: &'a str) -> &'a str {
 #[expect(unsafe_code)]
 pub unsafe fn raw_fn() {}
 ";
-        let tokens = tokenize(sample).expect("tokenize sample");
+        let tokens = tokenize(sample, RustEdition::Edition2021OrLater).expect("tokenize sample");
         assert!(!contains_crate_forbid_unsafe(&tokens));
         assert!(contains_allow_or_expect_unsafe(&tokens));
         assert!(contains_unsafe_keyword_token(&tokens));

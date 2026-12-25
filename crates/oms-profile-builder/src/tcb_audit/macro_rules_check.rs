@@ -8,7 +8,7 @@ use super::{
 };
 
 /// Unstable features that let a macro create a word, or read items outside a macro call.
-pub(super) const REFUSED_MACRO_FEATURES: &[&str] = &[
+const REFUSED_MACRO_FEATURES: &[&str] = &[
     "concat_idents",
     "decl_macro",
     "macro_attr",

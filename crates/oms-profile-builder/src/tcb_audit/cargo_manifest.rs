@@ -1,11 +1,124 @@
-//! Version, target paths and crate type read from `Cargo.toml`.
+//! Version, edition, target paths and crate type read from `Cargo.toml`.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
 use oms_contracts::RelativeResourcePath;
 use oms_platform_fs_safe::names::may_be_same_name;
 
+use super::rust_lexer::RustEdition;
 use crate::error::ProfileBuildError;
+
+/// Maximum ancestor directories searched for an enclosing `[workspace]` manifest.
+const MAX_WORKSPACE_SEARCH_DEPTH: usize = 8;
+
+/// Determine whether every target in the crate is explicitly compiled under Rust edition 2021 or
+/// later.
+///
+/// Fails closed to [`RustEdition::Before2021`] when `[package].edition` is omitted (Cargo defaults
+/// to edition 2015), older than 2021, inherited from an unresolvable or symlinked workspace
+/// manifest, redirected via `[package].workspace`, or overridden to an older/unrecognized edition
+/// on any `[lib]`, `[[bin]]`, `[[example]]`, `[[test]]`, or `[[bench]]` target.
+pub(super) fn resolve_crate_edition(crate_dir: &Path, cargo_doc: &toml::Value) -> RustEdition {
+    let Some(package_tbl) = cargo_doc.get("package").and_then(toml::Value::as_table) else {
+        return RustEdition::Before2021;
+    };
+    let package_edition = match package_tbl.get("edition") {
+        Some(toml::Value::String(edition)) => Some(edition.clone()),
+        Some(toml::Value::Table(table))
+            if table.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+        {
+            if package_tbl.contains_key("workspace") {
+                None
+            } else {
+                resolve_workspace_edition(crate_dir, cargo_doc)
+            }
+        }
+        _ => None,
+    };
+    if !package_edition
+        .as_deref()
+        .is_some_and(is_edition_2021_or_later)
+    {
+        return RustEdition::Before2021;
+    }
+
+    if let Some(lib_val) = cargo_doc.get("lib") {
+        let Some(lib_tbl) = lib_val.as_table() else {
+            return RustEdition::Before2021;
+        };
+        if !target_edition_allows_raw_lifetimes(lib_tbl) {
+            return RustEdition::Before2021;
+        }
+    }
+
+    for section in ["bin", "example", "test", "bench"] {
+        if let Some(targets_val) = cargo_doc.get(section) {
+            let Some(targets) = targets_val.as_array() else {
+                return RustEdition::Before2021;
+            };
+            for target_val in targets {
+                let Some(target_tbl) = target_val.as_table() else {
+                    return RustEdition::Before2021;
+                };
+                if !target_edition_allows_raw_lifetimes(target_tbl) {
+                    return RustEdition::Before2021;
+                }
+            }
+        }
+    }
+
+    RustEdition::Edition2021OrLater
+}
+
+fn target_edition_allows_raw_lifetimes(target_tbl: &toml::map::Map<String, toml::Value>) -> bool {
+    match target_tbl.get("edition") {
+        None => true,
+        Some(toml::Value::String(edition)) => is_edition_2021_or_later(edition),
+        Some(_) => false,
+    }
+}
+
+fn is_edition_2021_or_later(edition: &str) -> bool {
+    edition.len() == 4
+        && edition.bytes().all(|byte| byte.is_ascii_digit())
+        && edition.parse::<u32>().is_ok_and(|year| year >= 2021)
+}
+
+fn resolve_workspace_edition(crate_dir: &Path, cargo_doc: &toml::Value) -> Option<String> {
+    if let Some(workspace) = cargo_doc.get("workspace") {
+        return workspace
+            .get("package")
+            .and_then(|package| package.get("edition"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
+    }
+
+    let mut cur = crate_dir.parent();
+    for _ in 0..MAX_WORKSPACE_SEARCH_DEPTH {
+        let dir = cur?;
+        let candidate = dir.join("Cargo.toml");
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return None;
+                }
+                let raw = fs::read_to_string(&candidate).ok()?;
+                let doc = toml::from_str::<toml::Value>(&raw).ok()?;
+                if let Some(workspace) = doc.get("workspace") {
+                    return workspace
+                        .get("package")
+                        .and_then(|package| package.get("edition"))
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        cur = dir.parent();
+    }
+    None
+}
 
 pub(super) fn resolve_workspace_version(crate_dir: &Path) -> Option<String> {
     let mut cur = crate_dir.parent();
@@ -163,6 +276,71 @@ mod tests {
         assert_eq!(
             root_of(custom, &["code/root.rs", "src/main.rs"]).as_deref(),
             Some("code/root.rs")
+        );
+    }
+
+    #[test]
+    fn crate_edition_requires_explicit_2021_or_later_across_all_targets() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let edition_of = |dir: &Path, manifest: &str| {
+            let doc: toml::Value = toml::from_str(manifest).expect("parse manifest");
+            resolve_crate_edition(dir, &doc)
+        };
+
+        for manifest in [
+            "[package]\nname = \"default-2015\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"ed-2015\"\nversion = \"0.1.0\"\nedition = \"2015\"\n",
+            "[package]\nname = \"ed-2018\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+            "[package]\nname = \"lib-override\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nedition = \"2018\"\n",
+            "[package]\nname = \"bin-override\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"a\"\nedition = \"2018\"\n",
+            "[package]\nname = \"bad-str\"\nversion = \"0.1.0\"\nedition = \"+2021\"\n",
+        ] {
+            assert_eq!(
+                edition_of(tmp.path(), manifest),
+                RustEdition::Before2021,
+                "{manifest}"
+            );
+        }
+
+        for manifest in [
+            "[package]\nname = \"ed-2021\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"ed-2024\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "[package]\nname = \"root-ws\"\nversion = \"0.1.0\"\nedition.workspace = true\n[workspace.package]\nedition = \"2021\"\n",
+        ] {
+            assert_eq!(
+                edition_of(tmp.path(), manifest),
+                RustEdition::Edition2021OrLater,
+                "{manifest}"
+            );
+        }
+
+        let ws_root = tmp.path().join("ws");
+        let member_dir = ws_root.join("crates/member");
+        fs::create_dir_all(&member_dir).expect("mkdir member");
+        fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/member\"]\n[workspace.package]\nedition = \"2021\"\n",
+        )
+        .expect("write workspace Cargo.toml");
+        assert_eq!(
+            edition_of(
+                &member_dir,
+                "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition.workspace = true\n"
+            ),
+            RustEdition::Edition2021OrLater
+        );
+
+        fs::write(
+            ws_root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/member\"]\n[workspace.package]\nedition = \"2018\"\n",
+        )
+        .expect("write workspace Cargo.toml");
+        assert_eq!(
+            edition_of(
+                &member_dir,
+                "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition.workspace = true\n"
+            ),
+            RustEdition::Before2021
         );
     }
 }
