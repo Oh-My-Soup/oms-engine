@@ -10,9 +10,11 @@ description = "File and HTTP credential brokers and secret redaction for OMS"
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
+oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-redaction-kernel = { path = "../oms-redaction-kernel" }
 
 async-trait = "0.1"
+regex = "1"
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",

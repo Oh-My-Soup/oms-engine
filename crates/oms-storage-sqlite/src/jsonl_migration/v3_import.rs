@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{v3_document::parse_and_validate_v3, v3_projection::project_v3_session};
 use crate::{
-    schema::{session_blob_scope, sqlite_err, u64_to_i64},
-    store::{SqliteSessionStore, persist_verified_blob_tx, verify_blob_persisted_tx},
+    schema::{deterministic_session_uuid, session_blob_scope, sqlite_err, u64_to_i64},
+    store::{
+        SqliteSessionStore, ensure_session_not_deleted_tx, persist_verified_blob_tx,
+        verify_blob_persisted_tx,
+    },
 };
 
 /// Summary report returned by [`SqliteSessionStore::import_jsonl_v3`].
@@ -99,18 +102,21 @@ impl SqliteSessionStore {
                 "session {target_session_id} already exists"
             )));
         }
+        ensure_session_not_deleted_tx(&tx, target_session_id)?;
 
+        let session_uuid = deterministic_session_uuid(target_session_id);
         tx.execute(
             "INSERT INTO sessions
-                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'Active')",
+                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, session_uuid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 'Active', ?7)",
             params![
                 session_id_i64,
                 header_json,
                 projected.title.as_deref(),
                 revision_i64,
                 lease_holder_i64,
-                lease_epoch_i64
+                lease_epoch_i64,
+                session_uuid
             ],
         )
         .map_err(sqlite_err)?;

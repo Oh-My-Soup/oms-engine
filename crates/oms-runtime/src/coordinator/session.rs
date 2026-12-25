@@ -12,8 +12,8 @@ use std::{
 use oms_contracts::{
     AuthorizationDomain, BatchId, BranchId, CanonicalMessage, CapabilitySpec, Continuation,
     EffectId, EffectLifecycleState, EngineEvent, EngineId, ExecutionContextScope, JournalEntry,
-    LeaseEpoch, LogicalCallId, MessageRole, ReplayAttachment, RunId, SessionHeader, SessionId,
-    StorageFence, TurnId,
+    LeaseEpoch, LogicalCallId, MessageRole, ModelRequestOptions, ReplayAttachment, RunId,
+    SessionHeader, SessionId, StorageFence, TokenUsage, TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator, KernelError,
@@ -31,11 +31,13 @@ use tokio::sync::broadcast;
 use super::{
     approval::ApprovalPolicyConfig,
     builder::{PreToolIoHook, SessionCoordinatorBuilder, SessionCoordinatorConfig},
+    compaction::{CompactionPolicyConfig, ConfiguredCompactionSummarizer, HandoffCompactionHook},
     contribution_blobs::ContributionBlobLoader,
     events::ObserverLosses,
     late_evidence::LateEvidence,
     request_plan::project_message,
     retention::RetentionWorker,
+    retry_fallback::RetryFallbackChain,
 };
 use crate::{
     error::{CrashFaultPoint, RuntimeError},
@@ -103,6 +105,7 @@ pub struct SessionCoordinator {
     pub(super) planner: PromptPlanner,
     pub(super) provider: Arc<dyn Provider>,
     pub(super) provider_capabilities: Vec<CapabilitySpec>,
+    pub(super) model_request_options: ModelRequestOptions,
     pub(super) middlewares: Vec<Arc<dyn Middleware>>,
     pub(super) post_approval_middlewares: Vec<Arc<dyn Middleware>>,
     pub(super) observers: Vec<Arc<dyn TrajectoryObserver>>,
@@ -113,6 +116,13 @@ pub struct SessionCoordinator {
     pub(super) event_tx: broadcast::Sender<EngineEvent>,
     pub(super) tools: ToolRegistry,
     pub(super) host_caps: Arc<dyn HostCapProxy>,
+    pub(super) compaction_policy: CompactionPolicyConfig,
+    pub(super) compaction_summarizer: Option<ConfiguredCompactionSummarizer>,
+    /// Billed by compaction summaries since the latest turn started, also by those that failed.
+    pub(super) summary_usage: TokenUsage,
+    pub(super) handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
+    pub(super) retry_fallback_chain: RetryFallbackChain,
+    pub(super) context_reset_after_entry_id: u64,
 
     pub(super) continuation: Option<Continuation>,
     pub(super) replay_attachments: Vec<ReplayAttachment>,
@@ -271,6 +281,31 @@ impl SessionCoordinator {
         self.crash_hook = hook;
     }
 
+    /// Borrow the active [`RetryFallbackChain`].
+    pub const fn retry_fallback_chain(&self) -> &RetryFallbackChain {
+        &self.retry_fallback_chain
+    }
+
+    /// Replace the active [`RetryFallbackChain`] for subsequent turns.
+    pub fn set_retry_fallback_chain(&mut self, chain: RetryFallbackChain) {
+        self.retry_fallback_chain = chain;
+    }
+
+    /// Borrow the active [`ModelRequestOptions`] bound into sealed request envelopes.
+    pub const fn model_request_options(&self) -> &ModelRequestOptions {
+        &self.model_request_options
+    }
+
+    /// Replace the active [`ModelRequestOptions`] after validating them fail-closed.
+    pub fn set_model_request_options(
+        &mut self,
+        options: ModelRequestOptions,
+    ) -> Result<(), RuntimeError> {
+        options.validate()?;
+        self.model_request_options = options;
+        Ok(())
+    }
+
     /// Borrow all configured [`TrajectoryObserver`]s attached to this coordinator.
     pub fn observers(&self) -> &[Arc<dyn TrajectoryObserver>] {
         &self.observers
@@ -384,10 +419,7 @@ impl SessionCoordinator {
     ///
     /// [`ProviderRequestPlan::messages`]: oms_contracts::ProviderRequestPlan::messages
     pub(super) fn project_messages_for_provider(&self) -> Vec<CanonicalMessage> {
-        let base = self
-            .active_compacted_transcript
-            .as_deref()
-            .unwrap_or(&self.transcript);
+        let base = self.active_history_messages();
         base.iter().map(project_message).collect()
     }
 
@@ -464,6 +496,17 @@ impl SessionCoordinator {
             .checked_add(1)
             .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
         Ok(id)
+    }
+
+    /// Advance the prompt planner cache epoch after a compaction, rewind, or context reset.
+    pub(super) fn bump_planner_cache_epoch(&mut self) -> Result<(), RuntimeError> {
+        let mut cfg = self.planner.config().clone();
+        cfg.cache_epoch = cfg
+            .cache_epoch
+            .checked_add(1)
+            .ok_or(RuntimeError::Kernel(KernelError::IdExhausted))?;
+        self.planner = PromptPlanner::new(cfg);
+        Ok(())
     }
 }
 

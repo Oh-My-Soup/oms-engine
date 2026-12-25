@@ -3,16 +3,28 @@
 //! Each step stores its journal entry, the delivery state of the contributions and the ID counters
 //! in one transaction, so a crash never separates them.
 
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
 use oms_contracts::{
-    ContentDigest, DeliveryState, EffectId, EffectLifecycleState, ExecutionOwner as CallOwner,
-    InjectionReceipt, LogicalCallId, ProviderTurnResult, TurnId,
+    CanonicalMessage, CapabilitySpec, ContentDigest, DeliveryState, EffectId, EffectLifecycleState,
+    ExecutionOwner as CallOwner, InjectionReceipt, LogicalCallId, ProviderEvent,
+    ProviderRequestPlan, ProviderTurnResult, TokenUsage, TurnId,
 };
 use oms_kernel::{ContributionRecord, EffectCall, ExecutionOwner, KernelError, NonExecutionProof};
-use oms_sdk::SdkError;
-use oms_storage_sqlite::{EffectStepCommit, ReceiptDeliveryUpdate, SessionIdCounters};
-use serde_json::{Value, json};
+use oms_sdk::{CancelSignal, Provider, SdkError};
+use oms_storage_sqlite::{
+    EffectStepCommit, GroupedExchangeCommit, ReceiptDeliveryUpdate, SessionIdCounters,
+};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 
-use super::session::SessionCoordinator;
+use super::{
+    request_plan::{REQUEST_PLAN_REF, seal_plan, unsealed_digest},
+    session::SessionCoordinator,
+};
 use crate::{
     error::RuntimeError,
     kernel_bridge::{
@@ -21,14 +33,56 @@ use crate::{
     },
 };
 
+/// Semantic category of a provider call for journal labels and continuation handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProviderCallKind {
+    Turn,
+    SideQuestion,
+    CompactionSummary,
+}
+
+impl ProviderCallKind {
+    pub(super) const fn clears_continuation(self) -> bool {
+        matches!(self, Self::Turn)
+    }
+
+    pub(super) const fn error_journal_kind(self) -> &'static str {
+        match self {
+            Self::Turn => "provider_turn_error",
+            Self::SideQuestion => "side_question_error",
+            Self::CompactionSummary => "compaction_summary_error",
+        }
+    }
+}
+
+/// Specification for a non-transcript auxiliary provider call (`/btw` side question or
+/// provider-backed compaction summary) executed through the full TCB dispatch order.
+pub(super) struct AuxiliaryProviderCallSpec {
+    pub(super) kind: ProviderCallKind,
+    pub(super) dispatch_kind: &'static str,
+    pub(super) cancelled_kind: &'static str,
+    pub(super) denied_kind: &'static str,
+    pub(super) completed_kind: &'static str,
+    pub(super) recorded_kind: &'static str,
+    pub(super) cancel_before_io_reason: &'static str,
+    pub(super) cancel_during_io_reason: &'static str,
+    pub(super) timeout_label: &'static str,
+    pub(super) provider: Arc<dyn Provider>,
+    pub(super) capabilities: Vec<CapabilitySpec>,
+    pub(super) model: String,
+    pub(super) rendered_contributions: Vec<InjectionReceipt>,
+    pub(super) dispatch_extra: Map<String, Value>,
+    pub(super) timeout: Duration,
+}
+
 /// A provider call and the contributions that its request carries for the first time.
 pub(super) struct ProviderCall<'run> {
     pub(super) turn_id: TurnId,
     pub(super) effect_id: EffectId,
     pub(super) effect: EffectCall,
     pub(super) contributions: &'run mut [(InjectionReceipt, ContributionRecord)],
-    /// A side question does not use the continuation of the conversation, so it cannot break it.
-    pub(super) is_side_question: bool,
+    /// Category of the call (`Turn` clears continuation on failure; auxiliary calls do not).
+    pub(super) kind: ProviderCallKind,
 }
 
 impl<'run> ProviderCall<'run> {
@@ -56,7 +110,7 @@ impl<'run> ProviderCall<'run> {
             effect_id,
             effect,
             contributions,
-            is_side_question: false,
+            kind: ProviderCallKind::Turn,
         })
     }
 
@@ -143,16 +197,19 @@ impl SessionCoordinator {
     ///
     /// Its outcome stays unknown. An error is no proof that the request was not sent, because a
     /// provider can fail after a redirect or a retry. Contributions count as delivered only if
-    /// the provider acknowledged the request before it failed.
+    /// the provider acknowledged the request before it failed. When the provider returned a
+    /// response whose post-processing failed (for example an empty compaction summary), `usage`
+    /// records the billed token usage alongside the failure.
     pub(super) async fn record_provider_failure(
         &mut self,
         mut call: ProviderCall<'_>,
         error: &SdkError,
         cancelled: bool,
         acknowledged_at: Option<u64>,
+        usage: Option<TokenUsage>,
     ) -> Result<(), RuntimeError> {
         // The provider may have changed or dropped the state that the continuation names.
-        if !call.is_side_question {
+        if call.kind.clears_continuation() {
             self.continuation = None;
         }
         let message = self.redact_str(&error.to_string());
@@ -169,14 +226,15 @@ impl SessionCoordinator {
             ))?;
         }
         let mut payload = json!({
-            "kind": if call.is_side_question {
-                "side_question_error"
-            } else {
-                "provider_turn_error"
-            },
+            "kind": call.kind.error_journal_kind(),
             "cancelled": cancelled,
             "error": message,
         });
+        if let Some(token_usage) = usage {
+            if let Some(fields) = payload.as_object_mut() {
+                fields.insert("usage".to_owned(), serde_json::to_value(token_usage)?);
+            }
+        }
         let delivery = if let Some(at_ms) = acknowledged_at {
             if let Some(fields) = payload.as_object_mut() {
                 fields.insert("acknowledged_at_unix_ms".to_owned(), Value::from(at_ms));
@@ -292,7 +350,7 @@ impl SessionCoordinator {
             }),
             blobs,
             clear_continuation: state == EffectLifecycleState::OutcomeUnknown
-                && !call.is_side_question,
+                && call.kind.clears_continuation(),
             id_counters: Some(id_counters),
         };
         let updated = self.commit_effect_step(step).await?;
@@ -316,5 +374,255 @@ impl SessionCoordinator {
                 })??;
         self.observed_rev = new_rev;
         Ok(receipts)
+    }
+
+    /// Shared TCB execution path for auxiliary non-transcript provider calls (`/btw` side
+    /// questions and provider-backed compaction summaries, `CS-85`):
+    ///
+    /// 1. Allocate fresh `run_id`, `turn_id`, `attempt_id`, `effect_id`.
+    /// 2. Seal & store the frozen [`ProviderRequestPlan`] alongside `DispatchCommitted`.
+    /// 3. Authorize capabilities + bind approval to `plan_digest`.
+    /// 4. Enforce pre-I/O cancellation and approval revalidation (`NonExecutionProof`).
+    /// 5. Race `provider.stream_turn` against both `cancel` and `spec.timeout` while capturing
+    ///    any `ProviderEvent::RequestAcknowledged` timestamp.
+    /// 6. Run `finalize` on the provider response; if EITHER streaming OR `finalize` fails,
+    ///    durably record the terminal failure (including billed `usage` when a response arrived)
+    ///    so `DispatchCommitted` never remains open in the journal.
+    /// 7. Atomically commit `Completed` (with `usage`) + `Recorded` journal entries.
+    pub(super) async fn execute_auxiliary_provider_call<T>(
+        &mut self,
+        spec: AuxiliaryProviderCallSpec,
+        cancel: &CancelSignal,
+        build_messages: impl FnOnce(&Self, TurnId) -> Result<Vec<CanonicalMessage>, RuntimeError>,
+        finalize: impl FnOnce(
+            &Self,
+            ProviderTurnResult,
+        ) -> Result<(T, ContentDigest, Map<String, Value>), RuntimeError>,
+    ) -> Result<T, RuntimeError> {
+        if cancel.is_cancelled() {
+            return Err(RuntimeError::Cancelled);
+        }
+
+        let run_id = self.allocate_run_id()?;
+        let turn_id = self.allocate_turn_id()?;
+        let attempt_id = self.allocate_attempt_id()?;
+        let effect_id = self.allocate_effect_id()?;
+
+        let messages = build_messages(self, turn_id)?;
+        let mut plan = ProviderRequestPlan {
+            session_id: self.session_id,
+            branch_id: self.branch_id,
+            run_id,
+            turn_id,
+            attempt_id,
+            model: spec.model,
+            messages,
+            tools: Vec::new(),
+            rendered_contributions: spec.rendered_contributions,
+            replay_attachments: Vec::new(),
+            continuation: None,
+            projection_constraints: None,
+            cache_routing_key: None,
+            prefix_fingerprint: None,
+            authorization_domain: self.authorization_domain.clone(),
+            plan_digest: unsealed_digest(),
+        };
+        let plan_json = seal_plan(&mut plan)?;
+        let stored_plan = self.stored_request_plan(&plan, plan_json)?;
+
+        let provider = spec.provider;
+        let approval = self.authorize_provider_request_for(
+            provider.provider_id(),
+            spec.capabilities.as_slice(),
+            effect_id,
+            &plan.plan_digest,
+        )?;
+        let mut call = ProviderCall::authorized(
+            provider.provider_id(),
+            turn_id,
+            effect_id,
+            &plan.plan_digest,
+            &mut [],
+        )?;
+        call.kind = spec.kind;
+
+        let mut dispatch_payload = json!({
+            "kind": spec.dispatch_kind,
+            "provider_id": provider.provider_id(),
+            "model": plan.model,
+            "run_id": run_id.as_u64(),
+            "attempt_id": attempt_id.as_u64(),
+            "plan_digest": plan.plan_digest.as_hex(),
+            REQUEST_PLAN_REF: stored_plan.plan_ref.as_str(),
+        });
+        if let Some(fields) = dispatch_payload.as_object_mut() {
+            for (key, value) in spec.dispatch_extra {
+                fields.insert(key, value);
+            }
+        }
+        self.commit_provider_dispatch(&mut call, dispatch_payload, stored_plan.blobs)
+            .await?;
+
+        if cancel.is_cancelled() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "cancellation is returned below; the next run reconciles if this write fails"
+            )]
+            let _ = self
+                .record_provider_not_started(
+                    call,
+                    EffectLifecycleState::Cancelled,
+                    json!({
+                        "kind": spec.cancelled_kind,
+                        "non_execution_proven": true,
+                        "reason": spec.cancel_before_io_reason,
+                    }),
+                    spec.cancel_before_io_reason,
+                )
+                .await;
+            return Err(RuntimeError::Cancelled);
+        }
+
+        if let Err(denied) = self.revalidate_provider_request(&approval) {
+            let reason = self.redact_str(&denied.to_string());
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "denial is returned below; the next run reconciles if this write fails"
+            )]
+            let _ = self
+                .record_provider_not_started(
+                    call,
+                    EffectLifecycleState::Denied,
+                    json!({
+                        "kind": spec.denied_kind,
+                        "non_execution_proven": true,
+                        "error": reason,
+                    }),
+                    &reason,
+                )
+                .await;
+            return Err(denied);
+        }
+
+        call.effect.begin_dispatch()?;
+
+        let (prov_tx, mut prov_rx) = mpsc::channel::<ProviderEvent>(64);
+        let ack_ts_slot: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+        let ack_ts_writer = Arc::clone(&ack_ts_slot);
+        let drain_task = tokio::spawn(async move {
+            while let Some(ev) = prov_rx.recv().await {
+                if let ProviderEvent::RequestAcknowledged {
+                    acknowledged_at_unix_ms,
+                    ..
+                } = ev
+                {
+                    *ack_ts_writer.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(acknowledged_at_unix_ms);
+                }
+            }
+        });
+
+        let timeout = spec.timeout;
+        let mut cancel_wait = cancel.clone();
+        let streamed = tokio::select! {
+            biased;
+            () = cancel_wait.cancelled() => Err(SdkError::Cancelled(
+                spec.cancel_during_io_reason.to_owned(),
+            )),
+            () = tokio::time::sleep(timeout) => Err(SdkError::TimedOut(format!(
+                "{} timed out after {}ms",
+                spec.timeout_label,
+                timeout.as_millis()
+            ))),
+            res = provider.stream_turn(plan, prov_tx) => res,
+        };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "drain task only observes RequestAcknowledged and discards stream deltas"
+        )]
+        let _ = drain_task.await;
+        let observed_ack_ts = *ack_ts_slot.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let turn_result = match streamed {
+            Ok(result) => result,
+            Err(error) => {
+                let was_cancelled =
+                    cancel.is_cancelled() || matches!(error, SdkError::Cancelled(_));
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the provider error is returned below; the next run reconciles if this write fails"
+                )]
+                let _ = self
+                    .record_provider_failure(call, &error, was_cancelled, observed_ack_ts, None)
+                    .await;
+                return if was_cancelled {
+                    Err(RuntimeError::Cancelled)
+                } else {
+                    Err(RuntimeError::from(error))
+                };
+            }
+        };
+
+        let usage = turn_result.usage;
+        let response_id = turn_result.response_id.clone();
+        let finish_reason = turn_result.finish_reason;
+
+        let (value, output_digest, completed_extra) = match finalize(self, turn_result) {
+            Ok(done) => done,
+            Err(err) => {
+                let sdk_err = SdkError::Internal(err.to_string());
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the post-processing failure is returned below after journaling the billed usage"
+                )]
+                let _ = self
+                    .record_provider_failure(call, &sdk_err, false, observed_ack_ts, Some(usage))
+                    .await;
+                return Err(err);
+            }
+        };
+
+        call.effect
+            .complete(digest256_from_content_digest(&output_digest))?;
+        call.effect.adopt_recorded()?;
+
+        let mut completed_payload = json!({
+            "kind": spec.completed_kind,
+            "response_id": response_id,
+            "finish_reason": finish_reason,
+            "usage": usage,
+        });
+        if let Some(fields) = completed_payload.as_object_mut() {
+            for (key, extra_val) in completed_extra {
+                fields.insert(key, extra_val);
+            }
+        }
+        let completed = self.make_journal_entry(
+            turn_id,
+            Some(effect_id),
+            None,
+            EffectLifecycleState::Completed,
+            completed_payload,
+        )?;
+        let recorded = self.make_journal_entry(
+            turn_id,
+            Some(effect_id),
+            None,
+            EffectLifecycleState::Recorded,
+            json!({ "kind": spec.recorded_kind }),
+        )?;
+        let commit = GroupedExchangeCommit {
+            fence: self.storage_fence(),
+            terminal_journal_entries: vec![completed, recorded],
+            canonical_messages: Vec::new(),
+            adopted_injection_ids: Vec::new(),
+            retention_records: Vec::new(),
+            replay_attachments: Vec::new(),
+            continuation_update: None,
+            id_counters: Some(self.current_id_counters()),
+        };
+        self.observed_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
+        self.needs_reconciliation = false;
+        Ok(value)
     }
 }

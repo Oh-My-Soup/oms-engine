@@ -4,23 +4,25 @@ use std::collections::{BTreeSet, HashMap};
 
 use oms_contracts::{
     BranchId, CanonicalMessage, ExecutionContextScope, InjectionReceipt, JournalEntry,
-    RetentionRecord, RetentionStatus,
+    RetentionRecord, RetentionStatus, SessionId,
 };
 use oms_sdk::SdkError;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{
     schema::{
-        delivery_state_to_db, lifecycle_state_to_db, retention_status_to_db,
+        delivery_state_to_db, i64_to_u64, lifecycle_state_to_db, retention_status_to_db,
         sha256_hex_from_blob_ref, sqlite_err, u64_to_i64,
     },
-    store::verify_blob_persisted_tx,
+    store::{
+        BranchMetadata, EntryLabel, ResetBoundary, StoredCheckpoint, verify_blob_persisted_tx,
+    },
     transcript_arena::{TranscriptArenaRow, collect_message_blob_refs},
 };
 
-/// Highest transcript `seq` and session ID that an import takes over. SQLite and `oms` give new
-/// rows higher numbers than all existing ones, so a file with a number near `i64::MAX` would leave
-/// none for the other sessions of the database.
+/// Highest transcript `seq`, session ID and lease holder that an import or a move takes over.
+/// SQLite and `oms` give out higher numbers than all existing ones, so a file with a number near
+/// `i64::MAX` would leave none for the rest of the database.
 pub(crate) const MAX_IMPORTED_ROW_NUMBER: i64 = i64::MAX / 2;
 
 /// Writes the transcript rows of one session into `canonical_transcript`.
@@ -367,4 +369,276 @@ pub(crate) fn load_blob_in_scopes(
         scopes,
         bytes,
     }))
+}
+
+/// Load all `branch_metadata` rows for `session_id` ordered deterministically by `branch_id ASC`.
+pub(crate) fn load_branch_metadata_rows_conn(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<Vec<BranchMetadata>, SdkError> {
+    type RawBranchMeta = (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT branch_id, parent_branch_id, branch_of_entry_id, fork_trigger, summary_text, created_at
+             FROM branch_metadata
+             WHERE session_id = ?1
+             ORDER BY branch_id ASC",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![session_id_i64], |row| {
+            Ok::<RawBranchMeta, rusqlite::Error>((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (branch_i64, parent_opt, entry_opt, fork_trigger, summary_text, created_i64) =
+            row.map_err(sqlite_err)?;
+        out.push(BranchMetadata {
+            session_id,
+            branch_id: BranchId::new(i64_to_u64(branch_i64, "branch_id")?),
+            parent_branch_id: parent_opt
+                .map(|val| i64_to_u64(val, "parent_branch_id").map(BranchId::new))
+                .transpose()?,
+            branch_of_entry_id: entry_opt
+                .map(|val| i64_to_u64(val, "branch_of_entry_id"))
+                .transpose()?,
+            fork_trigger,
+            summary_text,
+            created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Load all `entry_labels` rows for `session_id` ordered deterministically by
+/// `(branch_id ASC, entry_id ASC)`.
+pub(crate) fn load_entry_label_rows_conn(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<Vec<EntryLabel>, SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT branch_id, entry_id, label, updated_at
+             FROM entry_labels
+             WHERE session_id = ?1
+             ORDER BY branch_id ASC, entry_id ASC",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![session_id_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (branch_i64, entry_i64, label, updated_i64) = row.map_err(sqlite_err)?;
+        out.push(EntryLabel {
+            session_id,
+            branch_id: BranchId::new(i64_to_u64(branch_i64, "branch_id")?),
+            entry_id: i64_to_u64(entry_i64, "entry_id")?,
+            label,
+            updated_at_unix_ms: i64_to_u64(updated_i64, "updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Load all `session_checkpoints` rows for `session_id` ordered deterministically by
+/// `(branch_id ASC, entry_id ASC, created_at ASC, name ASC)`.
+pub(crate) fn load_checkpoint_rows_conn(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<Vec<StoredCheckpoint>, SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT branch_id, name, entry_id, created_at
+             FROM session_checkpoints
+             WHERE session_id = ?1
+             ORDER BY branch_id ASC, entry_id ASC, created_at ASC, name ASC",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![session_id_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (branch_i64, name, entry_i64, created_i64) = row.map_err(sqlite_err)?;
+        out.push(StoredCheckpoint {
+            session_id,
+            branch_id: BranchId::new(i64_to_u64(branch_i64, "branch_id")?),
+            name,
+            entry_id: i64_to_u64(entry_i64, "entry_id")?,
+            created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Load all `context_reset_boundaries` rows for `session_id` ordered deterministically by
+/// `(branch_id ASC, seq ASC)`.
+pub(crate) fn load_reset_boundary_rows_conn(
+    conn: &Connection,
+    session_id: SessionId,
+) -> Result<Vec<ResetBoundary>, SdkError> {
+    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT seq, branch_id, after_entry_id, reason, created_at
+             FROM context_reset_boundaries
+             WHERE session_id = ?1
+             ORDER BY branch_id ASC, seq ASC",
+        )
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![session_id_i64], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (seq_i64, branch_i64, after_i64, reason, created_i64) = row.map_err(sqlite_err)?;
+        out.push(ResetBoundary {
+            seq: i64_to_u64(seq_i64, "seq")?,
+            session_id,
+            branch_id: BranchId::new(i64_to_u64(branch_i64, "branch_id")?),
+            after_entry_id: i64_to_u64(after_i64, "after_entry_id")?,
+            reason,
+            created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Insert a `branch_metadata` row without silently overwriting duplicates.
+pub(crate) fn insert_branch_metadata_row_tx(
+    tx: &Transaction<'_>,
+    meta: &BranchMetadata,
+) -> Result<(), SdkError> {
+    let parent_i64 = meta
+        .parent_branch_id
+        .map(|branch| u64_to_i64(branch.as_u64(), "parent_branch_id"))
+        .transpose()?;
+    let entry_i64 = meta
+        .branch_of_entry_id
+        .map(|entry| u64_to_i64(entry, "branch_of_entry_id"))
+        .transpose()?;
+    tx.execute(
+        "INSERT INTO branch_metadata
+            (session_id, branch_id, parent_branch_id, branch_of_entry_id, fork_trigger, summary_text, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            u64_to_i64(meta.session_id.as_u64(), "session_id")?,
+            u64_to_i64(meta.branch_id.as_u64(), "branch_id")?,
+            parent_i64,
+            entry_i64,
+            meta.fork_trigger.as_deref(),
+            meta.summary_text.as_deref(),
+            u64_to_i64(meta.created_at_unix_ms, "created_at")?
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+/// Insert an `entry_labels` row without silently overwriting duplicates.
+pub(crate) fn insert_entry_label_row_tx(
+    tx: &Transaction<'_>,
+    label: &EntryLabel,
+) -> Result<(), SdkError> {
+    tx.execute(
+        "INSERT INTO entry_labels
+            (session_id, branch_id, entry_id, label, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            u64_to_i64(label.session_id.as_u64(), "session_id")?,
+            u64_to_i64(label.branch_id.as_u64(), "branch_id")?,
+            u64_to_i64(label.entry_id, "entry_id")?,
+            &label.label,
+            u64_to_i64(label.updated_at_unix_ms, "updated_at")?
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+/// Insert a `session_checkpoints` row without silently overwriting duplicates.
+pub(crate) fn insert_checkpoint_row_tx(
+    tx: &Transaction<'_>,
+    checkpoint: &StoredCheckpoint,
+) -> Result<(), SdkError> {
+    tx.execute(
+        "INSERT INTO session_checkpoints
+            (session_id, branch_id, name, entry_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            u64_to_i64(checkpoint.session_id.as_u64(), "session_id")?,
+            u64_to_i64(checkpoint.branch_id.as_u64(), "branch_id")?,
+            &checkpoint.name,
+            u64_to_i64(checkpoint.entry_id, "entry_id")?,
+            u64_to_i64(checkpoint.created_at_unix_ms, "created_at")?
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+/// Insert a `context_reset_boundaries` row, letting SQLite assign a fresh local `seq`.
+pub(crate) fn insert_reset_boundary_row_tx(
+    tx: &Transaction<'_>,
+    boundary: &ResetBoundary,
+) -> Result<(), SdkError> {
+    tx.execute(
+        "INSERT INTO context_reset_boundaries
+            (session_id, branch_id, after_entry_id, reason, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            u64_to_i64(boundary.session_id.as_u64(), "session_id")?,
+            u64_to_i64(boundary.branch_id.as_u64(), "branch_id")?,
+            u64_to_i64(boundary.after_entry_id, "after_entry_id")?,
+            &boundary.reason,
+            u64_to_i64(boundary.created_at_unix_ms, "created_at")?
+        ],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
 }

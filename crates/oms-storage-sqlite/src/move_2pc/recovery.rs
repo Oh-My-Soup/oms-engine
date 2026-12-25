@@ -346,6 +346,14 @@ mod tests {
             if version < SnapshotVersion::V3 {
                 prepared.bundle.id_counters = None;
             }
+            if version < SnapshotVersion::V4 {
+                prepared.bundle.pinned = false;
+                prepared.bundle.session_uuid = None;
+                prepared.bundle.branch_metadata.clear();
+                prepared.bundle.entry_labels.clear();
+                prepared.bundle.checkpoints.clear();
+                prepared.bundle.reset_boundaries.clear();
+            }
             let old_digest = prepared.bundle.compute_digest(version).unwrap();
             let old_hex = hex::encode(old_digest.as_bytes());
             prepared.bundle.snapshot_digest_bytes = *old_digest.as_bytes();

@@ -127,7 +127,56 @@ impl SessionCoordinator {
         run.middleware.clear();
         for injection_id in &run.middleware_ids {
             if let Some(receipt) = self.store.load_injection_receipt(injection_id)? {
-                run.middleware.push(receipt);
+                if receipt.delivery_state == DeliveryState::CanonicallyAdopted {
+                    run.middleware.push(receipt);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-stage undelivered contributions after a pre-delta provider retry/fallback failure under
+    /// fresh `Frozen` attempt-scoped receipts bound to `next_effect_id` while preserving the prior
+    /// attempt's `DeliveryUnknown` audit rows intact.
+    pub(super) fn restage_undelivered_for_retry(
+        &mut self,
+        run: &mut RunContributions,
+        next_effect_id: EffectId,
+    ) -> Result<(), RuntimeError> {
+        let previous = std::mem::take(&mut run.undelivered);
+        for (mut receipt, _old_record) in previous {
+            let old_id = receipt.injection_id.clone();
+            let was_middleware = self.is_middleware_receipt(&receipt);
+            let bytes = self.store.load_receipt_content(&old_id, self.session_id)?;
+            receipt.delivery_state = DeliveryState::Frozen;
+            receipt.delivered_at_unix_ms = None;
+            if was_middleware {
+                // Remove the failed attempt's `DeliveryUnknown` receipt ID from active run
+                // tracking while retaining it in `historical_middleware_injection_ids` and SQLite
+                // audit history so later tool-loop steps never reload or duplicate failed rows.
+                run.middleware_ids.retain(|existing| existing != &old_id);
+                run.middleware.retain(|item| item.injection_id != old_id);
+                let id = self.stage_frozen_receipt(
+                    receipt,
+                    &bytes,
+                    Some(next_effect_id),
+                    &mut run.undelivered,
+                    &mut run.middleware,
+                )?;
+                self.historical_middleware_injection_ids.insert(id.clone());
+                if !run.middleware_ids.contains(&id) {
+                    run.middleware_ids.push(id);
+                }
+            } else {
+                run.injection_ids.remove(&old_id);
+                let id = self.stage_frozen_receipt(
+                    receipt,
+                    &bytes,
+                    Some(next_effect_id),
+                    &mut run.undelivered,
+                    &mut run.replayed,
+                )?;
+                run.injection_ids.insert(id);
             }
         }
         Ok(())

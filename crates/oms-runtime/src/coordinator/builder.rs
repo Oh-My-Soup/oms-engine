@@ -7,8 +7,8 @@ use std::{
 
 use oms_contracts::{
     AuthorizationDomain, BatchId, BranchId, CapabilitySpec, EffectId, EngineEvent, EngineId,
-    ExecutionContextScope, LogicalCallId, RunId, SESSION_SCHEMA_VERSION, SessionHeader, SessionId,
-    TurnId,
+    ExecutionContextScope, LogicalCallId, ModelRequestOptions, RunId, SESSION_SCHEMA_VERSION,
+    SessionHeader, SessionId, TokenUsage, TurnId,
 };
 use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator,
@@ -25,10 +25,15 @@ use tokio::sync::broadcast;
 
 use super::{
     approval::{ApprovalPolicyConfig, DenyAllApprovalChannel},
+    compaction::{
+        CompactionPolicyConfig, CompactionSummarizer, ConfiguredCompactionSummarizer,
+        HandoffCompactionHook, ProviderCompactionStrategy, ProviderCompactionSummarizer,
+    },
     contribution_blobs::ContributionBlobLoader,
     events::{ObserverLosses, publish_event},
     late_evidence::LateEvidence,
     retention::RetentionWorker,
+    retry_fallback::{FallbackTarget, RetryFallbackChain},
     session::{SessionCoordinator, UserMessageState, now_unix_ms},
 };
 use crate::{
@@ -107,12 +112,21 @@ impl SessionCoordinatorConfig {
     }
 }
 
+/// Deferred configuration for [`SessionCoordinatorBuilder::with_provider_compaction_summarizer`]
+/// materialized inside `into_coordinator` so call order relative to `.with_redactor(...)` and
+/// `.with_provider_capabilities(...)` never drops security controls.
+struct DeferredProviderSummarizer {
+    target: Option<FallbackTarget>,
+    model_override: Option<String>,
+}
+
 /// Fluent builder for constructing or recovering a [`SessionCoordinator`].
 pub struct SessionCoordinatorBuilder {
     pub(super) config: SessionCoordinatorConfig,
     pub(super) store: SqliteSessionStore,
     provider: Arc<dyn Provider>,
     provider_capabilities: Vec<CapabilitySpec>,
+    model_request_options: ModelRequestOptions,
     pub(super) epochs: LiveEpochFence,
     memory: Option<Arc<dyn MemorySystem>>,
     contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
@@ -126,6 +140,11 @@ pub struct SessionCoordinatorBuilder {
     event_tx: Option<broadcast::Sender<EngineEvent>>,
     tools: ToolRegistry,
     host_caps: Option<Arc<dyn HostCapProxy>>,
+    compaction_policy: CompactionPolicyConfig,
+    compaction_summarizer: Option<ConfiguredCompactionSummarizer>,
+    provider_compaction_summarizer: Option<DeferredProviderSummarizer>,
+    handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
+    retry_fallback_chain: RetryFallbackChain,
     crash_hook: Option<CrashFaultPoint>,
     pre_tool_io_hook: Option<PreToolIoHook>,
 }
@@ -142,6 +161,7 @@ impl SessionCoordinatorBuilder {
             store,
             provider,
             provider_capabilities: Vec::new(),
+            model_request_options: ModelRequestOptions::default(),
             epochs: LiveEpochFence::initial(),
             memory: None,
             contribution_loader: None,
@@ -155,6 +175,11 @@ impl SessionCoordinatorBuilder {
             event_tx: None,
             tools: ToolRegistry::new(),
             host_caps: None,
+            compaction_policy: CompactionPolicyConfig::default(),
+            compaction_summarizer: None,
+            provider_compaction_summarizer: None,
+            handoff_compaction_hook: None,
+            retry_fallback_chain: RetryFallbackChain::default(),
             crash_hook: None,
             pre_tool_io_hook: None,
         }
@@ -164,7 +189,9 @@ impl SessionCoordinatorBuilder {
     /// provider configuration. The kernel checks these before every request.
     ///
     /// Only `NetworkConnect` and `SecretUse` are admitted. With an empty list only the plan and
-    /// the epochs of a request are checked.
+    /// the epochs of a request are checked. With any other list, fallback targets and summarizers
+    /// with a provider of their own must declare their capabilities too, or their requests fail
+    /// with [`RuntimeError::CapabilityDenied`].
     pub fn with_provider_capabilities(mut self, capabilities: Vec<CapabilitySpec>) -> Self {
         self.provider_capabilities = capabilities;
         self
@@ -257,6 +284,80 @@ impl SessionCoordinatorBuilder {
         self
     }
 
+    /// Configure automatic, mid-turn tool-loop, manual-below-hysteresis, and overflow-recovery
+    /// compaction policy, failing closed if the configuration is invalid.
+    pub fn with_compaction_policy(
+        mut self,
+        policy: CompactionPolicyConfig,
+    ) -> Result<Self, RuntimeError> {
+        policy.validate()?;
+        self.compaction_policy = policy;
+        Ok(self)
+    }
+
+    /// Configure a custom local/offline [`CompactionSummarizer`] (such as
+    /// [`crate::LocalHandoffSummarizer`]).
+    pub fn with_compaction_summarizer(mut self, summarizer: Arc<dyn CompactionSummarizer>) -> Self {
+        self.compaction_summarizer = Some(ConfiguredCompactionSummarizer::Local(summarizer));
+        self.provider_compaction_summarizer = None;
+        self
+    }
+
+    /// Configure a custom [`ProviderCompactionStrategy`] (such as
+    /// [`ProviderCompactionSummarizer`]) whose outbound requests are sealed, authorized,
+    /// journaled, cancelled, timed out, and metered by [`SessionCoordinator`].
+    pub fn with_provider_compaction_strategy(
+        mut self,
+        strategy: Arc<dyn ProviderCompactionStrategy>,
+    ) -> Self {
+        self.compaction_summarizer = Some(ConfiguredCompactionSummarizer::Provider(strategy));
+        self.provider_compaction_summarizer = None;
+        self
+    }
+
+    /// Convenience helper wiring a [`ProviderCompactionSummarizer`] backed by an explicit
+    /// [`FallbackTarget`] (carrying provider, model, and admission capabilities together) or by
+    /// the session's primary provider (`target == None`), with automatic secret redaction and
+    /// provider capability propagation resolved at coordinator build time regardless of builder
+    /// method ordering.
+    pub fn with_provider_compaction_summarizer(
+        mut self,
+        target: Option<FallbackTarget>,
+        model_override: Option<String>,
+    ) -> Self {
+        self.compaction_summarizer = None;
+        self.provider_compaction_summarizer = Some(DeferredProviderSummarizer {
+            target,
+            model_override,
+        });
+        self
+    }
+
+    /// Configure validated [`ModelRequestOptions`] bound into `plan_digest` via
+    /// [`super::request_plan::seal_envelope`] and forwarded to
+    /// [`Provider::stream_turn_with_options`].
+    pub fn with_model_request_options(
+        mut self,
+        options: ModelRequestOptions,
+    ) -> Result<Self, RuntimeError> {
+        options.validate()?;
+        self.model_request_options = options;
+        Ok(self)
+    }
+
+    /// Attach a [`HandoffCompactionHook`] evaluated before committing compaction/handoff epochs.
+    pub fn with_handoff_compaction_hook(mut self, hook: Arc<dyn HandoffCompactionHook>) -> Self {
+        self.handoff_compaction_hook = Some(hook);
+        self
+    }
+
+    /// Configure the Verus-verified [`oms_kernel::RetryController`]-backed [`RetryFallbackChain`]
+    /// for bounded pre-delta retries and ordered model/provider fallbacks.
+    pub fn with_retry_fallback_chain(mut self, chain: RetryFallbackChain) -> Self {
+        self.retry_fallback_chain = chain;
+        self
+    }
+
     pub fn with_crash_hook(mut self, crash_hook: CrashFaultPoint) -> Self {
         self.crash_hook = Some(crash_hook);
         self
@@ -325,6 +426,36 @@ impl SessionCoordinatorBuilder {
         let host_caps = self.host_caps.unwrap_or_else(|| {
             Arc::new(ConfinedFsCapBroker::new(self.epochs.clone())) as Arc<dyn HostCapProxy>
         });
+        let compaction_summarizer = match self.provider_compaction_summarizer {
+            Some(spec) => {
+                let (provider, capabilities, target_model) = match spec.target {
+                    Some(target) => (target.provider, target.capabilities, Some(target.model)),
+                    None => (
+                        Arc::clone(&self.provider),
+                        self.provider_capabilities.clone(),
+                        None,
+                    ),
+                };
+                let mut summarizer = ProviderCompactionSummarizer::new(provider);
+                if !capabilities.is_empty() {
+                    summarizer = summarizer.with_capabilities(capabilities);
+                }
+                let model_override = spec
+                    .model_override
+                    .filter(|model| !model.trim().is_empty())
+                    .or(target_model);
+                if let Some(model) = model_override {
+                    summarizer = summarizer.with_model_override(model);
+                }
+                if let Some(redactor) = self.redactor.clone() {
+                    summarizer = summarizer.with_redactor(redactor);
+                }
+                Some(ConfiguredCompactionSummarizer::Provider(Arc::new(
+                    summarizer,
+                )))
+            }
+            None => self.compaction_summarizer,
+        };
 
         SessionCoordinator {
             engine_id: self.config.engine_id,
@@ -346,6 +477,7 @@ impl SessionCoordinatorBuilder {
             planner: self.planner,
             provider: self.provider,
             provider_capabilities: self.provider_capabilities,
+            model_request_options: self.model_request_options,
             middlewares: self.middlewares,
             post_approval_middlewares: self.post_approval_middlewares,
             observers: self.observers,
@@ -356,6 +488,12 @@ impl SessionCoordinatorBuilder {
             event_tx,
             tools: self.tools,
             host_caps,
+            compaction_policy: self.compaction_policy,
+            compaction_summarizer,
+            summary_usage: TokenUsage::default(),
+            handoff_compaction_hook: self.handoff_compaction_hook,
+            retry_fallback_chain: self.retry_fallback_chain,
+            context_reset_after_entry_id: 0,
             continuation: None,
             replay_attachments: Vec::new(),
             crash_hook: self.crash_hook,

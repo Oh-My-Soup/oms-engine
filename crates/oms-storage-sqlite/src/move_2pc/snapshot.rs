@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use super::{
     bundle::{
         BlobScopeGrants, SessionMoveBlob, SessionMoveBundle, SessionMoveReceiptRecord,
-        SnapshotVersion, compute_canonical_snapshot_digest,
+        SnapshotDigestInput, SnapshotVersion, compute_canonical_snapshot_digest,
     },
     error::SessionMoveError,
 };
@@ -25,29 +25,62 @@ use crate::{
     },
     session_rows::{
         StoredBlob, TranscriptWriter, collect_referenced_blob_refs, collect_scope_blob_refs,
-        insert_journal_row_tx, insert_retention_row_tx, load_blob_in_scopes,
+        insert_branch_metadata_row_tx, insert_checkpoint_row_tx, insert_entry_label_row_tx,
+        insert_journal_row_tx, insert_reset_boundary_row_tx, insert_retention_row_tx,
+        load_blob_in_scopes, load_branch_metadata_rows_conn, load_checkpoint_rows_conn,
+        load_entry_label_rows_conn, load_reset_boundary_rows_conn,
     },
     store::{
-        SessionIdCounters, StoredReplayAttachment, advance_id_counters_tx,
-        insert_injection_receipt_for_effect_tx, insert_replay_attachment_tx,
-        load_replay_attachment_rows_conn, load_stored_id_counters_conn, validate_id_counters,
+        BranchMetadata, EntryLabel, ResetBoundary, SessionIdCounters, StoredCheckpoint,
+        StoredReplayAttachment, advance_id_counters_tx, insert_injection_receipt_for_effect_tx,
+        insert_replay_attachment_tx, load_replay_attachment_rows_conn,
+        load_stored_id_counters_conn, validate_id_counters, validate_stored_text,
         verify_blob_persisted_tx,
     },
     transcript_arena::{TranscriptArenaRow, load_transcript_arena_conn},
 };
 
-type AuthoritativeSessionState = (
-    SessionHeader,
-    Option<String>,
-    Vec<TranscriptArenaRow>,
-    Vec<JournalEntry>,
-    Vec<SessionMoveReceiptRecord>,
-    Vec<RetentionRecord>,
-    Vec<SessionMoveBlob>,
-    Vec<StoredReplayAttachment>,
-    Option<SessionIdCounters>,
-    BTreeMap<String, ExecutionContextScope>,
-);
+struct AuthoritativeSessionState {
+    header: SessionHeader,
+    title: Option<String>,
+    pinned: bool,
+    session_uuid: Option<String>,
+    transcript_arena: Vec<TranscriptArenaRow>,
+    execution_journal: Vec<JournalEntry>,
+    injection_receipts: Vec<SessionMoveReceiptRecord>,
+    retention_outbox: Vec<RetentionRecord>,
+    blobs: Vec<SessionMoveBlob>,
+    replay_attachments: Vec<StoredReplayAttachment>,
+    id_counters: Option<SessionIdCounters>,
+    retention_scopes: BTreeMap<String, ExecutionContextScope>,
+    branch_metadata: Vec<BranchMetadata>,
+    entry_labels: Vec<EntryLabel>,
+    checkpoints: Vec<StoredCheckpoint>,
+    reset_boundaries: Vec<ResetBoundary>,
+}
+
+impl AuthoritativeSessionState {
+    fn as_digest_input(&self) -> SnapshotDigestInput<'_> {
+        SnapshotDigestInput {
+            header: &self.header,
+            title: self.title.as_deref(),
+            pinned: self.pinned,
+            session_uuid: self.session_uuid.as_deref(),
+            transcript_arena: &self.transcript_arena,
+            execution_journal: &self.execution_journal,
+            injection_receipts: &self.injection_receipts,
+            retention_outbox: &self.retention_outbox,
+            blobs: &self.blobs,
+            replay_attachments: &self.replay_attachments,
+            id_counters: self.id_counters,
+            retention_scopes: &self.retention_scopes,
+            branch_metadata: &self.branch_metadata,
+            entry_labels: &self.entry_labels,
+            checkpoints: &self.checkpoints,
+            reset_boundaries: &self.reset_boundaries,
+        }
+    }
+}
 
 pub(super) struct BundleExportContext {
     pub(super) tx_id: MoveTxId,
@@ -62,32 +95,10 @@ pub(super) fn export_session_move_bundle_conn(
     context: &BundleExportContext,
     scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<SessionMoveBundle, SessionMoveError> {
-    let (
-        header,
-        title,
-        transcript_arena,
-        execution_journal,
-        injection_receipts,
-        retention_outbox,
-        blobs,
-        replay_attachments,
-        id_counters,
-        retention_scopes,
-    ) = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
+    let state = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
 
-    let digest = compute_canonical_snapshot_digest(
-        SnapshotVersion::CURRENT,
-        &header,
-        title.as_deref(),
-        &transcript_arena,
-        &execution_journal,
-        &injection_receipts,
-        &retention_outbox,
-        &blobs,
-        &replay_attachments,
-        id_counters,
-        &retention_scopes,
-    )?;
+    let digest =
+        compute_canonical_snapshot_digest(SnapshotVersion::CURRENT, &state.as_digest_input())?;
     let snapshot_digest_bytes = *digest.as_bytes();
     let snapshot_digest_hex = hex::encode(snapshot_digest_bytes);
 
@@ -96,16 +107,22 @@ pub(super) fn export_session_move_bundle_conn(
         source_node_id: context.source_node_id.as_u64(),
         dest_node_id: context.dest_node_id.as_u64(),
         source_pre_prepare_epoch: context.source_pre_prepare_epoch,
-        header,
-        title,
-        transcript_arena,
-        execution_journal,
-        injection_receipts,
-        retention_outbox,
-        blobs,
-        replay_attachments,
-        id_counters,
-        retention_scopes,
+        header: state.header,
+        title: state.title,
+        transcript_arena: state.transcript_arena,
+        execution_journal: state.execution_journal,
+        injection_receipts: state.injection_receipts,
+        retention_outbox: state.retention_outbox,
+        blobs: state.blobs,
+        replay_attachments: state.replay_attachments,
+        id_counters: state.id_counters,
+        retention_scopes: state.retention_scopes,
+        pinned: state.pinned,
+        session_uuid: state.session_uuid,
+        branch_metadata: state.branch_metadata,
+        entry_labels: state.entry_labels,
+        checkpoints: state.checkpoints,
+        reset_boundaries: state.reset_boundaries,
         snapshot_digest_bytes,
         snapshot_digest_hex,
     })
@@ -133,33 +150,9 @@ pub(super) fn compute_session_snapshot_from_conn(
     version: SnapshotVersion,
     scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<(u64, PayloadDigest256), SessionMoveError> {
-    let (
-        header,
-        title,
-        transcript_arena,
-        execution_journal,
-        injection_receipts,
-        retention_outbox,
-        blobs,
-        replay_attachments,
-        id_counters,
-        retention_scopes,
-    ) = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
-
-    let digest = compute_canonical_snapshot_digest(
-        version,
-        &header,
-        title.as_deref(),
-        &transcript_arena,
-        &execution_journal,
-        &injection_receipts,
-        &retention_outbox,
-        &blobs,
-        &replay_attachments,
-        id_counters,
-        &retention_scopes,
-    )?;
-    Ok((header.revision, digest))
+    let state = read_authoritative_session_state_conn(conn, session_id, scope_grants)?;
+    let digest = compute_canonical_snapshot_digest(version, &state.as_digest_input())?;
+    Ok((state.header.revision, digest))
 }
 
 fn read_authoritative_session_state_conn(
@@ -167,20 +160,30 @@ fn read_authoritative_session_state_conn(
     session_id: SessionId,
     scope_grants: Option<&BlobScopeGrants>,
 ) -> Result<AuthoritativeSessionState, SessionMoveError> {
+    type RawSessionMetaRow = (String, Option<String>, i64, i64, Option<String>);
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-    let session_row: Option<(String, Option<String>, i64)> = conn
+    let session_row: Option<RawSessionMetaRow> = conn
         .query_row(
-            "SELECT header_json, title, revision
+            "SELECT header_json, title, revision, pinned, session_uuid
              FROM sessions WHERE session_id = ?1",
             params![session_id_i64],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()
         .map_err(sqlite_err)?;
 
-    let Some((header_json, title, revision_i64)) = session_row else {
+    let Some((header_json, title, revision_i64, pinned_i64, session_uuid)) = session_row else {
         return Err(SessionMoveError::SessionNotFound(session_id));
     };
+    let pinned = pinned_i64 != 0;
     let mut header: SessionHeader = serde_json::from_str(&header_json)
         .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
     header.revision = i64_to_u64(revision_i64, "revision")?;
@@ -398,9 +401,17 @@ fn read_authoritative_session_state_conn(
     }
     let id_counters = load_stored_id_counters_conn(conn, session_id_i64)?;
 
-    Ok((
+    // 7. Branch provenance metadata, entry labels, checkpoints, and context-reset boundaries.
+    let branch_metadata = load_branch_metadata_rows_conn(conn, session_id)?;
+    let entry_labels = load_entry_label_rows_conn(conn, session_id)?;
+    let checkpoints = load_checkpoint_rows_conn(conn, session_id)?;
+    let reset_boundaries = load_reset_boundary_rows_conn(conn, session_id)?;
+
+    Ok(AuthoritativeSessionState {
         header,
         title,
+        pinned,
+        session_uuid,
         transcript_arena,
         execution_journal,
         injection_receipts,
@@ -409,7 +420,11 @@ fn read_authoritative_session_state_conn(
         replay_attachments,
         id_counters,
         retention_scopes,
-    ))
+        branch_metadata,
+        entry_labels,
+        checkpoints,
+        reset_boundaries,
+    })
 }
 
 /// Return whether `scope` belongs exclusively to `session_id` (and is therefore fenced against
@@ -588,6 +603,72 @@ pub(super) fn stage_replay_state_tx(
     Ok(())
 }
 
+pub(super) fn stage_session_lifecycle_metadata_tx(
+    tx: &Transaction<'_>,
+    session_id: SessionId,
+    branch_metadata: &[BranchMetadata],
+    entry_labels: &[EntryLabel],
+    checkpoints: &[StoredCheckpoint],
+    reset_boundaries: &[ResetBoundary],
+) -> Result<(), SessionMoveError> {
+    for meta in branch_metadata {
+        if meta.session_id != session_id
+            || meta.branch_id.as_u64() == 0
+            || meta
+                .parent_branch_id
+                .is_some_and(|parent| parent.as_u64() == 0)
+            || meta.branch_of_entry_id == Some(0)
+        {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "invalid branch_metadata row for session {session_id}"
+            )));
+        }
+        insert_branch_metadata_row_tx(tx, meta)?;
+    }
+
+    for label in entry_labels {
+        if label.session_id != session_id || label.branch_id.as_u64() == 0 || label.entry_id == 0 {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "invalid entry_label row for session {session_id}"
+            )));
+        }
+        validate_text("entry label", &label.label)?;
+        insert_entry_label_row_tx(tx, label)?;
+    }
+
+    for checkpoint in checkpoints {
+        if checkpoint.session_id != session_id
+            || checkpoint.branch_id.as_u64() == 0
+            || checkpoint.entry_id == 0
+        {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "invalid checkpoint row for session {session_id}"
+            )));
+        }
+        validate_text("checkpoint name", &checkpoint.name)?;
+        insert_checkpoint_row_tx(tx, checkpoint)?;
+    }
+
+    let mut ordered_boundaries: Vec<&ResetBoundary> = reset_boundaries.iter().collect();
+    ordered_boundaries.sort_by_key(|boundary| (boundary.branch_id.as_u64(), boundary.seq));
+    for boundary in ordered_boundaries {
+        if boundary.session_id != session_id || boundary.branch_id.as_u64() == 0 {
+            return Err(SessionMoveError::InvalidBundle(format!(
+                "invalid reset_boundary row for session {session_id}"
+            )));
+        }
+        validate_text("reset reason", &boundary.reason)?;
+        insert_reset_boundary_row_tx(tx, boundary)?;
+    }
+
+    Ok(())
+}
+
+fn validate_text(field: &str, text: &str) -> Result<(), SessionMoveError> {
+    validate_stored_text(field, text)
+        .map_err(|error| SessionMoveError::InvalidBundle(error.to_string()))
+}
+
 pub(super) fn purge_session_child_rows_and_blobs_tx(
     tx: &Transaction<'_>,
     session_id: SessionId,
@@ -636,6 +717,26 @@ pub(super) fn purge_session_child_rows_and_blobs_tx(
     .map_err(sqlite_err)?;
     tx.execute(
         "DELETE FROM replay_attachments WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM branch_metadata WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM entry_labels WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM session_checkpoints WHERE session_id = ?1",
+        params![session_id_i64],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM context_reset_boundaries WHERE session_id = ?1",
         params![session_id_i64],
     )
     .map_err(sqlite_err)?;

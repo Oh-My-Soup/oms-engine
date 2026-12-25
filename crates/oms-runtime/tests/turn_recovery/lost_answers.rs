@@ -1,7 +1,12 @@
 //! The storage committed something, but the coordinator did not get the answer or was not asked for
 //! the rest of the run. The same coordinator then goes on.
 
-use std::{future::Future, sync::mpsc};
+use std::{
+    future::{Future, poll_fn},
+    pin::pin,
+    sync::mpsc,
+    task::Poll,
+};
 
 use oms_contracts::{InjectionReceipt, JournalEntry, TrajectoryEvent};
 use oms_runtime::{CrashFaultPoint, SqliteReplayPayloadStore};
@@ -39,6 +44,52 @@ async fn drop_while_storing(operation: impl Future) {
     occupied.await.unwrap();
     // The storage thread takes its work in order, so the dropped work is done after this.
     spawn_blocking(|| ()).await.unwrap();
+}
+
+/// Poll `operation` at most `polls` times and drop it then. Returns whether it was done. After the
+/// first poll, each one follows an answer of the storage.
+async fn drop_after(polls: usize, operation: impl Future) -> bool {
+    let mut operation = pin!(operation);
+    let mut left = polls;
+    poll_fn(|context| {
+        if left == 0 {
+            return Poll::Ready(false);
+        }
+        left -= 1;
+        operation.as_mut().poll(context).map(|_| true)
+    })
+    .await
+}
+
+#[test]
+fn a_rewind_whose_caller_left_is_complete_or_did_not_happen() {
+    with_one_storage_thread(async {
+        for polls in 1.. {
+            let store = SqliteSessionStore::open_in_memory().unwrap();
+            let answers = ["one", "two", "three"].map(|text| Reply::Turn(text_turn(text)));
+            let provider = TestProvider::new(answers.into());
+            let mut session = engine(&store, &provider).create_session().await.unwrap();
+            session.run_turn("one").await.unwrap();
+            session.run_turn("two").await.unwrap();
+
+            let is_done = drop_after(polls, session.rewind_to_entry(2, None)).await;
+            session.run_turn("three").await.unwrap();
+
+            let branch = session.branch_id();
+            let header = store.load_header(SESSION).await.unwrap().unwrap();
+            assert_eq!(header.active_branch_id, branch, "after {polls} polls");
+            assert_eq!(
+                store.load_transcript(SESSION, branch).await.unwrap(),
+                session.transcript(),
+                "after {polls} polls"
+            );
+            if is_done {
+                assert_ne!(branch, BRANCH);
+                assert_eq!(session.transcript().len(), 4);
+                break;
+            }
+        }
+    });
 }
 
 #[test]

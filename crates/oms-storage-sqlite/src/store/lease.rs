@@ -4,8 +4,10 @@ use oms_contracts::{ContractError, EngineId, LeaseEpoch, SessionHeader, SessionI
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::SqliteSessionStore;
-use crate::schema::{MoveState, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64};
+use super::{SqliteSessionStore, session_management::ensure_session_not_deleted_tx};
+use crate::schema::{
+    MoveState, deterministic_session_uuid, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64,
+};
 
 impl SqliteSessionStore {
     /// Create a new session with an initial active write lease.
@@ -54,17 +56,20 @@ impl SqliteSessionStore {
                 header.session_id
             )));
         }
+        ensure_session_not_deleted_tx(&tx, header.session_id)?;
 
+        let session_uuid = deterministic_session_uuid(header.session_id);
         tx.execute(
             "INSERT INTO sessions
-                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?5, 1, 'Active')",
+                (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, session_uuid)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, 1, 'Active', ?6)",
             params![
                 session_id_i64,
                 header_json,
                 revision_i64,
                 lease_holder_i64,
-                lease_epoch_i64
+                lease_epoch_i64,
+                session_uuid
             ],
         )
         .map_err(sqlite_err)?;
@@ -282,6 +287,17 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         row.ok_or_else(|| SdkError::NotFound(format!("session {session_id} not found")))
+    }
+
+    /// Validate that `fence` currently holds a live active write lease at the expected revision
+    /// without mutating storage or advancing the revision (used for pre-I/O fencing before
+    /// non-journaled auxiliary provider calls such as compaction summarization).
+    pub fn validate_fence(&self, fence: &StorageFence) -> Result<(), SdkError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(sqlite_err)?;
+        validate_fence_readonly_tx(&tx, fence)
     }
 }
 

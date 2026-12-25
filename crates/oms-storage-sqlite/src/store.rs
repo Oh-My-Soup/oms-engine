@@ -16,40 +16,53 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 
 use crate::schema::{
-    UNSCOPED_BLOB_SCOPE, configure_pragmas, i64_to_u64, initialize_schema, sqlite_err, u64_to_i64,
+    UNSCOPED_BLOB_SCOPE, configure_pragmas, deterministic_session_uuid, i64_to_u64,
+    initialize_schema, sqlite_err, u64_to_i64,
 };
 
 mod blobs;
 mod branch_copy;
 mod branches;
+mod checkpoints;
 mod compaction_epoch;
 mod database_file;
 mod effect_step;
 mod exchange_commit;
+mod exchange_cut;
 mod fork;
 mod id_counters;
 mod journal;
 mod lease;
 mod memory_erasure;
 mod pending_work;
+mod prompt_history;
 mod receipts;
 mod replay_attachments;
 mod retention;
+mod session_management;
+mod session_refs;
 mod session_summaries;
 mod store_counters;
 
 pub use blobs::BlobCollection;
 pub(crate) use blobs::{persist_verified_blob_tx, verify_blob_persisted_tx};
+pub use branches::BranchMetadata;
+pub use checkpoints::StoredCheckpoint;
 pub(crate) use database_file::{harden_sqlite_db_files, prepare_private_sqlite_path};
 pub use effect_step::{EffectStepCommit, ReceiptDeliveryUpdate};
 pub use exchange_commit::GroupedExchangeCommit;
-pub use fork::SessionForkLineage;
+pub use exchange_cut::assign_atomic_exchange_groups;
+pub use fork::{SessionForkDetails, SessionForkLineage};
 pub use id_counters::SessionIdCounters;
 pub(crate) use id_counters::{
     advance_id_counters_tx, load_stored_id_counters_conn, validate_id_counters,
 };
 use lease::check_and_bump_fence_tx;
 pub use memory_erasure::{MemoryErasure, is_mode_gate_key};
+pub use prompt_history::{
+    DEFAULT_MAX_PROMPT_HISTORY_ROWS, HARD_MAX_PROMPT_HISTORY_ROWS, MAX_PROMPT_HISTORY_ENTRY_BYTES,
+    PromptHistoryEntry,
+};
 pub use receipts::StoredInjectionReceipt;
 pub(crate) use receipts::insert_injection_receipt_for_effect_tx;
 pub use replay_attachments::StoredReplayAttachment;
@@ -57,6 +70,13 @@ pub(crate) use replay_attachments::{
     insert_replay_attachment_tx, load_replay_attachment_rows_conn,
 };
 pub use retention::ScopedRetentionRecord;
+pub use session_management::{
+    DeletedSessionReport, EntryLabel, MAX_SESSION_LABEL_BYTES, ResetBoundary,
+};
+pub(crate) use session_management::{
+    ensure_session_not_deleted_for_move_in_tx, ensure_session_not_deleted_tx, validate_stored_text,
+};
+pub use session_refs::{SessionRefCandidate, SessionRefError};
 pub use session_summaries::{BranchSummary, SessionSummary};
 
 /// Paginated session summary returned by [`SqliteSessionStore::list_sessions`].
@@ -70,6 +90,8 @@ pub struct SessionListItem {
     pub message_count: u64,
     pub created_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// SQLite WAL fenced transactional session, journal, transcript, outbox, receipt, and blob store.
@@ -148,7 +170,8 @@ impl SqliteSessionStore {
                      s.revision,
                      s.lease_epoch,
                      s.move_state,
-                     COUNT(ct.seq) AS message_count
+                     COUNT(ct.seq) AS message_count,
+                     s.pinned
                  FROM sessions s
                  LEFT JOIN canonical_transcript ct
                      ON ct.session_id = s.session_id
@@ -167,13 +190,14 @@ impl SqliteSessionStore {
                     row.get::<_, i64>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))
             })
             .map_err(sqlite_err)?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (sid_i64, header_json, rev_i64, epoch_i64, move_state, msg_count_i64) =
+            let (sid_i64, header_json, rev_i64, epoch_i64, move_state, msg_count_i64, pinned_i64) =
                 row.map_err(sqlite_err)?;
             let header: SessionHeader = serde_json::from_str(&header_json)
                 .map_err(|error| SdkError::Internal(format!("corrupt header_json: {error}")))?;
@@ -186,6 +210,7 @@ impl SqliteSessionStore {
                 message_count: i64_to_u64(msg_count_i64, "message_count")?,
                 created_at_unix_ms: header.created_at_unix_ms,
                 updated_at_unix_ms: header.updated_at_unix_ms,
+                pinned: pinned_i64 != 0,
             });
         }
 
@@ -242,17 +267,20 @@ impl SqliteSessionStore {
             .map_err(sqlite_err)?;
 
         if exists.is_none() {
+            ensure_session_not_deleted_tx(&tx, header.session_id)?;
             let header_json = header_to_json(header)?;
+            let session_uuid = deterministic_session_uuid(header.session_id);
             tx.execute(
                 "INSERT INTO sessions
-                    (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state)
-                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, 1, 'Active')",
+                    (session_id, header_json, title, revision, lease_holder, lease_epoch, lease_valid, move_state, session_uuid)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, 1, 'Active', ?6)",
                 params![
                     session_id_i64,
                     header_json,
                     u64_to_i64(header.revision, "revision")?,
                     u64_to_i64(header.lease_holder.as_u64(), "lease_holder")?,
-                    u64_to_i64(header.lease_epoch.as_u64(), "lease_epoch")?
+                    u64_to_i64(header.lease_epoch.as_u64(), "lease_epoch")?,
+                    session_uuid
                 ],
             )
             .map_err(sqlite_err)?;

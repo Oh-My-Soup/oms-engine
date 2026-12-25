@@ -133,7 +133,11 @@ impl SessionCoordinatorBuilder {
         // Exchanges of the interrupted run still belong to the old scope of the session.
         let reconciled = coordinator.reconcile_pending_work().await?;
         coordinator.store_context_scope().await?;
-        coordinator.restore_compaction_epoch(&journal, 0);
+        coordinator.context_reset_after_entry_id = coordinator
+            .store
+            .latest_reset_boundary(&coordinator.session_id, &coordinator.branch_id)?
+            .map_or(0, |boundary| boundary.after_entry_id);
+        coordinator.restore_compaction_epoch(&journal, coordinator.context_reset_after_entry_id);
 
         // Replay frozen `CanonicallyAdopted` memory receipts WITHOUT calling
         // `MemorySystem::retrieve_contributions`. Middleware adds its instructions anew in every

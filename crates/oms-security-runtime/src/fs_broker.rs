@@ -10,10 +10,13 @@
 //!    no links, on Linux, macOS and Windows, clamping `max_bytes` and `max_entries` to broker limits.
 //!    Writes, removals and renames also need a root that was opened for them.
 
+mod policy;
+mod search;
+
 use std::{
     collections::HashMap,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
 };
 
@@ -21,11 +24,23 @@ use async_trait::async_trait;
 use oms_contracts::{CapabilityEpoch, LeaseEpoch, PolicyEpoch, ResourceHandleId};
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
 use oms_sdk::{
-    HostCapProxy, HostFsDirEntry, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
-    HostFsReadResponse, HostFsRemoveRequest, HostFsRenameRequest, HostFsWriteRequest,
-    HostFsWriteResponse, SdkError,
+    HostCapProxy, HostFsDirEntry, HostFsGlobRequest, HostFsGlobResponse, HostFsGrepRequest,
+    HostFsGrepResponse, HostFsListRequest, HostFsListResponse, HostFsReadRequest,
+    HostFsReadResponse, HostFsRemoveRequest, HostFsRenameRequest, HostFsStatRequest,
+    HostFsStatResponse, HostFsWriteRequest, HostFsWriteResponse, SdkError,
 };
 
+use self::{
+    policy::validate_root_directory,
+    search::{glob_under_root, grep_under_root, stat_under_root},
+};
+pub use self::{
+    policy::{DEFAULT_WORKSPACE_HANDLE, MAX_EXTRA_ROOTS, RootRegistrationPolicy},
+    search::{
+        DEFAULT_GREP_MAX_FILE_BYTES, MAX_GLOB_RESULTS, MAX_GREP_FILES_SCANNED, MAX_GREP_MATCHES,
+        MAX_GREP_TOTAL_BYTES,
+    },
+};
 use crate::epochs::LiveEpochFence;
 
 /// Default per-call read byte cap enforced by [`BrokeredRoot`].
@@ -160,7 +175,8 @@ impl BrokeredRoot {
     }
 }
 
-/// Dispatch-time revalidating filesystem capability broker implementing [`HostCapProxy`].
+/// Dispatch-time revalidating multi-root filesystem capability broker implementing
+/// [`HostCapProxy`].
 #[derive(Debug, Clone)]
 pub struct ConfinedFsCapBroker {
     epochs: LiveEpochFence,
@@ -184,6 +200,103 @@ impl ConfinedFsCapBroker {
             .insert(root.handle.clone(), Arc::new(root));
     }
 
+    /// Validate `dir` against `policy` (`$HOME` protection, symlink rejection, protected data
+    /// directory exclusion) and register it as the primary `"workspace"` root handle.
+    pub fn register_workspace_root(
+        &self,
+        dir: &Path,
+        policy: &RootRegistrationPolicy,
+    ) -> Result<ResourceHandleId, SdkError> {
+        let handle = ResourceHandleId::new(DEFAULT_WORKSPACE_HANDLE)?;
+        let root = open_validated_brokered_root(handle.clone(), dir, policy)?;
+        self.register_root(root);
+        Ok(handle)
+    }
+
+    /// Validate `dir` against `policy` (`$HOME` protection, canonical symlink validation, and
+    /// `R13` default-deny read-only defaults) and register it under an explicit extra root
+    /// `handle` alongside `"workspace"`.
+    ///
+    /// Rejects overwriting the reserved `"workspace"` handle, rejects duplicate handles, and
+    /// enforces [`MAX_EXTRA_ROOTS`].
+    pub fn register_extra_root(
+        &self,
+        handle: ResourceHandleId,
+        dir: &Path,
+        policy: &RootRegistrationPolicy,
+    ) -> Result<(), SdkError> {
+        if handle.as_str() == DEFAULT_WORKSPACE_HANDLE {
+            return Err(SdkError::InvalidArgument(format!(
+                "use register_workspace_root to bind reserved handle '{DEFAULT_WORKSPACE_HANDLE}'"
+            )));
+        }
+        let root = open_validated_brokered_root(handle.clone(), dir, policy)?;
+
+        let mut guard = self.roots.write().unwrap_or_else(PoisonError::into_inner);
+        if guard.contains_key(&handle) {
+            return Err(SdkError::InvalidArgument(format!(
+                "extra filesystem root handle '{handle}' is already registered"
+            )));
+        }
+        ensure_extra_root_capacity(&guard, 1)?;
+        guard.insert(handle, Arc::new(root));
+        Ok(())
+    }
+
+    /// Validate and atomically register repeatable `--add-dir <dir>` roots as named extra handles
+    /// (`"extra-1"`, `"extra-2"`, ...) alongside `"workspace"`.
+    ///
+    /// Fails closed atomically: if ANY directory violates `$HOME` protection, symlink checks, or
+    /// [`MAX_EXTRA_ROOTS`], zero directories from `dirs` are registered.
+    pub fn register_extra_dirs(
+        &self,
+        dirs: &[PathBuf],
+        policy: &RootRegistrationPolicy,
+    ) -> Result<Vec<ResourceHandleId>, SdkError> {
+        if dirs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Fast-path capacity check before performing filesystem validation/open calls.
+        {
+            let guard = self.roots.read().unwrap_or_else(PoisonError::into_inner);
+            ensure_extra_root_capacity(&guard, dirs.len())?;
+        }
+
+        // Pre-validate and open every directory before acquiring the write lock so failure is atomic.
+        let mut opened: Vec<ConfinedRoot> = Vec::with_capacity(dirs.len());
+        for dir in dirs {
+            let canonical = validate_root_directory(dir, policy)?;
+            let confined_root = ConfinedRoot::open(&canonical).map_err(map_fs_safe_error)?;
+            opened.push(confined_root);
+        }
+
+        // Acquire the write lock once, validate total capacity, and allocate all non-colliding
+        // handles BEFORE inserting any root so batch registration is strictly atomic under
+        // concurrent callers.
+        let mut guard = self.roots.write().unwrap_or_else(PoisonError::into_inner);
+        ensure_extra_root_capacity(&guard, opened.len())?;
+
+        let mut next_index: usize = 1;
+        let mut handles: Vec<ResourceHandleId> = Vec::with_capacity(opened.len());
+        for _ in 0..opened.len() {
+            let handle = loop {
+                let candidate = ResourceHandleId::new(format!("extra-{next_index}"))?;
+                next_index = next_index.saturating_add(1);
+                if !guard.contains_key(&candidate) && !handles.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            handles.push(handle);
+        }
+
+        for (handle, confined_root) in handles.iter().cloned().zip(opened) {
+            let root = brokered_root_from_policy(handle.clone(), confined_root, policy);
+            guard.insert(handle, Arc::new(root));
+        }
+        Ok(handles)
+    }
+
     /// Revoke a previously registered [`ResourceHandleId`]. Returns `true` if the handle existed.
     pub fn revoke_root(&self, handle: &ResourceHandleId) -> bool {
         self.roots
@@ -196,6 +309,28 @@ impl ConfinedFsCapBroker {
     /// Check whether `handle` is currently registered.
     pub fn has_root(&self, handle: &ResourceHandleId) -> bool {
         self.lookup_root(handle).is_ok()
+    }
+
+    /// Return all registered root handles in deterministic sorted order.
+    pub fn list_roots(&self) -> Vec<ResourceHandleId> {
+        let mut handles: Vec<ResourceHandleId> = self
+            .roots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        handles.sort();
+        handles
+    }
+
+    /// Report whether a registered root handle permits writes (`None` if unregistered).
+    pub fn is_root_writable(&self, handle: &ResourceHandleId) -> Option<bool> {
+        self.roots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(handle)
+            .map(|root| root.allow_write)
     }
 
     /// Borrow the shared [`LiveEpochFence`] enforced by this broker.
@@ -217,7 +352,7 @@ impl ConfinedFsCapBroker {
     }
 }
 
-fn map_fs_safe_error(err: FsSafeError) -> SdkError {
+pub(super) fn map_fs_safe_error(err: FsSafeError) -> SdkError {
     match err {
         FsSafeError::SymlinkBlocked { .. }
         | FsSafeError::PathEscape { .. }
@@ -234,9 +369,61 @@ fn map_fs_safe_error(err: FsSafeError) -> SdkError {
     }
 }
 
+/// Validate `dir` against `policy` and construct a [`BrokeredRoot`] with the policy's read,
+/// list, and write limits.
+fn open_validated_brokered_root(
+    handle: ResourceHandleId,
+    dir: &Path,
+    policy: &RootRegistrationPolicy,
+) -> Result<BrokeredRoot, SdkError> {
+    let canonical = validate_root_directory(dir, policy)?;
+    let confined_root = ConfinedRoot::open(&canonical).map_err(map_fs_safe_error)?;
+    Ok(brokered_root_from_policy(handle, confined_root, policy))
+}
+
+fn brokered_root_from_policy(
+    handle: ResourceHandleId,
+    confined_root: ConfinedRoot,
+    policy: &RootRegistrationPolicy,
+) -> BrokeredRoot {
+    let root = BrokeredRoot {
+        handle,
+        confined_root,
+        max_read_bytes: policy.max_read_bytes,
+        max_list_entries: policy.max_list_entries,
+        allow_write: false,
+        max_write_bytes: 0,
+    };
+    if policy.allow_write {
+        root.with_write_enabled(policy.max_write_bytes)
+    } else {
+        root
+    }
+}
+
+fn ensure_extra_root_capacity(
+    roots: &HashMap<ResourceHandleId, Arc<BrokeredRoot>>,
+    additional: usize,
+) -> Result<(), SdkError> {
+    let existing_extra_count = roots
+        .keys()
+        .filter(|existing| existing.as_str() != DEFAULT_WORKSPACE_HANDLE)
+        .count();
+    if existing_extra_count.saturating_add(additional) > MAX_EXTRA_ROOTS {
+        return Err(SdkError::CapabilityDenied(format!(
+            "adding {additional} extra root(s) would exceed limit ({MAX_EXTRA_ROOTS})"
+        )));
+    }
+    Ok(())
+}
+
 /// Epochs that a request carries.
 #[derive(Clone, Copy)]
-struct RequestEpochs(LeaseEpoch, PolicyEpoch, CapabilityEpoch);
+pub(super) struct RequestEpochs(
+    pub(super) LeaseEpoch,
+    pub(super) PolicyEpoch,
+    pub(super) CapabilityEpoch,
+);
 
 impl ConfinedFsCapBroker {
     /// Run `operation` on the root `handle` in the thread pool for blocking calls.
@@ -364,6 +551,34 @@ impl HostCapProxy for ConfinedFsCapBroker {
                     req.overwrite,
                 )
                 .map_err(map_fs_safe_error)
+        })
+        .await
+    }
+
+    async fn fs_stat(&self, req: HostFsStatRequest) -> Result<HostFsStatResponse, SdkError> {
+        let epochs = RequestEpochs(req.lease_epoch, req.policy_epoch, req.capability_epoch);
+        let handle = req.root_handle.clone();
+        self.run("fs_stat", epochs, handle, move |root| {
+            stat_under_root(root, &req)
+        })
+        .await
+    }
+
+    async fn fs_glob(&self, req: HostFsGlobRequest) -> Result<HostFsGlobResponse, SdkError> {
+        let epochs = RequestEpochs(req.lease_epoch, req.policy_epoch, req.capability_epoch);
+        let handle = req.root_handle.clone();
+        self.run("fs_glob", epochs, handle, move |root| {
+            glob_under_root(root, &req)
+        })
+        .await
+    }
+
+    async fn fs_grep(&self, req: HostFsGrepRequest) -> Result<HostFsGrepResponse, SdkError> {
+        let epochs = RequestEpochs(req.lease_epoch, req.policy_epoch, req.capability_epoch);
+        let handle = req.root_handle.clone();
+        let fence = self.epochs.clone();
+        self.run("fs_grep", epochs, handle, move |root| {
+            grep_under_root(root, &req, &fence, epochs)
         })
         .await
     }

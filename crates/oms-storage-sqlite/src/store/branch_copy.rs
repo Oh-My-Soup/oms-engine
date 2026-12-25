@@ -1,6 +1,7 @@
-//! Copies everything that belongs to a branch into a new branch.
+//! Copies everything that belongs to a branch (either full branch or up to a historical
+//! `entry_id`) into a new branch.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oms_contracts::{
     BranchId, CanonicalMessage, ExecutionContextScope, InjectionReceipt, SessionId,
@@ -22,17 +23,24 @@ use crate::{
     transcript_arena::collect_blocks_blob_refs,
 };
 
-/// Copy the `parent` branch into the `child` branch, which has no rows yet.
-///
-/// The child gets the canonical messages in order, the scoped blobs that they refer to, the
-/// `CanonicallyAdopted` injection receipts under fresh child-scoped `injection_id`s, the replay
-/// attachments with their payloads, and the latest compaction epoch. `parent_context` is the scope
-/// of the parent session.
+/// Copy the entire `parent` branch into the `child` branch, which has no rows yet.
 pub(super) fn copy_branch_tx(
     tx: &Transaction<'_>,
     parent: (SessionId, BranchId),
     parent_context: &ExecutionContextScope,
     child: (SessionId, BranchId),
+) -> Result<(), SdkError> {
+    copy_branch_up_to_tx(tx, parent, parent_context, child, None)
+}
+
+/// Copy `parent` branch into `child` branch, optionally truncating canonically at
+/// `max_entry_id` (inclusive) so callers can branch or fork from any historical transcript entry.
+pub(super) fn copy_branch_up_to_tx(
+    tx: &Transaction<'_>,
+    parent: (SessionId, BranchId),
+    parent_context: &ExecutionContextScope,
+    child: (SessionId, BranchId),
+    max_entry_id: Option<u64>,
 ) -> Result<(), SdkError> {
     let copy = BranchCopy {
         parent_session_id: parent.0,
@@ -42,11 +50,29 @@ pub(super) fn copy_branch_tx(
         parent_sess_scope: session_blob_scope(parent.0),
         parent_ctx_scope: context_blob_scope(parent_context),
         child_sess_scope: session_blob_scope(child.0),
+        max_entry_id,
     };
-    let receipt_id_remap = copy.copy_receipts_tx(tx)?;
-    copy.copy_messages_tx(tx, &receipt_id_remap)?;
+
+    let parent_messages = copy.load_parent_messages_tx(tx)?;
+    let included_receipt_ids: Option<HashSet<String>> = max_entry_id.map(|_| {
+        let mut ids = HashSet::new();
+        for (_, _, msg_json, _) in &parent_messages {
+            if let Ok(msg) = serde_json::from_str::<CanonicalMessage>(msg_json) {
+                for receipt in msg.injection_receipts {
+                    ids.insert(receipt.injection_id);
+                }
+            }
+        }
+        ids
+    });
+
+    let receipt_id_remap = copy.copy_receipts_tx(tx, included_receipt_ids.as_ref())?;
+    copy.copy_messages_tx(tx, parent_messages, &receipt_id_remap)?;
     copy.copy_replay_attachments_tx(tx)?;
-    copy_latest_compaction_epoch_tx(tx, parent, child)
+    copy.copy_entry_labels_tx(tx)?;
+    copy.copy_checkpoints_tx(tx)?;
+    copy.copy_reset_boundaries_tx(tx)?;
+    copy_latest_compaction_epoch_tx(tx, parent, child, max_entry_id)
 }
 
 struct BranchCopy {
@@ -57,12 +83,54 @@ struct BranchCopy {
     parent_sess_scope: String,
     parent_ctx_scope: String,
     child_sess_scope: String,
+    max_entry_id: Option<u64>,
 }
 
+type RawTranscriptRow = (i64, Option<i64>, String, i64);
+
 impl BranchCopy {
+    fn load_parent_messages_tx(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> Result<Vec<RawTranscriptRow>, SdkError> {
+        let parent_session_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
+        let parent_branch_i64 = u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = self
+            .max_entry_id
+            .map(|cutoff| u64_to_i64(cutoff, "entry_id"))
+            .transpose()?;
+
+        let mut stmt = tx
+            .prepare(
+                "SELECT entry_id, parent_entry_id, message_json, created_at
+                 FROM canonical_transcript
+                 WHERE session_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR entry_id <= ?3)
+                 ORDER BY entry_id ASC, seq ASC",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(
+                params![parent_session_i64, parent_branch_i64, cutoff_i64],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
     /// Copy adopted contribution receipts with fresh child-scoped `injection_id`s & scoped blobs.
     /// Returns the new ID for each old one.
-    fn copy_receipts_tx(&self, tx: &Transaction<'_>) -> Result<HashMap<String, String>, SdkError> {
+    fn copy_receipts_tx(
+        &self,
+        tx: &Transaction<'_>,
+        only_ids: Option<&HashSet<String>>,
+    ) -> Result<HashMap<String, String>, SdkError> {
         let mut parent_receipts: Vec<(String, i64, Option<i64>)> = Vec::new();
         {
             let mut stmt = tx
@@ -101,6 +169,11 @@ impl BranchCopy {
         for (json, erased_int, erased_at_opt) in parent_receipts {
             let mut receipt: InjectionReceipt = serde_json::from_str(&json)
                 .map_err(|error| SdkError::Internal(format!("corrupt receipt_json: {error}")))?;
+            if let Some(allowed) = only_ids {
+                if !allowed.contains(&receipt.injection_id) {
+                    continue;
+                }
+            }
             let old_id = receipt.injection_id.clone();
             let child_id = self.child_injection_id(&old_id, &receipt);
             receipt_id_remap.insert(old_id, child_id.clone());
@@ -143,39 +216,9 @@ impl BranchCopy {
     fn copy_messages_tx(
         &self,
         tx: &Transaction<'_>,
+        parent_messages: Vec<RawTranscriptRow>,
         receipt_id_remap: &HashMap<String, String>,
     ) -> Result<(), SdkError> {
-        let mut parent_messages: Vec<(i64, Option<i64>, String, i64)> = Vec::new();
-        {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT entry_id, parent_entry_id, message_json, created_at
-                     FROM canonical_transcript
-                     WHERE session_id = ?1 AND branch_id = ?2
-                     ORDER BY entry_id ASC, seq ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        u64_to_i64(self.parent_session_id.as_u64(), "session_id")?,
-                        u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?
-                    ],
-                    |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, Option<i64>>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, i64>(3)?,
-                        ))
-                    },
-                )
-                .map_err(sqlite_err)?;
-            for row in rows {
-                parent_messages.push(row.map_err(sqlite_err)?);
-            }
-        }
-
         let new_session_i64 = u64_to_i64(self.child_session_id.as_u64(), "session_id")?;
         let new_branch_i64 = u64_to_i64(self.child_branch_id.as_u64(), "branch_id")?;
         let mut referenced_blobs: BTreeSet<String> = BTreeSet::new();
@@ -241,12 +284,15 @@ impl BranchCopy {
         Ok(())
     }
 
-    /// Copy the replay attachments. The child keeps the entry IDs that they cover.
+    /// Copy replay attachments covering entries `<= max_entry_id`.
     fn copy_replay_attachments_tx(&self, tx: &Transaction<'_>) -> Result<(), SdkError> {
         let parent_sid_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
         for mut stored in load_replay_attachment_rows_conn(tx, parent_sid_i64)? {
             let payload_ref = &stored.attachment.payload_ref;
             if stored.branch_id != self.parent_branch_id
+                || self
+                    .max_entry_id
+                    .is_some_and(|cutoff| stored.entry_id > cutoff)
                 || !has_session_blob(tx, &self.parent_sess_scope, payload_ref)?
             {
                 continue;
@@ -254,6 +300,168 @@ impl BranchCopy {
             self.authorize_blob_tx(tx, payload_ref.as_str())?;
             stored.branch_id = self.child_branch_id;
             insert_replay_attachment_tx(tx, self.child_session_id, &stored)?;
+        }
+        Ok(())
+    }
+
+    /// Copy entry bookmark labels covering entries `<= max_entry_id` (or all when `None`).
+    fn copy_entry_labels_tx(&self, tx: &Transaction<'_>) -> Result<(), SdkError> {
+        let parent_session_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
+        let parent_branch_i64 = u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?;
+        let child_session_i64 = u64_to_i64(self.child_session_id.as_u64(), "session_id")?;
+        let child_branch_i64 = u64_to_i64(self.child_branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = self
+            .max_entry_id
+            .map(|cutoff| u64_to_i64(cutoff, "max_entry_id"))
+            .transpose()?;
+
+        let labels: Vec<(i64, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT entry_id, label, updated_at
+                     FROM entry_labels
+                     WHERE session_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR entry_id <= ?3)
+                     ORDER BY entry_id ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(
+                    params![parent_session_i64, parent_branch_i64, cutoff_i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
+
+        for (entry_id, label, updated_at) in labels {
+            tx.execute(
+                "INSERT INTO entry_labels
+                    (session_id, branch_id, entry_id, label, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    child_session_i64,
+                    child_branch_i64,
+                    entry_id,
+                    label,
+                    updated_at
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        Ok(())
+    }
+
+    /// Copy durable checkpoints covering entries `<= max_entry_id` (or all when `None`).
+    fn copy_checkpoints_tx(&self, tx: &Transaction<'_>) -> Result<(), SdkError> {
+        let parent_session_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
+        let parent_branch_i64 = u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?;
+        let child_session_i64 = u64_to_i64(self.child_session_id.as_u64(), "session_id")?;
+        let child_branch_i64 = u64_to_i64(self.child_branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = self
+            .max_entry_id
+            .map(|cutoff| u64_to_i64(cutoff, "max_entry_id"))
+            .transpose()?;
+
+        let checkpoints: Vec<(String, i64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT name, entry_id, created_at
+                     FROM session_checkpoints
+                     WHERE session_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR entry_id <= ?3)
+                     ORDER BY entry_id ASC, created_at ASC, name ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(
+                    params![parent_session_i64, parent_branch_i64, cutoff_i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
+
+        for (name, entry_id, created_at) in checkpoints {
+            tx.execute(
+                "INSERT INTO session_checkpoints
+                    (session_id, branch_id, name, entry_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    child_session_i64,
+                    child_branch_i64,
+                    name,
+                    entry_id,
+                    created_at
+                ],
+            )
+            .map_err(sqlite_err)?;
+        }
+        Ok(())
+    }
+
+    /// Copy durable context-reset boundaries (`/clear`) strictly before `max_entry_id`
+    /// (`after_entry_id < max_entry_id`, or all when `None`) so branching/forking at an entry
+    /// right before `/clear` restores that entry visibly while cuts past `/clear` keep prior
+    /// pre-clear context hidden.
+    fn copy_reset_boundaries_tx(&self, tx: &Transaction<'_>) -> Result<(), SdkError> {
+        let parent_session_i64 = u64_to_i64(self.parent_session_id.as_u64(), "session_id")?;
+        let parent_branch_i64 = u64_to_i64(self.parent_branch_id.as_u64(), "branch_id")?;
+        let child_session_i64 = u64_to_i64(self.child_session_id.as_u64(), "session_id")?;
+        let child_branch_i64 = u64_to_i64(self.child_branch_id.as_u64(), "branch_id")?;
+        let cutoff_i64 = self
+            .max_entry_id
+            .map(|cutoff| u64_to_i64(cutoff, "max_entry_id"))
+            .transpose()?;
+
+        let boundaries: Vec<(i64, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT after_entry_id, reason, created_at
+                     FROM context_reset_boundaries
+                     WHERE session_id = ?1 AND branch_id = ?2 AND (?3 IS NULL OR after_entry_id < ?3)
+                     ORDER BY seq ASC",
+                )
+                .map_err(sqlite_err)?;
+            let rows = stmt
+                .query_map(
+                    params![parent_session_i64, parent_branch_i64, cutoff_i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .map_err(sqlite_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)?
+        };
+
+        for (after_entry_id, reason, created_at) in boundaries {
+            tx.execute(
+                "INSERT INTO context_reset_boundaries
+                    (session_id, branch_id, after_entry_id, reason, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    child_session_i64,
+                    child_branch_i64,
+                    after_entry_id,
+                    reason,
+                    created_at
+                ],
+            )
+            .map_err(sqlite_err)?;
         }
         Ok(())
     }

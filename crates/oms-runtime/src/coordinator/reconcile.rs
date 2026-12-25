@@ -16,6 +16,7 @@ use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::{Value, json};
 
 use super::{
+    compaction::COMPACTION_SUMMARY_KIND,
     events::publish_event,
     recovery::RecoveredEffect,
     session::{SessionCoordinator, now_unix_ms},
@@ -104,7 +105,16 @@ impl SessionCoordinator {
                 .collect();
             self.note_adopted_exchange(new_attachments);
         }
-        self.restore_compaction_epoch(&journal, known);
+        let latest_reset = self
+            .store
+            .latest_reset_boundary(&self.session_id, &self.branch_id)?
+            .map_or(0, |boundary| boundary.after_entry_id);
+        if latest_reset > self.context_reset_after_entry_id {
+            self.context_reset_after_entry_id = latest_reset;
+            self.active_compacted_transcript = None;
+            self.continuation = None;
+        }
+        self.restore_compaction_epoch(&journal, known.max(self.context_reset_after_entry_id));
         Ok(())
     }
 
@@ -361,7 +371,10 @@ impl SessionCoordinator {
     ) -> Result<(), RuntimeError> {
         let field = |name: &str| entry.payload_json.get(name).and_then(Value::as_str);
         let tool_name = field("tool_name").map(ToOwned::to_owned);
-        let is_side_question = field("kind") == Some(SIDE_QUESTION_KIND);
+        let is_side_question = matches!(
+            field("kind"),
+            Some(SIDE_QUESTION_KIND | COMPACTION_SUMMARY_KIND)
+        );
         let reason = format!(
             "crash recovery observed pending effect {:?} (call {:?}, tool {tool_name:?}) in {:?} without terminal outcome; conservatively marked OutcomeUnknown without automatic replay",
             entry.effect_id, entry.logical_call_id, entry.state
