@@ -1844,6 +1844,236 @@ async fn a_finished_move_cannot_be_repeated_after_the_session_came_back() {
     execute(3, true).unwrap();
 }
 
+/// A coordinator with a committed move of `sid` from node 1 to node 2 that crashed before the
+/// destination was activated.
+async fn interrupted_commit(
+    sid: SessionId,
+) -> (
+    TwoPhaseMoveCoordinator,
+    SqliteSessionStore,
+    SqliteSessionStore,
+    MoveTxId,
+) {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let writer = EngineId::new(11);
+    seed_rich_session(&source, sid, BranchId::new(1), writer, LeaseEpoch::new(1)).await;
+
+    let tx_id = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    let prepared =
+        prepare_source_move_out(&source, tx_id, sid, NodeId::new(1), NodeId::new(2)).unwrap();
+    coordinator.register_pending_move(&prepared).unwrap();
+    prepare_dest_move_in(&dest, tx_id, &prepared.bundle).unwrap();
+    coordinator
+        .record_commit_decision(&source, &dest, tx_id, sid, EngineId::new(22))
+        .unwrap();
+    (coordinator, source, dest, tx_id)
+}
+
+/// Move another session that has the ID `sid` between two databases of its own.
+async fn move_unrelated_session(
+    coordinator: &TwoPhaseMoveCoordinator,
+    sid: SessionId,
+    source_node_id: NodeId,
+    dest_node_id: NodeId,
+) {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let writer = EngineId::new(33);
+    seed_rich_session(&source, sid, BranchId::new(1), writer, LeaseEpoch::new(1)).await;
+    let tx_id = coordinator
+        .reserve_next_move_tx(sid, source_node_id, dest_node_id)
+        .unwrap();
+    execute_two_phase_session_move(
+        coordinator,
+        &source,
+        &dest,
+        tx_id,
+        sid,
+        source_node_id,
+        dest_node_id,
+        EngineId::new(44),
+    )
+    .unwrap();
+}
+
+/// Session IDs are local to each database. Neither copy of a committed move can be written until
+/// the move ends, so a later move of another session with the same ID must not block it. The
+/// second pair of nodes is the default of `session move`, whatever databases it is given.
+#[tokio::test]
+async fn a_later_move_of_an_unrelated_session_does_not_block_a_committed_move() {
+    let sid = SessionId::new(906);
+    for (source_id, dest_id) in [(3, 4), (1, 2)] {
+        for should_recover in [true, false] {
+            let (coordinator, source, dest, tx_id) = interrupted_commit(sid).await;
+            move_unrelated_session(
+                &coordinator,
+                sid,
+                NodeId::new(source_id),
+                NodeId::new(dest_id),
+            )
+            .await;
+
+            if should_recover {
+                let outcome = recover_two_phase_session_move(
+                    &coordinator,
+                    &source,
+                    &dest,
+                    tx_id,
+                    EngineId::new(11),
+                )
+                .unwrap();
+                assert!(matches!(
+                    outcome,
+                    MoveRecoveryOutcome::RolledForwardCommit(_)
+                ));
+            } else {
+                execute_two_phase_session_move(
+                    &coordinator,
+                    &source,
+                    &dest,
+                    tx_id,
+                    sid,
+                    NodeId::new(1),
+                    NodeId::new(2),
+                    EngineId::new(22),
+                )
+                .unwrap();
+            }
+            assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+            assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_later_move_between_other_nodes_does_not_block_a_reserved_move() {
+    let source = SqliteSessionStore::open_in_memory().unwrap();
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(907);
+    let writer = EngineId::new(11);
+    seed_rich_session(&source, sid, BranchId::new(1), writer, LeaseEpoch::new(1)).await;
+    let tx_id = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    move_unrelated_session(&coordinator, sid, NodeId::new(3), NodeId::new(4)).await;
+
+    execute_two_phase_session_move(
+        &coordinator,
+        &source,
+        &dest,
+        tx_id,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        EngineId::new(22),
+    )
+    .unwrap();
+    assert_eq!(source.move_state(sid).unwrap(), MoveState::MovedOut);
+    assert_eq!(dest.move_state(sid).unwrap(), MoveState::Active);
+}
+
+#[tokio::test]
+async fn a_committed_move_is_refused_after_the_session_left_its_destination() {
+    let sid = SessionId::new(908);
+    let writer = EngineId::new(11);
+    for returns_to_source in [true, false] {
+        let (coordinator, node_1, node_2, tx_1) = interrupted_commit(sid).await;
+        let node_3 = SqliteSessionStore::open_in_memory().unwrap();
+        commit_dest_move_in(&coordinator, &node_2, tx_1, sid, EngineId::new(22)).unwrap();
+        let (next_node, next_id) = if returns_to_source {
+            finalize_source_moved_out(&coordinator, &node_1, &node_2, tx_1, sid).unwrap();
+            (&node_1, NodeId::new(1))
+        } else {
+            (&node_3, NodeId::new(3))
+        };
+        let tx_2 = coordinator
+            .reserve_next_move_tx(sid, NodeId::new(2), next_id)
+            .unwrap();
+        execute_two_phase_session_move(
+            &coordinator,
+            &node_2,
+            next_node,
+            tx_2,
+            sid,
+            NodeId::new(2),
+            next_id,
+            writer,
+        )
+        .unwrap();
+
+        let refusals = [
+            recover_two_phase_session_move(&coordinator, &node_1, &node_2, tx_1, writer).err(),
+            commit_dest_move_in(&coordinator, &node_2, tx_1, sid, EngineId::new(22)).err(),
+            finalize_source_moved_out(&coordinator, &node_1, &node_2, tx_1, sid).err(),
+        ];
+        for refusal in refusals {
+            assert!(
+                matches!(
+                    refusal,
+                    Some(SessionMoveError::CommitAlreadyDecided { tx_id: 1 })
+                ),
+                "{refusal:?}"
+            );
+        }
+        assert_eq!(node_2.move_state(sid).unwrap(), MoveState::MovedOut);
+        assert_eq!(next_node.move_state(sid).unwrap(), MoveState::Active);
+    }
+}
+
+/// If a move could take a session on under a lower ID than the one it arrived with, the move that
+/// brought it would not look superseded.
+#[tokio::test]
+async fn a_session_cannot_leave_under_a_lower_id_than_it_arrived_with() {
+    let node_1 = SqliteSessionStore::open_in_memory().unwrap();
+    let node_2 = SqliteSessionStore::open_in_memory().unwrap();
+    let node_3 = SqliteSessionStore::open_in_memory().unwrap();
+    let coordinator = TwoPhaseMoveCoordinator::open_in_memory().unwrap();
+    let sid = SessionId::new(909);
+    let writer = EngineId::new(11);
+    seed_rich_session(&node_1, sid, BranchId::new(1), writer, LeaseEpoch::new(1)).await;
+    let onward = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(2), NodeId::new(3))
+        .unwrap();
+    let arrival = coordinator
+        .reserve_next_move_tx(sid, NodeId::new(1), NodeId::new(2))
+        .unwrap();
+    execute_two_phase_session_move(
+        &coordinator,
+        &node_1,
+        &node_2,
+        arrival,
+        sid,
+        NodeId::new(1),
+        NodeId::new(2),
+        writer,
+    )
+    .unwrap();
+
+    let refused = execute_two_phase_session_move(
+        &coordinator,
+        &node_2,
+        &node_3,
+        onward,
+        sid,
+        NodeId::new(2),
+        NodeId::new(3),
+        writer,
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(SessionMoveError::CommitAlreadyDecided { tx_id: 1 })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(node_2.move_state(sid).unwrap(), MoveState::Active);
+}
+
 /// The coordinator must not decide for nodes that it does not have on record: the decision could
 /// not be carried out, and it would also forbid the abort.
 #[tokio::test]
