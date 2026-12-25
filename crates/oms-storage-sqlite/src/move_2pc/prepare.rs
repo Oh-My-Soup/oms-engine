@@ -424,7 +424,12 @@ pub(super) fn prepare_dest_move_in_checked(
     tx_id: MoveTxId,
     bundle: &SessionMoveBundle,
 ) -> Result<PreparedDestMove, SessionMoveError> {
-    coordinator.validate_tx_for_dest_prepare(tx_id, bundle.header.session_id)?;
+    coordinator.validate_tx_for_dest_prepare(
+        tx_id,
+        bundle.header.session_id,
+        bundle.source_node_id,
+        bundle.dest_node_id,
+    )?;
     prepare_dest_move_in_inner(dest, tx_id, bundle, Some(coordinator.coordinator_id()))
 }
 

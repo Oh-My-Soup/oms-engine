@@ -72,7 +72,7 @@ pub fn commit_dest_move_in(
             }
         }
     }
-    coordinator.ensure_not_superseded_by_newer_commit(tx_id, session_id)?;
+    coordinator.ensure_not_superseded_by_newer_commit(&coord_rec)?;
 
     let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
     let mut conn = dest.lock_conn()?;
@@ -357,7 +357,7 @@ pub fn finalize_source_moved_out(
         }
         CoordinatorDecision::Commit => {}
     }
-    coordinator.ensure_not_superseded_by_newer_commit(tx_id, session_id)?;
+    coordinator.ensure_not_superseded_by_newer_commit(&coord_rec)?;
 
     let coordinator_id = coordinator.coordinator_id();
     let dst_obs = inspect_node_session_state(dest, session_id, false)?.ok_or(

@@ -143,23 +143,46 @@ pub(super) fn insert_reserved_tx(
     Ok(())
 }
 
-pub(super) fn load_max_committed_tx_for_session_conn(
+/// Fail if a later committed move of the same session supersedes `tx_id`.
+///
+/// Session IDs are local to each database, so a later move of the same ID can concern another
+/// session. The nodes tell them apart:
+/// - After its commit, a move is superseded only once the session left the destination again. Its
+///   participants stay locked until it ends, so a refusal for any other move could not be undone.
+/// - Before its commit, a move can still be aborted, so any later commit that shares a node refuses
+///   it. This also keeps the IDs of the moves of one session ascending, which the rule above needs.
+pub(super) fn ensure_not_superseded_conn(
     conn: &Connection,
+    tx_id: MoveTxId,
     session_id: SessionId,
-) -> Result<Option<MoveTxId>, SessionMoveError> {
-    let session_id_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-    let max_opt: Option<i64> = conn
+    source_node_id: u64,
+    dest_node_id: u64,
+    decision: CoordinatorDecision,
+) -> Result<(), SessionMoveError> {
+    let is_superseded: bool = conn
         .query_row(
-            "SELECT MAX(tx_id) FROM move_2pc_transactions
-             WHERE session_id = ?1 AND decision = 'Commit'",
-            params![session_id_i64],
+            "SELECT EXISTS (
+                 SELECT 1 FROM move_2pc_transactions
+                 WHERE session_id = ?1 AND tx_id > ?2 AND decision = 'Commit'
+                   AND (source_node_id = ?4
+                        OR (?5 AND (source_node_id = ?3 OR dest_node_id IN (?3, ?4))))
+             )",
+            params![
+                u64_to_i64(session_id.as_u64(), "session_id")?,
+                u64_to_i64(tx_id.as_u64(), "tx_id")?,
+                u64_to_i64(source_node_id, "source_node_id")?,
+                u64_to_i64(dest_node_id, "dest_node_id")?,
+                decision != CoordinatorDecision::Commit
+            ],
             |row| row.get(0),
         )
         .map_err(sqlite_err)?;
-    match max_opt {
-        Some(max_i64) => Ok(Some(MoveTxId::new(i64_to_u64(max_i64, "tx_id")?))),
-        None => Ok(None),
+    if is_superseded {
+        return Err(SessionMoveError::CommitAlreadyDecided {
+            tx_id: tx_id.as_u64(),
+        });
     }
+    Ok(())
 }
 
 pub(super) fn load_coordinator_tx_conn(

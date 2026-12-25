@@ -17,8 +17,8 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use super::{
     bundle::PreparedSourceMove,
     coordinator_schema::{
-        initialize_coordinator_schema, insert_reserved_tx, load_coordinator_tx_conn,
-        load_coordinator_tx_with_reserved_conn, load_max_committed_tx_for_session_conn,
+        ensure_not_superseded_conn, initialize_coordinator_schema, insert_reserved_tx,
+        load_coordinator_tx_conn, load_coordinator_tx_with_reserved_conn,
     },
     error::SessionMoveError,
     kernel_view::{build_committed_machine_view, build_pending_p1_machine, ensure_machine_inv},
@@ -210,14 +210,18 @@ impl TwoPhaseMoveCoordinator {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
-        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&tx, session_id)? {
-            if max_committed.as_u64() > tx_id.as_u64() {
-                return Err(SessionMoveError::CommitAlreadyDecided {
-                    tx_id: tx_id.as_u64(),
-                });
-            }
-        }
-        match load_coordinator_tx_conn(&tx, tx_id.as_u64())? {
+        let registered = load_coordinator_tx_conn(&tx, tx_id.as_u64())?;
+        ensure_not_superseded_conn(
+            &tx,
+            tx_id,
+            session_id,
+            source_node_id.as_u64(),
+            dest_node_id.as_u64(),
+            registered
+                .as_ref()
+                .map_or(CoordinatorDecision::Pending, |existing| existing.decision),
+        )?;
+        match registered {
             Some(existing)
                 if existing.session_id != session_id
                     || existing.source_node_id != source_node_id.as_u64()
@@ -264,12 +268,14 @@ impl TwoPhaseMoveCoordinator {
     }
 
     /// Reject preparing `dest` for `tx_id` if the coordinator already recorded a terminal
-    /// decision (`Commit` or `Abort`) for `tx_id` or a committed transaction with `tx >= tx_id`
-    /// for `session_id`.
+    /// decision (`Commit` or `Abort`) for `tx_id`, or a later committed move of `session_id` that
+    /// shares a node with this one.
     pub(super) fn validate_tx_for_dest_prepare(
         &self,
         tx_id: MoveTxId,
         session_id: SessionId,
+        source_node_id: u64,
+        dest_node_id: u64,
     ) -> Result<(), SessionMoveError> {
         if tx_id.as_u64() == 0 {
             return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
@@ -293,32 +299,31 @@ impl TwoPhaseMoveCoordinator {
                 CoordinatorDecision::Pending => {}
             }
         }
-        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&conn, session_id)? {
-            if tx_id.as_u64() <= max_committed.as_u64() {
-                return Err(SessionMoveError::CommitAlreadyDecided {
-                    tx_id: tx_id.as_u64(),
-                });
-            }
-        }
-        Ok(())
+        ensure_not_superseded_conn(
+            &conn,
+            tx_id,
+            session_id,
+            source_node_id,
+            dest_node_id,
+            CoordinatorDecision::Pending,
+        )
     }
 
-    /// Reject committing or finalizing `tx_id` if a strictly newer transaction has already
-    /// committed for `session_id`.
+    /// Reject committing or finalizing `record` if a newer committed move of the same session
+    /// supersedes it.
     pub(super) fn ensure_not_superseded_by_newer_commit(
         &self,
-        tx_id: MoveTxId,
-        session_id: SessionId,
+        record: &CoordinatorTxRecord,
     ) -> Result<(), SessionMoveError> {
         let conn = self.lock_conn()?;
-        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&conn, session_id)? {
-            if max_committed.as_u64() > tx_id.as_u64() {
-                return Err(SessionMoveError::CommitAlreadyDecided {
-                    tx_id: tx_id.as_u64(),
-                });
-            }
-        }
-        Ok(())
+        ensure_not_superseded_conn(
+            &conn,
+            MoveTxId::new(record.tx_id),
+            record.session_id,
+            record.source_node_id,
+            record.dest_node_id,
+            record.decision,
+        )
     }
 
     /// Load the durable coordinator transaction record for `tx_id`, if registered.
@@ -472,65 +477,80 @@ impl TwoPhaseMoveCoordinator {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        if let Some(max_committed) = load_max_committed_tx_for_session_conn(&tx, session_id)? {
-            if max_committed.as_u64() > tx_id.as_u64() {
-                return Err(SessionMoveError::CommitAlreadyDecided {
-                    tx_id: tx_id.as_u64(),
-                });
-            }
+        let registered = load_coordinator_tx_conn(&tx, tx_id.as_u64())?;
+        let decision = registered
+            .as_ref()
+            .map_or(CoordinatorDecision::Pending, |existing| existing.decision);
+        // Without nodes on record, the frozen source names them. If it does not, the checks below
+        // refuse the commit.
+        let move_nodes = registered
+            .as_ref()
+            .map(|existing| (existing.source_node_id, existing.dest_node_id))
+            .or_else(|| {
+                let meta = src_obs.as_ref()?.move_meta.as_ref()?;
+                Some((meta.local_node_id, meta.peer_node_id?))
+            });
+        if let Some((source_node_id, dest_node_id)) = move_nodes {
+            ensure_not_superseded_conn(
+                &tx,
+                tx_id,
+                session_id,
+                source_node_id,
+                dest_node_id,
+                decision,
+            )?;
         }
 
-        let registered_nodes =
-            if let Some(existing) = load_coordinator_tx_conn(&tx, tx_id.as_u64())? {
-                if existing.session_id != session_id {
-                    return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+        let registered_nodes = if let Some(existing) = registered {
+            if existing.session_id != session_id {
+                return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+            }
+            match existing.decision {
+                CoordinatorDecision::Abort => {
+                    return Err(SessionMoveError::AbortAlreadyDecided {
+                        tx_id: tx_id.as_u64(),
+                    });
                 }
-                match existing.decision {
-                    CoordinatorDecision::Abort => {
-                        return Err(SessionMoveError::AbortAlreadyDecided {
+                CoordinatorDecision::Commit => {
+                    if existing.new_dest_writer != Some(new_dest_writer) {
+                        return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
+                    }
+                    if dst_obs
+                        .as_ref()
+                        .is_some_and(|observed| observed.move_state == MoveState::MovedOut)
+                    {
+                        return Err(SessionMoveError::CommitAlreadyDecided {
                             tx_id: tx_id.as_u64(),
                         });
                     }
-                    CoordinatorDecision::Commit => {
-                        if existing.new_dest_writer != Some(new_dest_writer) {
-                            return Err(SessionMoveError::Kernel(MoveKernelError::TxMismatch));
-                        }
-                        if dst_obs
-                            .as_ref()
-                            .is_some_and(|observed| observed.move_state == MoveState::MovedOut)
-                        {
-                            return Err(SessionMoveError::CommitAlreadyDecided {
-                                tx_id: tx_id.as_u64(),
-                            });
-                        }
-                        let mut machine = build_committed_machine_view(
-                            &existing,
-                            src_obs.as_ref(),
-                            dst_obs.as_ref(),
-                            new_dest_writer,
-                        );
-                        ensure_machine_inv(&machine)?;
-                        machine
-                            .decide_commit(WriterId::new(new_dest_writer.as_u64()))
-                            .map_err(|error| {
-                                SessionMoveError::from_kernel_err(
-                                    error,
-                                    Some(tx_id.as_u64()),
-                                    Some(session_id),
-                                    None,
-                                )
-                            })?;
-                        ensure_machine_inv(&machine)?;
-                        tx.commit().map_err(sqlite_err)?;
-                        return Ok(existing);
-                    }
-                    CoordinatorDecision::Pending => {
-                        Some((existing.source_node_id, existing.dest_node_id))
-                    }
+                    let mut machine = build_committed_machine_view(
+                        &existing,
+                        src_obs.as_ref(),
+                        dst_obs.as_ref(),
+                        new_dest_writer,
+                    );
+                    ensure_machine_inv(&machine)?;
+                    machine
+                        .decide_commit(WriterId::new(new_dest_writer.as_u64()))
+                        .map_err(|error| {
+                            SessionMoveError::from_kernel_err(
+                                error,
+                                Some(tx_id.as_u64()),
+                                Some(session_id),
+                                None,
+                            )
+                        })?;
+                    ensure_machine_inv(&machine)?;
+                    tx.commit().map_err(sqlite_err)?;
+                    return Ok(existing);
                 }
-            } else {
-                None
-            };
+                CoordinatorDecision::Pending => {
+                    Some((existing.source_node_id, existing.dest_node_id))
+                }
+            }
+        } else {
+            None
+        };
 
         let src = src_obs.ok_or(SessionMoveError::SessionNotFound(session_id))?;
         if src.move_state != MoveState::PreparingMove {

@@ -35,22 +35,26 @@ pub(super) fn resolve_crate_edition(cargo_doc: &toml::Value) -> RustEdition {
     }
 
     for section in ["bin", "example", "test", "bench"] {
-        if let Some(targets_val) = cargo_doc.get(section) {
-            let Some(targets) = targets_val.as_array() else {
-                return RustEdition::Before2021;
-            };
-            for target_val in targets {
-                let Some(target_tbl) = target_val.as_table() else {
-                    return RustEdition::Before2021;
-                };
-                if !target_edition_allows_raw_lifetimes(target_tbl) {
-                    return RustEdition::Before2021;
-                }
-            }
+        let Some(targets) = cargo_doc.get(section) else {
+            continue;
+        };
+        if !all_targets_allow_raw_lifetimes(targets) {
+            return RustEdition::Before2021;
         }
     }
 
     RustEdition::Edition2021OrLater
+}
+
+/// Check an array of target tables such as `[[bin]]`. A value of any other shape fails closed.
+fn all_targets_allow_raw_lifetimes(targets: &toml::Value) -> bool {
+    targets.as_array().is_some_and(|targets| {
+        targets.iter().all(|target| {
+            target
+                .as_table()
+                .is_some_and(target_edition_allows_raw_lifetimes)
+        })
+    })
 }
 
 fn target_edition_allows_raw_lifetimes(target_tbl: &toml::map::Map<String, toml::Value>) -> bool {
