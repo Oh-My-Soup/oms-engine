@@ -45,6 +45,7 @@ use crate::{
     error::{CrashFaultPoint, RuntimeError},
     kernel_bridge::unbounded_authority_layers,
     tool_host::ToolRegistry,
+    xdev::LazyToolCatalog,
 };
 
 /// Default prompt byte budget for [`PromptPlanner::plan`].
@@ -148,6 +149,7 @@ pub struct SessionCoordinatorBuilder {
     redactor: Option<StreamingLiteralRedactor>,
     event_tx: Option<broadcast::Sender<EngineEvent>>,
     tools: ToolRegistry,
+    lazy_tool_catalog: Option<LazyToolCatalog>,
     host_caps: Option<Arc<dyn HostCapProxy>>,
     compaction_policy: CompactionPolicyConfig,
     compaction_summarizer: Option<ConfiguredCompactionSummarizer>,
@@ -189,6 +191,7 @@ impl SessionCoordinatorBuilder {
             redactor: None,
             event_tx: None,
             tools: ToolRegistry::new(),
+            lazy_tool_catalog: None,
             host_caps: None,
             compaction_policy: CompactionPolicyConfig::default(),
             compaction_summarizer: None,
@@ -316,6 +319,13 @@ impl SessionCoordinatorBuilder {
 
     pub fn with_tools(mut self, tools: ToolRegistry) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Attach a [`LazyToolCatalog`] for on-demand `xd://` lazy tool resolution while preserving
+    /// full runtime approval and capability admission (`R13`).
+    pub fn with_lazy_tool_catalog(mut self, catalog: LazyToolCatalog) -> Self {
+        self.lazy_tool_catalog = Some(catalog);
         self
     }
 
@@ -597,6 +607,8 @@ impl SessionCoordinatorBuilder {
             redactor: self.redactor,
             event_tx,
             tools: self.tools,
+            lazy_tool_catalog: self.lazy_tool_catalog,
+            forced_fork_origin: None,
             host_caps,
             compaction_policy: self.compaction_policy,
             compaction_summarizer,

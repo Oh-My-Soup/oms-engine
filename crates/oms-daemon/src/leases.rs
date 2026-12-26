@@ -10,6 +10,8 @@
 //! - Two-phase session move `MoveState::{Active, Frozen}` blocking mutations AND daemon self-upgrade
 //! - Verification against `oms_kernel::LeaseState` and `oms_kernel::check_fenced_cas`!
 
+mod probe;
+
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -25,6 +27,7 @@ use oms_kernel::{
 use oms_security_runtime::project_scope::canonicalize_project_root;
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub use self::probe::SessionLeaseProbeReport;
 use crate::{error::DaemonError, state_store::DaemonStateStore};
 
 /// Maximum permitted UTF-8 byte length of a normalized lease `data_dir` scope key.

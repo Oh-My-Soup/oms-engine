@@ -1,18 +1,24 @@
-//! Portable session transfer (`session pack`, `session unpack`) and lease inspection
-//! (`session lease`) commands.
+//! Portable session transfer (`session pack`, `session unpack`, `session moved`) and
+//! non-mutating lease inspection / probing (`session lease`) commands.
+//!
+//! Enforces strict filesystem confinement via [`ConfinedRoot`] on archive inputs/outputs
+//! (rejecting `..`, symlinks, hardlinks, devices, and decompression bombs `CS-37`/`CS-48`/`CS-49`)
+//! and supports both deterministic plain `.tar` and gzip-compressed `.tar.gz` archives.
 
 use std::{
-    path::Path,
+    path::{Component, Path},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use oms_contracts::{ExecutionContextScope, LeaseEpoch, SessionId};
 use oms_daemon::{DaemonClient, SessionLeaseKey};
+use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError, validate_relative_path};
 use oms_platform_user::private;
 use oms_storage_sqlite::{
-    SessionPackReport, SessionUnpackReport, SqliteSessionStore, StoredSessionLeaseStatus,
+    SessionArchiveFormat, SessionPackReport, SessionUnpackReport, SqliteSessionStore,
+    StaleMoveMarker, StoredSessionLeaseStatus,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     AdminResult,
@@ -31,18 +37,53 @@ pub struct SessionLeaseInspectionEntry {
     pub daemon_move_state: Option<String>,
 }
 
-/// Pack a session into a verified single-file portable archive (`0600`).
+/// Non-mutating `session lease` probe summary classifying probed session IDs without taking or
+/// renewing any lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLeaseProbeSummary {
+    /// Session IDs with a live, unexpired lease held by a running engine.
+    pub held: Vec<u64>,
+    /// Session IDs confirmed free (not held and not frozen).
+    pub free: Vec<u64>,
+    /// Session IDs whose live ownership could not be determined (frozen, or no daemon queried
+    /// for an existing session).
+    pub unknown: Vec<u64>,
+    /// Subset of probed session IDs carrying a durable [`StaleMoveMarker`] in SQLite.
+    pub stale_moved: Vec<u64>,
+    /// Authoritative evaluation timestamp in Unix milliseconds.
+    pub evaluated_at_unix_ms: u64,
+}
+
+/// Pack a session into a verified single-file portable `.tar` or `.tar.gz` archive (`0600`).
+///
+/// Format is inferred from `out_path` via [`SessionArchiveFormat::from_path`] (`.tar` emits plain
+/// tar; `.tar.gz`/`.tgz`/other emit gzip-compressed tar).
 pub fn pack_session(
     data_dir: &Path,
     session_id: u64,
     out_path: &Path,
     json_output: bool,
 ) -> AdminResult<SessionPackReport> {
+    let format = SessionArchiveFormat::from_path(out_path);
+    pack_session_with_format(data_dir, session_id, out_path, format, json_output)
+}
+
+/// Pack a session into a verified single-file portable archive in explicit `format` (`.tar` or
+/// `.tar.gz`), strictly confined via [`ConfinedRoot`] so traversal, symlinked parents/targets,
+/// and non-regular output paths are rejected before writing (`CS-48`/`CS-49`).
+pub fn pack_session_with_format(
+    data_dir: &Path,
+    session_id: u64,
+    out_path: &Path,
+    format: SessionArchiveFormat,
+    json_output: bool,
+) -> AdminResult<SessionPackReport> {
     let sid = require_session_id(session_id)?;
+    verify_confined_archive_output_path(out_path)?;
     let store = SqliteSessionStore::open(data_dir.join("sessions.sqlite"))
         .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
     let report = store
-        .pack_session_to_file(sid, out_path)
+        .pack_session_to_file_with_format(sid, out_path, format)
         .map_err(|error| format!("session pack failed: {error}"))?;
 
     if json_output {
@@ -64,13 +105,15 @@ pub fn pack_session(
     Ok(report)
 }
 
-/// Verify and unpack a portable session archive into `<data_dir>/sessions.sqlite`.
+/// Verify and unpack a portable `.tar` or `.tar.gz` session archive into
+/// `<data_dir>/sessions.sqlite`, strictly confined via [`ConfinedRoot`].
 pub fn unpack_session(
     data_dir: &Path,
     archive_path: &Path,
     target_scope_override: Option<ExecutionContextScope>,
     json_output: bool,
 ) -> AdminResult<SessionUnpackReport> {
+    verify_confined_archive_input_path(archive_path)?;
     private::create_dir_all(data_dir).map_err(|error| {
         format!(
             "failed to create --data-dir `{}`: {error}",
@@ -115,6 +158,175 @@ pub fn unpack_session(
         ))?;
     }
     Ok(report)
+}
+
+/// Persist a durable [`StaleMoveMarker`] for `session_id` (`session moved --to <destination_label>`)
+/// so subsequent resumes detect the stale marker and automatically fork instead of mutating the
+/// moved lineage.
+pub fn mark_session_moved(
+    data_dir: &Path,
+    session_id: u64,
+    destination_label: &str,
+    json_output: bool,
+) -> AdminResult<StaleMoveMarker> {
+    let sid = require_session_id(session_id)?;
+    let store = SqliteSessionStore::open(data_dir.join("sessions.sqlite"))
+        .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
+    let marker = store
+        .mark_session_moved(sid, destination_label)
+        .map_err(|error| format!("session moved failed: {error}"))?;
+
+    if json_output {
+        print_json(&marker)?;
+    } else {
+        print_line(format_args!("Marked OMS session as moved:"))?;
+        print_line(format_args!("  session_id        : {}", marker.session_id))?;
+        print_line(format_args!(
+            "  destination_label : {}",
+            marker.destination_label
+        ))?;
+        print_line(format_args!(
+            "  marked_revision   : {}",
+            marker.marked_revision
+        ))?;
+    }
+    Ok(marker)
+}
+
+/// Persist a durable [`StaleMoveMarker`] after probing an optional live `oms-daemon` socket to
+/// refuse marking a session moved while another live engine holds its lease (`CS-33`).
+pub async fn mark_session_moved_checked(
+    data_dir: &Path,
+    session_id: u64,
+    destination_label: &str,
+    daemon_socket: Option<&Path>,
+    json_output: bool,
+) -> AdminResult<StaleMoveMarker> {
+    let sid = require_session_id(session_id)?;
+    if let Some(socket) = daemon_socket {
+        let mut client = DaemonClient::connect(socket).await.map_err(|error| {
+            format!(
+                "failed to connect to daemon socket `{}`: {error}",
+                socket.display()
+            )
+        })?;
+        let probe = client
+            .probe_session_leases(Some(data_dir), &[sid])
+            .await
+            .map_err(|error| format!("failed to probe daemon lease for session {sid}: {error}"))?;
+        if probe.held.contains(&sid) {
+            return Err(format!(
+                "refusing to mark session {sid} moved: another live engine currently holds its lease"
+            ));
+        }
+        if probe.unknown.contains(&sid) {
+            return Err(format!(
+                "refusing to mark session {sid} moved: daemon lease state is frozen or unknown"
+            ));
+        }
+    }
+    mark_session_moved(data_dir, session_id, destination_label, json_output)
+}
+
+/// Non-mutating `session lease` probe helper classifying `session_ids` into `held`, `free`,
+/// `unknown`, and `stale_moved` without taking or mutating any lease.
+///
+/// Fails closed if `daemon_socket` is specified and connecting or querying the daemon fails
+/// (`CS-33`). When `daemon_socket` is `None`, existing sessions cannot be proven free of a live
+/// external owner and are conservatively reported in `unknown` while missing IDs report `free`.
+pub async fn probe_session_leases(
+    data_dir: &Path,
+    session_ids: &[u64],
+    daemon_socket: Option<&Path>,
+    json_output: bool,
+) -> AdminResult<SessionLeaseProbeSummary> {
+    let mut typed_ids = Vec::with_capacity(session_ids.len());
+    for &raw_id in session_ids {
+        typed_ids.push(require_session_id(raw_id)?);
+    }
+
+    let store = SqliteSessionStore::open(data_dir.join("sessions.sqlite"))
+        .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
+    let target_ids: Vec<SessionId> = if typed_ids.is_empty() {
+        store
+            .inspect_session_leases(&[])
+            .map_err(|error| format!("failed to list stored sessions: {error}"))?
+            .into_iter()
+            .map(|row| row.session_id)
+            .collect()
+    } else {
+        typed_ids
+    };
+
+    let mut stale_moved = Vec::new();
+    for &sid in &target_ids {
+        if store
+            .load_stale_move_marker(sid)
+            .map_err(|error| {
+                format!("failed to load stale move marker for session {sid}: {error}")
+            })?
+            .is_some()
+        {
+            stale_moved.push(sid.as_u64());
+        }
+    }
+
+    let summary = if let Some(socket) = daemon_socket {
+        let mut client = DaemonClient::connect(socket).await.map_err(|error| {
+            format!(
+                "failed to connect to daemon socket `{}`: {error}",
+                socket.display()
+            )
+        })?;
+        let probe = client
+            .probe_session_leases(Some(data_dir), &target_ids)
+            .await
+            .map_err(|error| format!("failed to probe daemon session leases: {error}"))?;
+        SessionLeaseProbeSummary {
+            held: probe.held.into_iter().map(SessionId::as_u64).collect(),
+            free: probe.free.into_iter().map(SessionId::as_u64).collect(),
+            unknown: probe.unknown.into_iter().map(SessionId::as_u64).collect(),
+            stale_moved,
+            evaluated_at_unix_ms: probe.evaluated_at_unix_ms,
+        }
+    } else {
+        let mut free = Vec::new();
+        let mut unknown = Vec::new();
+        for &sid in &target_ids {
+            match store
+                .inspect_session_lease(sid)
+                .map_err(|error| format!("failed to inspect stored session {sid}: {error}"))?
+            {
+                Some(_) => unknown.push(sid.as_u64()),
+                None => free.push(sid.as_u64()),
+            }
+        }
+        SessionLeaseProbeSummary {
+            held: Vec::new(),
+            free,
+            unknown,
+            stale_moved,
+            evaluated_at_unix_ms: now_unix_ms(),
+        }
+    };
+
+    if json_output {
+        print_json(&summary)?;
+    } else {
+        for &id in &summary.held {
+            print_line(format_args!("held\t{id}"))?;
+        }
+        for &id in &summary.free {
+            print_line(format_args!("free\t{id}"))?;
+        }
+        for &id in &summary.unknown {
+            print_line(format_args!("unknown\t{id}"))?;
+        }
+        for &id in &summary.stale_moved {
+            print_line(format_args!("stale_moved\t{id}"))?;
+        }
+    }
+    Ok(summary)
 }
 
 /// Inspect stored and (optionally) live daemon lease status for `session_ids` without taking
@@ -235,6 +447,76 @@ pub async fn inspect_session_leases(
         }
     }
     Ok(entries)
+}
+
+fn verify_confined_archive_input_path(path: &Path) -> AdminResult<()> {
+    let (parent, leaf) = split_archive_path(path)?;
+    let root = ConfinedRoot::open(parent).map_err(|error| {
+        format!(
+            "refusing archive input `{}` (parent confinement check failed): {error}",
+            path.display()
+        )
+    })?;
+    let stat = root
+        .stat_entry(leaf)
+        .map_err(|error| format!("refusing archive input `{}`: {error}", path.display()))?;
+    if stat.kind != EntryKind::File {
+        return Err(format!(
+            "refusing non-regular archive input `{}` ({:?})",
+            path.display(),
+            stat.kind
+        ));
+    }
+    Ok(())
+}
+
+fn verify_confined_archive_output_path(path: &Path) -> AdminResult<()> {
+    let (parent, leaf) = split_archive_path(path)?;
+    if !parent.exists() {
+        return Ok(());
+    }
+    let root = ConfinedRoot::open(parent).map_err(|error| {
+        format!(
+            "refusing archive output `{}` (parent confinement check failed): {error}",
+            path.display()
+        )
+    })?;
+    match root.stat_entry(leaf) {
+        Ok(stat) if stat.kind == EntryKind::File => Ok(()),
+        Ok(stat) => Err(format!(
+            "refusing non-regular archive output `{}` ({:?})",
+            path.display(),
+            stat.kind
+        )),
+        Err(FsSafeError::NotFound { .. }) => Ok(()),
+        Err(error) => Err(format!(
+            "refusing archive output `{}`: {error}",
+            path.display()
+        )),
+    }
+}
+
+fn split_archive_path(path: &Path) -> AdminResult<(&Path, &str)> {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "archive path `{}` must not contain `..` traversal segments",
+            path.display()
+        ));
+    }
+    let leaf = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("invalid archive path `{}`", path.display()))?;
+    validate_relative_path(leaf)
+        .map_err(|error| format!("invalid archive filename `{}`: {error}", path.display()))?;
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    Ok((parent, leaf))
 }
 
 fn now_unix_ms() -> u64 {

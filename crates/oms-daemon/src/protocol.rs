@@ -18,6 +18,7 @@ use crate::{
     leases::{LeaseHolder, MoveState, SessionLeaseRecord},
     proc_supervisor::ProcUnitSnapshot,
     slots::{SlotGrant, SlotLaneSnapshot},
+    worker_host::{WorkerDescriptor, WorkerHealth, WorkerResponse},
 };
 
 /// Maximum permitted IPC JSON frame payload size (1 MiB), enforced BEFORE allocation.
@@ -160,6 +161,15 @@ pub enum DaemonRequest {
         old_root: String,
         new_root: String,
     },
+    WorkerList,
+    WorkerHealth {
+        worker: String,
+    },
+    WorkerDispatch {
+        worker: String,
+        worker_op: String,
+        payload: serde_json::Value,
+    },
 }
 
 /// Outbound RPC response returned by [`crate::server::DaemonServer`].
@@ -233,6 +243,11 @@ pub enum DaemonResponse {
     TranscriptWorkspaceRelocated {
         updated_count: usize,
     },
+    WorkersListed {
+        workers: Vec<WorkerDescriptor>,
+    },
+    WorkerHealth(WorkerHealth),
+    WorkerDispatched(WorkerResponse),
     Error {
         code: DaemonErrorCode,
         message: String,

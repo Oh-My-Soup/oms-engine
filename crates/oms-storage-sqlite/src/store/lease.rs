@@ -4,7 +4,10 @@ use oms_contracts::{ContractError, EngineId, LeaseEpoch, SessionHeader, SessionI
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{SqliteSessionStore, session_management::ensure_session_not_deleted_tx};
+use super::{
+    SqliteSessionStore, session_management::ensure_session_not_deleted_tx,
+    stale_move::ensure_not_stale_moved_tx,
+};
 use crate::schema::{
     MoveState, deterministic_session_uuid, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64,
 };
@@ -116,6 +119,7 @@ impl SqliteSessionStore {
                 move_state.as_str()
             )));
         }
+        ensure_not_stale_moved_tx(&tx, session_id)?;
 
         let current_epoch = i64_to_u64(current_epoch_i64, "lease_epoch")?;
         if new_lease_epoch.as_u64() <= current_epoch {
@@ -341,6 +345,10 @@ pub(super) fn check_and_bump_fence_tx(
     let observed_epoch = LeaseEpoch::new(i64_to_u64(epoch_i64, "lease_epoch")?);
     let move_state = MoveState::from_db_str(&move_state_str)?;
 
+    if require_active_move_state {
+        ensure_not_stale_moved_tx(tx, fence.session_id)?;
+    }
+
     if !require_active_move_state && !matches!(move_state, MoveState::Active | MoveState::Frozen) {
         return Err(SdkError::FenceConflict(format!(
             "fence rejected for session {}: cannot toggle 2PC move_state `{}` via set_move_state",
@@ -529,6 +537,7 @@ pub(super) fn validate_fence_readonly_tx(
     let observed_holder = EngineId::new(i64_to_u64(holder_i64, "lease_holder")?);
     let observed_epoch = LeaseEpoch::new(i64_to_u64(epoch_i64, "lease_epoch")?);
     let move_state = MoveState::from_db_str(&move_state_str)?;
+    ensure_not_stale_moved_tx(tx, fence.session_id)?;
 
     if lease_valid != 1 {
         return Err(SdkError::StaleEpoch(format!(

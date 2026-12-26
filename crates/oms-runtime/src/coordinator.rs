@@ -53,7 +53,7 @@ pub use contribution_blobs::{ContributionBlobLoader, InMemoryBlobLoader};
 pub use daemon_lease::DEFAULT_DAEMON_LEASE_TTL_MS;
 pub use events::ObserverLosses;
 pub use memory_erasure::erase_memory_scope;
-pub use recovery::{RecoveredEffect, RecoveryReport};
+pub use recovery::{RecoveredEffect, RecoveryReport, StaleMoveForkOrigin};
 pub use request_plan::seal_envelope;
 pub use retry_fallback::{
     FallbackTarget, MAX_FALLBACK_TARGETS, RetryFallbackChain, is_fallback_eligible_provider_error,

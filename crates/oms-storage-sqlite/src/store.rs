@@ -45,6 +45,7 @@ mod session_management;
 mod session_notes;
 mod session_refs;
 mod session_summaries;
+mod stale_move;
 mod store_counters;
 mod transfer;
 
@@ -86,11 +87,14 @@ pub(crate) use session_management::{
 pub(crate) use session_notes::{insert_session_note_strict_tx, load_session_notes_conn};
 pub use session_refs::{SessionRefCandidate, SessionRefError};
 pub use session_summaries::{BranchSummary, SessionSummary};
+pub use stale_move::{
+    MAX_STALE_MOVE_LABEL_BYTES, STALE_MOVE_FORK_TRIGGER, StaleMoveMarker, StaleMoveResumeOutcome,
+};
 pub(crate) use store_counters::allocate_session_id_tx;
 pub use transfer::{
     MAX_ARCHIVE_COMPRESSED_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_MEMBER_BYTES,
-    MAX_ARCHIVE_UNCOMPRESSED_BYTES, SESSION_ARCHIVE_VERSION, SessionArchiveManifest,
-    SessionPackReport, SessionUnpackReport, StoredSessionLeaseStatus,
+    MAX_ARCHIVE_UNCOMPRESSED_BYTES, SESSION_ARCHIVE_VERSION, SessionArchiveFormat,
+    SessionArchiveManifest, SessionPackReport, SessionUnpackReport, StoredSessionLeaseStatus,
 };
 
 /// Paginated session summary returned by [`SqliteSessionStore::list_sessions`].
@@ -135,7 +139,8 @@ impl SqliteSessionStore {
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(sqlite_err)?;
 

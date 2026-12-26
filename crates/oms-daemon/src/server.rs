@@ -30,6 +30,7 @@ use crate::{
     protocol::{decode_json_frame, read_ipc_frame, write_ipc_frame},
     slots::{ProviderSlotBroker, wait_until_true},
     state_store::DaemonStateStore,
+    worker_host::WorkerDispatchRouter,
 };
 
 /// Wait after a failed accept. Without free file descriptors every attempt fails at once.
@@ -44,6 +45,7 @@ pub struct DaemonServices {
     pub proc_units: Arc<ProcUnitSupervisor>,
     pub mutexes: Arc<MutexRegistry>,
     pub transcripts: Arc<TranscriptBroker>,
+    pub workers: Arc<WorkerDispatchRouter>,
 }
 
 impl Default for DaemonServices {
@@ -61,6 +63,7 @@ impl DaemonServices {
             proc_units: Arc::new(ProcUnitSupervisor::new()),
             mutexes: Arc::new(MutexRegistry::new()),
             transcripts: Arc::new(TranscriptBroker::new()),
+            workers: Arc::new(WorkerDispatchRouter::new()),
         }
     }
 
@@ -83,6 +86,7 @@ impl DaemonServices {
             proc_units: Arc::new(ProcUnitSupervisor::new()),
             mutexes: Arc::new(MutexRegistry::new()),
             transcripts: Arc::new(TranscriptBroker::new()),
+            workers: Arc::new(WorkerDispatchRouter::new()),
         }
     }
 
@@ -107,6 +111,7 @@ impl DaemonServices {
             proc_units: Arc::new(ProcUnitSupervisor::new()),
             mutexes,
             transcripts,
+            workers: Arc::new(WorkerDispatchRouter::new()),
         })
     }
 
@@ -119,6 +124,12 @@ impl DaemonServices {
     /// Attach a custom [`ProcUnitSupervisor`] (for example with a dedicated rotating log root).
     pub fn with_proc_supervisor(mut self, supervisor: Arc<ProcUnitSupervisor>) -> Self {
         self.proc_units = supervisor;
+        self
+    }
+
+    /// Attach a custom [`WorkerDispatchRouter`] hosting pluggable daemon worker modules.
+    pub fn with_workers(mut self, workers: Arc<WorkerDispatchRouter>) -> Self {
+        self.workers = workers;
         self
     }
 }
@@ -304,6 +315,7 @@ impl DaemonServer {
             })
             .await;
             conn_tasks.shutdown().await;
+            let _workers_stopped = self.services.workers.shutdown().await;
             self.services.proc_units.stop_all().await;
             let _sent = closed_tx.send(true);
         });

@@ -30,6 +30,7 @@ pub mod kernel_bridge;
 pub mod receipt_contributions;
 mod replay_payloads;
 pub mod tool_host;
+pub mod xdev;
 
 pub use coordinator::{
     ActiveRunHandle, ApprovalPolicyConfig, AutoApproveTrustedChannel, CheckpointRecord,
@@ -45,10 +46,10 @@ pub use coordinator::{
     ProviderCompactionStrategy, ProviderCompactionSummarizer, ProviderSummaryDispatch,
     RecoveredEffect, RecoveryReport, RetryFallbackChain, RewindResult, SessionApprovalMemory,
     SessionCoordinator, SessionCoordinatorBuilder, SessionCoordinatorConfig, SessionNotesStore,
-    SpeculativeCompactionHandle, SpeculativeFence, SummaryTokenBudget, TurnRecoveryPolicy,
-    TurnRecoveryTrigger, TurnSummary, UserMessageState, compute_capability_fingerprint,
-    erase_memory_scope, is_context_overflow_error, is_fallback_eligible_provider_error,
-    is_retryable_provider_error, seal_envelope,
+    SpeculativeCompactionHandle, SpeculativeFence, StaleMoveForkOrigin, SummaryTokenBudget,
+    TurnRecoveryPolicy, TurnRecoveryTrigger, TurnSummary, UserMessageState,
+    compute_capability_fingerprint, erase_memory_scope, is_context_overflow_error,
+    is_fallback_eligible_provider_error, is_retryable_provider_error, seal_envelope,
 };
 pub use error::{CrashFaultPoint, RuntimeError};
 pub use kernel_bridge::{
@@ -71,4 +72,9 @@ pub use replay_payloads::SqliteReplayPayloadStore;
 pub use tool_host::{
     ConfinedRpcToolHandle, LoadedStoreModule, ModuleGrant, RegisteredTool, ToolBackend, ToolHost,
     ToolRegistry,
+};
+pub use xdev::{
+    LazyToolCatalog, LazyToolEntry, MAX_LAZY_CATALOG_ENTRIES, MAX_LAZY_SUMMARY_BYTES,
+    MAX_XDEV_SEGMENT_BYTES, MAX_XDEV_URI_BYTES, MountMode, ResolvedLazyTool, XDEV_SCHEME_PREFIX,
+    XdevDispatchOutcome, XdevDispatcher, XdevError, XdevUri, resolve_lazy_tool,
 };

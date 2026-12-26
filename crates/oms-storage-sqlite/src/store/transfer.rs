@@ -1,34 +1,31 @@
-//! Portable single-file session archive transfer (`pack` / `unpack`) and lease status
-//! inspection (`lease`).
+//! Portable single-file session archive transfer (`pack` / `unpack`, both `.tar` and `.tar.gz`)
+//! and lease status inspection (`lease`).
 //!
-//! Archive format (gzip-compressed deterministic tar):
+//! Archive format (deterministic plain `.tar` or gzip-compressed `.tar.gz`):
 //! - `manifest.json` — SHA-256 manifest covering `session.jsonl` and every `blobs/<sha256>`
 //! - `session.jsonl` — lossless OMS v2 JSONL v4 export
 //! - `blobs/<sha256>` — every scoped blob referenced by the session
 //!
 //! Enforces strict bounded decompression (`CS-37`) via `Read::take(limit + 1)` on both the
-//! decompressed tar stream AND each member, cross-checks `manifest.json`, `session.jsonl`, and
-//! `blobs/<sha256>` byte-for-byte before touching SQLite, and reads archive files through
-//! [`ConfinedRoot`] without symlink TOCTOU (`CS-48`).
+//! decompressed tar stream AND each member, rejects symlinks, hardlinks, devices, sparse files,
+//! traversal, and absolute paths (`CS-48`/`CS-49`), cross-checks `manifest.json`, `session.jsonl`,
+//! and `blobs/<sha256>` byte-for-byte before touching SQLite, and reads/writes archive files
+//! through [`oms_platform_fs_safe::ConfinedRoot`] without symlink TOCTOU.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{self, Cursor, Read, Write},
-    path::Path,
-};
+mod archive_io;
 
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
-use oms_contracts::{
-    ContentDigest, EngineId, ExecutionContextScope, LeaseEpoch, SessionHeader, SessionId,
-};
-use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
-use oms_platform_user::private;
+use std::{collections::BTreeMap, path::Path};
+
+use oms_contracts::{EngineId, ExecutionContextScope, LeaseEpoch, SessionHeader, SessionId};
 use oms_sdk::SdkError;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use tar::{Archive, Builder, EntryType, Header};
 
+pub use self::archive_io::SessionArchiveFormat;
+use self::archive_io::{
+    decode_archive_to_tar_bounded, encode_session_archive, parse_and_verify_tar_archive,
+    read_archive_file_confined, write_archive_file_confined,
+};
 use super::SqliteSessionStore;
 use crate::{
     jsonl_migration::{ParsedV4Document, UsedSessionId, parse_and_validate_v4_with_external_blobs},
@@ -53,9 +50,9 @@ pub const MAX_ARCHIVE_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum tar entries permitted in one session archive (`CS-37`).
 pub const MAX_ARCHIVE_ENTRIES: usize = 4_096;
 
-const MANIFEST_MEMBER: &str = "manifest.json";
-const SESSION_JSONL_MEMBER: &str = "session.jsonl";
-const BLOBS_PREFIX: &str = "blobs/";
+pub(super) const MANIFEST_MEMBER: &str = "manifest.json";
+pub(super) const SESSION_JSONL_MEMBER: &str = "session.jsonl";
+pub(super) const BLOBS_PREFIX: &str = "blobs/";
 
 /// Verified SHA-256 manifest stored as `manifest.json` inside a portable session archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,8 +124,18 @@ impl SqliteSessionStore {
         &self,
         session_id: SessionId,
     ) -> Result<(Vec<u8>, SessionPackReport), SdkError> {
-        self.pack_session_archive_with_limits(
+        self.pack_session_archive_with_format(session_id, SessionArchiveFormat::TarGz)
+    }
+
+    /// Pack `session_id` into a verified portable single-file `.tar` or `.tar.gz` archive.
+    pub fn pack_session_archive_with_format(
+        &self,
+        session_id: SessionId,
+        format: SessionArchiveFormat,
+    ) -> Result<(Vec<u8>, SessionPackReport), SdkError> {
+        self.pack_session_archive_with_format_and_limits(
             session_id,
+            format,
             MAX_ARCHIVE_ENTRIES,
             MAX_ARCHIVE_MEMBER_BYTES,
             MAX_ARCHIVE_UNCOMPRESSED_BYTES,
@@ -136,11 +143,32 @@ impl SqliteSessionStore {
         )
     }
 
-    /// Pack `session_id` with explicit archive safety bounds (each capped at the corresponding
-    /// hard `MAX_ARCHIVE_*` constant) enforced fail-closed before and during tar/gzip emission.
+    /// Pack `session_id` into a `.tar.gz` archive with explicit archive safety bounds (each capped
+    /// at the corresponding hard `MAX_ARCHIVE_*` constant) enforced fail-closed before and during
+    /// tar/gzip emission.
     pub fn pack_session_archive_with_limits(
         &self,
         session_id: SessionId,
+        max_entries: usize,
+        max_member_bytes: u64,
+        max_uncompressed_bytes: u64,
+        max_compressed_bytes: usize,
+    ) -> Result<(Vec<u8>, SessionPackReport), SdkError> {
+        self.pack_session_archive_with_format_and_limits(
+            session_id,
+            SessionArchiveFormat::TarGz,
+            max_entries,
+            max_member_bytes,
+            max_uncompressed_bytes,
+            max_compressed_bytes,
+        )
+    }
+
+    /// Pack `session_id` in `format` (`.tar` or `.tar.gz`) with explicit safety bounds.
+    pub fn pack_session_archive_with_format_and_limits(
+        &self,
+        session_id: SessionId,
+        format: SessionArchiveFormat,
         max_entries: usize,
         max_member_bytes: u64,
         max_uncompressed_bytes: u64,
@@ -220,94 +248,59 @@ impl SqliteSessionStore {
         }
         let manifest_sha256 = compute_sha256_hex(&manifest_bytes);
 
-        let compressed_limit_u64 =
-            u64::try_from(effective_max_compressed_bytes).unwrap_or(u64::MAX);
-        let gz_sink = BoundedCountingWriter::new(
-            Vec::new(),
-            compressed_limit_u64,
-            "compressed session archive",
-        );
-        let mut gz_encoder = GzEncoder::new(gz_sink, Compression::default());
-        {
-            let mut tar_sink = BoundedCountingWriter::new(
-                &mut gz_encoder,
-                effective_max_uncompressed_bytes,
-                "uncompressed session archive tar stream",
-            );
-            let mut tar_builder = Builder::new(&mut tar_sink);
-            append_tar_member(&mut tar_builder, MANIFEST_MEMBER, &manifest_bytes)?;
-            append_tar_member(&mut tar_builder, SESSION_JSONL_MEMBER, jsonl_bytes)?;
-            for (sha_hex, bytes) in &snapshot.blobs {
-                let member_path = format!("{BLOBS_PREFIX}{sha_hex}");
-                append_tar_member(&mut tar_builder, &member_path, bytes)?;
-            }
-            tar_builder
-                .finish()
-                .map_err(|error| map_pack_io_err("finalize session tar archive", &error))?;
-            drop(tar_builder);
-            tar_sink
-                .flush()
-                .map_err(|error| map_pack_io_err("flush session tar archive", &error))?;
-        }
-        let compressed = gz_encoder
-            .finish()
-            .map_err(|error| map_pack_io_err("finalize gzip session archive", &error))?
-            .into_inner();
-        if compressed.len() > effective_max_compressed_bytes {
-            return Err(SdkError::InvalidArgument(format!(
-                "compressed session archive size {} exceeds limit {effective_max_compressed_bytes}",
-                compressed.len()
-            )));
-        }
+        let encoded = encode_session_archive(
+            format,
+            &manifest_bytes,
+            jsonl_bytes,
+            &snapshot.blobs,
+            effective_max_uncompressed_bytes,
+            effective_max_compressed_bytes,
+        )?;
 
         let report = SessionPackReport {
             session_id,
             session_uuid: snapshot.session_uuid,
-            compressed_bytes: compressed.len(),
+            compressed_bytes: encoded.len(),
             uncompressed_bytes: total_uncompressed_bytes,
             blob_count: snapshot.blobs.len(),
             manifest_sha256,
             jsonl_v4_sha256,
         };
-        Ok((compressed, report))
+        Ok((encoded, report))
     }
 
     /// Pack `session_id` and atomically write the verified archive to `out_path` with `0600`
-    /// permissions (rejecting symlinks).
+    /// permissions, strictly confined via [`oms_platform_fs_safe::ConfinedRoot`] (rejecting
+    /// symlinks, traversal, directories, and special files).
+    ///
+    /// Format is inferred from `out_path` via [`SessionArchiveFormat::from_path`] (`.tar` emits
+    /// plain tar; `.tar.gz`/`.tgz`/other emit gzip-compressed tar).
     pub fn pack_session_to_file(
         &self,
         session_id: SessionId,
         out_path: &Path,
     ) -> Result<SessionPackReport, SdkError> {
-        if fs::symlink_metadata(out_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(SdkError::CapabilityDenied(format!(
-                "refusing to write session archive to symlink `{}`",
-                out_path.display()
-            )));
-        }
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                private::create_dir_all(parent).map_err(|error| {
-                    SdkError::Internal(format!(
-                        "failed to create archive parent directory `{}`: {error}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
-        let (bytes, report) = self.pack_session_archive(session_id)?;
-        private::replace_file(out_path, &bytes).map_err(|error| {
-            SdkError::Internal(format!(
-                "failed to atomically write session archive `{}`: {error}",
-                out_path.display()
-            ))
-        })?;
+        let format = SessionArchiveFormat::from_path(out_path);
+        self.pack_session_to_file_with_format(session_id, out_path, format)
+    }
+
+    /// Pack `session_id` in explicit `format` (`.tar` or `.tar.gz`) and atomically write the
+    /// verified archive to `out_path` with `0600` permissions via `ConfinedRoot` validation.
+    pub fn pack_session_to_file_with_format(
+        &self,
+        session_id: SessionId,
+        out_path: &Path,
+        format: SessionArchiveFormat,
+    ) -> Result<SessionPackReport, SdkError> {
+        let (bytes, report) = self.pack_session_archive_with_format(session_id, format)?;
+        write_archive_file_confined(out_path, &bytes)?;
         Ok(report)
     }
 
-    /// Verify and unpack a portable single-file session archive into this SQLite store with
-    /// strict bounded decompression (`CS-37`), full manifest-vs-JSONL-vs-blob cross-verification,
-    /// and a single atomic `BEGIN IMMEDIATE` transaction (never modifying other tenants' blobs).
+    /// Verify and unpack a portable single-file `.tar` or `.tar.gz` session archive into this
+    /// SQLite store with strict bounded decompression (`CS-37`), full manifest-vs-JSONL-vs-blob
+    /// cross-verification, and a single atomic `BEGIN IMMEDIATE` transaction (never modifying
+    /// other tenants' blobs).
     ///
     /// If this database has used the session ID already, the session gets the next free one, and
     /// everything that was made from the old ID changes with it. Fails if this database still has
@@ -328,8 +321,8 @@ impl SqliteSessionStore {
         )
     }
 
-    /// Unpack a session archive with an explicit uncompressed byte ceiling (capped at
-    /// [`MAX_ARCHIVE_UNCOMPRESSED_BYTES`], useful for bounded decompression verification).
+    /// Unpack a `.tar` or `.tar.gz` session archive with an explicit uncompressed byte ceiling
+    /// (capped at [`MAX_ARCHIVE_UNCOMPRESSED_BYTES`]).
     pub fn unpack_session_archive_with_limit(
         &self,
         archive_bytes: &[u8],
@@ -351,7 +344,7 @@ impl SqliteSessionStore {
         }
 
         let effective_limit = max_uncompressed_bytes.min(MAX_ARCHIVE_UNCOMPRESSED_BYTES);
-        let tar_bytes = decompress_gzip_bounded(archive_bytes, effective_limit)?;
+        let tar_bytes = decode_archive_to_tar_bounded(archive_bytes, effective_limit)?;
         let extracted = parse_and_verify_tar_archive(&tar_bytes)?;
         let validated_uuid = validate_session_uuid(&extracted.manifest.session_uuid)?;
 
@@ -381,8 +374,9 @@ impl SqliteSessionStore {
         })
     }
 
-    /// Read and unpack a portable session archive file from disk via [`ConfinedRoot`] bounded
-    /// regular-file reading (zero symlink TOCTOU, bounded read `CS-37`/`CS-48`).
+    /// Read and unpack a portable `.tar` or `.tar.gz` session archive file from disk via
+    /// [`oms_platform_fs_safe::ConfinedRoot`] bounded regular-file reading (zero symlink TOCTOU,
+    /// bounded read `CS-37`/`CS-48`).
     pub fn unpack_session_from_file(
         &self,
         archive_path: &Path,
@@ -482,62 +476,6 @@ impl SqliteSessionStore {
     }
 }
 
-struct ExtractedArchive {
-    manifest: SessionArchiveManifest,
-    jsonl_v4: String,
-    blobs: BTreeMap<String, Vec<u8>>,
-}
-
-fn read_archive_file_confined(archive_path: &Path) -> Result<Vec<u8>, SdkError> {
-    let file_name = archive_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            SdkError::InvalidArgument(format!(
-                "invalid session archive file path `{}`",
-                archive_path.display()
-            ))
-        })?;
-    let parent = match archive_path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let root = ConfinedRoot::open(parent).map_err(|error| map_fs_safe_err(archive_path, error))?;
-    let bounded = root
-        .read_file_bounded(file_name, MAX_ARCHIVE_COMPRESSED_BYTES)
-        .map_err(|error| map_fs_safe_err(archive_path, error))?;
-    if bounded.truncated {
-        return Err(SdkError::InvalidArgument(format!(
-            "session archive `{}` exceeds compressed size limit {MAX_ARCHIVE_COMPRESSED_BYTES}",
-            archive_path.display()
-        )));
-    }
-    Ok(bounded.bytes)
-}
-
-fn map_fs_safe_err(archive_path: &Path, error: FsSafeError) -> SdkError {
-    match error {
-        FsSafeError::SymlinkBlocked { .. } => SdkError::CapabilityDenied(format!(
-            "refusing to unpack symlinked session archive `{}`",
-            archive_path.display()
-        )),
-        FsSafeError::NotFound { .. } => SdkError::NotFound(format!(
-            "session archive `{}` not found",
-            archive_path.display()
-        )),
-        FsSafeError::NotARegularFile { .. } | FsSafeError::InvalidPath { .. } => {
-            SdkError::InvalidArgument(format!(
-                "session archive `{}` is not a valid regular file: {error}",
-                archive_path.display()
-            ))
-        }
-        other => SdkError::Internal(format!(
-            "failed to read session archive `{}`: {other}",
-            archive_path.display()
-        )),
-    }
-}
-
 fn verify_manifest_matches_parsed_v4(
     manifest: &SessionArchiveManifest,
     parsed: &ParsedV4Document,
@@ -601,257 +539,6 @@ fn verify_manifest_matches_parsed_v4(
                 "inline session.jsonl bytes for blob `{sha_hex}` do not match `blobs/{sha_hex}`"
             )));
         }
-    }
-    Ok(())
-}
-
-struct BoundedCountingWriter<W> {
-    inner: W,
-    written: u64,
-    limit: u64,
-    label: &'static str,
-}
-
-impl<W> BoundedCountingWriter<W> {
-    const fn new(inner: W, limit: u64, label: &'static str) -> Self {
-        Self {
-            inner,
-            written: 0,
-            limit,
-            label,
-        }
-    }
-
-    fn into_inner(self) -> W {
-        self.inner
-    }
-}
-
-impl<W: Write> Write for BoundedCountingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        if self.written.saturating_add(len) > self.limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{} exceeds safety limit of {} bytes",
-                    self.label, self.limit
-                ),
-            ));
-        }
-        let wrote = self.inner.write(buf)?;
-        self.written = self
-            .written
-            .saturating_add(u64::try_from(wrote).unwrap_or(u64::MAX));
-        Ok(wrote)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-fn map_pack_io_err(context: &str, error: &io::Error) -> SdkError {
-    if error.kind() == io::ErrorKind::InvalidData {
-        SdkError::InvalidArgument(error.to_string())
-    } else {
-        SdkError::Internal(format!("failed to {context}: {error}"))
-    }
-}
-
-fn append_tar_member<W: Write>(
-    builder: &mut Builder<W>,
-    path: &str,
-    bytes: &[u8],
-) -> Result<(), SdkError> {
-    let mut header = Header::new_gnu();
-    header.set_entry_type(EntryType::Regular);
-    header.set_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-    header.set_mode(0o600);
-    header.set_mtime(0);
-    header.set_cksum();
-    builder
-        .append_data(&mut header, path, bytes)
-        .map_err(|error| map_pack_io_err(&format!("write tar entry `{path}`"), &error))
-}
-
-fn decompress_gzip_bounded(compressed: &[u8], max_bytes: u64) -> Result<Vec<u8>, SdkError> {
-    let read_cap = max_bytes.saturating_add(1);
-    let decoder = GzDecoder::new(Cursor::new(compressed));
-    let mut limited = decoder.take(read_cap);
-    let mut out = Vec::new();
-    limited.read_to_end(&mut out).map_err(|error| {
-        SdkError::InvalidArgument(format!("corrupt gzip session archive: {error}"))
-    })?;
-    let actual_len = u64::try_from(out.len()).unwrap_or(u64::MAX);
-    if actual_len > max_bytes {
-        return Err(SdkError::InvalidArgument(format!(
-            "decompressed session archive exceeds safety limit of {max_bytes} bytes"
-        )));
-    }
-    Ok(out)
-}
-
-fn parse_and_verify_tar_archive(tar_bytes: &[u8]) -> Result<ExtractedArchive, SdkError> {
-    let mut archive = Archive::new(Cursor::new(tar_bytes));
-    let entries = archive.entries().map_err(|error| {
-        SdkError::InvalidArgument(format!("corrupt tar archive stream: {error}"))
-    })?;
-
-    let mut seen_paths = BTreeSet::new();
-    let mut manifest_bytes: Option<Vec<u8>> = None;
-    let mut jsonl_bytes: Option<Vec<u8>> = None;
-    let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut entry_count = 0usize;
-
-    for entry_result in entries {
-        entry_count = entry_count.saturating_add(1);
-        if entry_count > MAX_ARCHIVE_ENTRIES {
-            return Err(SdkError::InvalidArgument(format!(
-                "session archive exceeds maximum entry count ({MAX_ARCHIVE_ENTRIES})"
-            )));
-        }
-        let entry = entry_result.map_err(|error| {
-            SdkError::InvalidArgument(format!("corrupt tar member header: {error}"))
-        })?;
-        let entry_type = entry.header().entry_type();
-        if !entry_type.is_file() {
-            return Err(SdkError::InvalidArgument(format!(
-                "session archive contains disallowed non-regular tar entry type `{entry_type:?}`"
-            )));
-        }
-        let raw_path = entry.path().map_err(|error| {
-            SdkError::InvalidArgument(format!("invalid tar member path: {error}"))
-        })?;
-        let member_path = raw_path
-            .to_str()
-            .ok_or_else(|| SdkError::InvalidArgument("non-UTF-8 tar member path".to_owned()))?
-            .to_owned();
-        validate_archive_member_path(&member_path)?;
-        if !seen_paths.insert(member_path.clone()) {
-            return Err(SdkError::InvalidArgument(format!(
-                "duplicate member `{member_path}` in session archive"
-            )));
-        }
-
-        let declared_size = entry.header().size().map_err(|error| {
-            SdkError::InvalidArgument(format!("invalid size header for `{member_path}`: {error}"))
-        })?;
-        if declared_size > MAX_ARCHIVE_MEMBER_BYTES {
-            return Err(SdkError::InvalidArgument(format!(
-                "archive member `{member_path}` size {declared_size} exceeds limit {MAX_ARCHIVE_MEMBER_BYTES}"
-            )));
-        }
-
-        let mut buf = Vec::new();
-        let read_cap = MAX_ARCHIVE_MEMBER_BYTES.saturating_add(1);
-        entry
-            .take(read_cap)
-            .read_to_end(&mut buf)
-            .map_err(|error| {
-                SdkError::InvalidArgument(format!("failed reading member `{member_path}`: {error}"))
-            })?;
-        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > MAX_ARCHIVE_MEMBER_BYTES {
-            return Err(SdkError::InvalidArgument(format!(
-                "archive member `{member_path}` exceeded size limit {MAX_ARCHIVE_MEMBER_BYTES}"
-            )));
-        }
-
-        if member_path == MANIFEST_MEMBER {
-            manifest_bytes = Some(buf);
-        } else if member_path == SESSION_JSONL_MEMBER {
-            jsonl_bytes = Some(buf);
-        } else if let Some(sha_hex) = member_path.strip_prefix(BLOBS_PREFIX) {
-            let validated_digest = ContentDigest::from_hex(sha_hex)?;
-            let actual_hex = compute_sha256_hex(&buf);
-            if actual_hex != validated_digest.as_hex() {
-                return Err(SdkError::InvalidArgument(format!(
-                    "blob member `{member_path}` SHA-256 mismatch: computed {actual_hex}"
-                )));
-            }
-            blobs.insert(validated_digest.as_hex().to_owned(), buf);
-        } else {
-            return Err(SdkError::InvalidArgument(format!(
-                "unexpected member `{member_path}` in session archive"
-            )));
-        }
-    }
-
-    let raw_manifest = manifest_bytes.ok_or_else(|| {
-        SdkError::InvalidArgument("session archive is missing `manifest.json`".to_owned())
-    })?;
-    let manifest: SessionArchiveManifest =
-        serde_json::from_slice(&raw_manifest).map_err(|error| {
-            SdkError::InvalidArgument(format!(
-                "invalid `manifest.json` in session archive: {error}"
-            ))
-        })?;
-    if manifest.archive_version != SESSION_ARCHIVE_VERSION {
-        return Err(SdkError::InvalidArgument(format!(
-            "unsupported session archive version {} (expected {SESSION_ARCHIVE_VERSION})",
-            manifest.archive_version
-        )));
-    }
-
-    let raw_jsonl = jsonl_bytes.ok_or_else(|| {
-        SdkError::InvalidArgument("session archive is missing `session.jsonl`".to_owned())
-    })?;
-    let actual_jsonl_sha = compute_sha256_hex(&raw_jsonl);
-    if actual_jsonl_sha != manifest.jsonl_v4_sha256 {
-        return Err(SdkError::InvalidArgument(format!(
-            "`session.jsonl` SHA-256 mismatch: manifest recorded {}, archive contains {actual_jsonl_sha}",
-            manifest.jsonl_v4_sha256
-        )));
-    }
-    if u64::try_from(raw_jsonl.len()).unwrap_or(u64::MAX) != manifest.jsonl_v4_bytes {
-        return Err(SdkError::InvalidArgument(
-            "`session.jsonl` byte length does not match manifest".to_owned(),
-        ));
-    }
-
-    if blobs.len() != manifest.blob_digests.len() {
-        return Err(SdkError::InvalidArgument(format!(
-            "archive blob count ({}) does not match manifest ({})",
-            blobs.len(),
-            manifest.blob_digests.len()
-        )));
-    }
-    for (expected_hex, &expected_len) in &manifest.blob_digests {
-        let Some(blob_bytes) = blobs.get(expected_hex) else {
-            return Err(SdkError::InvalidArgument(format!(
-                "manifest blob `blobs/{expected_hex}` is missing from archive"
-            )));
-        };
-        if u64::try_from(blob_bytes.len()).unwrap_or(u64::MAX) != expected_len {
-            return Err(SdkError::InvalidArgument(format!(
-                "blob `blobs/{expected_hex}` byte length does not match manifest"
-            )));
-        }
-    }
-
-    let jsonl_v4 = String::from_utf8(raw_jsonl).map_err(|error| {
-        SdkError::InvalidArgument(format!("`session.jsonl` is not valid UTF-8: {error}"))
-    })?;
-    Ok(ExtractedArchive {
-        manifest,
-        jsonl_v4,
-        blobs,
-    })
-}
-
-fn validate_archive_member_path(path: &str) -> Result<(), SdkError> {
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.starts_with('\\')
-        || path.contains('\\')
-        || path.contains('\0')
-        || path
-            .split('/')
-            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-    {
-        return Err(SdkError::InvalidArgument(format!(
-            "unsafe session archive member path `{path}` rejected"
-        )));
     }
     Ok(())
 }

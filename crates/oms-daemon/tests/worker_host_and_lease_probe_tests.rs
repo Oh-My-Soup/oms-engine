@@ -1,0 +1,460 @@
+//! Integration tests for `oms-daemon`'s pluggable `DaemonWorkerModule` / `WorkerDispatchRouter`
+//! and non-mutating `session lease` probe helper.
+
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::let_underscore_must_use,
+    reason = "integration tests"
+)]
+
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{EngineId, SessionId};
+use oms_daemon::{
+    DaemonClient, DaemonServer, DaemonServices, DaemonWorkerModule, LeaseHolder,
+    WorkerDispatchRouter, WorkerHealth, WorkerHealthStatus, WorkerHostError, WorkerRequest,
+    WorkerResponse, WorkerRouterConfig,
+};
+use serde_json::{Value, json};
+use tokio::sync::{Barrier, Notify};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+        let _clean = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _removed = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct MockWorker {
+    name: &'static str,
+    ops: &'static [&'static str],
+    active: AtomicUsize,
+    peak_active: AtomicUsize,
+    calls: AtomicUsize,
+    shutdown_called: AtomicBool,
+    gate: Option<Arc<Notify>>,
+    entered: Option<Arc<Notify>>,
+    barrier: Option<Arc<Barrier>>,
+    sleep_for: Option<Duration>,
+    oversized_response: bool,
+}
+
+impl MockWorker {
+    fn new(name: &'static str, ops: &'static [&'static str]) -> Self {
+        Self {
+            name,
+            ops,
+            active: AtomicUsize::new(0),
+            peak_active: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            shutdown_called: AtomicBool::new(false),
+            gate: None,
+            entered: None,
+            barrier: None,
+            sleep_for: None,
+            oversized_response: false,
+        }
+    }
+}
+
+#[async_trait]
+impl DaemonWorkerModule for MockWorker {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn supported_ops(&self) -> &[&str] {
+        self.ops
+    }
+
+    async fn handle_request(&self, req: WorkerRequest) -> Result<WorkerResponse, WorkerHostError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let now_active = self.active.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let mut current_peak = self.peak_active.load(Ordering::SeqCst);
+        while now_active > current_peak {
+            match self.peak_active.compare_exchange(
+                current_peak,
+                now_active,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current_peak = observed,
+            }
+        }
+
+        if let Some(entered) = &self.entered {
+            entered.notify_waiters();
+        }
+        if let Some(barrier) = &self.barrier {
+            barrier.wait().await;
+        }
+        if let Some(gate) = &self.gate {
+            gate.notified().await;
+        }
+        if let Some(delay) = self.sleep_for {
+            tokio::time::sleep(delay).await;
+        }
+
+        self.active.fetch_sub(1, Ordering::SeqCst);
+
+        let payload: Value = if self.oversized_response {
+            json!({ "blob": "x".repeat(2_048) })
+        } else {
+            json!({
+                "echo": req.payload,
+                "request_id": req.request_id,
+            })
+        };
+        Ok(WorkerResponse {
+            worker: req.worker,
+            op: req.op,
+            payload,
+        })
+    }
+
+    async fn health(&self) -> WorkerHealth {
+        WorkerHealth {
+            worker: self.name.to_owned(),
+            status: WorkerHealthStatus::Healthy,
+            message: Some("ready".to_owned()),
+            supported_ops: self.ops.iter().map(|op| (*op).to_owned()).collect(),
+        }
+    }
+
+    async fn shutdown(&self) -> Result<(), WorkerHostError> {
+        self.shutdown_called.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn worker_router_enforces_deduplication_and_rejects_unknown_workers_and_ops() {
+    let router = WorkerDispatchRouter::new();
+    let worker = Arc::new(MockWorker::new("lsp", &["hover", "definition"]));
+
+    let desc = router.register(worker.clone()).unwrap();
+    assert_eq!(desc.name, "lsp");
+    assert_eq!(desc.supported_ops, vec!["definition", "hover"]);
+
+    // Duplicate worker registration fails closed.
+    assert!(matches!(
+        router.register(worker.clone()),
+        Err(WorkerHostError::DuplicateWorker { .. })
+    ));
+
+    // Duplicate op inside a worker fails closed.
+    let dup_op_worker = Arc::new(MockWorker::new("dup-ops", &["ping", "ping"]));
+    assert!(matches!(
+        router.register(dup_op_worker),
+        Err(WorkerHostError::DuplicateOp { .. })
+    ));
+
+    // Empty supported ops fails closed.
+    let empty_ops_worker = Arc::new(MockWorker::new("empty-ops", &[]));
+    assert!(matches!(
+        router.register(empty_ops_worker),
+        Err(WorkerHostError::EmptySupportedOps { .. })
+    ));
+
+    // Invalid worker / op names fail closed.
+    for bad_name in ["", "BadCaps", "../escape", "has space"] {
+        let bad = Arc::new(MockWorker::new(bad_name, &["ok"]));
+        assert!(matches!(
+            router.register(bad),
+            Err(WorkerHostError::InvalidWorkerName { .. })
+        ));
+    }
+    for bad_ops in [&[""][..], &["BadOp"][..], &["../op"][..], &["op space"][..]] {
+        let bad = Arc::new(MockWorker::new("good-worker", bad_ops));
+        assert!(matches!(
+            router.register(bad),
+            Err(WorkerHostError::InvalidOpName { .. })
+        ));
+    }
+
+    // Valid dispatch succeeds.
+    let reply = router
+        .dispatch("lsp", "hover", json!({ "line": 42 }))
+        .await
+        .unwrap();
+    assert_eq!(reply.worker, "lsp");
+    assert_eq!(reply.op, "hover");
+    assert_eq!(
+        reply.payload.pointer("/echo/line").and_then(Value::as_i64),
+        Some(42)
+    );
+
+    // Unknown worker and unknown op fail closed without touching the worker.
+    assert!(matches!(
+        router.dispatch("unknown-worker", "hover", json!({})).await,
+        Err(WorkerHostError::UnknownWorker { .. })
+    ));
+    assert!(matches!(
+        router.dispatch("lsp", "unsupported-op", json!({})).await,
+        Err(WorkerHostError::UnknownOp { .. })
+    ));
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn worker_router_enforces_payload_bounds_concurrency_semaphore_and_request_timeout() {
+    let config = WorkerRouterConfig {
+        max_payload_bytes: 256,
+        max_concurrent_requests: 2,
+        request_timeout: Duration::from_millis(120),
+        shutdown_drain_timeout: Duration::from_secs(2),
+        fail_fast_when_overloaded: true,
+    };
+    let router = Arc::new(WorkerDispatchRouter::with_config(config).unwrap());
+
+    // 1. Oversized request payload rejected before calling worker.
+    let mut big_resp_worker = MockWorker::new("big-resp", &["echo"]);
+    big_resp_worker.oversized_response = true;
+    let big_resp_worker = Arc::new(big_resp_worker);
+    router.register(big_resp_worker.clone()).unwrap();
+
+    let huge_payload = json!({ "data": "a".repeat(1_024) });
+    assert!(matches!(
+        router.dispatch("big-resp", "echo", huge_payload).await,
+        Err(WorkerHostError::PayloadTooLarge { .. })
+    ));
+    assert_eq!(big_resp_worker.calls.load(Ordering::SeqCst), 0);
+
+    // 2. Oversized response payload rejected fail-closed.
+    assert!(matches!(
+        router.dispatch("big-resp", "echo", json!({})).await,
+        Err(WorkerHostError::ResponseTooLarge { .. })
+    ));
+
+    // 3. Concurrency semaphore caps in-flight requests at 2 and rejects 3rd under fail_fast.
+    let gate = Arc::new(Notify::new());
+    let entered = Arc::new(Notify::new());
+    let mut gated_worker = MockWorker::new("gated", &["hold"]);
+    gated_worker.gate = Some(Arc::clone(&gate));
+    gated_worker.entered = Some(Arc::clone(&entered));
+    let gated_worker = Arc::new(gated_worker);
+    router.register(gated_worker.clone()).unwrap();
+
+    let r1 = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.dispatch("gated", "hold", json!({})).await })
+    };
+    let r2 = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.dispatch("gated", "hold", json!({})).await })
+    };
+
+    // Wait until both permits are actively held.
+    while router.in_flight_count() < 2 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(matches!(
+        router.dispatch("gated", "hold", json!({})).await,
+        Err(WorkerHostError::Overloaded { max_concurrent: 2 })
+    ));
+    assert_eq!(gated_worker.peak_active.load(Ordering::SeqCst), 2);
+    gate.notify_waiters();
+    r1.await.unwrap().unwrap();
+    r2.await.unwrap().unwrap();
+
+    // 4. Slow worker hits per-request timeout deadline (`CS-37`).
+    let mut slow_worker = MockWorker::new("slow", &["sleep"]);
+    slow_worker.sleep_for = Some(Duration::from_secs(5));
+    router.register(Arc::new(slow_worker)).unwrap();
+    assert!(matches!(
+        router
+            .dispatch_with_timeout("slow", "sleep", json!({}), Some(Duration::from_millis(40)))
+            .await,
+        Err(WorkerHostError::RequestTimedOut { .. })
+    ));
+}
+
+#[tokio::test]
+async fn worker_router_drains_in_flight_requests_and_shuts_down_all_workers_cleanly() {
+    let router = Arc::new(WorkerDispatchRouter::new());
+    let gate = Arc::new(Notify::new());
+    let mut inflight_worker = MockWorker::new("draining", &["work"]);
+    inflight_worker.gate = Some(Arc::clone(&gate));
+    let inflight_worker = Arc::new(inflight_worker);
+    let secondary_worker = Arc::new(MockWorker::new("secondary", &["ping"]));
+    router.register(inflight_worker.clone()).unwrap();
+    router.register(secondary_worker.clone()).unwrap();
+
+    let inflight_task = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.dispatch("draining", "work", json!({})).await })
+    };
+
+    while router.in_flight_count() == 0 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let shutdown_task = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.shutdown().await })
+    };
+
+    while !router.is_shutting_down() {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // New requests are rejected immediately while shutting down.
+    assert!(matches!(
+        router.dispatch("secondary", "ping", json!({})).await,
+        Err(WorkerHostError::ShuttingDown)
+    ));
+    // Worker shutdown must NOT have fired before the in-flight request drained!
+    assert!(!inflight_worker.shutdown_called.load(Ordering::SeqCst));
+
+    gate.notify_waiters();
+    inflight_task.await.unwrap().unwrap();
+    shutdown_task.await.unwrap().unwrap();
+
+    assert_eq!(router.in_flight_count(), 0);
+    assert!(inflight_worker.shutdown_called.load(Ordering::SeqCst));
+    assert!(secondary_worker.shutdown_called.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn daemon_ipc_serves_pluggable_workers_and_non_mutating_session_lease_probe() {
+    let dir = TestTempDir::new("oms-daemon-worker-probe");
+    let sock_path = dir.path().join("daemon.sock");
+    let data_dir = dir.path().join("profile-a");
+    fs::create_dir_all(&data_dir).unwrap();
+
+    let router = Arc::new(WorkerDispatchRouter::new());
+    let echo_worker = Arc::new(MockWorker::new("transcripts", &["index", "query"]));
+    router.register(echo_worker.clone()).unwrap();
+
+    let services = DaemonServices::new().with_workers(router);
+    let handle = DaemonServer::bind(&sock_path, services).unwrap().spawn();
+
+    let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+
+    // 1. Worker IPC: list, health, dispatch, fail-closed unknown op.
+    let listed = client.list_workers().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed.first().unwrap().name, "transcripts");
+    let health = client.worker_health("transcripts").await.unwrap();
+    assert_eq!(health.status, WorkerHealthStatus::Healthy);
+    let dispatched = client
+        .dispatch_worker("transcripts", "query", json!({ "q": "xdev" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        dispatched
+            .payload
+            .pointer("/echo/q")
+            .and_then(Value::as_str),
+        Some("xdev")
+    );
+    assert!(
+        client
+            .dispatch_worker("transcripts", "nonexistent", json!({}))
+            .await
+            .is_err()
+    );
+
+    // 2. Non-mutating session lease probe classifies held, free, and frozen (unknown) without
+    //    bumping epochs or taking leases.
+    let sid_held = SessionId::new(1);
+    let sid_frozen = SessionId::new(2);
+    let sid_free = SessionId::new(3);
+
+    let claimed = client
+        .acquire_session_lease_for_dir(
+            &data_dir,
+            sid_held,
+            LeaseHolder {
+                engine_id: EngineId::new(10),
+                pid: 1234,
+                started_at_unix_ms: 1_735_000_000_000,
+            },
+            60_000,
+        )
+        .await
+        .unwrap();
+
+    let frozen_key = oms_daemon::SessionLeaseKey::for_dir(&data_dir, sid_frozen).unwrap();
+    let frozen_lease = client
+        .claim_lease_for_key(
+            &frozen_key,
+            LeaseHolder {
+                engine_id: EngineId::new(11),
+                pid: 1235,
+                started_at_unix_ms: 1_735_000_000_000,
+            },
+            1, // expires immediately so once frozen it reports unknown rather than held
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    client
+        .freeze_session_for_key(&frozen_key, "tx-probe")
+        .await
+        .unwrap();
+
+    let probe = client
+        .probe_session_leases(Some(&data_dir), &[sid_held, sid_frozen, sid_free])
+        .await
+        .unwrap();
+    assert_eq!(probe.held, vec![sid_held]);
+    assert_eq!(probe.unknown, vec![sid_frozen]);
+    assert_eq!(probe.free, vec![sid_free]);
+
+    // Confirm probe did NOT mutate lease epochs or acquire sid_free!
+    let after_held = client
+        .inspect_lease_for_key(&oms_daemon::SessionLeaseKey::for_dir(&data_dir, sid_held).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_held.lease_epoch, claimed.lease_epoch);
+    let after_frozen = client
+        .inspect_lease_for_key(&frozen_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_frozen.lease_epoch, frozen_lease.lease_epoch);
+    assert!(
+        client
+            .inspect_lease_for_key(
+                &oms_daemon::SessionLeaseKey::for_dir(&data_dir, sid_free).unwrap()
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    handle.shutdown().await;
+    assert!(echo_worker.shutdown_called.load(Ordering::SeqCst));
+}

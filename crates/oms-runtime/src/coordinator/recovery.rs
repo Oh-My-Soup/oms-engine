@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use oms_contracts::{
-    BranchId, CanonicalMessage, ContentBlock, EffectId, EffectLifecycleState, EngineEvent,
-    LeaseEpoch, LogicalCallId, MessageRole, SessionId,
+    AuthorizationDomain, BranchId, CanonicalMessage, ContentBlock, EffectId, EffectLifecycleState,
+    EngineEvent, ExecutionContextScope, LeaseEpoch, LogicalCallId, MessageRole, SessionId,
 };
 use oms_kernel::KernelError;
 use oms_memory_local::{PromptPlanner, ReplayResult};
@@ -17,6 +17,16 @@ use super::{
     session::SessionCoordinator,
 };
 use crate::error::RuntimeError;
+
+/// Provenance recorded when resuming a session carrying a durable stale-move marker forced an
+/// automatic fork into a new active session instead of mutating the moved lineage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleMoveForkOrigin {
+    pub original_session_id: SessionId,
+    pub destination_label: String,
+    pub marked_at_unix_ms: u64,
+    pub marked_revision: u64,
+}
 
 /// Summary of one incomplete journaled effect conservatively reconciled during startup recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,9 +68,53 @@ impl SessionCoordinatorBuilder {
     ///
     /// [`LiveEpochFence`]: oms_security_runtime::LiveEpochFence
     pub async fn recover_session(
-        self,
+        mut self,
         take_over_lease: bool,
     ) -> Result<(SessionCoordinator, RecoveryReport), RuntimeError> {
+        let forced_fork_origin = if self
+            .store
+            .load_stale_move_marker(self.config.session_id)?
+            .is_some()
+        {
+            let initial_epoch = self.epochs.current().lease_epoch;
+            let (marker, forked_header) = self.store.fork_moved_session(
+                self.config.session_id,
+                None,
+                self.config.engine_id,
+                initial_epoch,
+            )?;
+            let old_default_domain = format!(
+                "session:{}:branch:{}",
+                self.config.session_id.as_u64(),
+                self.config.branch_id.as_u64()
+            );
+            self.config.session_id = forked_header.session_id;
+            self.config.branch_id = forked_header.active_branch_id;
+            if matches!(
+                self.config.context_scope,
+                ExecutionContextScope::Session { .. }
+            ) {
+                self.config.context_scope = forked_header.context_scope;
+            }
+            if self.config.authorization_domain.as_str() == old_default_domain {
+                if let Ok(new_domain) = AuthorizationDomain::new(format!(
+                    "session:{}:branch:{}",
+                    forked_header.session_id.as_u64(),
+                    forked_header.active_branch_id.as_u64()
+                )) {
+                    self.config.authorization_domain = new_domain;
+                }
+            }
+            Some(StaleMoveForkOrigin {
+                original_session_id: marker.session_id,
+                destination_label: marker.destination_label,
+                marked_at_unix_ms: marker.marked_at_unix_ms,
+                marked_revision: marker.marked_revision,
+            })
+        } else {
+            None
+        };
+
         let daemon_lease = if let Some(sock) = &self.daemon_socket {
             let lease = DaemonSessionLease::acquire(
                 sock,
@@ -83,6 +137,7 @@ impl SessionCoordinatorBuilder {
         {
             Ok((mut coordinator, report)) => {
                 coordinator.daemon_lease = daemon_lease;
+                coordinator.forced_fork_origin = forced_fork_origin;
                 publish_event(
                     &coordinator.event_tx,
                     EngineEvent::SessionReady {

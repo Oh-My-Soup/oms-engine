@@ -266,6 +266,25 @@ pub(super) async fn dispatch_request(
             .transcripts
             .relocate_workspace(&old_root, &new_root)
             .map(|updated_count| DaemonResponse::TranscriptWorkspaceRelocated { updated_count }),
+        DaemonRequest::WorkerList => Ok(DaemonResponse::WorkersListed {
+            workers: services.workers.list_workers(),
+        }),
+        DaemonRequest::WorkerHealth { worker } => services
+            .workers
+            .health(&worker)
+            .await
+            .map(DaemonResponse::WorkerHealth)
+            .map_err(DaemonError::from),
+        DaemonRequest::WorkerDispatch {
+            worker,
+            worker_op,
+            payload,
+        } => services
+            .workers
+            .dispatch(&worker, &worker_op, payload)
+            .await
+            .map(DaemonResponse::WorkerDispatched)
+            .map_err(DaemonError::from),
     };
 
     match res {

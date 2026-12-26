@@ -11,13 +11,16 @@ use crate::{
     auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput},
     coordination::{MutexLeaseRecord, TranscriptIndexEntry},
     error::DaemonError,
-    leases::{LeaseHolder, MoveState, SessionLeaseKey, SessionLeaseRecord},
+    leases::{
+        LeaseHolder, MoveState, SessionLeaseKey, SessionLeaseProbeReport, SessionLeaseRecord,
+    },
     proc_supervisor::ProcUnitSnapshot,
     protocol::{
         DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
         write_ipc_frame,
     },
     slots::{SlotGrant, SlotLaneSnapshot},
+    worker_host::{WorkerDescriptor, WorkerHealth, WorkerResponse},
 };
 
 /// Longest wait for the answer to a request that the daemon answers at once.
@@ -799,6 +802,107 @@ impl DaemonClient {
             DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
             other => Err(DaemonError::MalformedFrame(format!(
                 "unexpected response to TranscriptRelocateWorkspace: {other:?}"
+            ))),
+        }
+    }
+
+    /// Non-mutating batch probe of ownership leases for `session_ids` under an optional
+    /// `data_dir`, evaluated strictly in the daemon's authoritative lease clock without taking or
+    /// modifying any lease.
+    pub async fn probe_session_leases(
+        &mut self,
+        data_dir: Option<&Path>,
+        session_ids: &[SessionId],
+    ) -> Result<SessionLeaseProbeReport, DaemonError> {
+        let mut held = Vec::new();
+        let mut free = Vec::new();
+        let mut unknown = Vec::new();
+        let mut evaluated_at_unix_ms = 0u64;
+
+        for &session_id in session_ids {
+            let (record, server_now) = match data_dir {
+                Some(dir) => {
+                    let scoped_key = SessionLeaseKey::for_dir(dir, session_id)?;
+                    let (scoped_rec, scoped_now) = self
+                        .inspect_lease_for_key_with_server_time(&scoped_key)
+                        .await?;
+                    if scoped_rec.is_some() {
+                        (scoped_rec, scoped_now)
+                    } else {
+                        self.inspect_lease_with_server_time(session_id).await?
+                    }
+                }
+                None => self.inspect_lease_with_server_time(session_id).await?,
+            };
+            let Some(now_ms) = server_now else {
+                unknown.push(session_id);
+                continue;
+            };
+            evaluated_at_unix_ms = evaluated_at_unix_ms.max(now_ms);
+            match record {
+                Some(rec) if rec.is_held_and_valid(now_ms) => held.push(session_id),
+                Some(rec) if rec.move_state == MoveState::Frozen => unknown.push(session_id),
+                Some(_) | None => free.push(session_id),
+            }
+        }
+
+        Ok(SessionLeaseProbeReport {
+            held,
+            free,
+            unknown,
+            evaluated_at_unix_ms,
+        })
+    }
+
+    /// List all pluggable worker modules registered in the running daemon.
+    pub async fn list_workers(&mut self) -> Result<Vec<WorkerDescriptor>, DaemonError> {
+        match self.call(&DaemonRequest::WorkerList).await? {
+            DaemonResponse::WorkersListed { workers } => Ok(workers),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to WorkerList: {other:?}"
+            ))),
+        }
+    }
+
+    /// Query health for a named pluggable daemon worker module.
+    pub async fn worker_health(
+        &mut self,
+        worker: impl Into<String>,
+    ) -> Result<WorkerHealth, DaemonError> {
+        match self
+            .call(&DaemonRequest::WorkerHealth {
+                worker: worker.into(),
+            })
+            .await?
+        {
+            DaemonResponse::WorkerHealth(health) => Ok(health),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to WorkerHealth: {other:?}"
+            ))),
+        }
+    }
+
+    /// Dispatch a bounded request to a registered daemon worker module.
+    pub async fn dispatch_worker(
+        &mut self,
+        worker: impl Into<String>,
+        op: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> Result<WorkerResponse, DaemonError> {
+        match self
+            .call(&DaemonRequest::WorkerDispatch {
+                worker: worker.into(),
+                worker_op: op.into(),
+                payload,
+            })
+            .await?
+        {
+            DaemonResponse::WorkerDispatched(response) => Ok(response),
+            DaemonResponse::Error { code, message } => Err(DaemonError::from_remote(code, message)),
+            other => Err(DaemonError::MalformedFrame(format!(
+                "unexpected response to WorkerDispatch: {other:?}"
             ))),
         }
     }
