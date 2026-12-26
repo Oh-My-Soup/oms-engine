@@ -38,6 +38,17 @@ use serde_json::json;
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+fn short_temp_base() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let unix_tmp = Path::new("/tmp");
+        if unix_tmp.is_dir() {
+            return unix_tmp.to_path_buf();
+        }
+    }
+    std::env::temp_dir()
+}
+
 struct TempDir {
     path: PathBuf,
 }
@@ -46,10 +57,10 @@ impl TempDir {
     fn new(prefix: &str) -> Self {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
         let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "oms-admin-rem-{prefix}-{}-{stamp}-{seq}",
+        let path = short_temp_base().join(format!(
+            "oms-{prefix}-{}-{stamp:08x}-{seq}",
             std::process::id()
         ));
         fs::create_dir_all(&path).unwrap();
@@ -89,7 +100,7 @@ fn create_test_header(session_id: u64) -> SessionHeader {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn gc_and_lease_inspection_honor_live_daemon_leases_across_restart() {
-    let tmp = TempDir::new("gc-lease");
+    let tmp = TempDir::new("gl");
     let data_dir = tmp.path().join("data");
     fs::create_dir_all(&data_dir).unwrap();
     let sessions_db = data_dir.join("sessions.sqlite");
@@ -104,7 +115,8 @@ async fn gc_and_lease_inspection_honor_live_daemon_leases_across_restart() {
         .unwrap();
 
     let daemon_db = tmp.path().join("daemon.sqlite");
-    let sock_path = tmp.path().join("daemon.sock");
+    // Keep the Unix socket path well under macOS's 103-byte sun_path limit (even via /private/tmp).
+    let sock_path = tmp.path().join("d.sock");
 
     // Start persistent daemon, claim 60s lease, then shut down and restart on the same SQLite DB.
     {
