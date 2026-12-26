@@ -26,8 +26,8 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
-    GroupedExchangeCommit, STALE_MOVE_FORK_TRIGGER, SessionArchiveFormat, SessionMoveError,
-    SqliteSessionStore, StaleMoveResumeOutcome, TwoPhaseMoveCoordinator, session_blob_scope,
+    GroupedExchangeCommit, STALE_MOVE_FORK_TRIGGER, SessionArchiveFormat, SqliteSessionStore,
+    StaleMoveResumeOutcome, session_blob_scope,
 };
 use semver::Version;
 use tar::{Builder, EntryType, Header};
@@ -482,6 +482,8 @@ fn sqlite_open_nofollow_and_confined_archive_io_reject_symlinked_paths() {
 #[test]
 fn sqlite_open_rejects_symlinked_wal_shm_and_journal_sidecars() {
     use std::os::unix::fs::symlink;
+
+    use oms_storage_sqlite::{SessionMoveError, TwoPhaseMoveCoordinator};
 
     let dir = TestTempDir::new("oms-sqlite-sidecar-symlinks");
     let decoy = dir.path().join("decoy.txt");
