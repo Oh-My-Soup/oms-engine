@@ -21,6 +21,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    net::SocketAddr,
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
@@ -269,6 +270,60 @@ impl ScopedHttpCredentialBroker {
             .get(handle)
             .cloned()
     }
+
+    fn clone_with_pinned_client(
+        &self,
+        req: &HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<Self, SdkError> {
+        const MAX_PINNED_ADDRS: usize = 16;
+
+        if pinned_addrs.is_empty() || pinned_addrs.len() > MAX_PINNED_ADDRS {
+            return Err(SdkError::CapabilityDenied(format!(
+                "pinned DNS requires 1..={MAX_PINNED_ADDRS} addresses"
+            )));
+        }
+        if req.redirect_policy != oms_contracts::RedirectPolicy::DenyAll {
+            return Err(SdkError::CapabilityDenied(
+                "caller-pinned DNS requires RedirectPolicy::DenyAll so every destination is pinned independently"
+                    .to_owned(),
+            ));
+        }
+
+        let url = url::Url::parse(&req.url)
+            .map_err(|err| SdkError::InvalidArgument(format!("invalid pinned HTTP URL: {err}")))?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| SdkError::InvalidArgument("pinned HTTP URL has no host".to_owned()))?;
+        let port = url.port_or_known_default().ok_or_else(|| {
+            SdkError::InvalidArgument("pinned HTTP URL has no known destination port".to_owned())
+        })?;
+        if pinned_addrs.iter().any(|addr| addr.port() != port) {
+            return Err(SdkError::CapabilityDenied(
+                "pinned DNS address port does not match the request URL".to_owned(),
+            ));
+        }
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve_to_addrs(host, pinned_addrs)
+            .build()
+            .map_err(|err| {
+                SdkError::Internal(format!(
+                    "failed to construct pinned HTTP broker client: {err}"
+                ))
+            })?;
+
+        Ok(Self {
+            client,
+            epochs: self.epochs.clone(),
+            secrets: Arc::clone(&self.secrets),
+            redactor: Arc::clone(&self.redactor),
+            max_redirects: self.max_redirects,
+            max_response_bytes: self.max_response_bytes,
+        })
+    }
 }
 
 #[async_trait]
@@ -304,6 +359,15 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
             final_url,
             redirect_count,
         })
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        let pinned = self.clone_with_pinned_client(&req, pinned_addrs)?;
+        pinned.execute_http(req).await
     }
 
     async fn execute_http_stream(
