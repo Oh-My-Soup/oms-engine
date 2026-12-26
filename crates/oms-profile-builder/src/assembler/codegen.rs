@@ -8,7 +8,7 @@ use serde::Serialize;
 use crate::{
     error::ProfileBuildError,
     spec::{
-        ProfileSlotKind, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
+        ProfileKind, ProfileSlotKind, ProfileSpec, ProfileTransport, RegistrationAdapterKind,
         validate_rust_constructor_expr,
     },
 };
@@ -33,7 +33,6 @@ struct BakedProfileManifest<'a> {
     profile_name: &'a str,
     binary_name: &'a str,
     link_oms_runtime: bool,
-    interactive_agent_loop: bool,
     modules: Vec<BakedModuleSummary<'a>>,
 }
 
@@ -59,6 +58,7 @@ struct BakedModuleSummary<'a> {
 pub(super) fn render_cargo_toml(
     profile: &ProfileSpec,
     cargo_path_deps: &BTreeMap<String, PathBuf>,
+    build_kind: ProfileKind,
 ) -> Result<String, ProfileBuildError> {
     let mut out = String::new();
     let _ = writeln!(
@@ -69,6 +69,7 @@ pub(super) fn render_cargo_toml(
     let _ = writeln!(out, "name = {}", toml_quote(&profile.binary_name)?);
     let _ = writeln!(out, "version = \"0.1.0\"");
     let _ = writeln!(out, "edition = \"2021\"");
+    let _ = writeln!(out, "rust-version = \"1.100.1\"");
     let _ = writeln!(out, "publish = false");
     let _ = writeln!(out);
     let _ = writeln!(out, "[[bin]]");
@@ -84,6 +85,14 @@ pub(super) fn render_cargo_toml(
             ))
         })?;
         let _ = writeln!(out, "{crate_name} = {{ path = {} }}", toml_quote(path_str)?);
+    }
+    if build_kind.is_runtime_linkage_probe() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[profile.release]");
+        let _ = writeln!(out, "opt-level = 3");
+        let _ = writeln!(out, "lto = \"thin\"");
+        // RFC-0002 CS-35: MUST unwind so terminal restore & OutcomeUnknown handlers run on panic.
+        let _ = writeln!(out, "panic = \"unwind\"");
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "[workspace]");
@@ -102,19 +111,20 @@ fn toml_quote(text: &str) -> Result<String, ProfileBuildError> {
 )]
 pub(super) fn render_main_rs(
     profile: &ProfileSpec,
+    build_kind: ProfileKind,
+    linked_operational_crate_idents: &[String],
     linked_static_crate_idents: &BTreeMap<String, String>,
     entries: &[CodegenModuleEntry],
     attestation_sha256: &str,
 ) -> Result<String, ProfileBuildError> {
-    let profile_kind_str = profile.profile_kind_str();
-    let interactive_agent_loop = profile.profile_kind().is_operational_runtime();
+    let profile_kind_str = build_kind.as_str();
+    let is_runtime_linkage_probe = build_kind.is_runtime_linkage_probe();
     let baked_manifest = BakedProfileManifest {
         profile_schema_version: &profile.profile_schema_version,
         profile_kind: profile_kind_str,
         profile_name: &profile.profile_name,
         binary_name: &profile.binary_name,
         link_oms_runtime: profile.link_oms_runtime,
-        interactive_agent_loop,
         modules: entries
             .iter()
             .map(|entry| BakedModuleSummary {
@@ -150,23 +160,25 @@ pub(super) fn render_main_rs(
         out,
         "//! declared `RuntimeModuleInventory`, and serves embedded `TCB_BUILD_ATTESTATION.json`."
     );
-    let _ = writeln!(
-        out,
-        "//! NOTE: This linkage-probe binary is NOT a full interactive operational agent loop."
-    );
     let _ = writeln!(out, "#![forbid(unsafe_code)]");
     let _ = writeln!(out, "#![deny(warnings)]");
     let _ = writeln!(out);
     let _ = writeln!(out, "use oms_contracts as _;");
     let _ = writeln!(out, "use oms_sdk as _;");
+    let mut emitted_idents = std::collections::BTreeSet::new();
+    emitted_idents.insert("oms_contracts".to_owned());
+    emitted_idents.insert("oms_sdk".to_owned());
     if profile.link_oms_runtime {
         let _ = writeln!(out, "use oms_runtime as _;");
+        emitted_idents.insert("oms_runtime".to_owned());
+    }
+    for crate_ident in linked_operational_crate_idents {
+        if emitted_idents.insert(crate_ident.clone()) {
+            let _ = writeln!(out, "use {crate_ident} as _;");
+        }
     }
     for crate_ident in linked_static_crate_idents.values() {
-        if crate_ident != "oms_contracts"
-            && crate_ident != "oms_sdk"
-            && (!profile.link_oms_runtime || crate_ident != "oms_runtime")
-        {
+        if emitted_idents.insert(crate_ident.clone()) {
             let _ = writeln!(out, "use {crate_ident} as _;");
         }
     }
@@ -193,10 +205,6 @@ pub(super) fn render_main_rs(
     );
     let _ = writeln!(
         out,
-        "pub const INTERACTIVE_AGENT_LOOP: bool = {interactive_agent_loop};"
-    );
-    let _ = writeln!(
-        out,
         "pub const ATTESTATION_SHA256: &str = {};",
         rust_str_lit(attestation_sha256)?
     );
@@ -208,6 +216,12 @@ pub(super) fn render_main_rs(
         out,
         "pub const TCB_ATTESTATION_JSON: &str = include_str!(\"../TCB_BUILD_ATTESTATION.json\");"
     );
+    if is_runtime_linkage_probe {
+        let _ = writeln!(
+            out,
+            "pub const OPERATIONAL_RUNTIME_MANIFEST_JSON: &str = include_str!(\"../OPERATIONAL_RUNTIME_MANIFEST.json\");"
+        );
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "#[derive(Debug, Clone, Copy)]");
     let _ = writeln!(out, "pub struct StaticModuleDescriptor {{");
@@ -330,7 +344,6 @@ pub struct RuntimeModuleInventory {
     pub binary_name: &'static str,
     pub attestation_sha256: &'static str,
     pub link_oms_runtime: bool,
-    pub interactive_agent_loop: bool,
     pub entries: Vec<RuntimeModuleEntry>,
 }
 
@@ -363,7 +376,6 @@ impl RuntimeModuleInventory {
             binary_name: BINARY_NAME,
             attestation_sha256: ATTESTATION_SHA256,
             link_oms_runtime: LINK_OMS_RUNTIME,
-            interactive_agent_loop: INTERACTIVE_AGENT_LOOP,
             entries,
         }
     }
@@ -408,10 +420,6 @@ impl RuntimeModuleInventory {
         out.push_str(&format!(
             "  \"link_oms_runtime\": {},\n",
             self.link_oms_runtime
-        ));
-        out.push_str(&format!(
-            "  \"interactive_agent_loop\": {},\n",
-            self.interactive_agent_loop
         ));
         out.push_str(&format!("  \"module_count\": {},\n", self.entries.len()));
         out.push_str("  \"modules\": [\n");
@@ -514,27 +522,48 @@ fn main() {
         }
         Some("--print-profile") => {
             println!("{PROFILE_MANIFEST_JSON}");
-        }
-        None | Some("--help") | Some("-h") => {
+        }"#,
+    );
+    if is_runtime_linkage_probe {
+        out.push_str(
+            r#"
+        Some("--print-runtime-manifest") => {
+            print!("{OPERATIONAL_RUNTIME_MANIFEST_JSON}");
+        }"#,
+        );
+    }
+    let flags_help = if is_runtime_linkage_probe {
+        "--describe | --list-modules | --print-profile | --print-attestation | --print-runtime-manifest"
+    } else {
+        "--describe | --list-modules | --print-profile | --print-attestation"
+    };
+    let flags_err = if is_runtime_linkage_probe {
+        "--describe, --list-modules, --print-profile, --print-attestation, --print-runtime-manifest"
+    } else {
+        "--describe, --list-modules, --print-profile, --print-attestation"
+    };
+    let _ = write!(
+        out,
+        r#"
+        None | Some("--help") | Some("-h") => {{
             println!(
-                "OMS Linkage-Probe & Attestation Binary `{}` (profile=`{}`, profile_kind=`{}`, interactive_agent_loop={}, modules={}, attestation_sha256={})",
+                "OMS Linkage-Probe & Attestation Binary `{{}}` (profile=`{{}}`, profile_kind=`{{}}`, modules={{}}, attestation_sha256={{}})",
                 inventory.binary_name,
                 inventory.profile_name,
                 inventory.profile_kind,
-                inventory.interactive_agent_loop,
                 inventory.entries.len(),
                 inventory.attestation_sha256,
             );
-            println!("Note: Verifies static linkage, reports declared runtime module inventory, and serves TCB attestation (not an interactive agent loop).");
-            println!("Flags: --describe | --list-modules | --print-profile | --print-attestation");
-        }
-        Some(other) => {
-            eprintln!("unknown flag `{other}` (supported: --describe, --list-modules, --print-profile, --print-attestation)");
+            println!("Note: Verifies static linkage, reports declared runtime module inventory, and serves TCB attestation.");
+            println!("Flags: {flags_help}");
+        }}
+        Some(other) => {{
+            eprintln!("unknown flag `{{other}}` (supported: {flags_err})");
             std::process::exit(2);
-        }
-    }
-}
-"#,
+        }}
+    }}
+}}
+"#
     );
 
     Ok(out)

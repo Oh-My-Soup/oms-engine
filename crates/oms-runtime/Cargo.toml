@@ -14,6 +14,7 @@ oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-sa
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }
 oms-security-runtime = { path = "../oms-security-runtime" }
+oms-daemon = { path = "../oms-daemon" }
 oms-store = { path = "../oms-store" }
 oms-wasm-host = { path = "../oms-wasm-host" }
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }

@@ -11,22 +11,77 @@ use oms_platform_user::home_dir;
 
 use crate::error::ProfileBuildError;
 
-/// The compiler that Cargo uses for the profile: `$RUSTC` wins over the `rustc` on the path.
+const STATIC_SCRUBBED_BUILD_ENV_KEYS: &[&str] = &[
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTDOCFLAGS",
+    "CARGO_ENCODED_RUSTDOCFLAGS",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTC_BOOTSTRAP",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_BUILD_RUSTDOCFLAGS",
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_TARGET",
+];
+
+/// Returns `true` for any environment variable that can alter `rustc`, compiler wrappers,
+/// Cargo profile flags (such as `CARGO_PROFILE_RELEASE_PANIC`), target rustflags/linkers/runners,
+/// unstable flags, or dependency patches.
+pub(super) fn should_scrub_build_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    STATIC_SCRUBBED_BUILD_ENV_KEYS.contains(&upper.as_str())
+        || upper.starts_with("CARGO_PROFILE_")
+        || (upper.starts_with("CARGO_TARGET_") && upper != "CARGO_TARGET_DIR")
+        || upper.starts_with("CARGO_UNSTABLE_")
+        || upper.starts_with("CARGO_PATCH_")
+}
+
+/// Remove all static and dynamically inherited Cargo/rustc override environment variables from
+/// `cmd` so profile builds and version queries cannot be subverted by caller environment state.
+pub(super) fn scrub_cargo_and_compiler_env_from<I, K, V>(cmd: &mut Command, inherited: I)
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    for key in STATIC_SCRUBBED_BUILD_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    for (key, _) in inherited {
+        let key_ref = key.as_ref();
+        if should_scrub_build_env_key(&key_ref.to_string_lossy()) {
+            cmd.env_remove(key_ref);
+        }
+    }
+}
+
+/// Resolve the attested `rustc` binary without honoring untrusted `$RUSTC` environment overrides.
 pub(super) fn resolve_rustc(rustc_override: Option<&Path>) -> PathBuf {
-    let from_env = env::var_os("RUSTC").filter(|value| !value.is_empty());
-    resolve_tool_binary(
-        rustc_override.or(from_env.as_deref().map(Path::new)),
-        "rustc",
-    )
+    resolve_tool_binary(rustc_override, "rustc")
+}
+
+pub(super) fn build_rustc_version_command<I, K, V>(rustc_bin: &Path, inherited: I) -> Command
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<OsStr>,
+    V: AsRef<OsStr>,
+{
+    let mut cmd = Command::new(rustc_bin);
+    scrub_cargo_and_compiler_env_from(&mut cmd, inherited);
+    cmd.env("PATH", augmented_toolchain_path());
+    cmd.arg("--version");
+    cmd
 }
 
 pub(super) fn query_rustc_version(
     rustc_override: Option<&Path>,
 ) -> Result<String, ProfileBuildError> {
     let rustc_bin = resolve_rustc(rustc_override);
-    let output = Command::new(&rustc_bin)
-        .env("PATH", augmented_toolchain_path())
-        .arg("--version")
+    let output = build_rustc_version_command(&rustc_bin, env::vars_os())
         .output()
         .map_err(|error| ProfileBuildError::CompilationFailed {
             command: format!("{} --version", rustc_bin.display()),
@@ -266,5 +321,50 @@ mod tests {
                 path_dir,
             ]
         );
+    }
+
+    #[test]
+    fn should_scrub_build_env_key_matches_all_profile_compiler_and_target_overrides() {
+        for forbidden in [
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "RUSTDOCFLAGS",
+            "CARGO_ENCODED_RUSTDOCFLAGS",
+            "CARGO_BUILD_RUSTDOCFLAGS",
+            "RUSTC",
+            "CARGO_BUILD_RUSTC",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "RUSTC_BOOTSTRAP",
+            "CARGO_BUILD_TARGET",
+            "CARGO_PROFILE_RELEASE_PANIC",
+            "cargo_profile_dev_panic",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER",
+            "CARGO_UNSTABLE_BUILD_STD",
+            "CARGO_PATCH_CRATES_IO_SERDE_PATH",
+        ] {
+            assert!(
+                should_scrub_build_env_key(forbidden),
+                "expected `{forbidden}` to be scrubbed"
+            );
+        }
+
+        for benign in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "RUSTUP_TOOLCHAIN",
+        ] {
+            assert!(
+                !should_scrub_build_env_key(benign),
+                "expected benign `{benign}` to remain untouched"
+            );
+        }
     }
 }

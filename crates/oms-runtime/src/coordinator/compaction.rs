@@ -13,7 +13,7 @@ use oms_compaction_kernel::{
 };
 use oms_contracts::{
     CanonicalMessage, CompactionMode, ContentBlock, ContentDigest, EffectLifecycleState,
-    EngineEvent, JournalEntry, MessageRole, ProviderRequestPlan, TokenUsage,
+    MessageRole, ProviderRequestPlan, TokenUsage,
 };
 use oms_kernel::{
     EntryKind, FencedWriteGuard, KernelError, LeaseState, MoveState as KernelMoveState,
@@ -24,7 +24,6 @@ use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::{Value, json};
 
 use super::{
-    events::publish_event,
     session::{SessionCoordinator, now_unix_ms},
     turn::accumulate_usage,
 };
@@ -36,14 +35,12 @@ use crate::{
 mod auto_policy;
 mod dispatch;
 mod epoch;
-mod staging;
+pub(super) mod staging;
 mod summarizer;
 mod summary_fit;
 
 pub(in crate::coordinator) use dispatch::COMPACTION_SUMMARY_KIND;
-use epoch::{
-    EPOCH_ENTRY_ID_FIELD, EPOCH_KIND, PROJECTION_FIELD, describe_projection, rebuild_projection,
-};
+use epoch::{EPOCH_ENTRY_ID_FIELD, EPOCH_KIND, PROJECTION_FIELD, describe_projection};
 use staging::{
     StagedMessages, compute_protected_flags, estimate_message_tokens, exchange_group_ids,
     protect_provider_spans, stage_messages,
@@ -58,7 +55,8 @@ pub use summarizer::{
     LocalHandoffSummarizer, ProviderCompactionStrategy, ProviderCompactionSummarizer,
     ProviderSummaryDispatch, SummaryTokenBudget, is_context_overflow_error,
 };
-use summary_fit::{build_summary_canonical_message, dropped_notice_fits, insert_summary_in_order};
+pub(super) use summary_fit::build_summary_canonical_message;
+use summary_fit::{dropped_notice_fits, insert_summary_in_order};
 
 /// Verified compaction summary returned by [`SessionCoordinator::compact_session`] and
 /// [`SessionCoordinator::compact_session_with_options`].
@@ -169,7 +167,7 @@ impl SessionCoordinator {
         request.force_below_hysteresis &= self.compaction_policy.allow_manual_below_hysteresis;
     }
 
-    async fn compact_with_configured_summarizer(
+    pub(super) async fn compact_with_configured_summarizer(
         &mut self,
         request: CompactionRequest,
         cancel: CancelSignal,
@@ -252,6 +250,12 @@ impl SessionCoordinator {
         summarizer: SummarizerBackend<'_>,
         cancel: CancelSignal,
     ) -> Result<CompactionResult, RuntimeError> {
+        if request.mode.is_remote() {
+            return Err(RuntimeError::InvalidArgument(
+                "CompactionMode::Remote requires provider-native remote compaction, which is not yet supported by oms-runtime"
+                    .to_owned(),
+            ));
+        }
         let context_limit_tokens = request.context_limit_tokens;
         if context_limit_tokens == 0 {
             return Err(RuntimeError::InvalidArgument(
@@ -712,6 +716,7 @@ impl SessionCoordinator {
         }
         // Enforce write-lease fencing before any summarizer or outbound LLM call (`R13`).
         self.store.validate_fence(&self.storage_fence())?;
+        self.tools.refresh_epochs(&self.epochs)?;
 
         let summary_req = CompactionSummaryRequest {
             session_id: self.session_id,
@@ -758,6 +763,9 @@ impl SessionCoordinator {
             }
         };
         output.summary_text = self.redact_str(&output.summary_text);
+        if let Some(artifact) = output.structured_artifact.take() {
+            output.structured_artifact = Some(self.redact_json_value(artifact));
+        }
 
         if let Some(hook) = &self.handoff_compaction_hook {
             let ctx = HandoffCompactionContext {
@@ -804,9 +812,6 @@ impl SessionCoordinator {
             }
         }
 
-        if let Some(artifact) = output.structured_artifact.take() {
-            output.structured_artifact = Some(self.redact_json_value(artifact));
-        }
         Ok(output)
     }
 
@@ -909,42 +914,7 @@ impl SessionCoordinator {
         })
     }
 
-    /// Use the projection of the latest compaction epoch again, if its entry in the transcript
-    /// comes after `known_entry_id`. `journal` is the journal as it was stored, and the transcript
-    /// must already have every recovered message.
-    pub(super) fn restore_compaction_epoch(
-        &mut self,
-        journal: &[JournalEntry],
-        known_entry_id: u64,
-    ) {
-        let latest = journal
-            .iter()
-            .filter(|entry| {
-                let payload = &entry.payload_json;
-                let epoch_entry_id = payload.get(EPOCH_ENTRY_ID_FIELD).and_then(Value::as_u64);
-                // Older builds stored neither the entry nor the projection.
-                entry.branch_id == self.branch_id
-                    && payload.get("kind").and_then(Value::as_str) == Some(EPOCH_KIND)
-                    && payload.get(PROJECTION_FIELD).is_some()
-                    && epoch_entry_id.is_some_and(|entry_id| entry_id > known_entry_id)
-            })
-            .max_by_key(|entry| entry.journal_seq);
-        let Some(entry) = latest else {
-            return;
-        };
-        match rebuild_projection(&entry.payload_json, &self.transcript) {
-            Some(projection) => self.active_compacted_transcript = Some(projection),
-            None => publish_event(
-                &self.event_tx,
-                EngineEvent::Warning {
-                    code: "COMPACTION_EPOCH_UNREADABLE".to_owned(),
-                    message: "the last compaction of this session does not fit its transcript, so the full history is used".to_owned(),
-                },
-            ),
-        }
-    }
-
-    fn compaction_constraints_plan(
+    pub(super) fn compaction_constraints_plan(
         &self,
         mut messages: Vec<CanonicalMessage>,
     ) -> ProviderRequestPlan {

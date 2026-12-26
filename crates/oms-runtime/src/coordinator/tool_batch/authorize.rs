@@ -2,9 +2,11 @@
 
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, AuthorizationBinding, EffectLifecycleState, EngineEvent,
-    MiddlewareProposal, ToolCallSpec, ToolInvocation, ToolOutcome, TurnId,
+    ExecutionContextScope, MiddlewareProposal, ToolCallSpec, ToolInvocation, ToolOutcome, TurnId,
 };
-use oms_kernel::{ApprovalBinding, ApprovalChannel, DenyReason, KernelError, PolicyDecision};
+use oms_kernel::{
+    ApprovalBinding, ApprovalChannel, ApprovalMode, DenyReason, KernelError, PolicyDecision,
+};
 use oms_sdk::CancelSignal;
 use serde_json::Value;
 
@@ -14,6 +16,7 @@ use crate::{
         approval::{ResolvedCall, prompt_severity},
         events::publish_event,
         session::SessionCoordinator,
+        session_approvals::{compute_capability_fingerprint, is_call_cacheable_for_session},
     },
     error::RuntimeError,
     kernel_bridge::{
@@ -137,6 +140,8 @@ impl SessionCoordinator {
             capability_epoch: live.capability_epoch,
         };
 
+        let mut pending_cache_fingerprint: Option<String> = None;
+
         let approval =
             match self.evaluate_call_policy(&spec.tool_name, &registered, &call, &arguments) {
                 PolicyDecision::Deny { reason } => {
@@ -149,17 +154,61 @@ impl SessionCoordinator {
                     approval_context_from_binding(&binding, call.path.as_deref()),
                 )
                 .map_err(untrusted_channel)?,
-                PolicyDecision::Prompt { .. } => {
-                    let request = self.approval_request(
-                        ApprovalRound::First,
-                        turn_id,
-                        &registered,
-                        &call,
-                        &binding,
+                PolicyDecision::Prompt { cacheable, .. } => {
+                    // PromptAll and high-risk / effectful capabilities MUST NEVER be cached (R13/R16).
+                    let allow_session_cache = cacheable
+                        && self.approval_policy.mode != ApprovalMode::PromptAll
+                        && is_call_cacheable_for_session(&registered, &call);
+                    let fingerprint = compute_capability_fingerprint(
+                        &spec.tool_name,
+                        &registered.module_digest,
+                        &call.capabilities,
+                        &call.handles,
+                        call.path.as_deref(),
                         &arguments,
                     );
-                    self.ask_user(request, call.path.as_deref(), invalidations)
-                        .await?
+                    if allow_session_cache
+                        && live.lease_epoch == self.writer_lease_epoch
+                        && self.session_approvals.is_approved_for_session(
+                            self.session_id,
+                            self.branch_id,
+                            &fingerprint,
+                            live.lease_epoch,
+                            live.policy_epoch,
+                            live.capability_epoch,
+                        )
+                    {
+                        ApprovalBinding::mint(
+                            self.approval_policy.channel_kind,
+                            approval_context_from_binding(&binding, call.path.as_deref()),
+                        )
+                        .map_err(untrusted_channel)?
+                    } else {
+                        let request = self.approval_request(
+                            ApprovalRound::First,
+                            turn_id,
+                            &registered,
+                            &call,
+                            &binding,
+                            &arguments,
+                        );
+                        let (approval, approved_scope) = self
+                            .ask_user(request, call.path.as_deref(), invalidations)
+                            .await?;
+                        let scope_authorizes_session =
+                            approved_scope.as_ref().is_some_and(|scope| {
+                                *scope
+                                    == ExecutionContextScope::Session {
+                                        session_id: self.session_id,
+                                        branch_id: self.branch_id,
+                                    }
+                                    || *scope == self.context_scope
+                            });
+                        if allow_session_cache && scope_authorizes_session {
+                            pending_cache_fingerprint = Some(fingerprint);
+                        }
+                        approval
+                    }
                 }
             };
 
@@ -172,12 +221,35 @@ impl SessionCoordinator {
         let rewrite = self
             .post_approval_rewrite(turn_id, &authorized, &arguments)
             .await?;
-        match rewrite {
-            Some((rewritten, reason)) => {
-                self.reauthorize_rewrite(turn_id, authorized, rewritten, &reason, invalidations)
-                    .await
+        if let Some((rewritten, reason)) = rewrite {
+            self.reauthorize_rewrite(turn_id, authorized, rewritten, &reason, invalidations)
+                .await
+        } else {
+            // Only cache after post-approval middleware accepts the call unchanged AND live epochs
+            // still match the coordinator's active lease so a middleware denial, rewrite, or lease
+            // takeover can never poison `SessionApprovalMemory`.
+            if let Some(fingerprint) = pending_cache_fingerprint {
+                let post_live = self.epochs.current();
+                if post_live == live && post_live.lease_epoch == self.writer_lease_epoch {
+                    if let Err(error) = self.session_approvals.remember_session_approval(
+                        self.session_id,
+                        self.branch_id,
+                        fingerprint,
+                        post_live.lease_epoch,
+                        post_live.policy_epoch,
+                        post_live.capability_epoch,
+                    ) {
+                        publish_event(
+                            &self.event_tx,
+                            EngineEvent::Warning {
+                                code: "SESSION_APPROVAL_CACHE_SKIPPED".to_owned(),
+                                message: self.redact_str(&error.to_string()),
+                            },
+                        );
+                    }
+                }
             }
-            None => Ok((authorized, arguments)),
+            Ok((authorized, arguments))
         }
     }
 
@@ -228,12 +300,15 @@ impl SessionCoordinator {
     }
 
     /// Ask over the trusted approval channel and bind the answer to exactly what was asked.
+    ///
+    /// Returns `(binding, approved_scope)` where `approved_scope` is `Some(scope)` only when the
+    /// operator explicitly chose `ApprovalDecision::ApprovedForScope` (`S`).
     async fn ask_user(
         &self,
         request: ApprovalRequest,
         path: Option<&str>,
         invalidations: &mut usize,
-    ) -> Result<ApprovalBinding, Refusal> {
+    ) -> Result<(ApprovalBinding, Option<ExecutionContextScope>), Refusal> {
         let requested = approval_context_from_binding(&request.binding, path);
         let decision = self
             .approval_channel
@@ -245,14 +320,14 @@ impl SessionCoordinator {
                     format!("the approval channel failed: {error}"),
                 )
             })?;
-        let approved = match decision {
+        let (approved, approved_scope) = match decision {
             ApprovalDecision::Denied {
                 reason,
                 hard_denial,
                 ..
             } => return Err(Refusal::new("user_denied", reason, hard_denial)),
-            ApprovalDecision::ApprovedOnce { binding, .. }
-            | ApprovalDecision::ApprovedForScope { binding, .. } => binding,
+            ApprovalDecision::ApprovedOnce { binding, .. } => (binding, None),
+            ApprovalDecision::ApprovedForScope { binding, scope, .. } => (binding, Some(scope)),
         };
         let approval = ApprovalBinding::mint(
             self.approval_policy.channel_kind,
@@ -267,7 +342,7 @@ impl SessionCoordinator {
                     .to_owned(),
             ));
         }
-        Ok(approval)
+        Ok((approval, approved_scope))
     }
 
     /// Run the post-approval middlewares and return the arguments that they changed, with the
@@ -409,7 +484,7 @@ impl SessionCoordinator {
             &binding,
             &arguments,
         );
-        let approval = self
+        let (approval, _approved_for_scope) = self
             .ask_user(request, call.path.as_deref(), invalidations)
             .await?;
         Ok((

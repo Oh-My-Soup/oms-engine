@@ -14,9 +14,7 @@ use serde_json::json;
 use super::{ToolBatch, missing_batch_slot};
 use crate::{
     coordinator::{
-        events::publish_event,
-        late_evidence::UnresolvedCall,
-        session::{SessionCoordinator, now_unix_ms},
+        events::publish_event, late_evidence::UnresolvedCall, session::SessionCoordinator,
         turn::extract_text_from_blocks,
     },
     error::RuntimeError,
@@ -181,7 +179,7 @@ impl SessionCoordinator {
             turn_id,
             role: MessageRole::Assistant,
             content: self.redact_content_blocks(assistant_blocks(batch, turn_result)),
-            created_at_unix_ms: now_unix_ms(),
+            created_at_unix_ms: self.current_timestamp_unix_ms(),
             injection_receipts: adopted_receipts.clone(),
         };
         let created_at = batch
@@ -216,7 +214,7 @@ impl SessionCoordinator {
                 .cloned()
                 .map(ContentBlock::ToolResult)
                 .collect(),
-            created_at_unix_ms: now_unix_ms(),
+            created_at_unix_ms: self.current_timestamp_unix_ms(),
             injection_receipts: Vec::new(),
         };
         retention_records.extend(self.build_retention_records(

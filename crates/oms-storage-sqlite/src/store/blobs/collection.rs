@@ -13,20 +13,22 @@ use crate::{
 
 /// How long an unreferenced blob is kept. A blob is stored before the record that refers to it, so
 /// it can belong to a turn that is still running.
-const COLLECTION_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const COLLECTION_GRACE_MS: u64 = 24 * 60 * 60 * 1000;
 
 const BLOB_REF_PREFIX: &str = "blob:sha256:";
 const SHA256_HEX_LEN: usize = 64;
 
-/// Every column of a session that can name a blob.
-const REFERENCE_QUERIES: [&str; 6] = [
+/// Every column of a session (outside `execution_journal`) that can name a blob.
+const NON_JOURNAL_REFERENCE_QUERIES: [&str; 5] = [
     "SELECT message_json FROM canonical_transcript WHERE session_id = ?1",
-    "SELECT entry_json FROM execution_journal WHERE session_id = ?1",
     "SELECT receipt_json FROM injection_receipts WHERE session_id = ?1 AND erased = 0",
     "SELECT record_json FROM retention_outbox WHERE session_id = ?1 AND status != 'Deleted'",
     "SELECT payload_ref FROM replay_attachments WHERE session_id = ?1",
     "SELECT COALESCE(continuation_json, '') FROM sessions WHERE session_id = ?1",
 ];
+
+const EXECUTION_JOURNAL_QUERY: &str =
+    "SELECT entry_json FROM execution_journal WHERE session_id = ?1";
 
 /// What a blob collection removed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -166,13 +168,57 @@ pub(in crate::store) fn referenced_blobs_tx(
     session_id_i64: i64,
     session_scope: &str,
 ) -> Result<BTreeSet<String>, SdkError> {
+    referenced_blobs_inner(tx, session_id_i64, session_scope, false)
+}
+
+/// Like [`referenced_blobs_tx`], but excludes `payload_json.turn_result.replay_attachments` inside
+/// `execution_journal.entry_json` so explicit replay-payload stripping can reclaim replay blobs
+/// that are no longer referenced anywhere else in the session.
+pub(in crate::store) fn referenced_blobs_excluding_journal_replays_tx(
+    tx: &Transaction<'_>,
+    session_id_i64: i64,
+    session_scope: &str,
+) -> Result<BTreeSet<String>, SdkError> {
+    referenced_blobs_inner(tx, session_id_i64, session_scope, true)
+}
+
+fn referenced_blobs_inner(
+    tx: &Transaction<'_>,
+    session_id_i64: i64,
+    session_scope: &str,
+    exclude_journal_replay_attachments: bool,
+) -> Result<BTreeSet<String>, SdkError> {
     let mut referenced = BTreeSet::new();
-    for query in REFERENCE_QUERIES {
+    for query in NON_JOURNAL_REFERENCE_QUERIES {
         let mut stmt = tx.prepare(query).map_err(sqlite_err)?;
         let mut rows = stmt.query(params![session_id_i64]).map_err(sqlite_err)?;
         while let Some(row) = rows.next().map_err(sqlite_err)? {
             let text: String = row.get(0).map_err(sqlite_err)?;
             add_blob_refs(&text, &mut referenced);
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare(EXECUTION_JOURNAL_QUERY).map_err(sqlite_err)?;
+        let mut rows = stmt.query(params![session_id_i64]).map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let text: String = row.get(0).map_err(sqlite_err)?;
+            if exclude_journal_replay_attachments {
+                match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(mut value) => {
+                        if let Some(turn_result) = value
+                            .pointer_mut("/payload_json/turn_result")
+                            .and_then(serde_json::Value::as_object_mut)
+                        {
+                            let _ = turn_result.remove("replay_attachments");
+                        }
+                        add_blob_refs(&value.to_string(), &mut referenced);
+                    }
+                    Err(_) => add_blob_refs(&text, &mut referenced),
+                }
+            } else {
+                add_blob_refs(&text, &mut referenced);
+            }
         }
     }
 

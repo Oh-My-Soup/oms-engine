@@ -125,8 +125,8 @@ impl SqliteSessionStore {
         collect_prompt_rows(rows)
     }
 
-    /// Search cross-session prompt history by case-insensitive literal substring match, newest
-    /// first.
+    /// Search cross-session prompt history by Unicode-aware case-insensitive literal substring
+    /// match, newest first. Special characters (`%`, `_`, `\`) match literally.
     pub fn search_prompt_history(
         &self,
         query: &str,
@@ -135,6 +135,10 @@ impl SqliteSessionStore {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return self.list_prompt_history(limit, 0);
+        }
+        let effective_limit = limit.min(HARD_MAX_PROMPT_HISTORY_ROWS);
+        if effective_limit == 0 {
+            return Ok(Vec::new());
         }
         // `LOWER` of SQLite only knows ASCII letters, so the texts are compared here.
         let needle = trimmed.to_lowercase();
@@ -153,7 +157,7 @@ impl SqliteSessionStore {
                 Ok((_, _, prompt_text, _)) => prompt_text.to_lowercase().contains(&needle),
                 Err(_) => true,
             })
-            .take(limit.min(HARD_MAX_PROMPT_HISTORY_ROWS));
+            .take(effective_limit);
         collect_prompt_rows(hits)
     }
 }

@@ -18,16 +18,19 @@ pub const PROFILE_SCHEMA_VERSION: &str = "0.1.0";
 /// Honest profile kind identifier emitted for linkage-probe & TCB attestation profile binaries.
 pub const PROFILE_KIND_LINKAGE_PROBE_ATTESTATION: &str = "linkage_probe_attestation";
 
+/// Profile kind identifier emitted for runtime linkage-probe profile bundles (workspace Cargo
+/// profile spec, core runtime/storage/memory/daemon crate linkage, and signed manifest).
+pub const PROFILE_KIND_RUNTIME_LINKAGE_PROBE: &str = "runtime_linkage_probe";
+
 /// Maximum byte length for `profile_name` and `binary_name`.
 pub const MAX_PROFILE_NAME_LEN: usize = 128;
 
 /// Classification of the executable artifact emitted for a [`ProfileSpec`].
 ///
-/// `oms-profile-builder` currently produces [`ProfileKind::LinkageProbeAttestation`] binaries:
-/// they verify static Rust crate linkage under `#![forbid(unsafe_code)]`, embed signed
-/// `TCB_BUILD_ATTESTATION.json`, and expose a structured `RuntimeModuleInventory`
-/// (`--describe`, `--list-modules`, `--print-profile`, `--print-attestation`), without
-/// claiming to host a full interactive operational agent loop.
+/// Supports both [`ProfileKind::LinkageProbeAttestation`] (verifying static Rust crate linkage
+/// and serving embedded signed `TCB_BUILD_ATTESTATION.json`) and
+/// [`ProfileKind::RuntimeLinkageProbe`] (generating a validated workspace Cargo profile spec,
+/// `OPERATIONAL_RUNTIME_MANIFEST.json`, and transitive workspace TCB digest).
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -36,22 +39,27 @@ pub enum ProfileKind {
     /// Linkage-probe and signed TCB attestation binary with declared runtime module inventory.
     #[default]
     LinkageProbeAttestation,
-    /// Reserved classification for future interactive operational runtime profile builds.
-    OperationalRuntime,
+    /// Runtime linkage-probe profile bundle linking core runtime/storage/memory/daemon crates with
+    /// workspace Cargo profile spec and verified build manifest.
+    RuntimeLinkageProbe,
 }
+
+/// Type alias for [`ProfileKind`] retained for caller compatibility.
+pub type ProfileBuildKind = ProfileKind;
 
 impl ProfileKind {
     /// Canonical `snake_case` profile kind label embedded in manifests, attestations, and CLI output.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LinkageProbeAttestation => PROFILE_KIND_LINKAGE_PROBE_ATTESTATION,
-            Self::OperationalRuntime => "operational_runtime",
+            Self::RuntimeLinkageProbe => PROFILE_KIND_RUNTIME_LINKAGE_PROBE,
         }
     }
 
-    /// Returns `true` only for operational interactive agent runtime builds (`false` for linkage-probe binaries).
-    pub const fn is_operational_runtime(self) -> bool {
-        matches!(self, Self::OperationalRuntime)
+    /// Returns `true` for [`ProfileKind::RuntimeLinkageProbe`] profile bundles (`false` for
+    /// [`ProfileKind::LinkageProbeAttestation`] binaries).
+    pub const fn is_runtime_linkage_probe(self) -> bool {
+        matches!(self, Self::RuntimeLinkageProbe)
     }
 }
 
@@ -258,14 +266,16 @@ impl ProfileSpec {
 
     /// Read, parse, and validate an `oms-profile.toml` file from disk (rejecting symlinks).
     pub fn from_toml_file(path: &Path) -> Result<Self, ProfileBuildError> {
-        let meta =
-            fs::symlink_metadata(path).map_err(|error| ProfileBuildError::io(path, error))?;
-        if meta.file_type().is_symlink() {
+        let inspect_path: PathBuf = path.components().collect();
+        let meta = fs::symlink_metadata(&inspect_path)
+            .map_err(|error| ProfileBuildError::io(path, error))?;
+        if meta.file_type().is_symlink() || fs::read_link(&inspect_path).is_ok() {
             return Err(ProfileBuildError::SymlinkRejected {
                 path: path.to_path_buf(),
             });
         }
-        let raw = fs::read_to_string(path).map_err(|error| ProfileBuildError::io(path, error))?;
+        let raw = fs::read_to_string(&inspect_path)
+            .map_err(|error| ProfileBuildError::io(path, error))?;
         Self::from_toml_str(&raw)
     }
 

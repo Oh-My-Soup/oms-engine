@@ -14,11 +14,12 @@ const WASM_MAGIC: &[u8; 4] = b"\0asm";
 pub(super) fn validate_confined_artifact(
     module: &ProfileModuleSpec,
 ) -> Result<(String, Vec<u8>, String), ProfileBuildError> {
-    let meta = match fs::symlink_metadata(&module.source_path) {
+    let inspect_path: std::path::PathBuf = module.source_path.components().collect();
+    let meta = match fs::symlink_metadata(&inspect_path) {
         Ok(meta) => meta,
         Err(error) => return Err(ProfileBuildError::io(&module.source_path, error)),
     };
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || fs::read_link(&inspect_path).is_ok() {
         return Err(ProfileBuildError::SymlinkRejected {
             path: module.source_path.clone(),
         });

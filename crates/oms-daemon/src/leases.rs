@@ -10,7 +10,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use oms_contracts::{EngineId, LeaseEpoch, SessionId};
@@ -21,7 +21,7 @@ use oms_kernel::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::DaemonError;
+use crate::{error::DaemonError, state_store::DaemonStateStore};
 
 /// Identity of the engine process currently holding a session lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +67,7 @@ pub struct SessionLeaseRecord {
 
 impl SessionLeaseRecord {
     /// Returns `true` if a holder currently holds an unexpired lease at `now_unix_ms`.
-    fn is_held_and_valid(&self, now_unix_ms: u64) -> bool {
+    pub fn is_held_and_valid(&self, now_unix_ms: u64) -> bool {
         self.holder.is_some() && now_unix_ms < self.expires_at_unix_ms
     }
 
@@ -84,10 +84,11 @@ impl SessionLeaseRecord {
     }
 }
 
-/// Machine-wide exclusive session lease coordinator.
+/// Machine-wide exclusive session lease coordinator (optionally persisted via [`DaemonStateStore`]).
 pub struct SessionLeaseService {
     leases: Mutex<BTreeMap<SessionId, SessionLeaseRecord>>,
     first_epoch: LeaseEpoch,
+    state_store: Option<Arc<DaemonStateStore>>,
 }
 
 impl Default for SessionLeaseService {
@@ -110,7 +111,55 @@ impl SessionLeaseService {
         Self {
             leases: Mutex::new(BTreeMap::new()),
             first_epoch,
+            state_store: None,
         }
+    }
+
+    /// Create a durable [`SessionLeaseService`] backed by `state_store`.
+    ///
+    /// Hydrates all previously persisted [`SessionLeaseRecord`]s (preserving live holders, epochs,
+    /// and `MoveState::Frozen` barriers across daemon restarts) and advances `first_epoch` strictly
+    /// above any previously persisted epoch.
+    pub fn with_state_store(
+        state_store: Arc<DaemonStateStore>,
+        min_first_epoch: LeaseEpoch,
+    ) -> Result<Self, DaemonError> {
+        let persisted = state_store.load_all_leases()?;
+        let high_water = state_store.load_high_water_epoch()?;
+        let mut leases = BTreeMap::new();
+        let mut max_seen = high_water.map_or(0, LeaseEpoch::as_u64);
+        for record in persisted {
+            max_seen = max_seen.max(record.lease_epoch.as_u64());
+            leases.insert(record.session_id, record);
+        }
+        let first_epoch = if max_seen == 0 {
+            min_first_epoch
+        } else {
+            let next_after_max = LeaseEpoch::new(max_seen)
+                .checked_next()
+                .map_err(|error| DaemonError::StorageError(error.to_string()))?;
+            if min_first_epoch.as_u64() > next_after_max.as_u64() {
+                min_first_epoch
+            } else {
+                next_after_max
+            }
+        };
+        Ok(Self {
+            leases: Mutex::new(leases),
+            first_epoch,
+            state_store: Some(state_store),
+        })
+    }
+
+    fn persist_if_backed(
+        &self,
+        record: &SessionLeaseRecord,
+        expected_prior_epoch: Option<LeaseEpoch>,
+    ) -> Result<(), DaemonError> {
+        if let Some(store) = &self.state_store {
+            store.save_lease_cas(record, expected_prior_epoch)?;
+        }
+        Ok(())
     }
 
     /// Every change below completes all of its checks before it writes, so a panic in another
@@ -146,36 +195,43 @@ impl SessionLeaseService {
         let mut guard = self.lock();
         let expires_at = expiry(now_unix_ms, ttl_ms)?;
 
-        if let Some(rec) = guard.get_mut(&session_id) {
+        if let Some(rec) = guard.get(&session_id) {
             if rec.move_state == MoveState::Frozen {
                 return Err(DaemonError::SessionFrozen(format!(
                     "{} is frozen under tx {:?}",
                     rec.lease_key, rec.freeze_tx_id
                 )));
             }
-            if rec.is_held_and_valid(now_unix_ms) {
+            let prior_epoch = rec.lease_epoch;
+            let updated = if rec.is_held_and_valid(now_unix_ms) {
                 if rec.holder.as_ref() == Some(&holder) {
-                    // Idempotent renewal by same holder keeps current epoch and extends TTL.
-                    rec.expires_at_unix_ms = expires_at;
-                    return Ok(rec.clone());
+                    let mut next = rec.clone();
+                    next.expires_at_unix_ms = expires_at;
+                    next
+                } else {
+                    return Err(DaemonError::LeaseConflict(format!(
+                        "{} already held by {:?} (epoch {}) until {}",
+                        rec.lease_key,
+                        rec.holder,
+                        rec.lease_epoch.as_u64(),
+                        rec.expires_at_unix_ms
+                    )));
                 }
-                return Err(DaemonError::LeaseConflict(format!(
-                    "{} already held by {:?} (epoch {}) until {}",
-                    rec.lease_key,
-                    rec.holder,
-                    rec.lease_epoch.as_u64(),
-                    rec.expires_at_unix_ms
-                )));
-            }
-            // Unheld or expired -> strictly increment LeaseEpoch via checked_next()!
-            let next_epoch = rec
-                .lease_epoch
-                .checked_next()
-                .map_err(|error| DaemonError::InvalidArgument(error.to_string()))?;
-            rec.lease_epoch = next_epoch;
-            rec.holder = Some(holder);
-            rec.expires_at_unix_ms = expires_at;
-            Ok(rec.clone())
+            } else {
+                // Unheld or expired -> strictly increment LeaseEpoch via checked_next()!
+                let next_epoch = rec
+                    .lease_epoch
+                    .checked_next()
+                    .map_err(|error| DaemonError::InvalidArgument(error.to_string()))?;
+                let mut next = rec.clone();
+                next.lease_epoch = next_epoch;
+                next.holder = Some(holder);
+                next.expires_at_unix_ms = expires_at;
+                next
+            };
+            self.persist_if_backed(&updated, Some(prior_epoch))?;
+            guard.insert(session_id, updated.clone());
+            Ok(updated)
         } else {
             let rec = SessionLeaseRecord {
                 lease_key: Self::lease_key(session_id),
@@ -186,12 +242,16 @@ impl SessionLeaseService {
                 move_state: MoveState::Active,
                 freeze_tx_id: None,
             };
+            self.persist_if_backed(&rec, None)?;
             guard.insert(session_id, rec.clone());
             Ok(rec)
         }
     }
 
-    /// Renew TTL heartbeat for the active holder at the exact current `LeaseEpoch`.
+    /// Renew the lease of `engine_id` at the exact current `LeaseEpoch`.
+    ///
+    /// A lease that ran out, for example while the computer slept, can still be renewed as long as
+    /// nobody has claimed the session since, because a new claim always raises the epoch.
     pub fn heartbeat(
         &self,
         session_id: SessionId,
@@ -217,27 +277,25 @@ impl SessionLeaseService {
                 rec.lease_key, rec.freeze_tx_id
             )));
         }
-        if !rec.is_held_and_valid(now_unix_ms) {
-            return Err(DaemonError::StaleLeaseEpoch(format!(
-                "{} lease has expired or been released",
-                rec.lease_key
-            )));
-        }
         let holder_matches = rec
             .holder
             .as_ref()
             .is_some_and(|holder| holder.engine_id == engine_id);
         if !holder_matches || rec.lease_epoch != lease_epoch {
             return Err(DaemonError::StaleLeaseEpoch(format!(
-                "{} holder/epoch mismatch (expected epoch {}, got {})",
+                "{} was released or has another holder/epoch (expected epoch {}, got {})",
                 rec.lease_key,
                 rec.lease_epoch.as_u64(),
                 lease_epoch.as_u64()
             )));
         }
 
-        rec.expires_at_unix_ms = expiry(now_unix_ms, ttl_ms)?;
-        Ok(rec.clone())
+        let prior_epoch = rec.lease_epoch;
+        let mut updated = rec.clone();
+        updated.expires_at_unix_ms = expiry(now_unix_ms, ttl_ms)?;
+        self.persist_if_backed(&updated, Some(prior_epoch))?;
+        guard.insert(session_id, updated.clone());
+        Ok(updated)
     }
 
     /// Release an active lease (preserves high-water `LeaseEpoch` so next claim strictly increments).
@@ -271,8 +329,12 @@ impl SessionLeaseService {
             )));
         }
 
-        rec.holder = None;
-        rec.expires_at_unix_ms = now_unix_ms;
+        let prior_epoch = rec.lease_epoch;
+        let mut updated = rec.clone();
+        updated.holder = None;
+        updated.expires_at_unix_ms = now_unix_ms;
+        self.persist_if_backed(&updated, Some(prior_epoch))?;
+        guard.insert(session_id, updated);
         Ok(())
     }
 
@@ -296,21 +358,25 @@ impl SessionLeaseService {
         let mut guard = self.lock();
         let expires_at = expiry(now_unix_ms, ttl_ms)?;
 
-        if let Some(rec) = guard.get_mut(&session_id) {
+        if let Some(rec) = guard.get(&session_id) {
             if rec.move_state == MoveState::Frozen {
                 return Err(DaemonError::SessionFrozen(format!(
                     "{} takeover blocked while frozen under tx {:?}",
                     rec.lease_key, rec.freeze_tx_id
                 )));
             }
+            let prior_epoch = rec.lease_epoch;
             let next_epoch = rec
                 .lease_epoch
                 .checked_next()
                 .map_err(|error| DaemonError::InvalidArgument(error.to_string()))?;
-            rec.lease_epoch = next_epoch;
-            rec.holder = Some(new_holder);
-            rec.expires_at_unix_ms = expires_at;
-            Ok(rec.clone())
+            let mut updated = rec.clone();
+            updated.lease_epoch = next_epoch;
+            updated.holder = Some(new_holder);
+            updated.expires_at_unix_ms = expires_at;
+            self.persist_if_backed(&updated, Some(prior_epoch))?;
+            guard.insert(session_id, updated.clone());
+            Ok(updated)
         } else {
             let rec = SessionLeaseRecord {
                 lease_key: Self::lease_key(session_id),
@@ -321,6 +387,7 @@ impl SessionLeaseService {
                 move_state: MoveState::Active,
                 freeze_tx_id: None,
             };
+            self.persist_if_backed(&rec, None)?;
             guard.insert(session_id, rec.clone());
             Ok(rec)
         }
@@ -347,8 +414,12 @@ impl SessionLeaseService {
 
         match rec.move_state {
             MoveState::Active => {
-                rec.move_state = MoveState::Frozen;
-                rec.freeze_tx_id = Some(tx_id);
+                let prior_epoch = rec.lease_epoch;
+                let mut updated = rec.clone();
+                updated.move_state = MoveState::Frozen;
+                updated.freeze_tx_id = Some(tx_id);
+                self.persist_if_backed(&updated, Some(prior_epoch))?;
+                guard.insert(session_id, updated);
                 Ok(MoveState::Frozen)
             }
             MoveState::Frozen => {
@@ -382,8 +453,12 @@ impl SessionLeaseService {
             )));
         }
 
-        rec.move_state = MoveState::Active;
-        rec.freeze_tx_id = None;
+        let prior_epoch = rec.lease_epoch;
+        let mut updated = rec.clone();
+        updated.move_state = MoveState::Active;
+        updated.freeze_tx_id = None;
+        self.persist_if_backed(&updated, Some(prior_epoch))?;
+        guard.insert(session_id, updated);
         Ok(MoveState::Active)
     }
 
@@ -430,6 +505,25 @@ impl SessionLeaseService {
     /// Inspect the current lease record for `session_id`, if any.
     pub fn inspect(&self, session_id: SessionId) -> Option<SessionLeaseRecord> {
         self.lock().get(&session_id).cloned()
+    }
+
+    /// List all tracked session lease records in deterministic `session_id ASC` order.
+    pub fn list_leases(&self) -> Vec<SessionLeaseRecord> {
+        self.lock().values().cloned().collect()
+    }
+
+    /// Returns `true` if any tracked session is currently in [`MoveState::Frozen`].
+    pub fn has_frozen_sessions(&self) -> bool {
+        self.lock()
+            .values()
+            .any(|record| record.move_state == MoveState::Frozen)
+    }
+
+    /// Returns `true` if any tracked session currently has an unexpired active lease at `now_unix_ms`.
+    pub fn has_active_leases(&self, now_unix_ms: u64) -> bool {
+        self.lock()
+            .values()
+            .any(|record| record.is_held_and_valid(now_unix_ms))
     }
 
     /// Gate daemon self-upgrade: blocks while ANY session is in [`MoveState::Frozen`]!
@@ -496,5 +590,31 @@ mod tests {
         after.claim(session, holder(1, 2), 100, 1_010).unwrap();
         let stale = after.validate_mutation(session, EngineId::new(1), old.lease_epoch, 1_011);
         assert!(matches!(stale, Err(DaemonError::StaleLeaseEpoch(_))));
+    }
+
+    #[test]
+    fn a_holder_renews_its_expired_lease_until_somebody_else_claims_the_session() {
+        let service = SessionLeaseService::new();
+        let session = SessionId::new(1);
+        let engine = EngineId::new(1);
+        let lease = service.claim(session, holder(1, 1), 10, 100).unwrap();
+
+        // The computer slept for much longer than the lease lasts.
+        let renewed = service
+            .heartbeat(session, engine, lease.lease_epoch, 10, 5_000)
+            .unwrap();
+        assert_eq!(renewed.lease_epoch, lease.lease_epoch);
+        assert!(renewed.is_held_and_valid(5_009));
+
+        let other = service.claim(session, holder(2, 2), 10, 6_000).unwrap();
+        for now in [6_001, 9_000] {
+            let stale = service.heartbeat(session, engine, lease.lease_epoch, 10, now);
+            assert!(matches!(stale, Err(DaemonError::StaleLeaseEpoch(_))));
+        }
+        service
+            .release(session, EngineId::new(2), other.lease_epoch, 6_002)
+            .unwrap();
+        let released = service.heartbeat(session, EngineId::new(2), other.lease_epoch, 10, 6_003);
+        assert!(matches!(released, Err(DaemonError::StaleLeaseEpoch(_))));
     }
 }

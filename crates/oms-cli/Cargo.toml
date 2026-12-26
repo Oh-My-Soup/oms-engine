@@ -15,6 +15,7 @@ oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-provider-support = { path = "../../../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
 oms-admin = { path = "../oms-admin" }
+oms-daemon = { path = "../oms-daemon" }
 oms-storage-sqlite = { path = "../oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-memory-local" }
 oms-model-catalog = { path = "../oms-model-catalog" }
@@ -41,6 +42,9 @@ tokio = { version = "1", features = [
     "time",
 ] }
 url = "2"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -252,19 +252,30 @@ pub fn parse_model_selector(raw: &str) -> Result<ParsedModelSelector, CatalogErr
         });
     }
 
-    // 2. Split optional `@upstream` routing pin ONLY for OpenRouter or trailing `@upstream`
-    //    (while keeping Vertex `@default` / `@20251001` revision pins intact unless provider is openrouter).
-    let (mut working, upstream_pin) = split_openrouter_upstream_pin(trimmed)?;
+    // 2. Strip trailing thinking effort suffix first so Vertex revision selectors such as
+    //    `vertex/claude-sonnet-4-6@default:high` keep `@default` intact before upstream-pin
+    //    parsing, while still supporting OpenRouter `:nitro:high@upstream` in Step 4.
+    let (after_trailing_effort, trailing_effort) = split_thinking_suffix(trimmed);
 
-    // 3. Split optional trailing thinking effort suffix (`:high`, `:xhigh`, `:max`, etc.).
-    let (after_effort, thinking_effort) = split_thinking_suffix(working);
-    working = after_effort;
+    // 3. Split optional `@upstream` routing pin ONLY for OpenRouter or non-Vertex selectors
+    //    (keeping Vertex `@default` / `@YYYYMMDD` revisions intact for `vertex/`, `vertex-ai/`,
+    //    `vertexai/`, `google-vertex/`, and bare Vertex IDs).
+    let (mut working, upstream_pin) = split_openrouter_upstream_pin(after_trailing_effort)?;
 
-    // 4. Split optional OpenRouter route suffix (`:nitro`, `:free`, `:floor`, etc.).
+    // 4. Split optional thinking effort suffix preceding `@upstream` (e.g. `:nitro:high@anthropic`).
+    let thinking_effort = if trailing_effort.is_some() {
+        trailing_effort
+    } else {
+        let (after_effort, effort) = split_thinking_suffix(working);
+        working = after_effort;
+        effort
+    };
+
+    // 5. Split optional OpenRouter route suffix (`:nitro`, `:free`, `:floor`, etc.).
     let (after_route, openrouter_route_suffix) = split_openrouter_route_suffix(working);
     working = after_route;
 
-    // 5. Split optional leading `<provider>/` if it names a known or plausible provider prefix.
+    // 6. Split optional leading `<provider>/` if it names a known or plausible provider prefix.
     let (provider, model_query) = match working.split_once('/') {
         Some((prov_raw, rest_raw))
             if !prov_raw.trim().is_empty() && !rest_raw.trim().is_empty() =>

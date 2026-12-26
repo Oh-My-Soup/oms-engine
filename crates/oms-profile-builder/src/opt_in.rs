@@ -1,7 +1,11 @@
 //! Mandatory explicit operator TCB opt-in manifest (`TcbOptInManifest`, parsed from `tcb-opt-in.toml`)
 //! and fail-closed verification gate for `TrustedStatic` modules (RFC-0001 v5 §4.3, §7 Phase 3).
 
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use oms_contracts::{ArtifactDigest, ModuleId};
 use serde::{Deserialize, Serialize};
@@ -82,14 +86,16 @@ impl TcbOptInManifest {
 
     /// Read, parse, and validate a `tcb-opt-in.toml` file from disk (rejecting symlinks).
     pub fn from_toml_file(path: &Path) -> Result<Self, ProfileBuildError> {
-        let meta =
-            fs::symlink_metadata(path).map_err(|error| ProfileBuildError::io(path, error))?;
-        if meta.file_type().is_symlink() {
+        let inspect_path: PathBuf = path.components().collect();
+        let meta = fs::symlink_metadata(&inspect_path)
+            .map_err(|error| ProfileBuildError::io(path, error))?;
+        if meta.file_type().is_symlink() || fs::read_link(&inspect_path).is_ok() {
             return Err(ProfileBuildError::SymlinkRejected {
                 path: path.to_path_buf(),
             });
         }
-        let raw = fs::read_to_string(path).map_err(|error| ProfileBuildError::io(path, error))?;
+        let raw = fs::read_to_string(&inspect_path)
+            .map_err(|error| ProfileBuildError::io(path, error))?;
         Self::from_toml_str(&raw)
     }
 

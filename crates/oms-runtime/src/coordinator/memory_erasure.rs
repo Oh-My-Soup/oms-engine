@@ -119,9 +119,33 @@ impl SessionCoordinator {
             self.needs_reconciliation = false;
         }
 
-        if let Some(memory) = &self.memory {
+        let backend_erased_at_ms = if let Some(local_memory) = &self.local_memory {
+            let mem = Arc::clone(local_memory);
+            let scope_owned = scope.clone();
+            let erased_at = tokio::task::spawn_blocking(move || {
+                mem.delete_scope_returning_timestamp(&scope_owned)
+            })
+            .await
+            .map_err(|error| {
+                RuntimeError::Internal(format!("local memory deletion task failed: {error}"))
+            })??;
+            Some(erased_at)
+        } else if let Some(memory) = &self.memory {
             memory.delete_scope(scope).await?;
-        }
+            None
+        } else {
+            None
+        };
+        // Advance the coordinator's post-erasure timestamp floor strictly above `now`, any
+        // future-clamped erasure timestamp persisted by the memory backend, and any future-dated
+        // SQLite outbox/receipt row erased above so subsequent exchanges are never rejected by a
+        // clock-rollback erasure tombstone.
+        let floor_base = super::session::now_unix_ms()
+            .max(backend_erased_at_ms.unwrap_or(0))
+            .max(erasure.max_erased_timestamp_ms.unwrap_or(0));
+        self.post_erasure_timestamp_floor_ms = self
+            .post_erasure_timestamp_floor_ms
+            .max(floor_base.saturating_add(1));
         Ok(erasure.erased_receipts)
     }
 }

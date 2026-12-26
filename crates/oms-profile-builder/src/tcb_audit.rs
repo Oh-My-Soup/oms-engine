@@ -10,6 +10,7 @@ mod source_directives;
 mod source_tree;
 mod unsafe_tokens;
 
+pub(crate) use crate_audit::compute_crate_directory_merkle;
 pub use crate_audit::{CrateTcbAudit, audit_crate_tcb, compute_crate_tcb_digest};
 pub use source_tree::sha256_hex;
 pub(crate) use unsafe_tokens::expr_contains_unsafe;

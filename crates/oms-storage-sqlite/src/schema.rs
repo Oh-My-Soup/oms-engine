@@ -26,6 +26,9 @@ const BUSY_PAUSE: Duration = Duration::from_millis(5);
 /// under this unscoped tag (content digest is an identifier, not ambient permission).
 pub const UNSCOPED_BLOB_SCOPE: &str = "unscoped";
 
+/// What [`context_blob_scope`] puts in front of a scope key.
+pub(crate) const CONTEXT_BLOB_SCOPE_PREFIX: &str = "scope:";
+
 /// Session move state gating fenced storage mutations (RFC-0001 §3.2, §4.4 Slot 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MoveState {
@@ -387,7 +390,20 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
         CREATE INDEX IF NOT EXISTS idx_prompt_history_created
             ON prompt_history (created_at DESC, id DESC);
 
-        -- 15. Durable named session checkpoints anchored at canonical transcript entries.
+        -- 15. Compaction-surviving typed session notes (`SessionNote`).
+        CREATE TABLE IF NOT EXISTS session_notes (
+            session_id         INTEGER NOT NULL,
+            note_id            TEXT NOT NULL,
+            body               TEXT NOT NULL,
+            created_at_unix_ms INTEGER NOT NULL CHECK (created_at_unix_ms >= 0),
+            pinned             INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+            PRIMARY KEY (session_id, note_id),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_session_notes_order
+            ON session_notes (session_id, pinned DESC, created_at_unix_ms ASC, note_id ASC);
+
+        -- 16. Durable named session checkpoints anchored at canonical transcript entries.
         CREATE TABLE IF NOT EXISTS session_checkpoints (
             session_id      INTEGER NOT NULL,
             branch_id       INTEGER NOT NULL CHECK (branch_id >= 1),
@@ -400,7 +416,7 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
         CREATE INDEX IF NOT EXISTS idx_session_checkpoints_branch_entry
             ON session_checkpoints (session_id, branch_id, entry_id);
 
-        -- 16. Tombstones of deleted sessions so deleted session IDs are never reused.
+        -- 17. Tombstones of deleted sessions so deleted session IDs are never reused.
         CREATE TABLE IF NOT EXISTS deleted_sessions (
             session_id      INTEGER PRIMARY KEY CHECK (session_id >= 1),
             session_uuid    TEXT,
@@ -716,7 +732,7 @@ pub(crate) fn validate_session_uuid(raw: &str) -> Result<String, SdkError> {
 
 /// Canonical execution context scope key for scoped blobs & receipt authorization.
 pub fn context_blob_scope(scope: &ExecutionContextScope) -> String {
-    format!("scope:{}", scope.scope_key())
+    format!("{CONTEXT_BLOB_SCOPE_PREFIX}{}", scope.scope_key())
 }
 
 /// Build the canonical content-addressed [`BlobRef`] (`blob:sha256:<hex>`).

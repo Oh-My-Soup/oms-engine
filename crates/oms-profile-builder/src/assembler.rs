@@ -6,7 +6,18 @@ mod binary_check;
 mod bundle;
 mod codegen;
 mod confined_artifact;
+mod operational;
 mod output_files;
 mod toolchain;
+mod transitive_tcb;
 
-pub use bundle::{AssembleOptions, AssembledProfileReport, assemble_profile_bundle};
+pub use bundle::{
+    AssembleOptions, AssembledProfileReport, assemble_profile_bundle,
+    assemble_profile_bundle_with_kind,
+};
+pub use operational::{
+    MAX_OPERATIONAL_MANIFEST_BYTES, OPERATIONAL_MANIFEST_FILENAME,
+    OPERATIONAL_MANIFEST_SCHEMA_VERSION, OperationalProfileReport, OperationalRuntimeBuildManifest,
+    OperationalSlotRecord, REQUIRED_RELEASE_PANIC_STRATEGY, WORKSPACE_TCB_DIGEST_DOMAIN,
+    WorkspaceCargoProfileSpec, assemble_operational_runtime_profile,
+};

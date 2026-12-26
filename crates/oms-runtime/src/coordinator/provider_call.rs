@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
 use super::{
+    provider_admission::default_provider_summarizer_capabilities,
     request_plan::{REQUEST_PLAN_REF, seal_plan, unsealed_digest},
     session::SessionCoordinator,
 };
@@ -125,6 +126,17 @@ impl<'run> ProviderCall<'run> {
 /// New delivery state of all contributions of a call.
 type Delivery = (DeliveryState, Option<u64>);
 
+/// Structured facts captured when a dispatched provider call terminates with an error or
+/// cancellation so recovery/retry logic can fail closed accurately.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProviderFailureDetails {
+    pub(super) cancelled: bool,
+    pub(super) acknowledged_at: Option<u64>,
+    pub(super) emitted_any_delta: bool,
+    pub(super) stream_stalled: bool,
+    pub(super) usage: Option<TokenUsage>,
+}
+
 impl SessionCoordinator {
     /// `Authorized -> DispatchCommitted`: store `MayHaveDispatched`, the frozen plan (`blobs`) and
     /// `Frozen -> Submitted` before the request leaves the process.
@@ -204,16 +216,14 @@ impl SessionCoordinator {
         &mut self,
         mut call: ProviderCall<'_>,
         error: &SdkError,
-        cancelled: bool,
-        acknowledged_at: Option<u64>,
-        usage: Option<TokenUsage>,
+        details: ProviderFailureDetails,
     ) -> Result<(), RuntimeError> {
         // The provider may have changed or dropped the state that the continuation names.
         if call.kind.clears_continuation() {
             self.continuation = None;
         }
         let message = self.redact_str(&error.to_string());
-        if cancelled {
+        if details.cancelled {
             call.effect.resolve_cancel_ack(
                 NonExecutionProof::NoNonExecutionProof,
                 non_empty_error_payload(499, "provider_cancelled", &message),
@@ -225,17 +235,24 @@ impl SessionCoordinator {
                 &message,
             ))?;
         }
+        let disconnected = matches!(
+            error,
+            SdkError::ConnectionLost(_) | SdkError::TimedOut(_) | SdkError::Wire(_)
+        );
         let mut payload = json!({
             "kind": call.kind.error_journal_kind(),
-            "cancelled": cancelled,
+            "cancelled": details.cancelled,
+            "emitted_any_delta": details.emitted_any_delta,
+            "stream_stalled": details.stream_stalled,
+            "disconnected": disconnected,
             "error": message,
         });
-        if let Some(token_usage) = usage {
+        if let Some(token_usage) = details.usage {
             if let Some(fields) = payload.as_object_mut() {
                 fields.insert("usage".to_owned(), serde_json::to_value(token_usage)?);
             }
         }
-        let delivery = if let Some(at_ms) = acknowledged_at {
+        let delivery = if let Some(at_ms) = details.acknowledged_at {
             if let Some(fields) = payload.as_object_mut() {
                 fields.insert("acknowledged_at_unix_ms".to_owned(), Value::from(at_ms));
             }
@@ -431,9 +448,27 @@ impl SessionCoordinator {
         let stored_plan = self.stored_request_plan(&plan, plan_json)?;
 
         let provider = spec.provider;
+        let fallback_caps = if spec.kind == ProviderCallKind::CompactionSummary
+            && spec.capabilities.is_empty()
+            && self.provider_capabilities.is_empty()
+        {
+            Some(default_provider_summarizer_capabilities(
+                provider.provider_id(),
+            )?)
+        } else {
+            None
+        };
+        let effective_caps = if !spec.capabilities.is_empty() {
+            spec.capabilities.as_slice()
+        } else if let Some(ref baseline) = fallback_caps {
+            baseline.as_slice()
+        } else {
+            spec.capabilities.as_slice()
+        };
+
         let approval = self.authorize_provider_request_for(
             provider.provider_id(),
-            spec.capabilities.as_slice(),
+            effective_caps,
             effect_id,
             &plan.plan_digest,
         )?;
@@ -553,7 +588,17 @@ impl SessionCoordinator {
                     reason = "the provider error is returned below; the next run reconciles if this write fails"
                 )]
                 let _ = self
-                    .record_provider_failure(call, &error, was_cancelled, observed_ack_ts, None)
+                    .record_provider_failure(
+                        call,
+                        &error,
+                        ProviderFailureDetails {
+                            cancelled: was_cancelled,
+                            acknowledged_at: observed_ack_ts,
+                            emitted_any_delta: false,
+                            stream_stalled: false,
+                            usage: None,
+                        },
+                    )
                     .await;
                 return if was_cancelled {
                     Err(RuntimeError::Cancelled)
@@ -576,7 +621,17 @@ impl SessionCoordinator {
                     reason = "the post-processing failure is returned below after journaling the billed usage"
                 )]
                 let _ = self
-                    .record_provider_failure(call, &sdk_err, false, observed_ack_ts, Some(usage))
+                    .record_provider_failure(
+                        call,
+                        &sdk_err,
+                        ProviderFailureDetails {
+                            cancelled: false,
+                            acknowledged_at: observed_ack_ts,
+                            emitted_any_delta: false,
+                            stream_stalled: false,
+                            usage: Some(usage),
+                        },
+                    )
                     .await;
                 return Err(err);
             }

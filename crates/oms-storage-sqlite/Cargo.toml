@@ -10,15 +10,19 @@ description = "SQLite session store for OMS"
 oms-compaction-kernel = { path = "../oms-compaction-kernel" }
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-move-kernel = { path = "../oms-move-kernel" }
+oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
+oms-security-runtime = { path = "../oms-security-runtime" }
 async-trait = "0.1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 hex = "0.4"
 rusqlite = { version = "0.44", features = ["bundled"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 

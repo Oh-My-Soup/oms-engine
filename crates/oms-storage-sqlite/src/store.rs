@@ -30,22 +30,27 @@ mod effect_step;
 mod exchange_commit;
 mod exchange_cut;
 mod fork;
+mod gc;
 mod id_counters;
 mod journal;
 mod lease;
 mod memory_erasure;
 mod pending_work;
+mod project_move;
 mod prompt_history;
 mod receipts;
 mod replay_attachments;
 mod retention;
 mod session_management;
+mod session_notes;
 mod session_refs;
 mod session_summaries;
 mod store_counters;
+mod transfer;
 
 pub use blobs::BlobCollection;
 pub(crate) use blobs::{persist_verified_blob_tx, verify_blob_persisted_tx};
+pub(crate) use branch_copy::copied_injection_id;
 pub use branches::BranchMetadata;
 pub use checkpoints::StoredCheckpoint;
 pub(crate) use database_file::{harden_sqlite_db_files, prepare_private_sqlite_path};
@@ -53,12 +58,14 @@ pub use effect_step::{EffectStepCommit, ReceiptDeliveryUpdate};
 pub use exchange_commit::GroupedExchangeCommit;
 pub use exchange_cut::assign_atomic_exchange_groups;
 pub use fork::{SessionForkDetails, SessionForkLineage};
+pub use gc::{DEFAULT_BLOB_GRACE_PERIOD_MS, GarbageCollectOptions, GarbageCollectReport};
 pub use id_counters::SessionIdCounters;
 pub(crate) use id_counters::{
     advance_id_counters_tx, load_stored_id_counters_conn, validate_id_counters,
 };
 use lease::check_and_bump_fence_tx;
 pub use memory_erasure::{MemoryErasure, is_mode_gate_key};
+pub use project_move::{ProjectMoveReport, canonicalize_project_root};
 pub use prompt_history::{
     DEFAULT_MAX_PROMPT_HISTORY_ROWS, HARD_MAX_PROMPT_HISTORY_ROWS, MAX_PROMPT_HISTORY_ENTRY_BYTES,
     PromptHistoryEntry,
@@ -76,8 +83,15 @@ pub use session_management::{
 pub(crate) use session_management::{
     ensure_session_not_deleted_for_move_in_tx, ensure_session_not_deleted_tx, validate_stored_text,
 };
+pub(crate) use session_notes::{insert_session_note_strict_tx, load_session_notes_conn};
 pub use session_refs::{SessionRefCandidate, SessionRefError};
 pub use session_summaries::{BranchSummary, SessionSummary};
+pub(crate) use store_counters::allocate_session_id_tx;
+pub use transfer::{
+    MAX_ARCHIVE_COMPRESSED_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_MEMBER_BYTES,
+    MAX_ARCHIVE_UNCOMPRESSED_BYTES, SESSION_ARCHIVE_VERSION, SessionArchiveManifest,
+    SessionPackReport, SessionUnpackReport, StoredSessionLeaseStatus,
+};
 
 /// Paginated session summary returned by [`SqliteSessionStore::list_sessions`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

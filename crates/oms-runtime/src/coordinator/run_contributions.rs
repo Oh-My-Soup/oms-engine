@@ -96,6 +96,11 @@ impl SessionCoordinator {
                     .await?,
             );
         }
+        // Inject persisted compaction-surviving `/notes` on every run so additions/removals take
+        // effect immediately and never disappear after compaction.
+        if let Some(notes_contribution) = self.build_session_notes_contribution()? {
+            contributed.push(notes_contribution);
+        }
         if !contributed.is_empty() {
             let plan = self.plan_contributions_for_session(contributed)?;
             for (receipt, rendered_bytes) in plan.frozen_receipts {

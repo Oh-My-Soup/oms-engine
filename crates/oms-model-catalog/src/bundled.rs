@@ -298,6 +298,13 @@ pub fn normalize_provider_id(raw: &str) -> String {
         "x-ai" => "xai".to_owned(),
         "copilot" => "github-copilot".to_owned(),
         "codex" => "openai-codex".to_owned(),
+        "deepseek-ai" => "deepseek".to_owned(),
+        "fireworks-ai" => "fireworks".to_owned(),
+        "mistral-ai" => "mistral".to_owned(),
+        "together-ai" => "together".to_owned(),
+        "kimi" | "moonshot-ai" => "moonshot".to_owned(),
+        "mini-max" => "minimax".to_owned(),
+        "lm-studio" => "lmstudio".to_owned(),
         _ => lowered,
     }
 }

@@ -19,7 +19,7 @@ use oms_kernel::{
     AuthorityLayers, ContributionIdAllocator, KernelError,
     LogicalCallIdAllocator as KernelLogicalCallIdAllocator, NativeCorrelationPolicy,
 };
-use oms_memory_local::PromptPlanner;
+use oms_memory_local::{LocalMemorySystem, PromptPlanner};
 use oms_sdk::{
     HostCapProxy, MemorySystem, Middleware, Provider, TrajectoryObserver, TrustedApprovalChannel,
 };
@@ -33,11 +33,15 @@ use super::{
     builder::{PreToolIoHook, SessionCoordinatorBuilder, SessionCoordinatorConfig},
     compaction::{CompactionPolicyConfig, ConfiguredCompactionSummarizer, HandoffCompactionHook},
     contribution_blobs::ContributionBlobLoader,
+    daemon_lease::DaemonSessionLease,
     events::ObserverLosses,
     late_evidence::LateEvidence,
     request_plan::project_message,
     retention::RetentionWorker,
     retry_fallback::RetryFallbackChain,
+    session_approvals::SessionApprovalMemory,
+    speculative_compaction::IdleCompactionGate,
+    turn_recovery::TurnRecoveryPolicy,
 };
 use crate::{
     error::{CrashFaultPoint, RuntimeError},
@@ -99,8 +103,10 @@ pub struct SessionCoordinator {
     pub(super) epochs: LiveEpochFence,
     pub(super) writer_lease_epoch: LeaseEpoch,
     pub(super) observed_rev: u64,
+    pub(super) daemon_lease: Option<DaemonSessionLease>,
 
     pub(super) memory: Option<Arc<dyn MemorySystem>>,
+    pub(super) local_memory: Option<Arc<LocalMemorySystem>>,
     pub(super) contribution_loader: Option<Arc<dyn ContributionBlobLoader>>,
     pub(super) planner: PromptPlanner,
     pub(super) provider: Arc<dyn Provider>,
@@ -122,6 +128,9 @@ pub struct SessionCoordinator {
     pub(super) summary_usage: TokenUsage,
     pub(super) handoff_compaction_hook: Option<Arc<dyn HandoffCompactionHook>>,
     pub(super) retry_fallback_chain: RetryFallbackChain,
+    pub(super) turn_recovery_policy: TurnRecoveryPolicy,
+    pub(super) idle_compaction_gate: Option<IdleCompactionGate>,
+    pub(super) session_approvals: SessionApprovalMemory,
     pub(super) context_reset_after_entry_id: u64,
 
     pub(super) continuation: Option<Continuation>,
@@ -129,6 +138,9 @@ pub struct SessionCoordinator {
     pub(super) crash_hook: Option<CrashFaultPoint>,
     pub(super) pre_tool_io_hook: Option<PreToolIoHook>,
     pub(super) revoked_scopes: Vec<ExecutionContextScope>,
+    /// Strictly post-erasure millisecond floor so exchanges created immediately after
+    /// `erase_memory_scope` within the same wall-clock millisecond sort strictly after `erased_at`.
+    pub(super) post_erasure_timestamp_floor_ms: u64,
 
     pub(super) transcript: Vec<CanonicalMessage>,
     pub(super) active_compacted_transcript: Option<Vec<CanonicalMessage>>,
@@ -159,6 +171,21 @@ pub struct SessionCoordinator {
 }
 
 impl SessionCoordinator {
+    /// Explicitly release any active `oms-daemon` session lease held by this coordinator and
+    /// stop its background heartbeat task.
+    pub async fn release_daemon_lease(&mut self) -> Result<(), RuntimeError> {
+        if let Some(lease) = self.daemon_lease.take() {
+            lease.release().await?;
+        }
+        Ok(())
+    }
+
+    /// Wall-clock unix millisecond timestamp clamped above any prior in-session memory erasure
+    /// floor so rapid post-erasure turns never collide with `erased_at` in the same millisecond.
+    pub(super) fn current_timestamp_unix_ms(&self) -> u64 {
+        now_unix_ms().max(self.post_erasure_timestamp_floor_ms)
+    }
+
     /// Start constructing a [`SessionCoordinator`] via [`SessionCoordinatorBuilder`].
     pub fn builder(
         config: SessionCoordinatorConfig,

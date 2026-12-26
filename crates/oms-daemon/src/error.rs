@@ -18,6 +18,12 @@ pub enum DaemonErrorCode {
     SlotNotFound,
     CredentialNotFound,
     RefreshFailed,
+    AlreadyRunning,
+    UnitNotFound,
+    UnitConflict,
+    MutexConflict,
+    MutexNotFound,
+    StorageError,
     InvalidArgument,
     Internal,
 }
@@ -58,6 +64,24 @@ pub enum DaemonError {
     #[error("server-side credential refresh failed: {0}")]
     RefreshFailed(String),
 
+    #[error("daemon is already running: {0}")]
+    AlreadyRunning(String),
+
+    #[error("supervised proc unit not found: {0}")]
+    UnitNotFound(String),
+
+    #[error("supervised proc unit conflict: {0}")]
+    UnitConflict(String),
+
+    #[error("named mutex conflict: {0}")]
+    MutexConflict(String),
+
+    #[error("named mutex not found: {0}")]
+    MutexNotFound(String),
+
+    #[error("daemon state store error: {0}")]
+    StorageError(String),
+
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
 
@@ -92,6 +116,12 @@ impl DaemonError {
             Self::SlotNotFound(_) => DaemonErrorCode::SlotNotFound,
             Self::CredentialNotFound(_) => DaemonErrorCode::CredentialNotFound,
             Self::RefreshFailed(_) => DaemonErrorCode::RefreshFailed,
+            Self::AlreadyRunning(_) => DaemonErrorCode::AlreadyRunning,
+            Self::UnitNotFound(_) => DaemonErrorCode::UnitNotFound,
+            Self::UnitConflict(_) => DaemonErrorCode::UnitConflict,
+            Self::MutexConflict(_) => DaemonErrorCode::MutexConflict,
+            Self::MutexNotFound(_) => DaemonErrorCode::MutexNotFound,
+            Self::StorageError(_) => DaemonErrorCode::StorageError,
             Self::InvalidArgument(_) => DaemonErrorCode::InvalidArgument,
             Self::Remote { code, .. } => *code,
             Self::Disconnected | Self::Io(_) | Self::Internal(_) => DaemonErrorCode::Internal,
@@ -115,6 +145,12 @@ impl DaemonError {
             }
             DaemonErrorCode::CredentialNotFound => Self::CredentialNotFound(message),
             DaemonErrorCode::RefreshFailed => Self::RefreshFailed(message),
+            DaemonErrorCode::AlreadyRunning => Self::AlreadyRunning(message),
+            DaemonErrorCode::UnitNotFound => Self::UnitNotFound(message),
+            DaemonErrorCode::UnitConflict => Self::UnitConflict(message),
+            DaemonErrorCode::MutexConflict => Self::MutexConflict(message),
+            DaemonErrorCode::MutexNotFound => Self::MutexNotFound(message),
+            DaemonErrorCode::StorageError => Self::StorageError(message),
             DaemonErrorCode::InvalidArgument => Self::InvalidArgument(message),
         }
     }

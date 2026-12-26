@@ -122,6 +122,13 @@ pub enum RuntimeError {
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 
+    /// Repeating the last turn was refused, because a tool with side effects could run twice.
+    ///
+    /// `prompt` is the redacted text of that turn, so that a caller can offer to send it again as
+    /// a new turn.
+    #[error("cannot retry the last turn: {reason}")]
+    RetryRefused { reason: String, prompt: String },
+
     /// Invalid runtime configuration or argument.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

@@ -353,7 +353,17 @@ async fn uds_auth_broker_etag_snapshots_refresh_cooldown_and_zero_secret_leak_on
     let not_mod = client.auth_snapshot(Some(etag1)).await.unwrap();
     assert_eq!(not_mod, AuthSnapshotResponse::NotModified { etag: etag1 });
 
-    // Account cooldown block bumps ETag and surfaces `is_blocked = true`
+    // Server-side refresh runs strictly inside daemon, rotates access_token, bumps ETag!
+    let refreshed = client.request_refresh("openai-acct-1").await.unwrap();
+    assert_eq!(refreshed.refresh_count, 1);
+    assert_eq!(
+        refreshed.access_token.as_deref(),
+        Some("acc_openai-acct-1_rev1")
+    );
+    assert!(!refreshed.is_blocked);
+
+    // Account cooldown block bumps ETag, surfaces `is_blocked = true`, and blocks refresh during
+    // the active cooldown window.
     let etag2 = client
         .block_account("openai-acct-1", 60_000, "429 rate limited")
         .await
@@ -373,15 +383,24 @@ async fn uds_auth_broker_etag_snapshots_refresh_cooldown_and_zero_secret_leak_on
             panic!("expected updated snapshot after block, got {other:?}")
         }
     }
-
-    // Server-side refresh runs strictly inside daemon, rotates access_token, clears block, bumps ETag!
-    let refreshed = client.request_refresh("openai-acct-1").await.unwrap();
-    assert_eq!(refreshed.refresh_count, 1);
-    assert_eq!(
-        refreshed.access_token.as_deref(),
-        Some("acc_openai-acct-1_rev1")
+    let blocked_refresh = client.request_refresh("openai-acct-1").await.unwrap_err();
+    assert!(
+        matches!(blocked_refresh, DaemonError::RefreshFailed(_)),
+        "active cooldown must block server-side refresh, got {blocked_refresh:?}"
     );
-    assert!(!refreshed.is_blocked);
+
+    // Once the cooldown expires (`cooldown_ms = 0`), refresh succeeds again and clears block state.
+    let _etag3 = client
+        .block_account("openai-acct-1", 0, "cooldown cleared")
+        .await
+        .unwrap();
+    let refreshed_again = client.request_refresh("openai-acct-1").await.unwrap();
+    assert_eq!(refreshed_again.refresh_count, 2);
+    assert_eq!(
+        refreshed_again.access_token.as_deref(),
+        Some("acc_openai-acct-1_rev2")
+    );
+    assert!(!refreshed_again.is_blocked);
 
     // Direct redact_for_wire unit check
     let scrubbed = redact_for_wire(&json!({

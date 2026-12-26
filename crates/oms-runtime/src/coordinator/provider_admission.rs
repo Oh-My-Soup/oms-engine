@@ -1,7 +1,9 @@
 //! Admission of provider requests: policy, approval binding and the check before I/O
 //! (RFC-0001 §2.2, §4.3).
 
-use oms_contracts::{CapabilitySpec, ContentDigest, EffectId};
+use oms_contracts::{
+    CapabilitySpec, ContentDigest, EffectId, NetworkProtocol, RedirectPolicy, SecretHandleId,
+};
 use oms_kernel::{
     ApprovalBinding, ApprovalChannel, ApprovalContext, ApprovalMode, AuthorityLayers, CapFlags,
     CapabilitySet, InvocationId, PolicyDecision, PolicyEvalInput, ResourceId, ResourceScope,
@@ -171,6 +173,27 @@ fn provider_resource_id_for(capabilities: &[CapabilitySpec]) -> ResourceId {
         | CapabilitySpec::Delegate { .. } => None,
     });
     ResourceId::new(origin.map_or(0, |name| canonical_resource_id("origin", name)))
+}
+
+/// Baseline provider admission capabilities (`NetworkConnect` + `SecretUse`) enforced fail-closed
+/// whenever an outbound provider summarizer declares an empty capability set.
+pub(super) fn default_provider_summarizer_capabilities(
+    provider_id: &str,
+) -> Result<Vec<CapabilitySpec>, RuntimeError> {
+    let origin = format!("https://{provider_id}");
+    let secret_handle = SecretHandleId::new("provider-credential")?;
+    Ok(vec![
+        CapabilitySpec::NetworkConnect {
+            origin: origin.clone(),
+            protocol: NetworkProtocol::Https,
+            redirect_policy: RedirectPolicy::DenyAll,
+        },
+        CapabilitySpec::SecretUse {
+            secret_handle,
+            destination_origin: origin,
+            operation: "compaction_summarize".to_owned(),
+        },
+    ])
 }
 
 fn describe(spec: &CapabilitySpec) -> String {

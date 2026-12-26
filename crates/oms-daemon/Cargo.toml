@@ -8,14 +8,31 @@ description = "Per-user OMS service for session leases, provider slots and crede
 
 [dependencies]
 async-trait = "0.1"
+oms-confinement = { path = "../../../oms-platform/crates/oms-confinement" }
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-kernel = { path = "../oms-kernel" }
 oms-platform-ipc = { path = "../../../oms-platform/crates/oms-platform-ipc" }
+oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
+oms-security-runtime = { path = "../oms-security-runtime" }
+regex = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

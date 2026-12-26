@@ -216,7 +216,7 @@ pub(super) fn insert_summary_in_order(
     retained
 }
 
-pub(super) fn build_summary_canonical_message(
+pub(in crate::coordinator) fn build_summary_canonical_message(
     summary_text: &str,
     entry_id: u64,
     turn_id: TurnId,

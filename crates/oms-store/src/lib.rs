@@ -37,8 +37,9 @@ pub mod tuf;
 pub use data_location::default_data_dir;
 pub use error::StoreError;
 pub use grants::{
-    GrantCheck, HostGrantRecord, HostGrantStore, capability_is_satisfied_by, execution_context_key,
-    limit_to_grant, project_context_scope, tools_exceeding_capabilities, with_workspace_handle,
+    GrantCheck, HostGrantRecord, HostGrantStore, canonicalize_project_root,
+    capability_is_satisfied_by, execution_context_key, limit_to_grant, project_context_scope,
+    relocate_context_scope, tools_exceeding_capabilities, with_workspace_handle,
 };
 pub use installer::{
     ActiveModulePointer, InstalledModule, LockfileAuditEntry, ProfileModuleEntry, ProfileSummary,

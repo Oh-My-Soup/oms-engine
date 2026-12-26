@@ -7,6 +7,7 @@ use oms_contracts::{
     CapabilitySpec, CredentialScope, ProviderAccountAffinity, RedirectPolicy, SecretHandleId,
     SessionId,
 };
+use oms_model_catalog::validate_catalog_base_url;
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, CodexResponsesConfig, CodexResponsesProvider,
     DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT,
@@ -45,6 +46,10 @@ pub(crate) fn build_env_key_provider(
     session_id: SessionId,
     thinking_cb: ThinkingCallback,
 ) -> CliResult<RunProvider> {
+    if let Some(explicit_endpoint) = args.endpoint.as_deref() {
+        validate_catalog_base_url("openai", explicit_endpoint)
+            .map_err(|error| format!("invalid --endpoint URL: {error}"))?;
+    }
     let (api_kind, resolved_endpoint) =
         resolve_env_api_and_endpoint(args.endpoint.as_deref(), api_flag_override)?;
     let model_name = args
@@ -54,8 +59,10 @@ pub(crate) fn build_env_key_provider(
         .trim()
         .to_owned();
 
+    let resolved_endpoint = validate_catalog_base_url("openai", &resolved_endpoint)
+        .map_err(|error| format!("invalid --endpoint URL: {error}"))?;
     let parsed_endpoint = Url::parse(&resolved_endpoint)
-        .map_err(|error| format!("invalid --endpoint URL `{resolved_endpoint}`: {error}"))?;
+        .map_err(|error| format!("invalid --endpoint URL: {error}"))?;
     let endpoint_origin = canonical_origin(&parsed_endpoint)
         .map_err(|error| format!("invalid --endpoint origin: {error}"))?;
     let allowed_paths = if parsed_endpoint.path().starts_with('/') {
@@ -323,5 +330,57 @@ mod tests {
                 DEFAULT_OPENAI_RESPONSES_ENDPOINT.to_owned(),
             )
         );
+    }
+
+    #[test]
+    fn env_provider_defaults_chat_completions_endpoint_and_rejects_ssrf_or_credential_urls() {
+        assert_eq!(
+            resolve_env_api_and_endpoint(None, Some(OpenAiApiKind::ChatCompletions)).unwrap(),
+            (
+                OpenAiApiKind::ChatCompletions,
+                DEFAULT_OPENAI_CHAT_COMPLETIONS_ENDPOINT.to_owned(),
+            )
+        );
+
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let epochs = LiveEpochFence::default();
+        let thinking_cb: ThinkingCallback = Arc::new(|_| {});
+
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/latest/meta-data",
+            "http://api.example.com/v1/responses",
+            "https://u:secretpass-env@api.example.com/v1/responses",
+        ] {
+            let run_args = RunArgs {
+                data_dir: std::path::PathBuf::from("."),
+                workspace: std::path::PathBuf::from("."),
+                prompt: "hello".to_owned(),
+                session_id: None,
+                resume: false,
+                modules: Vec::new(),
+                endpoint: Some(bad.to_owned()),
+                model: None,
+                api: "auto".to_owned(),
+                oms_catalog: false,
+                oms_agent_dir: None,
+                api_key_env: "OPENAI_API_KEY".to_owned(),
+                memory_notes: Vec::new(),
+                context: None,
+                auto_approve: false,
+                daemon_socket: None,
+            };
+            let Err(err) = build_env_key_provider(
+                &run_args,
+                None,
+                &epochs,
+                &store,
+                SessionId::initial(),
+                Arc::clone(&thinking_cb),
+            ) else {
+                panic!("unsafe --endpoint `{bad}` must fail closed");
+            };
+            assert!(!err.contains("secretpass-env"), "leaked password: {err}");
+        }
     }
 }

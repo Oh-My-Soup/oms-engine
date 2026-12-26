@@ -11,7 +11,11 @@ use oms_security_runtime::{
 use serde_json::Value;
 use url::Url;
 
-use crate::profile::{LoadedLiveModelProfile, ResolvedLiveModelProfile};
+use crate::{
+    compat_presets::find_openai_compat_preset,
+    multi_api::{is_loopback_url, validate_catalog_base_url},
+    profile::{LoadedLiveModelProfile, ResolvedLiveModelProfile},
+};
 
 pub(crate) fn resolve_provider_api_key<F>(
     provider_id: &str,
@@ -59,6 +63,33 @@ where
         }
     }
 
+    if let Some(preset) = find_openai_compat_preset(provider_id) {
+        let matches_preset_origin = same_origin(endpoint_url, preset.base_url);
+        let allow_env_lookup =
+            matches_preset_origin || (!preset.requires_api_key && is_loopback_url(endpoint_url));
+        if allow_env_lookup {
+            if let Some(env_key) = env_lookup(preset.env_api_key)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                return Ok(env_key);
+            }
+        }
+        if !preset.requires_api_key {
+            return Ok(format!("oms-local-no-api-key-{}", preset.provider_id));
+        }
+        if matches_preset_origin {
+            return Err(OpenAiError::InvalidConfig(format!(
+                "provider `{provider_id}` in models.yml has no non-empty `apiKey` (and {} is unset)",
+                preset.env_api_key
+            )));
+        }
+        return Err(OpenAiError::InvalidConfig(format!(
+            "provider `{provider_id}` in models.yml has no non-empty `apiKey` ({} fallback is restricted to {}); set `apiKey: ${{{}}}` explicitly if intended for this server",
+            preset.env_api_key, preset.base_url, preset.env_api_key
+        )));
+    }
+
     let openai_url = Url::parse(endpoint_url).ok().filter(|url| {
         url.host_str()
             .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
@@ -87,6 +118,16 @@ where
     Err(OpenAiError::InvalidConfig(format!(
         "provider `{provider_id}` in models.yml has no non-empty `apiKey` (OPENAI_API_KEY fallback is restricted to https://api.openai.com); set `apiKey: ${{OPENAI_API_KEY}}` if that key is meant for this server, or any text if it needs none"
     )))
+}
+
+fn same_origin(left: &str, right: &str) -> bool {
+    let (Ok(l_url), Ok(r_url)) = (Url::parse(left), Url::parse(right)) else {
+        return false;
+    };
+    let (Ok(l_origin), Ok(r_origin)) = (canonical_origin(&l_url), canonical_origin(&r_url)) else {
+        return false;
+    };
+    l_origin == r_origin
 }
 
 pub(crate) struct ResolvedProfileMetadata {
@@ -166,10 +207,10 @@ pub(crate) fn bound_secret_entry(
     endpoint_url: &str,
     api_key: String,
 ) -> Result<BrokerSecretEntry, OpenAiError> {
-    let parsed_url = Url::parse(endpoint_url).map_err(|error| {
-        OpenAiError::InvalidConfig(format!(
-            "invalid resolved endpoint URL `{endpoint_url}`: {error}"
-        ))
+    let validated_url = validate_catalog_base_url(&profile.provider_id, endpoint_url)
+        .map_err(|error| OpenAiError::InvalidConfig(error.to_string()))?;
+    let parsed_url = Url::parse(&validated_url).map_err(|error| {
+        OpenAiError::InvalidConfig(format!("invalid resolved endpoint URL: {error}"))
     })?;
     let origin = canonical_origin(&parsed_url)?;
     let entry = BrokerSecretEntry::new(

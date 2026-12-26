@@ -54,23 +54,29 @@ pub(super) fn split_openrouter_upstream_pin(
     let Some((before, after)) = raw.rsplit_once('@') else {
         return Ok((raw, None));
     };
+    let trimmed_before = before.trim();
     let upstream = after.trim();
-    // Preserve Vertex revision suffixes (`claude-sonnet-4-6@default` or `@20251001`) when not
-    // OpenRouter. A thinking effort can follow the revision.
-    let is_vertex = before
-        .split_once('/')
-        .is_some_and(|(provider, _)| normalize_provider_id(provider) == "vertex");
-    let (revision, _effort) = split_thinking_suffix(upstream);
-    let is_vertex_revision = is_vertex
-        && (revision.eq_ignore_ascii_case("default")
-            || (revision.len() == 8 && revision.bytes().all(|byte| byte.is_ascii_digit())));
-    if is_vertex_revision {
+    if trimmed_before.is_empty() {
         return Ok((raw, None));
     }
 
-    if before.trim().is_empty() {
-        return Ok((raw, None));
+    // Preserve Vertex revision suffixes (`@default` or `@YYYYMMDD`, optionally followed by a
+    // thinking effort such as `:high`) for canonical/aliased Vertex providers (`vertex/`,
+    // `google-vertex/`, `vertex-ai/`, `vertexai/`) and bare Vertex model IDs (unless the selector
+    // explicitly carries an OpenRouter route suffix such as `:nitro`).
+    let (revision, _effort) = split_thinking_suffix(upstream);
+    let is_vertex_revision_tag = revision.eq_ignore_ascii_case("default")
+        || (revision.len() == 8 && revision.bytes().all(|byte| byte.is_ascii_digit()));
+    if is_vertex_revision_tag {
+        let is_vertex_context = match trimmed_before.split_once('/') {
+            Some((prov_raw, _)) => normalize_provider_id(prov_raw) == "vertex",
+            None => split_openrouter_route_suffix(trimmed_before).1.is_none(),
+        };
+        if is_vertex_context {
+            return Ok((raw, None));
+        }
     }
+
     if upstream.is_empty()
         || upstream.len() > MAX_UPSTREAM_PIN_LEN
         || !upstream
@@ -81,7 +87,7 @@ pub(super) fn split_openrouter_upstream_pin(
             "invalid upstream pin `@{upstream}` in model selector"
         )));
     }
-    Ok((before.trim(), Some(upstream.to_ascii_lowercase())))
+    Ok((trimmed_before, Some(upstream.to_ascii_lowercase())))
 }
 
 pub(super) fn split_thinking_suffix(raw: &str) -> (&str, Option<String>) {

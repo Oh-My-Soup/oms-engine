@@ -107,7 +107,7 @@ fn build_scoped_broker_for_url(
     let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
         .expect("broker")
         .with_redactor(redactor)
-        .expect("redactor");
+        .expect("redactor attachment");
     broker
         .register_secret(
             BrokerSecretEntry::new(
@@ -932,4 +932,123 @@ async fn codex_responses_catalog_profile_resolves_endpoint_and_streams_brokered_
     let mut bad_profile = env_loaded.profile;
     bad_profile.endpoint_url.clear();
     assert!(bad_profile.to_codex_responses_config().is_err());
+}
+
+#[test]
+fn retarget_endpoint_blocks_ssrf_plaintext_and_redacts_debug_and_errors() {
+    let models_yml = concat!(
+        "providers:\n",
+        "  own:\n",
+        "    baseUrl: https://llm.example.com/v1\n",
+        "    api: openai-completions\n",
+        "    apiKey: \"sk-retarget-test-0123456789\"\n",
+        "    models:\n",
+        "      - id: mock\n",
+    );
+    let mut loaded = load_live_model_from_yaml_strs(None, models_yml, Some("own/mock"), None)
+        .expect("load valid profile");
+    let original_url = loaded.profile.endpoint_url.clone();
+
+    for forbidden in [
+        "http://169.254.169.254/latest/meta-data",
+        "https://169.254.169.254/latest/meta-data",
+        "http://api.example.com/v1/chat/completions",
+        "https://user:secretpass-9999@api.example.com/v1/chat/completions",
+        "https://[64:ff9b:1:a9fe:a9:fe00:0101:0101]/v1",
+    ] {
+        let err = loaded
+            .retarget_endpoint(forbidden)
+            .expect_err("retarget_endpoint must fail closed on unsafe or credential-bearing URL");
+        let err_msg = err.to_string();
+        assert!(
+            !err_msg.contains("secretpass-9999"),
+            "error leaked userinfo password: {err_msg}"
+        );
+        assert_eq!(loaded.profile.endpoint_url, original_url);
+    }
+
+    // Valid loopback HTTP and remote HTTPS endpoints remain accepted.
+    loaded
+        .retarget_endpoint("http://127.0.0.1:8080/v1/chat/completions")
+        .expect("loopback http retarget allowed");
+    loaded
+        .retarget_endpoint("https://api.example.com/v1/chat/completions?api-version=preview")
+        .expect("remote https retarget allowed");
+    assert_eq!(
+        loaded.profile.endpoint_url,
+        "https://api.example.com/v1/chat/completions?api-version=preview"
+    );
+
+    // Debug formatting of `ResolvedLiveModelProfile` redacts query strings and embedded userinfo.
+    let mut dirty_profile = loaded.profile;
+    dirty_profile.endpoint_url =
+        "https://user:secretpass-9999@api.example.com/v1?api_key=sk-leak-9999".to_owned();
+    let dbg = format!("{dirty_profile:?}");
+    assert!(!dbg.contains("secretpass-9999"), "Debug leaked pass: {dbg}");
+    assert!(!dbg.contains("sk-leak-9999"), "Debug leaked query: {dbg}");
+}
+
+#[test]
+fn discovery_fails_closed_on_invalid_base_url_or_api_checks_exact_openai_host_and_infers_codex() {
+    // 1. Mistyped or empty `baseUrl` on a curated preset provider must fail closed rather than
+    //    falling back to the hosted preset cloud endpoint.
+    for bad_yaml in [
+        "providers:\n  deepseek:\n    baseUrl: 12345\n    apiKey: \"sk-test-0123456789\"\n",
+        "providers:\n  deepseek:\n    baseUrl: \"\"\n    apiKey: \"sk-test-0123456789\"\n",
+        "providers:\n  deepseek:\n    api: 123\n    apiKey: \"sk-test-0123456789\"\n",
+        "providers:\n  deepseek:\n    api: \"\"\n    apiKey: \"sk-test-0123456789\"\n",
+    ] {
+        let res =
+            load_live_model_from_yaml_strs(None, bad_yaml, Some("deepseek/deepseek-flash"), None);
+        assert!(
+            res.is_err(),
+            "expected invalid provider baseUrl/api to fail closed for:\n{bad_yaml}"
+        );
+    }
+
+    // 2. Env-only fallback must use exact parsed host check for `api.openai.com` (not substring).
+    let empty_dir = tempfile::tempdir().unwrap();
+    let lookalike =
+        load_live_model_from_agent_dir_with_env(empty_dir.path(), None, None, |var| match var {
+            "OPENAI_API_KEY" => Some("sk-env-test-0123456789".to_owned()),
+            "OPENAI_BASE_URL" => Some("https://api.openai.com.evil.example/v1".to_owned()),
+            "OMS_MODEL" => Some("openai/gpt-5.4".to_owned()),
+            _ => None,
+        })
+        .expect("lookalike https host parses with generic compat");
+    assert!(!lookalike.profile.compat.supports_developer_role);
+    assert!(!lookalike.profile.compat.supports_store);
+
+    let official =
+        load_live_model_from_agent_dir_with_env(empty_dir.path(), None, None, |var| match var {
+            "OPENAI_API_KEY" => Some("sk-env-test-0123456789".to_owned()),
+            "OPENAI_BASE_URL" => Some("https://api.openai.com/v1".to_owned()),
+            "OMS_MODEL" => Some("openai/gpt-5.4".to_owned()),
+            _ => None,
+        })
+        .expect("official api.openai.com uses strict compat");
+    assert!(official.profile.compat.supports_developer_role);
+    assert!(official.profile.compat.supports_store);
+
+    // 3. `OMS_MODEL=openai-codex/...` (or `codex/...`) without `OMS_OPENAI_API` routes to
+    //    `CodexResponses` on `https://chatgpt.com/backend-api/codex/responses`.
+    for spec in ["openai-codex/gpt-5.4", "codex/gpt-5.4:medium"] {
+        let codex =
+            load_live_model_from_agent_dir_with_env(
+                empty_dir.path(),
+                None,
+                None,
+                |var| match var {
+                    "OPENAI_API_KEY" => Some("eyJ.codex-env-token-0123456789.sig".to_owned()),
+                    "OMS_MODEL" => Some(spec.to_owned()),
+                    _ => None,
+                },
+            )
+            .expect("openai-codex env selector infers CodexResponses");
+        assert_eq!(codex.profile.api_kind, OpenAiApiKind::CodexResponses);
+        assert_eq!(
+            codex.profile.endpoint_url,
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+    }
 }

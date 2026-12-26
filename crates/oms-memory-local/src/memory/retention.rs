@@ -95,6 +95,8 @@ impl LocalMemorySystem {
             )));
         }
         let skey = scope_key(scope);
+        let scope_json = serde_json::to_string(scope)
+            .map_err(|error| SdkError::Internal(format!("failed to serialize scope: {error}")))?;
         let session_key = scope_key(&ExecutionContextScope::Session {
             session_id: record.session_id,
             branch_id: record.branch_id,
@@ -113,17 +115,20 @@ impl LocalMemorySystem {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let erased_later: Option<i64> = tx
+        let erased_at_or_after: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM scope_erasures WHERE scope_key IN (?1, ?2) AND erased_at > ?3",
+                "SELECT 1 FROM scope_erasures WHERE scope_key IN (?1, ?2) AND erased_at >= ?3
+                 UNION
+                 SELECT 1 FROM deleted_scopes WHERE scope_key IN (?1, ?2) AND deleted_at >= ?3
+                 LIMIT 1",
                 params![skey, session_key, created_at_i64],
                 |row| row.get(0),
             )
             .optional()
             .map_err(sqlite_err)?;
-        if erased_later.is_some() {
+        if erased_at_or_after.is_some() {
             return Err(SdkError::MemoryDeleted(format!(
-                "retention record `{}` is older than the deletion of its memory scope or session",
+                "retention record `{}` is older than or concurrent with the deletion of its memory scope or session",
                 record.idempotency_key
             )));
         }
@@ -160,11 +165,16 @@ impl LocalMemorySystem {
         // content comes from an older build or was over the size limit.
         tx.execute(
             "INSERT INTO retained_exchanges
-                (idempotency_key, session_id, branch_id, exchange_entry_id, module_id, payload_ref, record_json, retained_at, scope_key, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                (idempotency_key, session_id, branch_id, exchange_entry_id, module_id, payload_ref, record_json, retained_at, scope_key, scope_json, payload)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (idempotency_key) DO UPDATE
-                 SET scope_key = excluded.scope_key, payload = excluded.payload
-                 WHERE retained_exchanges.payload IS NULL",
+                 SET scope_key = excluded.scope_key,
+                     scope_json = COALESCE(excluded.scope_json, retained_exchanges.scope_json),
+                     payload = CASE
+                         WHEN retained_exchanges.payload IS NULL THEN excluded.payload
+                         ELSE retained_exchanges.payload
+                     END
+                 WHERE retained_exchanges.payload IS NULL OR retained_exchanges.scope_json IS NULL",
             params![
                 stored_key,
                 sid_i64,
@@ -175,8 +185,17 @@ impl LocalMemorySystem {
                 record_json,
                 retained_at_i64,
                 skey,
+                scope_json,
                 payload
             ],
+        )
+        .map_err(sqlite_err)?;
+        // A post-erasure exchange (`created_at_unix_ms > deleted_at`) reactivates `skey` so
+        // `consolidate_scope` can drain it; `scope_erasures` remains intact as the permanent
+        // pre-deletion filter for any older in-flight exchanges.
+        tx.execute(
+            "DELETE FROM deleted_scopes WHERE scope_key = ?1",
+            params![skey],
         )
         .map_err(sqlite_err)?;
         remove_oldest_payloads(&tx, &skey, MAX_RETAINED_BYTES_PER_SCOPE)?;

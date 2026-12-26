@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oms_contracts::{
     BlobRef, BranchId, ContentDigest, EffectId, ExecutionContextScope, InjectionReceipt,
-    JournalEntry, LeaseEpoch, RetentionRecord, SessionHeader, SessionId,
+    JournalEntry, LeaseEpoch, RetentionRecord, SessionHeader, SessionId, SessionNote,
 };
 use oms_move_kernel::PayloadDigest256;
 use oms_sdk::SdkError;
@@ -23,12 +23,13 @@ use crate::{
 };
 
 /// Domain separation prefix for 256-bit canonical session move snapshot digests.
-const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V4\0";
+const SESSION_MOVE_SNAPSHOT_DOMAIN: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V5\0";
 
 /// Domain prefixes of digests that older builds may have left in a database.
 const SNAPSHOT_DOMAIN_V1: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V1\0";
 const SNAPSHOT_DOMAIN_V2: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V2\0";
 const SNAPSHOT_DOMAIN_V3: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V3\0";
+const SNAPSHOT_DOMAIN_V4: &[u8] = b"OMS-2PC-SESSION-SNAPSHOT-V4\0";
 
 /// Which snapshot digest to compute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -38,18 +39,23 @@ pub(super) enum SnapshotVersion {
     /// Does not cover replay attachments, ID counters and the scopes of retention records.
     V2,
     /// Covers replay attachments, ID counters, retention scopes, and intrinsic blob scopes,
-    /// without session pin, UUID, branch metadata, entry labels, checkpoints, or reset boundaries.
+    /// without session pin, UUID, branch metadata, entry labels, checkpoints, reset boundaries,
+    /// or session notes.
     V3,
-    /// Covers every field of the bundle, including pin, UUID, branch metadata, entry labels,
-    /// checkpoints, reset boundaries, and each blob's intrinsic scope grants.
+    /// Covers pin, UUID, branch metadata, entry labels, checkpoints, and reset boundaries,
+    /// without compaction-surviving session notes.
     V4,
+    /// Covers every field of the bundle, including pin, UUID, branch metadata, entry labels,
+    /// checkpoints, reset boundaries, compaction-surviving session notes, and each blob's
+    /// intrinsic scope grants.
+    V5,
 }
 
 impl SnapshotVersion {
     /// The version that this build writes.
-    pub(super) const CURRENT: Self = Self::V4;
+    pub(super) const CURRENT: Self = Self::V5;
     /// Versions that only serve to recognize moves that an older build started.
-    pub(super) const OUTDATED: [Self; 3] = [Self::V1, Self::V2, Self::V3];
+    pub(super) const OUTDATED: [Self; 4] = [Self::V1, Self::V2, Self::V3, Self::V4];
 }
 
 /// Borrowed inputs hashed by [`compute_canonical_snapshot_digest`].
@@ -70,8 +76,8 @@ pub(super) struct SnapshotDigestInput<'a> {
     pub(super) entry_labels: &'a [EntryLabel],
     pub(super) checkpoints: &'a [StoredCheckpoint],
     pub(super) reset_boundaries: &'a [ResetBoundary],
+    pub(super) session_notes: &'a [SessionNote],
 }
-
 /// Per-blob intrinsic scope grants carried by a frozen source snapshot or staged destination bundle.
 pub(super) type BlobScopeGrants = BTreeMap<String, BTreeSet<String>>;
 
@@ -134,6 +140,9 @@ pub struct SessionMoveBundle {
     /// Scope of each record in `retention_outbox`, by its idempotency key.
     #[serde(default)]
     pub retention_scopes: BTreeMap<String, ExecutionContextScope>,
+    /// Compaction-surviving session notes attached to this session.
+    #[serde(default)]
+    pub session_notes: Vec<SessionNote>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -160,7 +169,7 @@ impl SessionMoveBundle {
     /// complete logical state (`header`, `title`, `pinned`, `session_uuid`, `transcript_arena`,
     /// `execution_journal`, `injection_receipts`, `retention_outbox` with `retention_scopes`,
     /// `blobs`, `replay_attachments`, `id_counters`, `branch_metadata`, `entry_labels`,
-    /// `checkpoints`, and `reset_boundaries`).
+    /// `checkpoints`, `reset_boundaries`, and `session_notes`).
     pub fn compute_canonical_digest(&self) -> Result<PayloadDigest256, SessionMoveError> {
         self.compute_digest(SnapshotVersion::CURRENT)
     }
@@ -201,6 +210,7 @@ impl SessionMoveBundle {
                 entry_labels: &self.entry_labels,
                 checkpoints: &self.checkpoints,
                 reset_boundaries: &self.reset_boundaries,
+                session_notes: &self.session_notes,
             },
         )
     }
@@ -322,7 +332,8 @@ pub(super) fn compute_canonical_snapshot_digest(
         SnapshotVersion::V1 => SNAPSHOT_DOMAIN_V1,
         SnapshotVersion::V2 => SNAPSHOT_DOMAIN_V2,
         SnapshotVersion::V3 => SNAPSHOT_DOMAIN_V3,
-        SnapshotVersion::V4 => SESSION_MOVE_SNAPSHOT_DOMAIN,
+        SnapshotVersion::V4 => SNAPSHOT_DOMAIN_V4,
+        SnapshotVersion::V5 => SESSION_MOVE_SNAPSHOT_DOMAIN,
     });
 
     // 1. Authoritative logical session metadata (excluding volatile per-node lease fields).
@@ -521,6 +532,19 @@ pub(super) fn compute_canonical_snapshot_digest(
             hash_u64(&mut hasher, boundary.after_entry_id);
             hash_bytes(&mut hasher, boundary.reason.as_bytes());
             hash_u64(&mut hasher, boundary.created_at_unix_ms);
+        }
+    }
+
+    // 9. Compaction-surviving session notes (sorted deterministically by note ID).
+    if version >= SnapshotVersion::V5 {
+        let mut sorted_notes: Vec<&SessionNote> = input.session_notes.iter().collect();
+        sorted_notes.sort_by(|left, right| left.id.as_str().cmp(right.id.as_str()));
+        hash_u64(&mut hasher, sorted_notes.len() as u64);
+        for note in sorted_notes {
+            hash_bytes(&mut hasher, note.id.as_str().as_bytes());
+            hash_bytes(&mut hasher, note.body.as_bytes());
+            hash_u64(&mut hasher, note.created_at_unix_ms);
+            hasher.update([u8::from(note.pinned)]);
         }
     }
 

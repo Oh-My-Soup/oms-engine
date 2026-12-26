@@ -165,7 +165,10 @@ impl SessionCoordinator {
     }
 }
 
-fn redact_json_value_recursive(value: Value, redactor: &StreamingLiteralRedactor) -> Value {
+pub(super) fn redact_json_value_recursive(
+    value: Value,
+    redactor: &StreamingLiteralRedactor,
+) -> Value {
     match value {
         Value::String(text) => {
             let safe = redactor.redact_bytes(text.as_bytes());

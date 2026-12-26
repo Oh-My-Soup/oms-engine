@@ -4,7 +4,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -14,29 +14,36 @@ use oms_contracts::LeaseEpoch;
 use oms_platform_ipc::{LocalListener, LocalStream};
 use tokio::{
     sync::{mpsc, watch},
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 
 use crate::{
-    auth_broker::{AuthBrokerService, UnavailableRefresher},
+    auth_broker::{AuthBrokerService, CredentialRefresher, UnavailableRefresher},
+    coordination::{MutexRegistry, TranscriptBroker},
     error::DaemonError,
     leases::SessionLeaseService,
+    lifecycle::IdleExitController,
+    proc_supervisor::ProcUnitSupervisor,
     protocol::{
         DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
         write_ipc_frame,
     },
     slots::{ProviderSlotBroker, wait_until_true},
+    state_store::DaemonStateStore,
 };
 
 /// Wait after a failed accept. Without free file descriptors every attempt fails at once.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
-/// Shared bundle of all three coordination services hosted by [`DaemonServer`].
+/// Shared bundle of all coordination services hosted by [`DaemonServer`].
 #[derive(Clone)]
 pub struct DaemonServices {
     pub leases: Arc<SessionLeaseService>,
     pub slots: Arc<ProviderSlotBroker>,
     pub auth_broker: Arc<AuthBrokerService>,
+    pub proc_units: Arc<ProcUnitSupervisor>,
+    pub mutexes: Arc<MutexRegistry>,
+    pub transcripts: Arc<TranscriptBroker>,
 }
 
 impl Default for DaemonServices {
@@ -51,6 +58,9 @@ impl DaemonServices {
             leases: Arc::new(SessionLeaseService::new()),
             slots: Arc::new(ProviderSlotBroker::new()),
             auth_broker: Arc::new(AuthBrokerService::default()),
+            proc_units: Arc::new(ProcUnitSupervisor::new()),
+            mutexes: Arc::new(MutexRegistry::new()),
+            transcripts: Arc::new(TranscriptBroker::new()),
         }
     }
 
@@ -59,13 +69,57 @@ impl DaemonServices {
     /// Lease epochs start at the current time in milliseconds. They are therefore higher than those
     /// of an earlier daemon, unless the clock was set back in between.
     pub fn for_user() -> Self {
+        Self::for_user_with_refresher(Arc::new(UnavailableRefresher))
+    }
+
+    /// Services of a per-user daemon wired with a pluggable [`CredentialRefresher`].
+    pub fn for_user_with_refresher(refresher: Arc<dyn CredentialRefresher>) -> Self {
         Self {
             leases: Arc::new(SessionLeaseService::with_first_epoch(LeaseEpoch::new(
                 now_unix_ms().max(1),
             ))),
             slots: Arc::new(ProviderSlotBroker::new()),
-            auth_broker: Arc::new(AuthBrokerService::new(Arc::new(UnavailableRefresher))),
+            auth_broker: Arc::new(AuthBrokerService::new(refresher)),
+            proc_units: Arc::new(ProcUnitSupervisor::new()),
+            mutexes: Arc::new(MutexRegistry::new()),
+            transcripts: Arc::new(TranscriptBroker::new()),
         }
+    }
+
+    /// Persistent per-user daemon services backed by a private `0600` [`DaemonStateStore`]
+    /// (so session leases, named mutexes, epochs, and transcript metadata survive daemon restarts)
+    /// and a pluggable [`CredentialRefresher`].
+    pub fn for_user_persistent(
+        state_store: Arc<DaemonStateStore>,
+        refresher: Arc<dyn CredentialRefresher>,
+    ) -> Result<Self, DaemonError> {
+        let min_first_epoch = LeaseEpoch::new(now_unix_ms().max(1));
+        let leases = Arc::new(SessionLeaseService::with_state_store(
+            Arc::clone(&state_store),
+            min_first_epoch,
+        )?);
+        let mutexes = Arc::new(MutexRegistry::with_state_store(Arc::clone(&state_store))?);
+        let transcripts = Arc::new(TranscriptBroker::with_state_store(state_store)?);
+        Ok(Self {
+            leases,
+            slots: Arc::new(ProviderSlotBroker::new()),
+            auth_broker: Arc::new(AuthBrokerService::new(refresher)),
+            proc_units: Arc::new(ProcUnitSupervisor::new()),
+            mutexes,
+            transcripts,
+        })
+    }
+
+    /// Replace the configured [`AuthBrokerService`] refresher in this service bundle.
+    pub fn with_refresher(mut self, refresher: Arc<dyn CredentialRefresher>) -> Self {
+        self.auth_broker = Arc::new(AuthBrokerService::new(refresher));
+        self
+    }
+
+    /// Attach a custom [`ProcUnitSupervisor`] (for example with a dedicated rotating log root).
+    pub fn with_proc_supervisor(mut self, supervisor: Arc<ProcUnitSupervisor>) -> Self {
+        self.proc_units = supervisor;
+        self
     }
 }
 
@@ -74,7 +128,8 @@ pub struct DaemonServerHandle {
     socket_path: PathBuf,
     services: DaemonServices,
     shutdown_tx: watch::Sender<bool>,
-    accept_task: JoinHandle<()>,
+    closed_rx: watch::Receiver<bool>,
+    accept_task: Option<JoinHandle<()>>,
 }
 
 impl DaemonServerHandle {
@@ -88,14 +143,35 @@ impl DaemonServerHandle {
         &self.services
     }
 
-    /// Gracefully stop the server. The listener removes its socket file when the accept loop ends.
+    /// Wait until the daemon server has finished shutting down (for example due to idle exit).
+    pub async fn wait_closed(&self) {
+        let mut rx = self.closed_rx.clone();
+        wait_until_true(&mut rx).await;
+    }
+
+    /// Gracefully stop the server and wait for all active connection tasks and supervised units
+    /// to finish so no SQLite or socket handles remain open.
     #[expect(
         clippy::let_underscore_must_use,
         reason = "the accept loop may already have ended"
     )]
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = self.accept_task.await;
+        if let Some(task) = self.accept_task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for DaemonServerHandle {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "drop cannot propagate errors and the accept loop may already have exited"
+    )]
+    fn drop(&mut self) {
+        // Explicitly signal shutdown so dropping the handle stops the server even when
+        // `idle_watchdog` holds a cloned `shutdown_tx`.
+        let _ = self.shutdown_tx.send(true);
     }
 }
 
@@ -131,19 +207,47 @@ impl DaemonServer {
     ///
     /// A failed accept is reported on stderr and retried, so the daemon accepts clients again
     /// once, for example, file descriptors are free.
-    pub fn spawn(mut self) -> DaemonServerHandle {
+    pub fn spawn(self) -> DaemonServerHandle {
+        self.spawn_with_idle_timeout(None)
+    }
+
+    /// Spawn the accept loop with an optional idle auto-exit timeout (`IdleExitController`).
+    ///
+    /// When `idle_timeout` is `Some(duration)`, the daemon stops accepting and shuts down cleanly
+    /// once zero IPC clients, zero live supervised `proc` units, zero active named mutexes, and
+    /// zero frozen 2PC session leases remain for `duration`.
+    pub fn spawn_with_idle_timeout(mut self, idle_timeout: Option<Duration>) -> DaemonServerHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (closed_tx, closed_rx) = watch::channel(false);
         let socket_path = self.socket_path.clone();
         let services = self.services.clone();
         let next_conn_id = Arc::new(AtomicU64::new(1));
         let clock = SteadyClock::start();
+        let idle_controller =
+            idle_timeout.map(|duration| Arc::new(IdleExitController::new(duration)));
+
+        let idle_watchdog = idle_controller.as_ref().map(|controller| {
+            let proc_units = Arc::clone(&services.proc_units);
+            let mutexes = Arc::clone(&services.mutexes);
+            let mutex_clock = clock.clone();
+            let lease_clock = clock.clone();
+            controller.spawn_watchdog_with_clock(
+                Arc::clone(&services.leases),
+                Arc::new(move || proc_units.live_unit_count()),
+                Arc::new(move || mutexes.active_count(mutex_clock.now_unix_ms())),
+                Arc::new(move || lease_clock.now_unix_ms()),
+                shutdown_tx.clone(),
+            )
+        });
 
         let accept_task = tokio::spawn(async move {
             let mut accept_failing = false;
+            let mut conn_tasks: JoinSet<()> = JoinSet::new();
             loop {
                 tokio::select! {
                     biased;
                     () = wait_until_true(&mut shutdown_rx) => break,
+                    Some(_joined) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
                     accepted = self.listener.accept() => {
                         match accepted {
                             Ok((stream, _peer)) => {
@@ -151,8 +255,22 @@ impl DaemonServer {
                                 let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                                 let svc = self.services.clone();
                                 let conn_shutdown = shutdown_rx.clone();
-                                tokio::spawn(async move {
-                                    handle_connection(stream, conn_id, svc, conn_shutdown, clock).await;
+                                // Enter idle guard synchronously BEFORE spawning so an accepted
+                                // client cannot race against the idle watchdog.
+                                let idle_guard = idle_controller.clone().map(ConnectionIdleGuard::open);
+                                let conn_idle = idle_controller.clone();
+                                let conn_clock = clock.clone();
+                                conn_tasks.spawn(async move {
+                                    let _idle_guard = idle_guard;
+                                    handle_connection(
+                                        stream,
+                                        conn_id,
+                                        svc,
+                                        conn_shutdown,
+                                        conn_clock,
+                                        conn_idle,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(error) => {
@@ -173,14 +291,48 @@ impl DaemonServer {
                     }
                 }
             }
+            drop(self.listener);
+            if let Some(watchdog) = idle_watchdog {
+                watchdog.abort();
+                let _joined = watchdog.await;
+            }
+            // Wait for every active connection task to exit cleanly (releasing any SQLite handles
+            // before shutdown returns, preventing Windows sharing violations).
+            let drain_deadline = Duration::from_secs(2);
+            let _drained = tokio::time::timeout(drain_deadline, async {
+                while conn_tasks.join_next().await.is_some() {}
+            })
+            .await;
+            conn_tasks.shutdown().await;
+            self.services.proc_units.stop_all().await;
+            let _sent = closed_tx.send(true);
         });
 
         DaemonServerHandle {
             socket_path,
             services,
             shutdown_tx,
-            accept_task,
+            closed_rx,
+            accept_task: Some(accept_task),
         }
+    }
+}
+
+/// RAII connection tracker for [`IdleExitController`].
+struct ConnectionIdleGuard {
+    controller: Arc<IdleExitController>,
+}
+
+impl ConnectionIdleGuard {
+    fn open(controller: Arc<IdleExitController>) -> Self {
+        controller.on_connection_open();
+        Self { controller }
+    }
+}
+
+impl Drop for ConnectionIdleGuard {
+    fn drop(&mut self) {
+        self.controller.on_connection_close();
     }
 }
 
@@ -215,28 +367,46 @@ enum DispatchOutcome {
     Disconnected,
 }
 
-/// Unix time that is read once and then only moves forward with the uptime of the daemon, so that
-/// a change of the system clock neither ends a lease early nor revives an expired one.
+/// Monotonic wall-clock-resynchronized Unix millisecond clock for daemon leases and mutexes.
 ///
-/// It can stand still while the computer sleeps. Only leases use it: a provider counts the
-/// lifetime of a token and a cooldown in real time, so credentials need the system clock.
-#[derive(Clone, Copy)]
+/// Advances by at least monotonic uptime (`Instant::elapsed`) so a backward system-clock step can
+/// never revive an expired lease or extend a held one, while catching up to real wall time
+/// (`SystemTime::now()`) whenever the host wakes from sleep/suspend so persisted `daemon.sqlite`
+/// expiry timestamps remain valid across daemon restarts and external admin queries.
+#[derive(Clone)]
 struct SteadyClock {
-    started: Instant,
-    started_unix_ms: u64,
+    anchor: Arc<Mutex<ClockAnchor>>,
+}
+
+#[derive(Clone, Copy)]
+struct ClockAnchor {
+    instant: Instant,
+    unix_ms: u64,
 }
 
 impl SteadyClock {
     fn start() -> Self {
+        Self::with_initial(Instant::now(), now_unix_ms())
+    }
+
+    fn with_initial(instant: Instant, unix_ms: u64) -> Self {
         Self {
-            started: Instant::now(),
-            started_unix_ms: now_unix_ms(),
+            anchor: Arc::new(Mutex::new(ClockAnchor { instant, unix_ms })),
         }
     }
 
-    fn now_unix_ms(self) -> u64 {
-        self.started_unix_ms
-            .saturating_add(whole_millis(self.started.elapsed()))
+    fn now_unix_ms(&self) -> u64 {
+        self.now_unix_ms_at(now_unix_ms(), Instant::now())
+    }
+
+    fn now_unix_ms_at(&self, wall_now_ms: u64, now_instant: Instant) -> u64 {
+        let mut guard = self.anchor.lock().unwrap_or_else(PoisonError::into_inner);
+        let elapsed_ms = whole_millis(now_instant.saturating_duration_since(guard.instant));
+        let monotonic_ms = guard.unix_ms.saturating_add(elapsed_ms);
+        let effective = wall_now_ms.max(monotonic_ms);
+        guard.instant = now_instant;
+        guard.unix_ms = effective;
+        effective
     }
 }
 
@@ -264,6 +434,7 @@ async fn handle_connection(
     services: DaemonServices,
     mut shutdown_rx: watch::Receiver<bool>,
     clock: SteadyClock,
+    idle_controller: Option<Arc<IdleExitController>>,
 ) {
     let _slot_guard = ConnectionSlotGuard {
         conn_id,
@@ -339,13 +510,16 @@ async fn handle_connection(
 
         let response = match decode_json_frame(&raw_payload) {
             Ok(request) => {
+                if let Some(controller) = &idle_controller {
+                    controller.record_activity();
+                }
                 match dispatch_request(
                     request,
                     conn_id,
                     &services,
                     &mut shutdown_rx,
                     &disconnect_rx,
-                    clock,
+                    &clock,
                 )
                 .await
                 {
@@ -376,7 +550,7 @@ async fn dispatch_request(
     services: &DaemonServices,
     shutdown_rx: &mut watch::Receiver<bool>,
     disconnect_rx: &watch::Receiver<bool>,
-    clock: SteadyClock,
+    clock: &SteadyClock,
 ) -> DispatchOutcome {
     let now = clock.now_unix_ms();
     let res: Result<DaemonResponse, DaemonError> = match req {
@@ -433,6 +607,7 @@ async fn dispatch_request(
             }),
         DaemonRequest::LeaseInspect { session_id } => Ok(DaemonResponse::LeaseInspected {
             record: services.leases.inspect(session_id),
+            server_now_unix_ms: Some(now),
         }),
         DaemonRequest::LeaseValidateMutation {
             session_id,
@@ -500,6 +675,81 @@ async fn dispatch_request(
             .request_refresh(&credential_id, now_unix_ms())
             .await
             .map(DaemonResponse::AuthRefreshed),
+        DaemonRequest::LeaseList => Ok(DaemonResponse::LeasesListed {
+            records: services.leases.list_leases(),
+            server_now_unix_ms: Some(now),
+        }),
+        DaemonRequest::ProcList => Ok(DaemonResponse::ProcUnitsListed {
+            units: services.proc_units.list_units(),
+        }),
+        DaemonRequest::ProcInspect { unit_id } => Ok(DaemonResponse::ProcUnitInspected {
+            unit: services.proc_units.inspect_unit(&unit_id),
+        }),
+        DaemonRequest::ProcLogs {
+            unit_id,
+            max_lines,
+            grep,
+        } => services
+            .proc_units
+            .unit_logs(&unit_id, max_lines, grep.as_deref())
+            .map(|lines| DaemonResponse::ProcUnitLogs { unit_id, lines }),
+        DaemonRequest::ProcStop { unit_id } => services
+            .proc_units
+            .stop_unit(&unit_id)
+            .await
+            .map(DaemonResponse::ProcUnitStatus),
+        DaemonRequest::MutexAcquire {
+            name,
+            holder_id,
+            ttl_ms,
+        } => services
+            .mutexes
+            .acquire(&name, &holder_id, ttl_ms, now)
+            .map(DaemonResponse::MutexGranted),
+        DaemonRequest::MutexRenew {
+            name,
+            holder_id,
+            lease_epoch,
+            ttl_ms,
+        } => services
+            .mutexes
+            .renew(&name, &holder_id, lease_epoch, ttl_ms, now)
+            .map(DaemonResponse::MutexGranted),
+        DaemonRequest::MutexRelease {
+            name,
+            holder_id,
+            lease_epoch,
+        } => services
+            .mutexes
+            .release(&name, &holder_id, lease_epoch, now)
+            .map(|()| DaemonResponse::MutexReleased { name }),
+        DaemonRequest::MutexInspect { name } => Ok(DaemonResponse::MutexInspected {
+            record: services.mutexes.inspect(&name),
+        }),
+        DaemonRequest::TranscriptUpsert { entry } => {
+            let session_id = entry.session_id;
+            services
+                .transcripts
+                .upsert(entry)
+                .map(|()| DaemonResponse::TranscriptUpdated { session_id })
+        }
+        DaemonRequest::TranscriptList {
+            workspace_root,
+            limit,
+        } => Ok(DaemonResponse::TranscriptsListed {
+            entries: services.transcripts.list(workspace_root.as_deref(), limit),
+        }),
+        DaemonRequest::TranscriptRemove { session_id } => services
+            .transcripts
+            .remove(session_id)
+            .map(|removed| DaemonResponse::TranscriptRemoved {
+                session_id,
+                removed,
+            }),
+        DaemonRequest::TranscriptRelocateWorkspace { old_root, new_root } => services
+            .transcripts
+            .relocate_workspace(&old_root, &new_root)
+            .map(|updated_count| DaemonResponse::TranscriptWorkspaceRelocated { updated_count }),
     };
 
     match res {
@@ -550,10 +800,7 @@ mod tests {
             .await
             .unwrap();
         let before = now_unix_ms();
-        let clock = SteadyClock {
-            started: Instant::now(),
-            started_unix_ms: before.saturating_sub(SLEPT_MS),
-        };
+        let clock = SteadyClock::with_initial(Instant::now(), before.saturating_sub(SLEPT_MS));
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (_disconnect_tx, disconnect_rx) = watch::channel(false);
         let block = DaemonRequest::AuthBlockAccount {
@@ -561,12 +808,20 @@ mod tests {
             cooldown_ms: COOLDOWN_MS,
             reason: "rate limit".to_owned(),
         };
-        dispatch_request(block, 1, &services, &mut shutdown_rx, &disconnect_rx, clock).await;
+        dispatch_request(
+            block,
+            1,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+            &clock,
+        )
+        .await;
         let read = DaemonRequest::AuthSnapshot {
             if_none_match_etag: None,
         };
         let answer =
-            dispatch_request(read, 1, &services, &mut shutdown_rx, &disconnect_rx, clock).await;
+            dispatch_request(read, 1, &services, &mut shutdown_rx, &disconnect_rx, &clock).await;
 
         let DispatchOutcome::Reply(DaemonResponse::AuthSnapshot(AuthSnapshotResponse::Snapshot(
             snapshot,
@@ -577,5 +832,141 @@ mod tests {
         assert!(snapshot.server_now_ms >= before);
         let blocked_until = snapshot.credentials[0].blocked_until_unix_ms;
         assert!(blocked_until.is_some_and(|until| until >= before + COOLDOWN_MS));
+    }
+
+    #[tokio::test]
+    async fn leases_and_mutexes_resync_after_host_sleep_survive_restart_and_resist_clock_rollback()
+    {
+        use oms_contracts::{EngineId, SessionId};
+
+        use crate::{
+            coordination::MutexRegistry,
+            leases::{LeaseHolder, SessionLeaseService},
+            state_store::DaemonStateStore,
+        };
+
+        const SLEPT_MS: u64 = 10 * 60 * 1_000;
+        const TTL_MS: u64 = 60_000;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("daemon.sqlite");
+        let store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
+        let services =
+            DaemonServices::for_user_persistent(Arc::clone(&store), Arc::new(UnavailableRefresher))
+                .unwrap();
+
+        let before = now_unix_ms();
+        let clock = SteadyClock::with_initial(Instant::now(), before.saturating_sub(SLEPT_MS));
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (_disconnect_tx, disconnect_rx) = watch::channel(false);
+
+        let session_id = SessionId::new(77);
+        let holder = LeaseHolder {
+            engine_id: EngineId::new(1),
+            pid: std::process::id(),
+            started_at_unix_ms: before,
+        };
+
+        let lease_reply = dispatch_request(
+            DaemonRequest::LeaseClaim {
+                session_id,
+                holder,
+                ttl_ms: TTL_MS,
+            },
+            1,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+            &clock,
+        )
+        .await;
+        let DispatchOutcome::Reply(DaemonResponse::LeaseGranted(lease)) = lease_reply else {
+            panic!("expected LeaseGranted");
+        };
+        assert!(
+            lease.expires_at_unix_ms >= before.saturating_add(TTL_MS),
+            "claimed lease after host sleep must use resynchronized wall time: {lease:?}"
+        );
+
+        let mutex_reply = dispatch_request(
+            DaemonRequest::MutexAcquire {
+                name: "build-lock".to_owned(),
+                holder_id: "holder-a".to_owned(),
+                ttl_ms: TTL_MS,
+            },
+            1,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+            &clock,
+        )
+        .await;
+        let DispatchOutcome::Reply(DaemonResponse::MutexGranted(mutex_rec)) = mutex_reply else {
+            panic!("expected MutexGranted");
+        };
+        assert!(
+            mutex_rec.expires_at_unix_ms >= before.saturating_add(TTL_MS),
+            "acquired mutex after host sleep must use resynchronized wall time: {mutex_rec:?}"
+        );
+
+        // LeaseList and LeaseInspect must return `server_now_unix_ms` in the daemon clock domain.
+        let list_reply = dispatch_request(
+            DaemonRequest::LeaseList,
+            1,
+            &services,
+            &mut shutdown_rx,
+            &disconnect_rx,
+            &clock,
+        )
+        .await;
+        let DispatchOutcome::Reply(DaemonResponse::LeasesListed {
+            records,
+            server_now_unix_ms,
+        }) = list_reply
+        else {
+            panic!("expected LeasesListed");
+        };
+        assert_eq!(records.len(), 1);
+        let srv_now = server_now_unix_ms.expect("LeasesListed must include server_now_unix_ms");
+        assert!(records[0].is_held_and_valid(srv_now));
+
+        // Restart daemon on the same `daemon.sqlite` with a fresh `SteadyClock::start()`:
+        // hydrated live lease and mutex must remain valid and block competing holders.
+        drop(services);
+        drop(store);
+        let restarted_store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
+        let restarted_leases =
+            SessionLeaseService::with_state_store(Arc::clone(&restarted_store), LeaseEpoch::new(1))
+                .unwrap();
+        let restarted_mutexes = MutexRegistry::with_state_store(restarted_store).unwrap();
+        let restart_now = now_unix_ms();
+
+        let conflict_lease = restarted_leases.claim(
+            session_id,
+            LeaseHolder {
+                engine_id: EngineId::new(2),
+                pid: std::process::id(),
+                started_at_unix_ms: restart_now,
+            },
+            TTL_MS,
+            restart_now,
+        );
+        assert!(
+            matches!(conflict_lease, Err(DaemonError::LeaseConflict(_))),
+            "competing holder must be blocked by hydrated live lease after restart: {conflict_lease:?}"
+        );
+
+        let conflict_mutex =
+            restarted_mutexes.acquire("build-lock", "holder-b", TTL_MS, restart_now);
+        assert!(
+            matches!(conflict_mutex, Err(DaemonError::MutexConflict(_))),
+            "competing holder must be blocked by hydrated live mutex after restart: {conflict_mutex:?}"
+        );
+
+        // Backward wall-clock step must never move `SteadyClock` backward or revive expired leases.
+        let t0 = Instant::now();
+        let monotonic_clock = SteadyClock::with_initial(t0, 500_000);
+        let after_rollback = monotonic_clock.now_unix_ms_at(100_000, t0 + Duration::from_secs(5));
+        assert_eq!(after_rollback, 505_000);
     }
 }

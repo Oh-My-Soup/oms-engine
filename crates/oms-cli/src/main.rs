@@ -18,6 +18,7 @@
 #![expect(clippy::print_stderr, reason = "command line output")]
 
 mod cli_args;
+mod daemon_socket;
 mod env_key_provider;
 mod event_printer;
 mod interrupt;
@@ -104,8 +105,8 @@ fn main() -> ExitCode {
 async fn dispatch(cli: Cli) -> CliResult<()> {
     let json_output = cli.json;
     match cli.command {
-        None => cmd_tui(TuiArgs::default()).await,
-        Some(Commands::Tui(args)) => cmd_tui(args).await,
+        None => Box::pin(cmd_tui(TuiArgs::default())).await,
+        Some(Commands::Tui(args)) => Box::pin(cmd_tui(args)).await,
         Some(Commands::Store { command }) => dispatch_store(&command, json_output).await,
         Some(Commands::Profile { command }) => match command {
             ProfileCommands::Show(args) => profile_commands::show(
@@ -117,11 +118,19 @@ async fn dispatch(cli: Cli) -> CliResult<()> {
         },
         Some(Commands::Session { command }) => dispatch_session(&command, json_output),
         Some(Commands::Daemon { command }) => match command {
-            DaemonCommands::Serve(args) => daemon_commands::serve(&args.socket, json_output).await,
+            DaemonCommands::Serve(args) => {
+                daemon_commands::serve_with_options(
+                    &args.socket,
+                    args.state_db.as_deref(),
+                    args.idle_timeout_ms,
+                    json_output,
+                )
+                .await
+            }
             DaemonCommands::Ping(args) => daemon_commands::ping(&args.socket, json_output).await,
         },
         Some(Commands::Build(args)) => dispatch_build(args, json_output),
-        Some(Commands::Run(args)) => cmd_run(args, json_output).await,
+        Some(Commands::Run(args)) => Box::pin(cmd_run(args, json_output)).await,
     }
 }
 

@@ -2,18 +2,24 @@
 //! scoped per [`ExecutionContextScope`] (RFC-0001 §4.4 Slot 2).
 
 mod database;
+mod deletion;
+mod maintenance;
+pub(crate) mod output_files;
+mod project_move;
 mod retention;
 
 use std::{
-    path::Path,
+    collections::BTreeSet,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
 use database::{
     configure_and_init, harden_sqlite_db_files, prepare_private_sqlite_file, sqlite_err,
-    truncate_wal,
 };
+pub(crate) use maintenance::Phase2NoteIdentity;
+pub use maintenance::{MemoryDiagnosticsReport, MemoryIndexRebuildReport, MemoryMaintenanceStats};
 use oms_contracts::{
     ArtifactDigest, BlobRef, BranchId, ContentDigest, ExecutionContextScope, ModuleId,
     ModuleIdentity, ModuleTransport, PromptContribution, PromptRegion, PublisherId,
@@ -21,6 +27,7 @@ use oms_contracts::{
 };
 use oms_platform_user::private;
 use oms_sdk::{MemorySystem, SdkError};
+pub use project_move::database_has_scope_rows;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -46,6 +53,7 @@ pub struct MemoryNote {
 #[derive(Clone)]
 pub struct LocalMemorySystem {
     conn: Arc<Mutex<Connection>>,
+    output_dirs: Arc<Mutex<BTreeSet<PathBuf>>>,
     identity: ModuleIdentity,
     trust_class: TrustClass,
 }
@@ -89,24 +97,16 @@ impl LocalMemorySystem {
 
     /// Open a file-backed `LocalMemorySystem` with an explicit [`ModuleIdentity`] and [`TrustClass`].
     ///
-    /// Only this user can open the database file, and a symlinked path is refused.
+    /// Only this user can open the database file, and a link in its place or in the place of a
+    /// sidecar file is refused. The directories above it can be links: `/home` is one on some
+    /// systems, and a Windows profile can be a junction.
     pub fn open_with_identity(
         path: impl AsRef<Path>,
         identity: ModuleIdentity,
         trust_class: TrustClass,
     ) -> Result<Self, SdkError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.is_dir() {
-                private::create_dir_all(parent).map_err(|error| {
-                    SdkError::Internal(format!(
-                        "failed to create parent directory `{}`: {error}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
-
+        create_missing_parent_dir(path)?;
         prepare_private_sqlite_file(path)?;
 
         let conn = Connection::open_with_flags(
@@ -122,6 +122,7 @@ impl LocalMemorySystem {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            output_dirs: Arc::new(Mutex::new(BTreeSet::new())),
             identity,
             trust_class,
         })
@@ -145,6 +146,7 @@ impl LocalMemorySystem {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            output_dirs: Arc::new(Mutex::new(BTreeSet::new())),
             identity,
             trust_class,
         })
@@ -241,6 +243,8 @@ impl LocalMemorySystem {
         )
         .map_err(sqlite_err)?;
 
+        let _indexed = maintenance::index_note_tx(&tx, &skey, key, content)?;
+
         tx.commit().map_err(sqlite_err)?;
 
         Ok(MemoryNote {
@@ -321,6 +325,8 @@ impl LocalMemorySystem {
         )
         .map_err(sqlite_err)?;
 
+        let _indexed = maintenance::index_note_tx(&tx, &skey, key, new_content)?;
+
         prune_orphaned_blobs_tx(&tx)?;
         tx.commit().map_err(sqlite_err)?;
 
@@ -356,6 +362,7 @@ impl LocalMemorySystem {
             )
             .map_err(sqlite_err)?;
 
+        maintenance::remove_note_index_tx(&tx, &skey, key.as_ref())?;
         prune_orphaned_blobs_tx(&tx)?;
         tx.commit().map_err(sqlite_err)?;
         Ok(deleted > 0)
@@ -365,59 +372,7 @@ impl LocalMemorySystem {
     pub fn list_notes(&self, scope: &ExecutionContextScope) -> Result<Vec<MemoryNote>, SdkError> {
         let skey = scope_key(scope);
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT scope_json, note_key, content, placement, priority, content_digest, blob_ref, created_at, updated_at
-                 FROM memory_notes
-                 WHERE scope_key = ?1
-                 ORDER BY priority DESC, note_key ASC",
-            )
-            .map_err(sqlite_err)?;
-
-        let rows = stmt
-            .query_map(params![skey], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, i64>(8)?,
-                ))
-            })
-            .map_err(sqlite_err)?;
-
-        let mut notes = Vec::new();
-        for row in rows {
-            let (
-                scope_json,
-                key,
-                content,
-                placement_str,
-                priority_i64,
-                digest_hex,
-                blob_ref_str,
-                created_i64,
-                updated_i64,
-            ) = row.map_err(sqlite_err)?;
-            notes.push(MemoryNote {
-                scope: serde_json::from_str(&scope_json)
-                    .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?,
-                key,
-                content,
-                placement: region_from_db(&placement_str)?,
-                priority: i32::try_from(priority_i64)
-                    .map_err(|_| SdkError::Internal(format!("corrupt priority: {priority_i64}")))?,
-                content_digest: ContentDigest::from_hex(&digest_hex)?,
-                blob_ref: BlobRef::new(blob_ref_str)?,
-                created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
-                updated_at_unix_ms: i64_to_u64(updated_i64, "updated_at")?,
-            });
-        }
-        Ok(notes)
+        load_notes_conn(&conn, &skey, None)
     }
 
     /// Load the raw content bytes for a contribution [`BlobRef`] produced by this memory store,
@@ -521,64 +476,6 @@ impl LocalMemorySystem {
         }
         Ok(contributions)
     }
-
-    fn delete_scope_sync(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
-        let skey = scope_key(scope);
-        let scope_json = serde_json::to_string(scope)
-            .map_err(|error| SdkError::Internal(format!("failed to serialize scope: {error}")))?;
-        let deleted_at_i64 = u64_to_i64(now_unix_ms(), "deleted_at")?;
-
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_err)?;
-
-        tx.execute(
-            "DELETE FROM memory_notes WHERE scope_key = ?1",
-            params![skey],
-        )
-        .map_err(sqlite_err)?;
-        tx.execute(
-            "DELETE FROM retained_exchanges WHERE scope_key = ?1",
-            params![skey],
-        )
-        .map_err(sqlite_err)?;
-
-        if let ExecutionContextScope::Session {
-            session_id,
-            branch_id,
-        } = scope
-        {
-            let sid_i64 = u64_to_i64(session_id.as_u64(), "session_id")?;
-            let bid_i64 = u64_to_i64(branch_id.as_u64(), "branch_id")?;
-            tx.execute(
-                "DELETE FROM retained_exchanges WHERE session_id = ?1 AND branch_id = ?2",
-                params![sid_i64, bid_i64],
-            )
-            .map_err(sqlite_err)?;
-        }
-
-        tx.execute(
-            "INSERT INTO deleted_scopes (scope_key, scope_json, deleted_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(scope_key) DO UPDATE SET deleted_at = excluded.deleted_at",
-            params![skey, scope_json, deleted_at_i64],
-        )
-        .map_err(sqlite_err)?;
-        // The clock can have been set back since the last deletion, which must stay in force.
-        tx.execute(
-            "INSERT INTO scope_erasures (scope_key, erased_at) VALUES (?1, ?2)
-             ON CONFLICT(scope_key) DO UPDATE
-                 SET erased_at = MAX(scope_erasures.erased_at, excluded.erased_at)",
-            params![skey, deleted_at_i64],
-        )
-        .map_err(sqlite_err)?;
-
-        prune_orphaned_blobs_tx(&tx)?;
-
-        tx.commit().map_err(sqlite_err)?;
-        truncate_wal(&conn)
-    }
 }
 
 #[async_trait]
@@ -621,7 +518,7 @@ impl MemorySystem for LocalMemorySystem {
     async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
         let mem = self.clone();
         let scope = scope.clone();
-        tokio::task::spawn_blocking(move || mem.delete_scope_sync(&scope))
+        tokio::task::spawn_blocking(move || mem.delete_scope_sync(&scope).map(|_| ()))
             .await
             .map_err(|error| SdkError::Internal(format!("memory blocking task failed: {error}")))?
     }
@@ -630,6 +527,83 @@ impl MemorySystem for LocalMemorySystem {
 /// Canonical deterministic scope key string for [`ExecutionContextScope`].
 pub fn scope_key(scope: &ExecutionContextScope) -> String {
     scope.scope_key()
+}
+
+fn create_missing_parent_dir(path: &Path) -> Result<(), SdkError> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || parent.is_dir() {
+        return Ok(());
+    }
+    private::create_dir_all(parent).map_err(|error| {
+        SdkError::Internal(format!(
+            "failed to create parent directory `{}`: {error}",
+            parent.display()
+        ))
+    })
+}
+
+pub(super) fn load_notes_conn(
+    conn: &Connection,
+    skey: &str,
+    limit: Option<usize>,
+) -> Result<Vec<MemoryNote>, SdkError> {
+    let limit_i64 = limit.map_or(-1i64, |val| i64::try_from(val).unwrap_or(i64::MAX));
+    let mut stmt = conn
+        .prepare(
+            "SELECT scope_json, note_key, content, placement, priority, content_digest, blob_ref, created_at, updated_at
+             FROM memory_notes
+             WHERE scope_key = ?1
+             ORDER BY priority DESC, note_key ASC
+             LIMIT ?2",
+        )
+        .map_err(sqlite_err)?;
+
+    let rows = stmt
+        .query_map(params![skey, limit_i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+            ))
+        })
+        .map_err(sqlite_err)?;
+
+    let mut notes = Vec::new();
+    for row in rows {
+        let (
+            scope_json,
+            key,
+            content,
+            placement_str,
+            priority_i64,
+            digest_hex,
+            blob_ref_str,
+            created_i64,
+            updated_i64,
+        ) = row.map_err(sqlite_err)?;
+        notes.push(MemoryNote {
+            scope: serde_json::from_str(&scope_json)
+                .map_err(|error| SdkError::Internal(format!("corrupt scope_json: {error}")))?,
+            key,
+            content,
+            placement: region_from_db(&placement_str)?,
+            priority: i32::try_from(priority_i64)
+                .map_err(|_| SdkError::Internal(format!("corrupt priority: {priority_i64}")))?,
+            content_digest: ContentDigest::from_hex(&digest_hex)?,
+            blob_ref: BlobRef::new(blob_ref_str)?,
+            created_at_unix_ms: i64_to_u64(created_i64, "created_at")?,
+            updated_at_unix_ms: i64_to_u64(updated_i64, "updated_at")?,
+        });
+    }
+    Ok(notes)
 }
 
 fn prune_orphaned_blobs_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), SdkError> {

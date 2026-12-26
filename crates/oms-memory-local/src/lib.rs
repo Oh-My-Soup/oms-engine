@@ -12,10 +12,22 @@
 
 #![forbid(unsafe_code)]
 
+mod consolidator;
 mod memory;
 mod planner;
 
-pub use memory::{LocalMemorySystem, MemoryNote, scope_key};
+pub use consolidator::{
+    ConsolidationInput, ConsolidationOutput, ConsolidationReport, DeterministicOfflineSummarizer,
+    LEARNED_MD_FILENAME, LocalMemoryConsolidator, MAX_CONSOLIDATED_MARKDOWN_BYTES,
+    MAX_PHASE2_ACTIVE_NOTES, MAX_PHASE2_ROLLOUT_INPUTS, MAX_REDACTED_LITERALS,
+    MAX_ROLLOUT_SNIPPET_BYTES, MAX_ROLLOUTS_PER_PASS, MEMORY_MD_FILENAME,
+    MEMORY_REDACTION_SENTINEL, MIN_REDACTED_KEY_BYTES, MemorySecretRedactor, MemorySummarizer,
+    RolloutExtractionInput, RolloutSummaryOutput,
+};
+pub use memory::{
+    LocalMemorySystem, MemoryDiagnosticsReport, MemoryIndexRebuildReport, MemoryMaintenanceStats,
+    MemoryNote, database_has_scope_rows, scope_key,
+};
 pub use planner::{
     FrozenPromptPlan, PromptPlanner, PromptPlannerConfig, RenderedPromptSegment, ReplayResult,
     UnauthorizedSystemPlacementPolicy, render_contribution_canonical,

@@ -15,7 +15,10 @@ use oms_security_runtime::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::credentials::{bound_secret_entry, sanitize_bounded_id};
+use crate::{
+    credentials::{bound_secret_entry, sanitize_bounded_id},
+    multi_api::{redact_url_for_debug, validate_catalog_base_url},
+};
 
 /// Secret-safe resolved live model profile discovered from `~/.oms/agent/{config.yml, models.yml}`
 /// or environment fallback (`OPENAI_API_KEY` + `OPENAI_BASE_URL` / `OMS_MODEL`).
@@ -49,7 +52,7 @@ impl fmt::Debug for ResolvedLiveModelProfile {
             .field("context_window_tokens", &self.context_window_tokens)
             .field("max_output_tokens", &self.max_output_tokens)
             .field("api_kind", &self.api_kind)
-            .field("endpoint_url", &self.endpoint_url)
+            .field("endpoint_url", &redact_url_for_debug(&self.endpoint_url))
             .field("compat", &self.compat)
             .field("secret_handle", &self.secret_handle)
             .field("account_tag", &self.account_tag)
@@ -179,16 +182,18 @@ impl LoadedLiveModelProfile {
     /// The key is then allowed for that URL only, and stays bound to the same provider and
     /// account.
     pub fn retarget_endpoint(&mut self, endpoint_url: &str) -> Result<(), OpenAiError> {
+        let validated_endpoint = validate_catalog_base_url(&self.profile.provider_id, endpoint_url)
+            .map_err(|error| OpenAiError::InvalidConfig(error.to_string()))?;
         let api_key =
             String::from_utf8(self.protected_secret.literal.clone()).map_err(|error| {
                 OpenAiError::InvalidConfig(format!("brokered API key is not valid UTF-8: {error}"))
             })?;
         self.http_broker.register_secret(bound_secret_entry(
             &self.profile,
-            endpoint_url,
+            &validated_endpoint,
             api_key,
         )?)?;
-        endpoint_url.clone_into(&mut self.profile.endpoint_url);
+        self.profile.endpoint_url = validated_endpoint;
         Ok(())
     }
 

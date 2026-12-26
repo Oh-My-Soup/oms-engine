@@ -3,24 +3,28 @@
 use std::sync::Arc;
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, DeliveryState, EffectId, EffectLifecycleState, EngineEvent,
-    ExecutionOwner, InjectionReceipt, MessageRole, ProviderFinishReason, ProviderRequestEnvelope,
-    ProviderRequestPlan, ProviderTurnResult, ReplayAttachment, RunId, TokenUsage, ToolResultBlock,
-    TurnId,
+    EffectId, EffectLifecycleState, EngineEvent, ExecutionOwner, InjectionReceipt,
+    ProviderFinishReason, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, RunId,
+    TokenUsage, ToolResultBlock, TurnId,
 };
 use oms_kernel::EffectCall;
 use oms_sdk::{CancelSignal, SdkError};
-use oms_storage_sqlite::GroupedExchangeCommit;
 use serde_json::json;
 
+pub(super) use super::turn_recovery::{accumulate_usage, extract_text_from_blocks};
 use super::{
     compaction::is_context_overflow_error,
     events::publish_event,
-    provider_call::ProviderCall,
+    provider_call::{ProviderCall, ProviderFailureDetails},
     request_plan::{REQUEST_PLAN_REF, seal_envelope, unsealed_digest},
     retry_fallback::{is_fallback_eligible_provider_error, is_retryable_provider_error},
     run_contributions::RunContributions,
     session::{ActiveRunHandle, SessionCoordinator, UserMessageState, now_unix_ms},
+    turn_recovery::{
+        TurnRecoveryBudget, TurnRecoveryTrigger, build_ephemeral_nudge_message,
+        detect_thinking_loop_in_blocks, heal_content_blocks, is_empty_assistant_stop,
+        runtime_error_code,
+    },
 };
 use crate::error::{CrashFaultPoint, RuntimeError};
 
@@ -45,23 +49,24 @@ pub struct TurnSummary {
 }
 
 /// What one run collects over its provider requests and tool batches.
-struct RunState {
-    run_id: RunId,
-    contributions: RunContributions,
-    tool_results: Vec<ToolResultBlock>,
-    frozen_receipts: Vec<InjectionReceipt>,
-    approval_invalidations: usize,
-    broker_stale_epoch_rejections: usize,
-    usage: TokenUsage,
-    context_tokens: u64,
+pub(super) struct RunState {
+    pub(super) run_id: RunId,
+    pub(super) contributions: RunContributions,
+    pub(super) tool_results: Vec<ToolResultBlock>,
+    pub(super) frozen_receipts: Vec<InjectionReceipt>,
+    pub(super) approval_invalidations: usize,
+    pub(super) broker_stale_epoch_rejections: usize,
+    pub(super) usage: TokenUsage,
+    pub(super) context_tokens: u64,
+    pub(super) recovery_budget: TurnRecoveryBudget,
 }
 
 /// A provider response that is journaled but not part of the transcript yet.
-struct ProviderResponse {
-    turn_id: TurnId,
-    effect_id: EffectId,
-    effect: EffectCall,
-    result: ProviderTurnResult,
+pub(super) struct ProviderResponse {
+    pub(super) turn_id: TurnId,
+    pub(super) effect_id: EffectId,
+    pub(super) effect: EffectCall,
+    pub(super) result: ProviderTurnResult,
 }
 
 impl SessionCoordinator {
@@ -88,7 +93,23 @@ impl SessionCoordinator {
         user_prompt: &str,
         cancel: CancelSignal,
     ) -> Result<TurnSummary, RuntimeError> {
-        self.user_message_state = UserMessageState::NotCommitted;
+        self.run_turn_cancellable_with_user_mode(user_prompt, true, cancel)
+            .await
+    }
+
+    /// Internal turn entry point allowing `retry_last_turn` to reuse an already-committed
+    /// trailing `User` message without inserting duplicate back-to-back user turns.
+    pub(super) async fn run_turn_cancellable_with_user_mode(
+        &mut self,
+        user_prompt: &str,
+        commit_new_user_message: bool,
+        cancel: CancelSignal,
+    ) -> Result<TurnSummary, RuntimeError> {
+        self.user_message_state = if commit_new_user_message {
+            UserMessageState::NotCommitted
+        } else {
+            UserMessageState::Committed
+        };
         let run_id = self.allocate_run_id()?;
         let initial_turn_id = self.allocate_turn_id()?;
         // The IDs leave the process with the event below, so another process must not use them.
@@ -110,7 +131,13 @@ impl SessionCoordinator {
 
         let mut current_turn_id = initial_turn_id;
         let result = self
-            .run_turn_cancellable_inner(run_id, &mut current_turn_id, user_prompt, cancel)
+            .run_turn_cancellable_inner(
+                run_id,
+                &mut current_turn_id,
+                user_prompt,
+                commit_new_user_message,
+                cancel,
+            )
             .await;
 
         drop(shown_run);
@@ -139,6 +166,7 @@ impl SessionCoordinator {
         run_id: RunId,
         current_turn_id: &mut TurnId,
         user_prompt: &str,
+        commit_new_user_message: bool,
         cancel: CancelSignal,
     ) -> Result<TurnSummary, RuntimeError> {
         if cancel.is_cancelled() {
@@ -148,8 +176,10 @@ impl SessionCoordinator {
 
         // Everything below stores, sends or emits the prompt, so only the redacted text is used.
         let user_prompt = self.redact_str(user_prompt);
-        self.commit_user_message(run_id, *current_turn_id, &user_prompt)
-            .await?;
+        if commit_new_user_message {
+            self.commit_user_message(run_id, *current_turn_id, &user_prompt)
+                .await?;
+        }
         if cancel.is_cancelled() {
             return Err(RuntimeError::Cancelled);
         }
@@ -193,6 +223,7 @@ impl SessionCoordinator {
             broker_stale_epoch_rejections: 0,
             usage: TokenUsage::default(),
             context_tokens: 0,
+            recovery_budget: TurnRecoveryBudget::default(),
         };
 
         for step_idx in 0..self.max_turn_steps {
@@ -324,87 +355,6 @@ impl SessionCoordinator {
         })
     }
 
-    /// Persist the canonical user message atomically under fenced CAS, without adopting any
-    /// receipt.
-    async fn commit_user_message(
-        &mut self,
-        run_id: RunId,
-        turn_id: TurnId,
-        user_prompt: &str,
-    ) -> Result<(), RuntimeError> {
-        let user_entry_id = self.allocate_entry_id()?;
-        let user_msg = CanonicalMessage {
-            entry_id: user_entry_id,
-            parent_entry_id: self.last_entry_id,
-            turn_id,
-            role: MessageRole::User,
-            content: vec![ContentBlock::Text {
-                text: user_prompt.to_owned(),
-            }],
-            created_at_unix_ms: now_unix_ms(),
-            injection_receipts: Vec::new(),
-        };
-        let user_journal = self.make_journal_entry(
-            turn_id,
-            None,
-            None,
-            EffectLifecycleState::Recorded,
-            json!({
-                "kind": "user_message",
-                "run_id": run_id.as_u64(),
-                "entry_id": user_entry_id,
-            }),
-        )?;
-        let user_commit = GroupedExchangeCommit {
-            fence: self.storage_fence(),
-            terminal_journal_entries: vec![user_journal],
-            canonical_messages: vec![user_msg.clone()],
-            adopted_injection_ids: Vec::new(),
-            retention_records: self.build_retention_records(
-                user_entry_id,
-                &user_msg,
-                user_msg.created_at_unix_ms,
-            )?,
-            replay_attachments: Vec::new(),
-            continuation_update: None,
-            id_counters: Some(self.current_id_counters()),
-        };
-
-        // Stays `Unknown` if the caller drops this future before the storage has answered.
-        self.user_message_state = UserMessageState::Unknown;
-        self.needs_reconciliation = true;
-        match self.commit_grouped_exchange_atomic_async(user_commit).await {
-            Ok(new_rev) => self.observed_rev = new_rev,
-            Err(error) => {
-                // An internal error can come after the commit. All others reject it.
-                if !matches!(
-                    error,
-                    RuntimeError::Internal(_) | RuntimeError::Sdk(SdkError::Internal(_))
-                ) {
-                    self.user_message_state = UserMessageState::NotCommitted;
-                    self.needs_reconciliation = false;
-                }
-                return Err(error);
-            }
-        }
-        self.user_message_state = UserMessageState::Committed;
-        self.needs_reconciliation = false;
-        self.last_entry_id = Some(user_entry_id);
-        self.push_transcript_message(user_msg);
-
-        self.emit_trajectory_event(
-            Some(turn_id),
-            "user_message",
-            json!({
-                "role": "user",
-                "text": user_prompt,
-                "entry_id": user_entry_id,
-            }),
-        )
-        .await;
-        Ok(())
-    }
-
     /// Freeze a request plan, send it (with Verus-verified [`oms_kernel::RetryController`]
     /// bounded pre-delta retry/fallback and optional pre-delta overflow compaction recovery), and
     /// journal the response.
@@ -421,6 +371,7 @@ impl SessionCoordinator {
         let mut cumulative_retry_wait = std::time::Duration::ZERO;
         let mut current_effect_id = first_effect_id;
         let mut overflow_recovered = false;
+        let mut pending_recovery_nudge: Option<String> = None;
 
         loop {
             let (target_model, target_provider, target_capabilities) = match self
@@ -440,6 +391,15 @@ impl SessionCoordinator {
             };
 
             let attempt_id = self.allocate_attempt_id()?;
+            let mut projected_messages = self.project_messages_for_provider();
+            if let Some(nudge) = &pending_recovery_nudge {
+                projected_messages.push(build_ephemeral_nudge_message(
+                    self.last_entry_id,
+                    turn_id,
+                    self.redact_str(nudge),
+                    now_unix_ms(),
+                ));
+            }
             let mut plan = ProviderRequestPlan {
                 session_id: self.session_id,
                 branch_id: self.branch_id,
@@ -447,7 +407,7 @@ impl SessionCoordinator {
                 turn_id,
                 attempt_id,
                 model: target_model,
-                messages: self.project_messages_for_provider(),
+                messages: projected_messages,
                 tools: self.tools.descriptors(),
                 rendered_contributions: run.contributions.for_request(),
                 replay_attachments: self.replay_attachments.clone(),
@@ -553,7 +513,101 @@ impl SessionCoordinator {
                 )
                 .await;
             let result = match stream_outcome.result {
-                Ok(result) => {
+                Ok(mut result) => {
+                    // Apply StreamMarkupHealer to finalized assistant content when configured.
+                    if let Some(heal_cfg) = self.turn_recovery_policy.stream_heal_config {
+                        let (healed, _stripped) =
+                            heal_content_blocks(result.assistant_content, heal_cfg);
+                        result.assistant_content = healed;
+                    }
+
+                    let loop_hit = stream_outcome.thinking_loop_detection.or_else(|| {
+                        if stream_outcome.saw_reasoning_delta {
+                            None
+                        } else {
+                            self.turn_recovery_policy
+                                .thinking_loop_config
+                                .and_then(|cfg| {
+                                    detect_thinking_loop_in_blocks(&result.assistant_content, cfg)
+                                })
+                        }
+                    });
+                    if let Some(detection) = loop_hit {
+                        let loop_err = SdkError::Internal(detection.to_string());
+                        self.record_provider_failure(
+                            call,
+                            &loop_err,
+                            ProviderFailureDetails {
+                                cancelled: false,
+                                acknowledged_at: stream_outcome.observed_ack_ts,
+                                emitted_any_delta: stream_outcome.emitted_any_delta,
+                                stream_stalled: stream_outcome.stream_stalled,
+                                usage: None,
+                            },
+                        )
+                        .await?;
+                        // Pre-delta invariant (`R9`, `R13`): never retry once any delta was emitted.
+                        if !stream_outcome.emitted_any_delta {
+                            if let Some(sched) = self.try_prepare_recovery_retry(
+                                &mut run.recovery_budget,
+                                &mut run.contributions,
+                                TurnRecoveryTrigger::ThinkingLoop(detection),
+                                "THINKING_LOOP_RECOVERY",
+                                format!(
+                                    "retrying turn after thinking loop interruption: {detection}"
+                                ),
+                            )? {
+                                pending_recovery_nudge = Some(sched.nudge);
+                                controller = sched.controller;
+                                active_candidate = sched.candidate;
+                                retries_used_on_candidate = 0;
+                                current_effect_id = sched.effect_id;
+                                continue;
+                            }
+                        }
+                        return Err(RuntimeError::from(loop_err));
+                    }
+
+                    // Bounded automatic recovery nudge on pre-delta empty assistant stop.
+                    if !stream_outcome.emitted_any_delta
+                        && is_empty_assistant_stop(&result)
+                        && run
+                            .recovery_budget
+                            .has_budget(&self.turn_recovery_policy, TurnRecoveryTrigger::EmptyStop)
+                    {
+                        let empty_err = SdkError::Internal(
+                            "assistant stopped with empty output; nudging recovery".to_owned(),
+                        );
+                        self.record_provider_failure(
+                            call,
+                            &empty_err,
+                            ProviderFailureDetails {
+                                cancelled: false,
+                                acknowledged_at: stream_outcome.observed_ack_ts,
+                                emitted_any_delta: stream_outcome.emitted_any_delta,
+                                stream_stalled: stream_outcome.stream_stalled,
+                                usage: None,
+                            },
+                        )
+                        .await?;
+                        if let Some(sched) = self.try_prepare_recovery_retry(
+                            &mut run.recovery_budget,
+                            &mut run.contributions,
+                            TurnRecoveryTrigger::EmptyStop,
+                            "EMPTY_STOP_RECOVERY",
+                            "assistant stopped with empty output; injecting bounded recovery nudge"
+                                .to_owned(),
+                        )? {
+                            pending_recovery_nudge = Some(sched.nudge);
+                            controller = sched.controller;
+                            active_candidate = sched.candidate;
+                            retries_used_on_candidate = 0;
+                            current_effect_id = sched.effect_id;
+                            continue;
+                        }
+                        return Err(RuntimeError::from(empty_err));
+                    }
+
                     let _ = controller.mark_succeeded()?;
                     result
                 }
@@ -567,18 +621,70 @@ impl SessionCoordinator {
                         .record_provider_failure(
                             call,
                             &error,
-                            was_cancelled,
-                            stream_outcome.observed_ack_ts,
-                            None,
+                            ProviderFailureDetails {
+                                cancelled: was_cancelled,
+                                acknowledged_at: stream_outcome.observed_ack_ts,
+                                emitted_any_delta: stream_outcome.emitted_any_delta,
+                                stream_stalled: stream_outcome.stream_stalled,
+                                usage: None,
+                            },
                         )
                         .await;
 
                     if was_cancelled {
                         return Err(RuntimeError::Cancelled);
                     }
+
                     // Strictly pre-delta invariant (`R9`, `R13`): once ANY delta has been emitted
-                    // downstream, NEVER retry, fallback, or overflow-compact.
+                    // downstream, NEVER retry, fallback, stall-recover, loop-recover, or compact.
                     if stream_outcome.emitted_any_delta {
+                        if let Some(detection) = stream_outcome.thinking_loop_detection {
+                            return Err(RuntimeError::from(SdkError::Internal(
+                                detection.to_string(),
+                            )));
+                        }
+                        return Err(RuntimeError::from(error));
+                    }
+
+                    // Bounded pre-delta turn-recovery retry when monitor aborted a thinking loop.
+                    if let Some(detection) = stream_outcome.thinking_loop_detection {
+                        record_failure_result?;
+                        if let Some(sched) = self.try_prepare_recovery_retry(
+                            &mut run.recovery_budget,
+                            &mut run.contributions,
+                            TurnRecoveryTrigger::ThinkingLoop(detection),
+                            "THINKING_LOOP_RECOVERY",
+                            format!("retrying turn after thinking loop interruption: {detection}"),
+                        )? {
+                            pending_recovery_nudge = Some(sched.nudge);
+                            controller = sched.controller;
+                            active_candidate = sched.candidate;
+                            retries_used_on_candidate = 0;
+                            current_effect_id = sched.effect_id;
+                            continue;
+                        }
+                        return Err(RuntimeError::from(SdkError::Internal(
+                            detection.to_string(),
+                        )));
+                    }
+
+                    // Bounded pre-delta turn-recovery retry when monitor aborted a stalled stream.
+                    if stream_outcome.stream_stalled {
+                        record_failure_result?;
+                        if let Some(sched) = self.try_prepare_recovery_retry(
+                            &mut run.recovery_budget,
+                            &mut run.contributions,
+                            TurnRecoveryTrigger::StreamStall,
+                            "STREAM_STALL_RECOVERY",
+                            "retrying turn after stream stall timeout".to_owned(),
+                        )? {
+                            pending_recovery_nudge = Some(sched.nudge);
+                            controller = sched.controller;
+                            active_candidate = sched.candidate;
+                            retries_used_on_candidate = 0;
+                            current_effect_id = sched.effect_id;
+                            continue;
+                        }
                         return Err(RuntimeError::from(error));
                     }
 
@@ -718,191 +824,5 @@ impl SessionCoordinator {
                 result,
             });
         }
-    }
-
-    /// Commit the final assistant text with this turn's exact receipts, its retention records,
-    /// replay attachments, continuation and ID counters in one transaction.
-    async fn adopt_final_answer(
-        &mut self,
-        mut run: RunState,
-        response: ProviderResponse,
-        steps_executed: usize,
-    ) -> Result<TurnSummary, RuntimeError> {
-        let ProviderResponse {
-            turn_id,
-            effect_id,
-            mut effect,
-            result,
-        } = response;
-        let redacted_content = self.redact_content_blocks(result.assistant_content);
-        // Joining the blocks can complete a secret that was split between two of them.
-        let final_text = self.redact_str(&extract_text_from_blocks(&redacted_content));
-
-        let undelivered = std::mem::take(&mut run.contributions.undelivered);
-        let mut adopted_receipts = Vec::with_capacity(undelivered.len());
-        let mut adopted_injection_ids = Vec::with_capacity(undelivered.len());
-        for (mut receipt, mut record) in undelivered {
-            record.adopt_canonically()?;
-            receipt.delivery_state = DeliveryState::CanonicallyAdopted;
-            adopted_injection_ids.push(receipt.injection_id.clone());
-            adopted_receipts.push(receipt);
-        }
-        effect.adopt_recorded()?;
-
-        let assistant_entry_id = self.allocate_entry_id()?;
-        let assistant_msg = CanonicalMessage {
-            entry_id: assistant_entry_id,
-            parent_entry_id: self.last_entry_id,
-            turn_id,
-            role: MessageRole::Assistant,
-            content: redacted_content,
-            created_at_unix_ms: now_unix_ms(),
-            injection_receipts: adopted_receipts.clone(),
-        };
-        let retention_records = self.build_retention_records(
-            assistant_entry_id,
-            &assistant_msg,
-            assistant_msg.created_at_unix_ms,
-        )?;
-        let recorded_entry = self.make_journal_entry(
-            turn_id,
-            None,
-            None,
-            EffectLifecycleState::Recorded,
-            json!({
-                "kind": "assistant_turn_recorded",
-                "provider_effect_id": effect_id.as_u64(),
-                "run_id": run.run_id.as_u64(),
-                "entry_id": assistant_entry_id,
-                "finish_reason": result.finish_reason,
-                "middleware_injection_ids": run.contributions.middleware_ids,
-            }),
-        )?;
-
-        let commit = GroupedExchangeCommit {
-            fence: self.storage_fence(),
-            terminal_journal_entries: vec![recorded_entry],
-            canonical_messages: vec![assistant_msg.clone()],
-            adopted_injection_ids,
-            retention_records,
-            replay_attachments: self.storable_replay_attachments(&result.replay_attachments),
-            continuation_update: Some(result.continuation.clone()),
-            id_counters: Some(self.current_id_counters()),
-        };
-        self.observed_rev = self.commit_grouped_exchange_atomic_async(commit).await?;
-        self.last_entry_id = Some(assistant_entry_id);
-        self.continuation = result.continuation;
-        self.note_adopted_exchange(result.replay_attachments);
-        self.needs_reconciliation = false;
-        run.frozen_receipts.extend(adopted_receipts);
-        self.push_transcript_message(assistant_msg.clone());
-
-        for block in &assistant_msg.content {
-            if let ContentBlock::Reasoning { text, .. } = block {
-                if !text.is_empty() {
-                    self.emit_trajectory_event(
-                        Some(turn_id),
-                        "reasoning",
-                        json!({
-                            "role": "assistant",
-                            "thinking": text,
-                            "entry_id": assistant_entry_id,
-                        }),
-                    )
-                    .await;
-                }
-            }
-        }
-        self.emit_trajectory_event(
-            Some(turn_id),
-            "assistant_message",
-            json!({
-                "role": "assistant",
-                "text": final_text,
-                "entry_id": assistant_entry_id,
-                "finish_reason": result.finish_reason,
-            }),
-        )
-        .await;
-        if !self.observers.is_empty() {
-            self.persist_id_counters_best_effort().await;
-        }
-
-        self.deliver_retention_in_background();
-
-        publish_event(
-            &self.event_tx,
-            EngineEvent::TurnCompleted {
-                session_id: self.session_id,
-                run_id: run.run_id,
-                turn_id,
-                finish_reason: result.finish_reason,
-            },
-        );
-
-        Ok(TurnSummary {
-            run_id: run.run_id,
-            turn_id,
-            steps_executed,
-            final_text,
-            finish_reason: result.finish_reason,
-            tool_results: run.tool_results,
-            frozen_receipts: run.frozen_receipts,
-            replayed_receipt_ids: run.contributions.replayed_ids,
-            approval_invalidations: run.approval_invalidations,
-            broker_stale_epoch_rejections: run.broker_stale_epoch_rejections,
-            usage: run.usage,
-            context_tokens: run.context_tokens,
-        })
-    }
-
-    /// Note that an exchange is part of the transcript, with everything that its request delivered.
-    pub(super) fn note_adopted_exchange(&mut self, attachments: Vec<ReplayAttachment>) {
-        self.replay_attachments.extend(attachments);
-        self.session_start_memory_retrieved = true;
-    }
-}
-
-pub(super) fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
-    let mut parts = Vec::new();
-    for block in blocks {
-        if let ContentBlock::Text { text } = block {
-            if !text.is_empty() {
-                parts.push(text.as_str());
-            }
-        }
-    }
-    parts.join("")
-}
-
-pub(super) fn accumulate_usage(total: &mut TokenUsage, delta: TokenUsage) {
-    total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
-    total.cached_input_tokens = total
-        .cached_input_tokens
-        .saturating_add(delta.cached_input_tokens);
-    total.reasoning_tokens = total
-        .reasoning_tokens
-        .saturating_add(delta.reasoning_tokens);
-}
-
-fn runtime_error_code(err: &RuntimeError) -> &'static str {
-    match err {
-        RuntimeError::Cancelled | RuntimeError::Sdk(SdkError::Cancelled(_)) => "CANCELLED",
-        RuntimeError::StaleEpoch(_) => "STALE_EPOCH",
-        RuntimeError::FenceConflict(_) => "FENCE_CONFLICT",
-        RuntimeError::MalformedNativeCorrelation(_) => "MALFORMED_NATIVE_CORRELATION",
-        RuntimeError::ApprovalInvalidated(_) => "APPROVAL_INVALIDATED",
-        RuntimeError::UntrustedApprovalChannel(_) => "UNTRUSTED_APPROVAL_CHANNEL",
-        RuntimeError::CapabilityDenied(_) => "CAPABILITY_DENIED",
-        RuntimeError::DelegationDenied => "DELEGATION_DENIED",
-        RuntimeError::AuthorityAmplification => "AUTHORITY_AMPLIFICATION",
-        RuntimeError::SessionNotFound(_) => "SESSION_NOT_FOUND",
-        RuntimeError::ToolNotFound(_) => "TOOL_NOT_FOUND",
-        RuntimeError::SchemaValidation { .. } => "SCHEMA_VALIDATION",
-        RuntimeError::MaxTurnsExceeded { .. } => "MAX_TURNS_EXCEEDED",
-        RuntimeError::CrashInjected(_) => "CRASH_INJECTED",
-        RuntimeError::Sdk(SdkError::TimedOut(_)) => "TIMED_OUT",
-        _ => "TURN_FAILED",
     }
 }

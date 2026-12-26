@@ -9,7 +9,9 @@ use oms_contracts::{ArtifactDigest, ModuleTransport, TrustClass};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    error::ProfileBuildError, spec::PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, tcb_audit::sha256_hex,
+    error::ProfileBuildError,
+    spec::{PROFILE_KIND_LINKAGE_PROBE_ATTESTATION, PROFILE_KIND_RUNTIME_LINKAGE_PROBE},
+    tcb_audit::sha256_hex,
 };
 
 fn default_profile_kind() -> String {
@@ -78,11 +80,16 @@ pub struct TcbBuildAttestationPayload {
     pub core_tcb_crates: BTreeMap<String, String>,
     pub static_tcb_crates: Vec<StaticTcbCrateRecord>,
     pub bundled_confined_artifacts: Vec<BundledConfinedArtifactRecord>,
+    /// Deterministic domain-separated `workspace_tcb_digest` binding
+    /// `OPERATIONAL_RUNTIME_MANIFEST.json` directly into this signed attestation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_tcb_digest: Option<String>,
 }
 
 /// Complete `TCB_BUILD_ATTESTATION.json` document binding profile identity, compiler version,
 /// Verus kernel Merkle SHA-256, static TCB crate audits, bundled confined artifact digests,
-/// canonical SHA-256 self-digest, and optional Ed25519 signature.
+/// optional operational runtime `workspace_tcb_digest`, canonical SHA-256 self-digest, and
+/// optional Ed25519 signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TcbBuildAttestation {
     pub attestation_schema_version: String,
@@ -96,6 +103,8 @@ pub struct TcbBuildAttestation {
     pub core_tcb_crates: BTreeMap<String, String>,
     pub static_tcb_crates: Vec<StaticTcbCrateRecord>,
     pub bundled_confined_artifacts: Vec<BundledConfinedArtifactRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_tcb_digest: Option<String>,
     pub attestation_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<AttestationSignature>,
@@ -151,6 +160,7 @@ impl TcbBuildAttestation {
             core_tcb_crates: payload.core_tcb_crates,
             static_tcb_crates: payload.static_tcb_crates,
             bundled_confined_artifacts: payload.bundled_confined_artifacts,
+            workspace_tcb_digest: payload.workspace_tcb_digest,
             attestation_sha256,
             signature,
         })
@@ -169,6 +179,7 @@ impl TcbBuildAttestation {
             core_tcb_crates: self.core_tcb_crates.clone(),
             static_tcb_crates: self.static_tcb_crates.clone(),
             bundled_confined_artifacts: self.bundled_confined_artifacts.clone(),
+            workspace_tcb_digest: self.workspace_tcb_digest.clone(),
         }
     }
 
@@ -207,6 +218,24 @@ impl TcbBuildAttestation {
                 "malformed verus_kernel_tree_sha256: {error}"
             ))
         })?;
+        if self.profile_kind == PROFILE_KIND_RUNTIME_LINKAGE_PROBE {
+            let Some(ref digest_hex) = self.workspace_tcb_digest else {
+                return Err(ProfileBuildError::AttestationVerificationFailed(
+                    "runtime_linkage_probe attestation must bind workspace_tcb_digest".to_owned(),
+                ));
+            };
+            ArtifactDigest::from_hex(digest_hex).map_err(|error| {
+                ProfileBuildError::AttestationVerificationFailed(format!(
+                    "malformed workspace_tcb_digest: {error}"
+                ))
+            })?;
+        } else if let Some(ref digest_hex) = self.workspace_tcb_digest {
+            ArtifactDigest::from_hex(digest_hex).map_err(|error| {
+                ProfileBuildError::AttestationVerificationFailed(format!(
+                    "malformed workspace_tcb_digest: {error}"
+                ))
+            })?;
+        }
 
         let payload_val = serde_json::to_value(self.to_payload())
             .map_err(|error| ProfileBuildError::JsonError(error.to_string()))?;

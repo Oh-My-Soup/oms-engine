@@ -12,12 +12,16 @@ use oms_provider_openai::{
 };
 use oms_security_runtime::LiveEpochFence;
 use serde_json::{Map, Value};
+use url::Url;
 
 use crate::{
+    bundled::normalize_provider_id,
+    compat_presets::find_openai_compat_preset,
     credentials::{ResolvedProfileMetadata, register_brokered_profile, resolve_provider_api_key},
+    multi_api::{merge_model_override_json, validate_catalog_base_url},
     profile::LoadedLiveModelProfile,
     selection::{
-        apply_compat_overlay, infer_default_thinking_effort, parse_api_kind,
+        apply_compat_overlay, infer_default_thinking_effort, lookup_provider_entry, parse_api_kind,
         resolve_target_selector, select_first_provider_and_model, select_provider_and_model,
         split_model_and_effort,
     },
@@ -200,7 +204,7 @@ where
 }
 
 /// The provider and the model that a selector leads to, and the effort in the selector.
-type Selected<'a> = (&'a str, &'a Value, &'a Value, Option<String>);
+type Selected<'a> = (&'a str, &'a Value, Value, Option<String>);
 
 /// The catalog of an agent directory, read once.
 ///
@@ -232,7 +236,7 @@ impl ModelCatalog {
         Self::parse(config_yaml.as_deref(), &models_yaml).map(Some)
     }
 
-    fn parse(config_yaml: Option<&str>, models_yaml: &str) -> Result<Self, OpenAiError> {
+    pub(crate) fn parse(config_yaml: Option<&str>, models_yaml: &str) -> Result<Self, OpenAiError> {
         let config = match config_yaml {
             Some(raw) if !raw.trim().is_empty() => Some(parse_yaml_to_json(raw)?),
             _ => None,
@@ -252,9 +256,13 @@ impl ModelCatalog {
         Ok(Self { config, providers })
     }
 
-    /// Whether `models.yml` has a provider with this ID.
+    pub(crate) fn providers_map(&self) -> &Map<String, Value> {
+        &self.providers
+    }
+
+    /// Whether `models.yml` has a provider with this ID (including canonical provider aliases).
     pub fn has_provider(&self, provider_id: &str) -> bool {
-        self.providers.contains_key(provider_id.trim())
+        lookup_provider_entry(&self.providers, provider_id).is_some()
     }
 
     /// Whether `modelRoles` in `config.yml` has this role.
@@ -270,7 +278,7 @@ impl ModelCatalog {
     pub fn find(&self, selector: Option<&str>) -> Result<(String, String), OpenAiError> {
         let (provider_id, _, model, _) =
             self.select(selector, &|name: &str| std::env::var(name).ok())?;
-        Ok((provider_id.to_owned(), model_id(provider_id, model)?))
+        Ok((provider_id.to_owned(), model_id(provider_id, &model)?))
     }
 
     /// Load the model that `selector` leads to, as in [`Self::find`], with the key of its provider.
@@ -308,12 +316,12 @@ impl ModelCatalog {
     {
         let (provider_id, provider_val, model_val, explicit_effort) =
             self.select(selector, env_lookup)?;
-        let model_id = model_id(provider_id, model_val)?;
+        let model_id = model_id(provider_id, &model_val)?;
         load_selected_model(
             provider_id,
             provider_val,
             model_id,
-            model_val,
+            &model_val,
             explicit_effort,
             epochs,
             env_lookup,
@@ -347,6 +355,9 @@ fn load_selected_model<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    let merged_model = merge_model_override_json(model_val, provider_val, &model_id)?;
+    let model_val = &merged_model;
+
     let display_name = model_val
         .get("name")
         .and_then(Value::as_str)
@@ -355,43 +366,73 @@ where
         .unwrap_or(&model_id)
         .to_owned();
 
-    let context_window_tokens = model_val
-        .get("contextWindow")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS);
+    let context_window_tokens = parse_strict_positive_u64(
+        model_val,
+        "contextWindow",
+        "context_window_tokens",
+        DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS,
+        provider_id,
+        &model_id,
+    )?;
 
-    let max_output_tokens = model_val
-        .get("maxTokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_CATALOG_MAX_OUTPUT_TOKENS);
+    let max_output_tokens = parse_strict_positive_u64(
+        model_val,
+        "maxTokens",
+        "max_output_tokens",
+        DEFAULT_CATALOG_MAX_OUTPUT_TOKENS,
+        provider_id,
+        &model_id,
+    )?;
 
     let thinking_effort = match explicit_effort {
         Some(eff) => eff,
         None => infer_default_thinking_effort(model_val),
     };
 
-    let base_url = provider_val
-        .get("baseUrl")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            OpenAiError::InvalidConfig(format!(
-                "provider `{provider_id}` in models.yml is missing a non-empty `baseUrl`"
-            ))
-        })?;
+    let preset = find_openai_compat_preset(provider_id);
+    let raw_base_url = match provider_val.get("baseUrl") {
+        None | Some(Value::Null) => {
+            preset.as_ref().map(|entry| entry.base_url).ok_or_else(|| {
+                OpenAiError::InvalidConfig(format!(
+                    "provider `{provider_id}` in models.yml is missing a non-empty `baseUrl`"
+                ))
+            })?
+        }
+        Some(Value::String(raw_url)) => {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() {
+                return Err(OpenAiError::InvalidConfig(format!(
+                    "provider `{provider_id}` in models.yml `baseUrl` must not be empty"
+                )));
+            }
+            trimmed
+        }
+        Some(_) => {
+            return Err(OpenAiError::InvalidConfig(format!(
+                "provider `{provider_id}` in models.yml `baseUrl` must be a string"
+            )));
+        }
+    };
+    let validated_base_url = validate_catalog_base_url(provider_id, raw_base_url)
+        .map_err(|error| OpenAiError::InvalidConfig(error.to_string()))?;
+    let base_url = validated_base_url.as_str();
 
-    let api_str = model_val
-        .get("api")
-        .and_then(Value::as_str)
-        .or_else(|| provider_val.get("api").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
+    let provider_api_str = parse_optional_api_str(
+        &format!("provider `{provider_id}`"),
+        provider_val.get("api"),
+    )?;
+    let model_api_str = parse_optional_api_str(
+        &format!("model `{provider_id}/{model_id}`"),
+        model_val.get("api"),
+    )?;
+    let api_str = model_api_str.or(provider_api_str);
 
     let api_kind = parse_api_kind(api_str, base_url)?;
     let endpoint_url = api_kind.resolve_endpoint(base_url);
 
-    let mut compat = ChatCompletionsCompat::default();
+    let mut compat = preset
+        .as_ref()
+        .map_or_else(ChatCompletionsCompat::default, |entry| entry.compat.clone());
     if let Some(p_compat) = provider_val.get("compat") {
         compat = apply_compat_overlay(compat, p_compat)?;
     }
@@ -460,21 +501,33 @@ where
     let explicit_api = env_lookup("OMS_OPENAI_API")
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
-    let api_kind = parse_api_kind(
-        explicit_api.as_deref(),
-        explicit_base_url
-            .as_deref()
-            .unwrap_or(DEFAULT_ENV_OPENAI_BASE_URL),
-    )?;
+    let is_codex_provider = normalize_provider_id(&provider_id) == "openai-codex";
+    let api_kind = if explicit_api.is_none() && is_codex_provider {
+        OpenAiApiKind::CodexResponses
+    } else {
+        parse_api_kind(
+            explicit_api.as_deref(),
+            explicit_base_url
+                .as_deref()
+                .unwrap_or(DEFAULT_ENV_OPENAI_BASE_URL),
+        )?
+    };
     let base_url = explicit_base_url.unwrap_or_else(|| match api_kind {
         OpenAiApiKind::CodexResponses => DEFAULT_CODEX_BASE_URL.to_owned(),
         OpenAiApiKind::ChatCompletions | OpenAiApiKind::Responses => {
             DEFAULT_ENV_OPENAI_BASE_URL.to_owned()
         }
     });
+    let base_url = validate_catalog_base_url(&provider_id, &base_url)
+        .map_err(|error| OpenAiError::InvalidConfig(error.to_string()))?;
     let endpoint_url = api_kind.resolve_endpoint(&base_url);
 
-    let is_official_openai = base_url.contains("api.openai.com");
+    let is_official_openai = Url::parse(&base_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("api.openai.com"))
+    });
     let compat = if is_official_openai {
         ChatCompletionsCompat::strict_openai().with_supports_reasoning_effort(true)
     } else {
@@ -499,6 +552,82 @@ where
         api_key,
         epochs,
     )
+}
+
+fn parse_optional_api_str<'a>(
+    scope: &str,
+    raw: Option<&'a Value>,
+) -> Result<Option<&'a str>, OpenAiError> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw_api)) => {
+            let trimmed = raw_api.trim();
+            if trimmed.is_empty() {
+                Err(OpenAiError::InvalidConfig(format!(
+                    "{scope} `api` must be a non-empty string"
+                )))
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Some(_) => Err(OpenAiError::InvalidConfig(format!(
+            "{scope} `api` must be a non-empty string"
+        ))),
+    }
+}
+
+fn parse_strict_positive_u64_value(
+    field: &str,
+    raw: &Value,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<Option<u64>, OpenAiError> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(num) = raw.as_u64() else {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "model `{provider_id}/{model_id}` field `{field}` must be a positive integer"
+        )));
+    };
+    if num == 0 {
+        return Err(OpenAiError::InvalidConfig(format!(
+            "model `{provider_id}/{model_id}` field `{field}` must be greater than 0"
+        )));
+    }
+    Ok(Some(num))
+}
+
+fn parse_strict_positive_u64(
+    model_val: &Value,
+    primary: &str,
+    alternate: &str,
+    default_value: u64,
+    provider_id: &str,
+    model_id: &str,
+) -> Result<u64, OpenAiError> {
+    match (model_val.get(primary), model_val.get(alternate)) {
+        (None, None) => Ok(default_value),
+        (Some(raw), None) => {
+            Ok(
+                parse_strict_positive_u64_value(primary, raw, provider_id, model_id)?
+                    .unwrap_or(default_value),
+            )
+        }
+        (None, Some(raw)) => {
+            Ok(
+                parse_strict_positive_u64_value(alternate, raw, provider_id, model_id)?
+                    .unwrap_or(default_value),
+            )
+        }
+        (Some(prim), Some(alt)) => {
+            parse_strict_positive_u64_value(primary, prim, provider_id, model_id)?;
+            parse_strict_positive_u64_value(alternate, alt, provider_id, model_id)?;
+            Err(OpenAiError::InvalidConfig(format!(
+                "model `{provider_id}/{model_id}` cannot specify both `{primary}` and `{alternate}`"
+            )))
+        }
+    }
 }
 
 #[cfg(test)]

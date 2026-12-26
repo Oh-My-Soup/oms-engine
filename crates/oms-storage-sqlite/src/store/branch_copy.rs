@@ -174,9 +174,8 @@ impl BranchCopy {
                     continue;
                 }
             }
-            let old_id = receipt.injection_id.clone();
-            let child_id = self.child_injection_id(&old_id, &receipt);
-            receipt_id_remap.insert(old_id, child_id.clone());
+            let child_id = self.child_injection_id(&receipt);
+            receipt_id_remap.insert(receipt.injection_id, child_id.clone());
 
             receipt.injection_id = child_id;
             self.rescope(&mut receipt.visibility_scope);
@@ -237,7 +236,7 @@ impl BranchCopy {
                     receipt.injection_id = mapped.clone();
                 } else {
                     referenced_blobs.insert(receipt.rendered_content_ref.as_str().to_owned());
-                    receipt.injection_id = self.child_injection_id(&receipt.injection_id, receipt);
+                    receipt.injection_id = self.child_injection_id(receipt);
                 }
                 self.rescope(&mut receipt.visibility_scope);
             }
@@ -509,20 +508,29 @@ impl BranchCopy {
         Ok(())
     }
 
-    /// The ID of a copied receipt, which no other session or branch has.
-    fn child_injection_id(&self, parent_injection_id: &str, receipt: &InjectionReceipt) -> String {
-        let session_id = self.child_session_id.as_u64();
-        let branch_id = self.child_branch_id.as_u64();
-        let mut hasher = Sha256::new();
-        hasher.update(b"oms-fork-injection-receipt:v1\n");
-        hasher.update(session_id.to_be_bytes());
-        hasher.update(branch_id.to_be_bytes());
-        hasher.update((parent_injection_id.len() as u64).to_be_bytes());
-        hasher.update(parent_injection_id.as_bytes());
-        hasher.update(receipt.ordering_key.as_bytes());
-        hasher.update(b"\n");
-        hasher.update(receipt.rendered_content_digest.as_hex().as_bytes());
-        let hex_str = hex::encode(hasher.finalize());
-        format!("inj:s{session_id}:b{branch_id}:{hex_str:.32}")
+    fn child_injection_id(&self, receipt: &InjectionReceipt) -> String {
+        copied_injection_id(self.child_session_id, self.child_branch_id, receipt)
     }
+}
+
+/// The ID of `receipt` after it was copied to `session_id` and `branch_id`, which no other session
+/// or branch has.
+pub(crate) fn copied_injection_id(
+    session_id: SessionId,
+    branch_id: BranchId,
+    receipt: &InjectionReceipt,
+) -> String {
+    let session_id = session_id.as_u64();
+    let branch_id = branch_id.as_u64();
+    let mut hasher = Sha256::new();
+    hasher.update(b"oms-fork-injection-receipt:v1\n");
+    hasher.update(session_id.to_be_bytes());
+    hasher.update(branch_id.to_be_bytes());
+    hasher.update((receipt.injection_id.len() as u64).to_be_bytes());
+    hasher.update(receipt.injection_id.as_bytes());
+    hasher.update(receipt.ordering_key.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(receipt.rendered_content_digest.as_hex().as_bytes());
+    let hex_str = hex::encode(hasher.finalize());
+    format!("inj:s{session_id}:b{branch_id}:{hex_str:.32}")
 }

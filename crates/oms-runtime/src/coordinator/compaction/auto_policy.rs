@@ -158,18 +158,24 @@ impl SessionCoordinator {
             force_below_hysteresis: true,
         };
         // Not the entry point for callers, because overflow recovery must be able to shrink even if
-        // the policy forbids manual compaction below hysteresis.
-        let outcome = self
+        // the policy forbids manual compaction below hysteresis (without mutating
+        // `self.compaction_policy` across `.await` points, keeping cancellation safe).
+        match self
             .compact_with_configured_summarizer(req.clone(), cancel.clone())
-            .await;
-        if let Err(err) = &outcome {
-            if !matches!(err, RuntimeError::Cancelled) && tightened_limit < context_limit_tokens {
-                // Retry against full `context_limit_tokens` if tightened target was infeasible for protected spans.
+            .await
+        {
+            Ok(result) => Ok(result),
+            Err(RuntimeError::Kernel(KernelError::CompactionBudgetInfeasible))
+                if tightened_limit < context_limit_tokens =>
+            {
+                // Retry against full `context_limit_tokens` only when the tightened target was
+                // infeasible for protected spans (never retry cancellation, hook vetoes, or
+                // lease/epoch errors).
                 req.context_limit_tokens = context_limit_tokens;
-                return self.compact_with_configured_summarizer(req, cancel).await;
+                self.compact_with_configured_summarizer(req, cancel).await
             }
+            Err(err) => Err(err),
         }
-        outcome
     }
 
     /// Borrow the active [`CompactionPolicyConfig`].

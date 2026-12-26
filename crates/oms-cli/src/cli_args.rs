@@ -325,6 +325,13 @@ pub(crate) struct DaemonServeArgs {
     /// Path to the per-user Unix domain socket (`0o600`).
     #[arg(long)]
     pub(crate) socket: PathBuf,
+    /// Optional private (`0600`) SQLite WAL state database path for durable leases and mutexes.
+    #[arg(long)]
+    pub(crate) state_db: Option<PathBuf>,
+    /// Optional idle auto-exit timeout in milliseconds once all clients, units, mutexes, and
+    /// frozen sessions drain.
+    #[arg(long)]
+    pub(crate) idle_timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -403,6 +410,10 @@ pub(crate) struct TuiArgs {
     /// Run the graphical TUI without requiring API credentials (local session / slash commands / demo preview).
     #[arg(long)]
     pub(crate) offline: bool,
+    /// Optional `oms-daemon` socket path for claiming an exclusive session lease during the
+    /// interactive session (auto-discovered from the default per-user daemon socket when running).
+    #[arg(long)]
+    pub(crate) daemon_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -458,6 +469,10 @@ pub(crate) struct RunArgs {
     /// Automatically approve interactive approval prompts via `AutoApproveTrustedChannel`.
     #[arg(long)]
     pub(crate) auto_approve: bool,
+    /// Optional `oms-daemon` socket path for claiming an exclusive session lease during the run
+    /// (auto-discovered from the default per-user daemon socket when running).
+    #[arg(long)]
+    pub(crate) daemon_socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]

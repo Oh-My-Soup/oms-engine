@@ -22,10 +22,14 @@
 
 mod bundled;
 mod cache_db;
+mod compat_presets;
 mod credentials;
 mod discovery;
 mod discovery_parsers;
+mod effort;
 mod error;
+mod multi_api;
+mod presets;
 mod pricing;
 mod profile;
 mod role_resolver;
@@ -37,6 +41,10 @@ pub use bundled::{
     OFFICIAL_PROVIDERS, bundled_catalog, bundled_catalog_fingerprint, normalize_provider_id,
 };
 pub use cache_db::{DEFAULT_MODEL_CACHE_TTL_MS, MAX_CACHED_MODELS_PER_PROVIDER, ModelCacheDb};
+pub use compat_presets::{
+    OPENAI_COMPAT_PRESET_PROVIDERS, OpenAiCompatProviderPreset, builtin_openai_compat_presets,
+    find_openai_compat_preset,
+};
 pub use discovery::{
     DEFAULT_CATALOG_CONTEXT_WINDOW_TOKENS, DEFAULT_CATALOG_MAX_OUTPUT_TOKENS,
     DEFAULT_ENV_MODEL_SPEC, DEFAULT_ENV_OPENAI_BASE_URL, ModelCatalog, default_oms_agent_dir,
@@ -49,7 +57,17 @@ pub use discovery_parsers::{
     parse_anthropic_models_response, parse_bedrock_models_response, parse_google_models_response,
     parse_ollama_tags_response, parse_openai_models_response, parse_provider_discovery_response,
 };
+pub use effort::{
+    ClampedEffortResult, clamp_effort_for_model, clamp_effort_for_model_with_parent,
+    gemini_25_thinking_budget, supported_efforts_for_model,
+};
 pub use error::CatalogError;
+pub use multi_api::{
+    CatalogApiKind, CustomCatalogEntry, redact_url_for_debug, validate_catalog_base_url,
+};
+pub use presets::{
+    MAX_MODEL_PRESETS, MAX_PRESETS_FILE_BYTES, ModelPresetRegistry, ResolvedModelPreset,
+};
 pub use pricing::{
     CostBreakdown, MICRO_USD_PER_USD, MULTIPLIER_BPS_DENOM, ModelPricing, PricingCalculator,
     TOKENS_PER_MILLION,
@@ -60,4 +78,5 @@ pub use role_resolver::{
     ModelRoutingPolicy, ParsedModelSelector, ROLE_SELECTOR_PREFIX, ResolvedModelSelection,
     parse_model_selector,
 };
+pub use selection::apply_compat_overlay_with_warnings;
 pub use yaml::parse_yaml_to_json;

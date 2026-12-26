@@ -354,6 +354,9 @@ mod tests {
                 prepared.bundle.checkpoints.clear();
                 prepared.bundle.reset_boundaries.clear();
             }
+            if version < SnapshotVersion::V5 {
+                prepared.bundle.session_notes.clear();
+            }
             let old_digest = prepared.bundle.compute_digest(version).unwrap();
             let old_hex = hex::encode(old_digest.as_bytes());
             prepared.bundle.snapshot_digest_bytes = *old_digest.as_bytes();

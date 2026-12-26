@@ -21,7 +21,8 @@ use oms_model_catalog::{
     ModelMatchKind, ModelPricing, ModelRoleResolver, ModelRoutingPolicy, OFFICIAL_PROVIDERS,
     PricingCalculator, bundled_catalog, bundled_catalog_fingerprint,
     parse_anthropic_models_response, parse_bedrock_models_response, parse_google_models_response,
-    parse_ollama_tags_response, parse_openai_models_response, parse_provider_discovery_response,
+    parse_model_selector, parse_ollama_tags_response, parse_openai_models_response,
+    parse_provider_discovery_response,
 };
 use serde_json::json;
 
@@ -596,6 +597,212 @@ fn discovery_parsers_clear_text_capability_for_image_or_audio_only_models() {
     assert!(models[1].capabilities.audio);
     assert!(models[2].capabilities.text);
     assert!(models[2].capabilities.vision);
+}
+
+#[test]
+fn role_resolver_parses_vertex_revisions_with_effort_aliases_and_bare_ids() {
+    let resolver = ModelRoleResolver::from_bundled(ModelRoutingPolicy::default());
+
+    let vertex_effort = resolver
+        .resolve("vertex/claude-sonnet-4-6@default:high")
+        .expect("vertex @default with :high effort must resolve");
+    assert_eq!(vertex_effort.model.provider, "vertex");
+    assert_eq!(vertex_effort.model.id, "claude-sonnet-4-6@default");
+    assert_eq!(vertex_effort.thinking_effort.as_deref(), Some("high"));
+    assert_eq!(vertex_effort.upstream_pin, None);
+    assert_eq!(vertex_effort.match_kind, ModelMatchKind::ExactProviderId);
+
+    for (selector, expected_id, expected_effort) in [
+        (
+            "vertex-ai/claude-sonnet-4-6@default",
+            "claude-sonnet-4-6@default",
+            Some("high"),
+        ),
+        (
+            "vertexai/claude-opus-4-6@default:max",
+            "claude-opus-4-6@default",
+            Some("max"),
+        ),
+        (
+            "google-vertex/claude-sonnet-4-6@default:low",
+            "claude-sonnet-4-6@default",
+            Some("low"),
+        ),
+        (
+            "claude-sonnet-4-6@default",
+            "claude-sonnet-4-6@default",
+            Some("high"),
+        ),
+        (
+            "claude-sonnet-4-6@default:medium",
+            "claude-sonnet-4-6@default",
+            Some("medium"),
+        ),
+    ] {
+        let selection = resolver
+            .resolve(selector)
+            .unwrap_or_else(|err| panic!("selector `{selector}` must resolve: {err}"));
+        assert_eq!(selection.model.provider, "vertex", "{selector}");
+        assert_eq!(selection.model.id, expected_id, "{selector}");
+        assert_eq!(
+            selection.thinking_effort.as_deref(),
+            expected_effort,
+            "{selector}"
+        );
+        assert_eq!(selection.upstream_pin, None, "{selector}");
+    }
+
+    let dated_alias = parse_model_selector("vertex-ai/claude-sonnet-4-6@20251001:high")
+        .expect("dated Vertex revision with alias and effort parses");
+    assert_eq!(dated_alias.provider.as_deref(), Some("vertex"));
+    assert_eq!(dated_alias.model_query, "claude-sonnet-4-6@20251001");
+    assert_eq!(dated_alias.thinking_effort.as_deref(), Some("high"));
+    assert_eq!(dated_alias.upstream_pin, None);
+
+    let dated_bare = parse_model_selector("claude-sonnet-4-6@20251001:low")
+        .expect("bare dated Vertex revision with effort parses");
+    assert_eq!(dated_bare.provider, None);
+    assert_eq!(dated_bare.model_query, "claude-sonnet-4-6@20251001");
+    assert_eq!(dated_bare.thinking_effort.as_deref(), Some("low"));
+    assert_eq!(dated_bare.upstream_pin, None);
+
+    // Invalid suffix after `@default:` still fails closed.
+    assert!(parse_model_selector("vertex/claude-sonnet-4-6@default:bogus").is_err());
+}
+
+#[test]
+fn model_cache_db_handles_concurrent_wal_opens_without_spurious_busy_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("models.db");
+    let models = bundled_catalog().models_for_provider("openai");
+
+    let handles: Vec<_> = (0..6)
+        .map(|worker_idx| {
+            let path = db_path.clone();
+            let batch = models.clone();
+            thread::spawn(move || {
+                let cache = ModelCacheDb::open_with_fingerprint(&path, 60_000, "fp-concurrent")
+                    .unwrap_or_else(|err| panic!("worker {worker_idx} open failed: {err}"));
+                cache
+                    .put_provider_models("openai", &batch, 1_000_000 + worker_idx, None)
+                    .unwrap_or_else(|err| panic!("worker {worker_idx} put failed: {err}"));
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+
+    let final_cache = ModelCacheDb::open_with_fingerprint(&db_path, 60_000, "fp-concurrent")
+        .expect("reopen cache");
+    assert!(
+        final_cache
+            .get_provider_models("openai", 1_000_010)
+            .expect("read cache")
+            .is_some()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn model_cache_db_rejects_sidecar_symlinks_non_regular_files_and_hardens_sidecar_modes() {
+    use std::{
+        os::unix::fs::{MetadataExt, symlink},
+        path::PathBuf,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Symlinked `-wal`, `-shm`, and `-journal` sidecars must be refused without clobbering
+    //    their symlink target.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let case_dir = dir.path().join(format!("sidecar{suffix}"));
+        std::fs::create_dir(&case_dir).expect("mkdir case");
+        let victim = dir.path().join(format!("victim{suffix}.txt"));
+        std::fs::write(&victim, b"DO-NOT-CLOBBER").expect("write victim");
+        let db_path = case_dir.join("models.db");
+        let sidecar = case_dir.join(format!("models.db{suffix}"));
+        symlink(&victim, &sidecar).expect("symlink sidecar");
+
+        let err = ModelCacheDb::open(&db_path, 60_000)
+            .expect_err("symlinked SQLite sidecar must fail closed");
+        assert!(
+            matches!(err, CatalogError::InvalidArgument(_)),
+            "unexpected error for {suffix}: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).expect("read victim"),
+            b"DO-NOT-CLOBBER",
+            "symlink target must remain untouched"
+        );
+    }
+
+    // 2. Non-regular DB path (directory) and non-regular `-wal` sidecar (directory) must fail closed.
+    let dir_as_db = dir.path().join("dir_as_db");
+    std::fs::create_dir(&dir_as_db).expect("mkdir dir_as_db");
+    assert!(ModelCacheDb::open(&dir_as_db, 60_000).is_err());
+
+    let bad_wal_dir = dir.path().join("nonregular_wal");
+    std::fs::create_dir(&bad_wal_dir).expect("mkdir bad_wal_dir");
+    std::fs::create_dir(bad_wal_dir.join("models.db-wal")).expect("mkdir wal dir");
+    assert!(ModelCacheDb::open(bad_wal_dir.join("models.db"), 60_000).is_err());
+
+    // 3. Symlinked parent directory (including trailing-slash, `/.`, and nested existing/new
+    //    subdirectories under a symlinked ancestor) must fail closed.
+    let real_parent = dir.path().join("real_parent");
+    std::fs::create_dir(&real_parent).expect("mkdir real_parent");
+    let existing_sub = real_parent.join("existing_sub");
+    std::fs::create_dir(&existing_sub).expect("mkdir existing_sub");
+    let link_parent = dir.path().join("link_parent");
+    symlink(&real_parent, &link_parent).expect("symlink parent");
+    assert!(ModelCacheDb::open(link_parent.join("models.db"), 60_000).is_err());
+    assert!(
+        ModelCacheDb::open(
+            PathBuf::from(format!("{}/./models.db", link_parent.display())),
+            60_000
+        )
+        .is_err()
+    );
+    assert!(
+        ModelCacheDb::open(PathBuf::from(format!("{}/", link_parent.display())), 60_000).is_err()
+    );
+    assert!(
+        ModelCacheDb::open(link_parent.join("existing_sub/models.db"), 60_000).is_err(),
+        "existing subdirectory under symlinked ancestor must fail closed"
+    );
+    assert!(
+        ModelCacheDb::open(link_parent.join("new_sub/models.db"), 60_000).is_err(),
+        "new subdirectory under symlinked ancestor must fail closed"
+    );
+    assert!(
+        ModelCacheDb::open(link_parent.join("existing_sub/new_sub/models.db"), 60_000).is_err(),
+        "new subdirectory beneath existing subdirectory under symlinked ancestor must fail closed"
+    );
+    assert!(
+        !existing_sub.join("models.db").exists() && !real_parent.join("new_sub").exists(),
+        "symlink target must remain untouched"
+    );
+
+    // 4. Valid open hardens `models.db` and any existing `-wal`/`-shm` sidecars to `0600`.
+    let good_dir = dir.path().join("good_cache");
+    std::fs::create_dir(&good_dir).expect("mkdir good_cache");
+    let good_db = good_dir.join("models.db");
+    let cache = ModelCacheDb::open(&good_db, 60_000).expect("open valid cache");
+    assert_eq!(
+        std::fs::symlink_metadata(&good_db).unwrap().mode() & 0o777,
+        0o600
+    );
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = good_dir.join(format!("models.db{suffix}"));
+        if sidecar.exists() {
+            assert_eq!(
+                std::fs::symlink_metadata(&sidecar).unwrap().mode() & 0o777,
+                0o600,
+                "sidecar {suffix} must be restricted to 0600"
+            );
+        }
+    }
+    drop(cache);
 }
 
 #[test]
