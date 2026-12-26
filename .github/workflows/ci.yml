@@ -15,6 +15,6 @@ concurrency:
 jobs:
   rust:
     name: Rust
-    uses: Oh-My-Soup/oms-next/.github/workflows/rust.yml@main
+    uses: Oh-My-Soup/oms-next/.github/workflows/rust.yml@feat/revisions-perf-foundation
     with:
       siblings: oms-contracts oms-frontend-tui oms-platform oms-provider-openai
