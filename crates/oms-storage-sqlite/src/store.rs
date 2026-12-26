@@ -132,11 +132,10 @@ impl SqliteSessionStore {
     /// Enforces `0o700` on private parent directories, `0o600` on the database file,
     /// and `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SdkError> {
-        let path = path.as_ref();
-        prepare_private_sqlite_path(path)?;
+        let canonical_path = prepare_private_sqlite_path(path.as_ref())?;
 
         let conn = Connection::open_with_flags(
-            path,
+            &canonical_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -146,7 +145,7 @@ impl SqliteSessionStore {
 
         configure_pragmas(&conn, true)?;
         initialize_schema(&conn)?;
-        harden_sqlite_db_files(path)?;
+        harden_sqlite_db_files(&canonical_path)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

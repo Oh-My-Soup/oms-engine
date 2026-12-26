@@ -13,6 +13,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io,
     sync::{
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -334,12 +335,12 @@ impl WorkerDispatchRouter {
 
     /// Number of worker requests currently executing.
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
+        self.in_flight.load(Ordering::SeqCst)
     }
 
     /// Returns `true` once [`Self::shutdown`] has started.
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.shutting_down.load(Ordering::SeqCst)
     }
 
     /// Register a [`DaemonWorkerModule`], enforcing strict name/op validation and deduplication.
@@ -378,6 +379,9 @@ impl WorkerDispatchRouter {
         }
 
         let mut guard = self.write_workers();
+        if self.is_shutting_down() {
+            return Err(WorkerHostError::ShuttingDown);
+        }
         if guard.contains_key(name) {
             return Err(WorkerHostError::DuplicateWorker {
                 name: name.to_owned(),
@@ -444,13 +448,7 @@ impl WorkerDispatchRouter {
         };
         let timeout_ms = u64::try_from(effective_timeout.as_millis()).unwrap_or(u64::MAX);
 
-        let payload_bytes = measure_json_bytes(&payload, self.config.max_payload_bytes, false)?;
-        if payload_bytes > self.config.max_payload_bytes {
-            return Err(WorkerHostError::PayloadTooLarge {
-                bytes: payload_bytes,
-                max_bytes: self.config.max_payload_bytes,
-            });
-        }
+        let _payload_bytes = measure_json_bytes(&payload, self.config.max_payload_bytes, false)?;
 
         let module = self.lookup_module_for_op(worker, op)?;
         let deadline = Instant::now()
@@ -475,14 +473,16 @@ impl WorkerDispatchRouter {
             }
         };
 
-        // Re-check shutdown after acquiring permit so no request slips in past `shutdown()`'s
-        // drain barrier (TOCTOU-free).
-        if self.is_shutting_down() {
+        // Enter the in-flight guard BEFORE checking `shutting_down` under `SeqCst` so this check
+        // and `shutdown()` share a strict total order: either we observe `shutting_down == true`
+        // and return immediately without invoking `handle_request`, OR `shutdown()` observes
+        // `in_flight >= 1` and waits until `_in_flight_guard` drops.
+        let _in_flight_guard =
+            InFlightGuard::enter(Arc::clone(&self.in_flight), Arc::clone(&self.drain_notify));
+        if self.shutting_down.load(Ordering::SeqCst) {
             return Err(WorkerHostError::ShuttingDown);
         }
 
-        let _in_flight_guard =
-            InFlightGuard::enter(Arc::clone(&self.in_flight), Arc::clone(&self.drain_notify));
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let request = WorkerRequest {
             request_id,
@@ -502,14 +502,17 @@ impl WorkerDispatchRouter {
             }
         };
 
-        let response_bytes =
-            measure_json_bytes(&response.payload, self.config.max_payload_bytes, true)?;
-        if response_bytes > self.config.max_payload_bytes {
-            return Err(WorkerHostError::ResponseTooLarge {
-                bytes: response_bytes,
-                max_bytes: self.config.max_payload_bytes,
+        if response.worker != worker || response.op != op {
+            return Err(WorkerHostError::WorkerFailure {
+                worker: worker.to_owned(),
+                op: op.to_owned(),
+                message: "worker response metadata mismatch (worker or op did not match request)"
+                    .to_owned(),
             });
         }
+
+        let _response_bytes =
+            measure_json_bytes(&response.payload, self.config.max_payload_bytes, true)?;
 
         Ok(response)
     }
@@ -561,7 +564,7 @@ impl WorkerDispatchRouter {
     /// 4. Invoke [`DaemonWorkerModule::shutdown`] on every registered worker (always attempting
     ///    all workers and returning the first error encountered, if any).
     pub async fn shutdown(&self) -> Result<(), WorkerHostError> {
-        self.shutting_down.store(true, Ordering::Release);
+        self.shutting_down.store(true, Ordering::SeqCst);
         self.concurrency.close();
 
         let drain_deadline = Instant::now()
@@ -569,9 +572,13 @@ impl WorkerDispatchRouter {
             .unwrap_or_else(Instant::now);
 
         let mut first_error: Option<WorkerHostError> = None;
-        while self.in_flight.load(Ordering::Acquire) > 0 {
+        loop {
             let notified = self.drain_notify.notified();
-            if self.in_flight.load(Ordering::Acquire) == 0 {
+            tokio::pin!(notified);
+            // Register the waiter BEFORE checking `in_flight == 0` so a concurrent final
+            // `InFlightGuard::drop` can never lose its wakeup notification.
+            notified.as_mut().enable();
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
                 break;
             }
             if timeout_at(drain_deadline, notified).await.is_err() {
@@ -579,7 +586,7 @@ impl WorkerDispatchRouter {
                     worker: "*".to_owned(),
                     message: format!(
                         "timed out draining {} in-flight worker request(s)",
-                        self.in_flight.load(Ordering::Acquire)
+                        self.in_flight.load(Ordering::SeqCst)
                     ),
                 });
                 break;
@@ -594,9 +601,10 @@ impl WorkerDispatchRouter {
                 .collect()
         };
 
+        // Share the single `drain_deadline` across all worker shutdown calls so multiple slow
+        // workers cannot multiply shutdown latency beyond `shutdown_drain_timeout`.
         for (name, module) in modules {
-            let outcome = match timeout(self.config.shutdown_drain_timeout, module.shutdown()).await
-            {
+            let outcome = match timeout_at(drain_deadline, module.shutdown()).await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(error),
                 Err(_elapsed) => Err(WorkerHostError::ShutdownFailure {
@@ -657,7 +665,7 @@ struct InFlightGuard {
 
 impl InFlightGuard {
     fn enter(in_flight: Arc<AtomicUsize>, drain_notify: Arc<Notify>) -> Self {
-        in_flight.fetch_add(1, Ordering::AcqRel);
+        in_flight.fetch_add(1, Ordering::SeqCst);
         Self {
             in_flight,
             drain_notify,
@@ -667,7 +675,7 @@ impl InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let previous = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.in_flight.fetch_sub(1, Ordering::SeqCst);
         if previous == 1 {
             self.drain_notify.notify_waiters();
         }
@@ -750,21 +758,63 @@ fn validate_op_name(worker: &str, op: &str) -> Result<(), WorkerHostError> {
     Ok(())
 }
 
+struct BoundedJsonByteCounter {
+    bytes: usize,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl BoundedJsonByteCounter {
+    const fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: 0,
+            max_bytes,
+            exceeded: false,
+        }
+    }
+}
+
+impl io::Write for BoundedJsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self.bytes.saturating_add(buf.len());
+        if next > self.max_bytes {
+            self.bytes = next;
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "worker JSON payload exceeded byte limit",
+            ));
+        }
+        self.bytes = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn measure_json_bytes(
     value: &Value,
     max_bytes: usize,
     is_response: bool,
 ) -> Result<usize, WorkerHostError> {
-    let serialized = serde_json::to_vec(value).map_err(|error| {
-        WorkerHostError::InvalidConfig(format!("failed to serialize worker JSON payload: {error}"))
-    })?;
-    let bytes = serialized.len();
-    if bytes > max_bytes {
-        return Err(if is_response {
-            WorkerHostError::ResponseTooLarge { bytes, max_bytes }
+    let mut counter = BoundedJsonByteCounter::new(max_bytes);
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(counter.bytes),
+        Err(_) if counter.exceeded => Err(if is_response {
+            WorkerHostError::ResponseTooLarge {
+                bytes: counter.bytes,
+                max_bytes,
+            }
         } else {
-            WorkerHostError::PayloadTooLarge { bytes, max_bytes }
-        });
+            WorkerHostError::PayloadTooLarge {
+                bytes: counter.bytes,
+                max_bytes,
+            }
+        }),
+        Err(error) => Err(WorkerHostError::InvalidConfig(format!(
+            "failed to serialize worker JSON payload: {error}"
+        ))),
     }
-    Ok(bytes)
 }

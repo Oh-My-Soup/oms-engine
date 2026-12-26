@@ -61,11 +61,15 @@ struct MockWorker {
     peak_active: AtomicUsize,
     calls: AtomicUsize,
     shutdown_called: AtomicBool,
+    post_shutdown_entries: AtomicUsize,
     gate: Option<Arc<Notify>>,
     entered: Option<Arc<Notify>>,
     barrier: Option<Arc<Barrier>>,
     sleep_for: Option<Duration>,
+    shutdown_sleep_for: Option<Duration>,
     oversized_response: bool,
+    spoof_response_worker: Option<&'static str>,
+    spoof_response_op: Option<&'static str>,
 }
 
 impl MockWorker {
@@ -77,11 +81,15 @@ impl MockWorker {
             peak_active: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             shutdown_called: AtomicBool::new(false),
+            post_shutdown_entries: AtomicUsize::new(0),
             gate: None,
             entered: None,
             barrier: None,
             sleep_for: None,
+            shutdown_sleep_for: None,
             oversized_response: false,
+            spoof_response_worker: None,
+            spoof_response_op: None,
         }
     }
 }
@@ -97,6 +105,9 @@ impl DaemonWorkerModule for MockWorker {
     }
 
     async fn handle_request(&self, req: WorkerRequest) -> Result<WorkerResponse, WorkerHostError> {
+        if self.shutdown_called.load(Ordering::SeqCst) {
+            self.post_shutdown_entries.fetch_add(1, Ordering::SeqCst);
+        }
         self.calls.fetch_add(1, Ordering::SeqCst);
         let now_active = self.active.fetch_add(1, Ordering::SeqCst).saturating_add(1);
         let mut current_peak = self.peak_active.load(Ordering::SeqCst);
@@ -136,8 +147,10 @@ impl DaemonWorkerModule for MockWorker {
             })
         };
         Ok(WorkerResponse {
-            worker: req.worker,
-            op: req.op,
+            worker: self
+                .spoof_response_worker
+                .map_or(req.worker, ToOwned::to_owned),
+            op: self.spoof_response_op.map_or(req.op, ToOwned::to_owned),
             payload,
         })
     }
@@ -153,6 +166,9 @@ impl DaemonWorkerModule for MockWorker {
 
     async fn shutdown(&self) -> Result<(), WorkerHostError> {
         self.shutdown_called.store(true, Ordering::SeqCst);
+        if let Some(delay) = self.shutdown_sleep_for {
+            tokio::time::sleep(delay).await;
+        }
         Ok(())
     }
 }
@@ -457,4 +473,131 @@ async fn daemon_ipc_serves_pluggable_workers_and_non_mutating_session_lease_prob
 
     handle.shutdown().await;
     assert!(echo_worker.shutdown_called.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn worker_router_rejects_spoofed_response_identity_and_aborts_oversized_payload_early() {
+    let config = WorkerRouterConfig {
+        max_payload_bytes: 64,
+        max_concurrent_requests: 4,
+        request_timeout: Duration::from_secs(2),
+        shutdown_drain_timeout: Duration::from_secs(1),
+        fail_fast_when_overloaded: true,
+    };
+    let router = WorkerDispatchRouter::with_config(config).unwrap();
+
+    let mut spoof_worker = MockWorker::new("spoof-worker", &["echo"]);
+    spoof_worker.spoof_response_worker = Some("other-worker");
+    router.register(Arc::new(spoof_worker)).unwrap();
+
+    let mut spoof_op = MockWorker::new("spoof-op", &["echo"]);
+    spoof_op.spoof_response_op = Some("other-op");
+    router.register(Arc::new(spoof_op)).unwrap();
+
+    assert!(matches!(
+        router.dispatch("spoof-worker", "echo", json!({})).await,
+        Err(WorkerHostError::WorkerFailure { .. })
+    ));
+    assert!(matches!(
+        router.dispatch("spoof-op", "echo", json!({})).await,
+        Err(WorkerHostError::WorkerFailure { .. })
+    ));
+
+    // A large JSON array (10,000 integers, ~50 KiB serialized) must abort immediately upon
+    // crossing `max_payload_bytes` (64), proving zero full-buffer serialization allocation.
+    let huge_array = Value::Array((0..10_000).map(|idx| json!(idx)).collect());
+    let err = router
+        .dispatch("spoof-worker", "echo", huge_array)
+        .await
+        .unwrap_err();
+    match err {
+        WorkerHostError::PayloadTooLarge { bytes, max_bytes } => {
+            assert_eq!(max_bytes, 64);
+            assert!(bytes > 64);
+            assert!(
+                bytes < 128,
+                "streaming byte counter must abort immediately after crossing limit, got {bytes}"
+            );
+        }
+        other => panic!("expected PayloadTooLarge, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_router_concurrent_dispatch_and_shutdown_has_no_lost_wakeup_or_toctou() {
+    for _round in 0..40 {
+        let config = WorkerRouterConfig {
+            max_payload_bytes: 1_024,
+            max_concurrent_requests: 8,
+            request_timeout: Duration::from_secs(2),
+            shutdown_drain_timeout: Duration::from_secs(2),
+            fail_fast_when_overloaded: false,
+        };
+        let router = Arc::new(WorkerDispatchRouter::with_config(config).unwrap());
+        let mut worker = MockWorker::new("racer", &["ping"]);
+        worker.sleep_for = Some(Duration::from_millis(1));
+        let worker = Arc::new(worker);
+        router.register(worker.clone()).unwrap();
+
+        let mut dispatch_handles = Vec::new();
+        for _task in 0..8 {
+            let router_clone = Arc::clone(&router);
+            dispatch_handles.push(tokio::spawn(async move {
+                let _outcome = router_clone.dispatch("racer", "ping", json!({})).await;
+            }));
+        }
+
+        let started = std::time::Instant::now();
+        let shutdown_result = router.shutdown().await;
+        let elapsed = started.elapsed();
+
+        for handle in dispatch_handles {
+            handle.await.unwrap();
+        }
+
+        assert!(
+            shutdown_result.is_ok(),
+            "shutdown must drain cleanly without timeout: {shutdown_result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "shutdown took {elapsed:?}, indicating a lost wakeup"
+        );
+        assert_eq!(
+            worker.post_shutdown_entries.load(Ordering::SeqCst),
+            0,
+            "zero requests may enter handle_request after worker.shutdown() starts"
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_router_shutdown_shares_single_drain_deadline_across_slow_workers() {
+    let config = WorkerRouterConfig {
+        max_payload_bytes: 1_024,
+        max_concurrent_requests: 4,
+        request_timeout: Duration::from_secs(2),
+        shutdown_drain_timeout: Duration::from_millis(80),
+        fail_fast_when_overloaded: true,
+    };
+    let router = WorkerDispatchRouter::with_config(config).unwrap();
+
+    for name in ["slow-1", "slow-2", "slow-3", "slow-4", "slow-5", "slow-6"] {
+        let mut worker = MockWorker::new(name, &["noop"]);
+        worker.shutdown_sleep_for = Some(Duration::from_secs(5));
+        router.register(Arc::new(worker)).unwrap();
+    }
+
+    let started = std::time::Instant::now();
+    let result = router.shutdown().await;
+    let elapsed = started.elapsed();
+
+    assert!(matches!(
+        result,
+        Err(WorkerHostError::ShutdownFailure { .. })
+    ));
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "6 slow workers must share one 80ms drain deadline (elapsed: {elapsed:?})"
+    );
 }

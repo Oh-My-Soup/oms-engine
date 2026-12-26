@@ -42,6 +42,39 @@ impl std::fmt::Debug for DaemonSessionLease {
 }
 
 impl DaemonSessionLease {
+    /// Validate lease parameters and confirm the daemon socket is reachable and responding
+    /// before performing local store mutations such as auto-forking a stale-moved session.
+    pub(super) async fn preflight(
+        socket_path: &Path,
+        data_dir: Option<&Path>,
+        session_id: SessionId,
+        ttl_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        if ttl_ms == 0 {
+            return Err(RuntimeError::InvalidArgument(
+                "daemon lease ttl_ms must be > 0".to_owned(),
+            ));
+        }
+        if let Some(dir) = data_dir {
+            let _key = SessionLeaseKey::for_dir(dir, session_id).map_err(|error| {
+                RuntimeError::InvalidArgument(format!("invalid daemon lease data_dir: {error}"))
+            })?;
+        }
+        let mut client = DaemonClient::connect(socket_path).await.map_err(|error| {
+            RuntimeError::Internal(format!(
+                "failed to connect to oms-daemon at `{}` for session {session_id}: {error}",
+                socket_path.display()
+            ))
+        })?;
+        let _pid = client.ping().await.map_err(|error| {
+            RuntimeError::Internal(format!(
+                "oms-daemon ping failed at `{}` for session {session_id}: {error}",
+                socket_path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
     /// Claim (or take over when `take_over` is `true` and another holder holds the session) an
     /// exclusive lease for `(data_dir, session_id, engine_id)` on `socket_path` and spawn a
     /// background heartbeat renewal task.

@@ -6,14 +6,14 @@
 //! and supports both deterministic plain `.tar` and gzip-compressed `.tar.gz` archives.
 
 use std::{
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use oms_contracts::{ExecutionContextScope, LeaseEpoch, SessionId};
 use oms_daemon::{DaemonClient, SessionLeaseKey};
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError, validate_relative_path};
-use oms_platform_user::private;
+use oms_platform_user::{canonicalize, private};
 use oms_storage_sqlite::{
     SessionArchiveFormat, SessionPackReport, SessionUnpackReport, SqliteSessionStore,
     StaleMoveMarker, StoredSessionLeaseStatus,
@@ -451,7 +451,14 @@ pub async fn inspect_session_leases(
 
 fn verify_confined_archive_input_path(path: &Path) -> AdminResult<()> {
     let (parent, leaf) = split_archive_path(path)?;
-    let root = ConfinedRoot::open(parent).map_err(|error| {
+    reject_archive_ancestor_symlinks(parent, path)?;
+    let canonical_parent = canonicalize(parent).map_err(|error| {
+        format!(
+            "refusing archive input `{}` (parent resolution failed): {error}",
+            path.display()
+        )
+    })?;
+    let root = ConfinedRoot::open(&canonical_parent).map_err(|error| {
         format!(
             "refusing archive input `{}` (parent confinement check failed): {error}",
             path.display()
@@ -472,10 +479,39 @@ fn verify_confined_archive_input_path(path: &Path) -> AdminResult<()> {
 
 fn verify_confined_archive_output_path(path: &Path) -> AdminResult<()> {
     let (parent, leaf) = split_archive_path(path)?;
-    if !parent.exists() {
-        return Ok(());
+    reject_archive_ancestor_symlinks(parent, path)?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_symlink() && !is_macos_os_root_symlink(parent) => {
+            return Err(format!(
+                "refusing archive output `{}` inside symlinked directory `{}`",
+                path.display(),
+                parent.display()
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_dir() && !is_macos_os_root_symlink(parent) => {
+            return Err(format!(
+                "refusing archive output `{}`: parent `{}` is not a directory",
+                path.display(),
+                parent.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "refusing archive output `{}`: failed to stat parent `{}`: {error}",
+                path.display(),
+                parent.display()
+            ));
+        }
     }
-    let root = ConfinedRoot::open(parent).map_err(|error| {
+    let canonical_parent = canonicalize(parent).map_err(|error| {
+        format!(
+            "refusing archive output `{}` (parent resolution failed): {error}",
+            path.display()
+        )
+    })?;
+    let root = ConfinedRoot::open(&canonical_parent).map_err(|error| {
         format!(
             "refusing archive output `{}` (parent confinement check failed): {error}",
             path.display()
@@ -494,6 +530,50 @@ fn verify_confined_archive_output_path(path: &Path) -> AdminResult<()> {
             path.display()
         )),
     }
+}
+
+fn is_macos_os_root_symlink(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
+fn reject_archive_ancestor_symlinks(dir: &Path, display_path: &Path) -> AdminResult<()> {
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        prefix.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if is_macos_os_root_symlink(&prefix) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "refusing archive path `{}` traversing symlinked ancestor `{}`",
+                        display_path.display(),
+                        prefix.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "refusing archive path `{}` with non-directory ancestor `{}`",
+                        display_path.display(),
+                        prefix.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(format!(
+                    "refusing archive path `{}`: failed to stat ancestor `{}`: {error}",
+                    display_path.display(),
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn split_archive_path(path: &Path) -> AdminResult<(&Path, &str)> {

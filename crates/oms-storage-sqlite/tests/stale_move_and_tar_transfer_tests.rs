@@ -26,8 +26,8 @@ use oms_contracts::{
 };
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
-    GroupedExchangeCommit, STALE_MOVE_FORK_TRIGGER, SessionArchiveFormat, SqliteSessionStore,
-    StaleMoveResumeOutcome, session_blob_scope,
+    GroupedExchangeCommit, STALE_MOVE_FORK_TRIGGER, SessionArchiveFormat, SessionMoveError,
+    SqliteSessionStore, StaleMoveResumeOutcome, TwoPhaseMoveCoordinator, session_blob_scope,
 };
 use semver::Version;
 use tar::{Builder, EntryType, Header};
@@ -476,4 +476,113 @@ fn sqlite_open_nofollow_and_confined_archive_io_reject_symlinked_paths() {
             .is_err(),
         "pack_session_to_file must refuse symlinked parent directory"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_open_rejects_symlinked_wal_shm_and_journal_sidecars() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestTempDir::new("oms-sqlite-sidecar-symlinks");
+    let decoy = dir.path().join("decoy.txt");
+    fs::write(&decoy, b"decoy").unwrap();
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let db_path = dir.path().join(format!("session{suffix}.sqlite"));
+        let mut sidecar_os = db_path.as_os_str().to_os_string();
+        sidecar_os.push(suffix);
+        symlink(&decoy, PathBuf::from(&sidecar_os)).unwrap();
+
+        assert!(
+            matches!(
+                SqliteSessionStore::open(&db_path),
+                Err(SdkError::CapabilityDenied(_))
+            ),
+            "SqliteSessionStore::open must reject symlinked `{suffix}` sidecar"
+        );
+
+        let coord_path = dir.path().join(format!("coord{suffix}.sqlite"));
+        let mut coord_sidecar_os = coord_path.as_os_str().to_os_string();
+        coord_sidecar_os.push(suffix);
+        symlink(
+            dir.path().join("dangling-target"),
+            PathBuf::from(&coord_sidecar_os),
+        )
+        .unwrap();
+
+        assert!(
+            matches!(
+                TwoPhaseMoveCoordinator::open(&coord_path),
+                Err(SessionMoveError::Storage(SdkError::CapabilityDenied(_)))
+            ),
+            "TwoPhaseMoveCoordinator::open must reject dangling symlinked `{suffix}` sidecar"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn confined_archive_io_rejects_intermediate_ancestor_and_dangling_parent_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestTempDir::new("oms-ancestor-symlink-escape");
+    let source = SqliteSessionStore::open(dir.path().join("source.sqlite")).unwrap();
+    let sid = SessionId::new(1);
+    let _blob = seed_session_with_message_and_blob(&source, sid);
+
+    let outside = dir.path().join("outside");
+    let existing_sub = outside.join("sub");
+    fs::create_dir_all(&existing_sub).unwrap();
+    let real_archive = existing_sub.join("in.tar");
+    source.pack_session_to_file(sid, &real_archive).unwrap();
+
+    let symlink_dir = dir.path().join("link-dir");
+    symlink(&outside, &symlink_dir).unwrap();
+
+    // Intermediate symlink ancestor with existing leaf directory (`link-dir/sub/out.tar`).
+    assert!(matches!(
+        source.pack_session_to_file(sid, &symlink_dir.join("sub").join("out.tar")),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Intermediate symlink ancestor with non-existent child (`link-dir/new-sub/out.tar.gz`) must
+    // fail BEFORE `create_dir_all` can create `outside/new-sub`!
+    assert!(matches!(
+        source.pack_session_to_file(sid, &symlink_dir.join("new-sub").join("out.tar.gz")),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(
+        !outside.join("new-sub").exists(),
+        "rejected symlink ancestor must not be traversed to create directories"
+    );
+
+    // Unpack via intermediate symlink ancestor (`link-dir/sub/in.tar`) must fail closed.
+    let dest = SqliteSessionStore::open_in_memory().unwrap();
+    assert!(matches!(
+        dest.unpack_session_from_file(
+            &symlink_dir.join("sub").join("in.tar"),
+            EngineId::new(2),
+            LeaseEpoch::initial(),
+            None,
+        ),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // Dangling parent symlink (`dangling/out.tar` and `dangling/nested/out.tar`) must fail closed.
+    let dangling = dir.path().join("dangling");
+    symlink(dir.path().join("missing-target"), &dangling).unwrap();
+    assert!(matches!(
+        source.pack_session_to_file(sid, &dangling.join("out.tar")),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+    assert!(matches!(
+        source.pack_session_to_file(sid, &dangling.join("nested").join("out.tar")),
+        Err(SdkError::CapabilityDenied(_))
+    ));
+
+    // SQLite open via intermediate ancestor symlink must also fail closed.
+    assert!(matches!(
+        SqliteSessionStore::open(symlink_dir.join("sub").join("escaped.sqlite")),
+        Err(SdkError::CapabilityDenied(_))
+    ));
 }

@@ -4,13 +4,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Cursor, Read, Write},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use oms_contracts::ContentDigest;
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError, validate_relative_path};
-use oms_platform_user::private;
+use oms_platform_user::{canonicalize, private};
 use oms_sdk::SdkError;
 use serde::{Deserialize, Serialize};
 use tar::{Archive, Builder, EntryType, Header};
@@ -128,10 +128,26 @@ fn write_tar_members<W: Write>(
 }
 
 /// Read an archive file from disk strictly through [`ConfinedRoot`] without following symlinks
-/// and enforcing [`MAX_ARCHIVE_COMPRESSED_BYTES`] (`CS-37`/`CS-48`).
+/// (including intermediate ancestor symlinks) and enforcing [`MAX_ARCHIVE_COMPRESSED_BYTES`]
+/// (`CS-37`/`CS-48`).
 pub(super) fn read_archive_file_confined(archive_path: &Path) -> Result<Vec<u8>, SdkError> {
     let (parent, file_name) = split_confined_archive_path(archive_path)?;
-    let root = ConfinedRoot::open(parent).map_err(|error| map_fs_safe_err(archive_path, error))?;
+    reject_archive_ancestor_symlinks(parent, archive_path)?;
+    let canonical_parent = canonicalize(parent).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            SdkError::NotFound(format!(
+                "session archive `{}` not found",
+                archive_path.display()
+            ))
+        } else {
+            SdkError::Internal(format!(
+                "failed to resolve archive parent directory `{}`: {error}",
+                parent.display()
+            ))
+        }
+    })?;
+    let root = ConfinedRoot::open(&canonical_parent)
+        .map_err(|error| map_fs_safe_err(archive_path, error))?;
     let bounded = root
         .read_file_bounded(file_name, MAX_ARCHIVE_COMPRESSED_BYTES)
         .map_err(|error| map_fs_safe_err(archive_path, error))?;
@@ -144,20 +160,50 @@ pub(super) fn read_archive_file_confined(archive_path: &Path) -> Result<Vec<u8>,
     Ok(bounded.bytes)
 }
 
-/// Validate `out_path` via [`ConfinedRoot`] (rejecting parent traversal, symlinked parents,
-/// symlinked leaves, directories, and special files) and atomically write `bytes` with `0600`
-/// permissions (`CS-48`/`CS-49`).
+/// Validate `out_path` via ancestor symlink inspection and [`ConfinedRoot`] (rejecting parent
+/// traversal, intermediate or direct symlinked parents, dangling parent symlinks, symlinked
+/// leaves, directories, and special files) and atomically write `bytes` with `0600` permissions
+/// (`CS-48`/`CS-49`).
 pub(super) fn write_archive_file_confined(out_path: &Path, bytes: &[u8]) -> Result<(), SdkError> {
     let (parent, file_name) = split_confined_archive_path(out_path)?;
-    if !parent.exists() {
-        private::create_dir_all(parent).map_err(|error| {
-            SdkError::Internal(format!(
-                "failed to create archive parent directory `{}`: {error}",
+    reject_archive_ancestor_symlinks(parent, out_path)?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_symlink() && !is_macos_os_root_symlink(parent) => {
+            return Err(SdkError::CapabilityDenied(format!(
+                "refusing to write session archive inside symlinked directory `{}`",
                 parent.display()
-            ))
-        })?;
+            )));
+        }
+        Ok(meta) if !meta.file_type().is_dir() && !is_macos_os_root_symlink(parent) => {
+            return Err(SdkError::InvalidArgument(format!(
+                "session archive parent `{}` is not a directory",
+                parent.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            private::create_dir_all(parent).map_err(|err| {
+                SdkError::Internal(format!(
+                    "failed to create archive parent directory `{}`: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        Err(error) => {
+            return Err(SdkError::Internal(format!(
+                "failed to stat archive parent directory `{}`: {error}",
+                parent.display()
+            )));
+        }
     }
-    let root = ConfinedRoot::open(parent).map_err(|error| map_fs_safe_err(out_path, error))?;
+    let canonical_parent = canonicalize(parent).map_err(|error| {
+        SdkError::Internal(format!(
+            "failed to resolve archive parent directory `{}`: {error}",
+            parent.display()
+        ))
+    })?;
+    let root =
+        ConfinedRoot::open(&canonical_parent).map_err(|error| map_fs_safe_err(out_path, error))?;
     match root.stat_entry(file_name) {
         Ok(entry) if entry.kind == EntryKind::File => {}
         Ok(entry) if entry.kind == EntryKind::Symlink => {
@@ -176,12 +222,56 @@ pub(super) fn write_archive_file_confined(out_path: &Path, bytes: &[u8]) -> Resu
         Err(FsSafeError::NotFound { .. }) => {}
         Err(error) => return Err(map_fs_safe_err(out_path, error)),
     }
-    private::replace_file(out_path, bytes).map_err(|error| {
+    let canonical_out = canonical_parent.join(file_name);
+    private::replace_file(&canonical_out, bytes).map_err(|error| {
         SdkError::Internal(format!(
             "failed to atomically write session archive `{}`: {error}",
             out_path.display()
         ))
     })
+}
+
+fn is_macos_os_root_symlink(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/tmp" | "/var" | "/etc"))
+}
+
+fn reject_archive_ancestor_symlinks(dir: &Path, display_path: &Path) -> Result<(), SdkError> {
+    let mut prefix = PathBuf::new();
+    for component in dir.components() {
+        prefix.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if is_macos_os_root_symlink(&prefix) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "refusing session archive path `{}` traversing symlinked ancestor `{}`",
+                        display_path.display(),
+                        prefix.display()
+                    )));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "session archive path `{}` has non-directory ancestor `{}`",
+                        display_path.display(),
+                        prefix.display()
+                    )));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(SdkError::Internal(format!(
+                    "failed to stat archive ancestor directory `{}`: {error}",
+                    prefix.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn split_confined_archive_path(path: &Path) -> Result<(&Path, &str), SdkError> {

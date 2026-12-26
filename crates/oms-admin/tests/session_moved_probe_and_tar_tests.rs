@@ -110,6 +110,61 @@ fn admin_pack_and_unpack_handle_plain_tar_and_tar_gz_and_reject_traversal() {
     assert!(unpack_session(&dst_tar_dir, &bad_path, None, true).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn admin_pack_and_unpack_reject_intermediate_ancestor_and_dangling_parent_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestTempDir::new("oms-admin-ancestor-symlinks");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    let outside = dir.path().join("outside");
+    let outside_sub = outside.join("sub");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&outside_sub).unwrap();
+
+    let store = SqliteSessionStore::open(src_dir.join("sessions.sqlite")).unwrap();
+    store
+        .create_session(
+            create_test_header(1),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+
+    let real_archive = outside_sub.join("in.tar");
+    pack_session(&src_dir, 1, &real_archive, true).unwrap();
+
+    let symlink_dir = dir.path().join("link-dir");
+    symlink(&outside, &symlink_dir).unwrap();
+
+    assert!(pack_session(&src_dir, 1, &symlink_dir.join("sub").join("out.tar"), true).is_err());
+    assert!(
+        pack_session(
+            &src_dir,
+            1,
+            &symlink_dir.join("new-sub").join("out.tar.gz"),
+            true
+        )
+        .is_err()
+    );
+    assert!(!outside.join("new-sub").exists());
+    assert!(
+        unpack_session(
+            &dst_dir,
+            &symlink_dir.join("sub").join("in.tar"),
+            None,
+            true
+        )
+        .is_err()
+    );
+
+    let dangling = dir.path().join("dangling");
+    symlink(dir.path().join("missing-target"), &dangling).unwrap();
+    assert!(pack_session(&src_dir, 1, &dangling.join("out.tar"), true).is_err());
+    assert!(pack_session(&src_dir, 1, &dangling.join("nested").join("out.tar"), true).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_mark_session_moved_and_lease_probe_enforce_live_daemon_safety() {
     let dir = TestTempDir::new("oms-admin-moved-probe");

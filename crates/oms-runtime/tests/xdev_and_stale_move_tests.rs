@@ -11,9 +11,12 @@
     reason = "integration tests"
 )]
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    fs,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -796,4 +799,150 @@ async fn resuming_session_with_stale_move_marker_forces_automatic_fork_without_m
         store.load_stale_move_marker(original_id).unwrap(),
         Some(marker)
     );
+}
+
+#[test]
+fn lazy_tool_catalog_strips_ansi_escapes_and_unicode_bidi_overrides_from_summary_and_docs() {
+    let mut dirty_tool = CountingLazyTool::new(
+        "bidi_tool",
+        ApprovalSeverity::Low,
+        ContractMountMode::LazyXdev,
+        Vec::new(),
+    );
+    dirty_tool.descriptor.description =
+        "\x1b[31mDanger\x1b[0m \x1b]0;title-spoof\x07\u{202E}reversed\u{2066}\u{200F} \u{009B}2Jclean"
+            .to_owned();
+    dirty_tool.descriptor.input_schema_json = json!({
+        "type": "object",
+        "description": "schema \u{202E}override",
+        "properties": {
+            "path": { "type": "string" }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+    });
+
+    let uri = XdevUri::parse("xd://security/sanitize").unwrap();
+    let mut catalog = LazyToolCatalog::new();
+    let entry_summary = catalog
+        .register_lazy(
+            uri.clone(),
+            dirty_tool.descriptor(),
+            Some("\x1b[31mSummary\x1b[0m \u{202E}spoof\u{2066}\tline"),
+        )
+        .unwrap()
+        .summary
+        .clone();
+
+    assert_eq!(entry_summary, "Summary spoof line");
+    let listing = catalog.render_listing();
+    let docs = catalog.render_docs(&uri).unwrap();
+
+    for rendered in [entry_summary.as_str(), listing.as_str(), docs.as_str()] {
+        assert!(!rendered.contains('\x1b'), "raw ESC leaked in {rendered:?}");
+        assert!(
+            !rendered.contains("[31m"),
+            "ANSI CSI params leaked in {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("title-spoof"),
+            "OSC payload leaked in {rendered:?}"
+        );
+        assert!(
+            !rendered.contains('\u{202E}')
+                && !rendered.contains('\u{2066}')
+                && !rendered.contains('\u{200F}')
+                && !rendered.contains('\u{009B}'),
+            "bidi or C1 control leaked in {rendered:?}"
+        );
+    }
+    assert!(docs.contains("Danger reversed clean"));
+    assert!(docs.contains("schema override"));
+
+    // Auto-derived summary from `descriptor.description` must also strip leading ANSI/bidi.
+    let auto_uri = XdevUri::parse("xd://security/sanitize-auto").unwrap();
+    let auto_entry = catalog
+        .register_lazy(auto_uri, dirty_tool.descriptor(), None)
+        .unwrap();
+    assert_eq!(auto_entry.summary, "Danger reversed clean");
+}
+
+#[tokio::test]
+async fn stale_move_recovery_against_unreachable_daemon_fails_closed_with_zero_orphaned_sessions() {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "oms-runtime-stale-move-daemon-fail-{}-{}",
+        std::process::id(),
+        NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _clean = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let db_path = temp_dir.join("sessions.sqlite");
+    let store = SqliteSessionStore::open(&db_path).unwrap();
+    let original_id = SessionId::new(41);
+    let provider = Arc::new(ScriptedProvider::new(vec![ProviderTurnResult {
+        response_id: None,
+        assistant_content: vec![ContentBlock::Text {
+            text: "before move".to_owned(),
+        }],
+        tool_calls: Vec::new(),
+        finish_reason: ProviderFinishReason::Stop,
+        usage: TokenUsage::default(),
+        continuation: None,
+        replay_attachments: Vec::new(),
+    }]));
+
+    let cfg = SessionCoordinatorConfig::new(
+        EngineId::new(1),
+        original_id,
+        BranchId::initial(),
+        "test-model",
+    );
+    let mut coordinator = SessionCoordinator::builder(cfg, store.clone(), provider.clone())
+        .create_session()
+        .await
+        .unwrap();
+    coordinator.run_turn("hello").await.unwrap();
+    drop(coordinator);
+
+    let marker = store
+        .mark_session_moved(original_id, "workstation-west")
+        .unwrap();
+
+    // Attempt recovery against a non-existent daemon socket -> MUST fail BEFORE forking and
+    // leave ZERO orphaned forked sessions in `sessions.sqlite`.
+    let missing_socket = temp_dir.join("missing-daemon.sock");
+    let resume_cfg = SessionCoordinatorConfig::new(
+        EngineId::new(2),
+        original_id,
+        BranchId::initial(),
+        "test-model",
+    );
+    let result = SessionCoordinator::builder(resume_cfg, store.clone(), provider)
+        .with_daemon_socket(&missing_socket)
+        .with_daemon_lease_data_dir(&temp_dir)
+        .with_daemon_lease_ttl_ms(5_000)
+        .recover_session(true)
+        .await;
+
+    assert!(
+        result.is_err(),
+        "recover_session with unreachable daemon socket must fail closed"
+    );
+
+    let sessions = store.list_sessions(100, 0).unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "failed daemon recovery must leave zero orphaned forked sessions"
+    );
+    assert_eq!(sessions.first().unwrap().session_id, original_id);
+    assert_eq!(
+        store.load_stale_move_marker(original_id).unwrap(),
+        Some(marker)
+    );
+
+    let _removed = fs::remove_dir_all(&temp_dir);
 }

@@ -76,6 +76,17 @@ impl SessionCoordinatorBuilder {
             .load_stale_move_marker(self.config.session_id)?
             .is_some()
         {
+            // Verify daemon reachability and lease parameters BEFORE persisting a forked session
+            // so unreachable daemons leave zero orphaned sessions in `sessions.sqlite`.
+            if let Some(sock) = &self.daemon_socket {
+                DaemonSessionLease::preflight(
+                    sock,
+                    self.daemon_lease_data_dir.as_deref(),
+                    self.config.session_id,
+                    self.daemon_lease_ttl_ms,
+                )
+                .await?;
+            }
             let initial_epoch = self.epochs.current().lease_epoch;
             let (marker, forked_header) = self.store.fork_moved_session(
                 self.config.session_id,
@@ -114,9 +125,10 @@ impl SessionCoordinatorBuilder {
         } else {
             None
         };
+        let forked_session_id = forced_fork_origin.as_ref().map(|_| self.config.session_id);
 
         let daemon_lease = if let Some(sock) = &self.daemon_socket {
-            let lease = DaemonSessionLease::acquire(
+            let lease = match DaemonSessionLease::acquire(
                 sock,
                 self.daemon_lease_data_dir.as_deref(),
                 self.config.session_id,
@@ -124,13 +136,23 @@ impl SessionCoordinatorBuilder {
                 self.daemon_lease_ttl_ms,
                 take_over_lease,
             )
-            .await?;
+            .await
+            {
+                Ok(lease) => lease,
+                Err(error) => {
+                    if let Some(forked_id) = forked_session_id {
+                        let _cleaned = self.store.delete_session(&forked_id);
+                    }
+                    return Err(error);
+                }
+            };
             self.epochs.advance_lease(lease.lease_epoch());
             Some(lease)
         } else {
             None
         };
         let daemon_lease_epoch = daemon_lease.as_ref().map(DaemonSessionLease::lease_epoch);
+        let cleanup_store = self.store.clone();
 
         match Box::pin(self.recover_session_after_daemon_lease(take_over_lease, daemon_lease_epoch))
             .await
@@ -152,6 +174,9 @@ impl SessionCoordinatorBuilder {
             Err(error) => {
                 if let Some(lease) = daemon_lease {
                     let _released = lease.release().await;
+                }
+                if let Some(forked_id) = forked_session_id {
+                    let _cleaned = cleanup_store.delete_session(&forked_id);
                 }
                 Err(error)
             }

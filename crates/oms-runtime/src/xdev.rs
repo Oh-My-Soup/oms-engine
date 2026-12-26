@@ -18,7 +18,7 @@ use oms_contracts::{
     EffectId, EffectLifecycleState, LogicalCallId, MountMode as ContractMountMode, ToolDescriptor,
     ToolOutcome, TurnId,
 };
-use oms_sdk::CancelSignal;
+use oms_sdk::{CancelSignal, sanitize_terminal_text};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use thiserror::Error;
@@ -295,14 +295,16 @@ impl LazyToolCatalog {
         }
 
         let mount_mode = MountMode::from(descriptor.mount_mode);
-        let raw_summary = summary
-            .or_else(|| {
-                descriptor
-                    .description
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-            })
-            .unwrap_or(descriptor.tool_id.as_str());
+        let sanitized_desc;
+        let raw_summary = if let Some(explicit) = summary {
+            explicit
+        } else {
+            sanitized_desc = sanitize_terminal_text(&descriptor.description);
+            sanitized_desc
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or(descriptor.tool_id.as_str())
+        };
         let sanitized_summary = sanitize_summary(raw_summary, &descriptor.tool_id);
         let entry = LazyToolEntry {
             uri: uri.clone(),
@@ -382,16 +384,19 @@ impl LazyToolCatalog {
         lines.join("\n")
     }
 
-    /// Render documentation and JSON Schema for one cataloged device.
+    /// Render terminal-sanitized documentation and JSON Schema for one cataloged device (`CS-55`).
     pub fn render_docs(&self, uri: &XdevUri) -> Result<String, XdevError> {
         let entry = self.get(uri).ok_or_else(|| XdevError::ToolNotFound {
             uri: uri.as_str().to_owned(),
         })?;
         let schema_pretty = serde_json::to_string_pretty(&entry.descriptor.input_schema_json)
             .map_err(|error| XdevError::InvalidArgument(format!("invalid tool schema: {error}")))?;
+        let safe_tool_id = sanitize_terminal_text(&entry.tool_id);
+        let safe_description = sanitize_terminal_text(&entry.descriptor.description);
+        let safe_schema = sanitize_terminal_text(&schema_pretty);
         Ok(format!(
-            "# {} ({})\n\n{}\n\n## Schema\n```json\n{}\n```",
-            entry.uri, entry.tool_id, entry.descriptor.description, schema_pretty
+            "# {} ({safe_tool_id})\n\n{safe_description}\n\n## Schema\n```json\n{safe_schema}\n```",
+            entry.uri
         ))
     }
 }
@@ -565,9 +570,18 @@ fn validate_uri_segment(raw: &str, segment: &str) -> Result<(), XdevError> {
 }
 
 fn sanitize_summary(raw: &str, fallback: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len().min(MAX_LAZY_SUMMARY_BYTES));
+    let cleaned = collapse_single_line_bounded(&sanitize_terminal_text(raw));
+    if cleaned.is_empty() {
+        collapse_single_line_bounded(&sanitize_terminal_text(fallback))
+    } else {
+        cleaned
+    }
+}
+
+fn collapse_single_line_bounded(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len().min(MAX_LAZY_SUMMARY_BYTES));
     let mut prev_space = true;
-    for ch in raw.chars() {
+    for ch in text.chars() {
         let mapped =
             if ch.is_control() || ch.is_whitespace() || matches!(ch, '\u{2028}' | '\u{2029}') {
                 ' '
@@ -590,10 +604,5 @@ fn sanitize_summary(raw: &str, fallback: &str) -> String {
             prev_space = false;
         }
     }
-    let trimmed = cleaned.trim_end();
-    if trimmed.is_empty() {
-        fallback.to_owned()
-    } else {
-        trimmed.to_owned()
-    }
+    cleaned.trim_end().to_owned()
 }

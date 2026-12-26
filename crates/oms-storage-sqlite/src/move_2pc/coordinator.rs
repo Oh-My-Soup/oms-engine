@@ -66,11 +66,10 @@ impl TwoPhaseMoveCoordinator {
     /// Open (or create) a file-backed SQLite WAL 2PC coordinator log (`PRAGMA synchronous = FULL`),
     /// enforcing `0o700` on private parent directories and `0o600` on the database file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionMoveError> {
-        let path = path.as_ref();
-        prepare_private_sqlite_path(path)?;
+        let canonical_path = prepare_private_sqlite_path(path.as_ref())?;
 
         let conn = Connection::open_with_flags(
-            path,
+            &canonical_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -80,7 +79,7 @@ impl TwoPhaseMoveCoordinator {
 
         configure_pragmas(&conn, true)?;
         let coordinator_id = initialize_coordinator_schema(&conn)?;
-        harden_sqlite_db_files(path)?;
+        harden_sqlite_db_files(&canonical_path)?;
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
