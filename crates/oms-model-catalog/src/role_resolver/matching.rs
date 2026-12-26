@@ -48,9 +48,9 @@ pub(super) fn find_exact_in_provider<'pool>(
         })
 }
 
-pub(super) fn split_openrouter_upstream_pin(
+pub(crate) fn parse_openrouter_upstream_pin(
     raw: &str,
-) -> Result<(&str, Option<String>), CatalogError> {
+) -> Result<(&str, Option<&str>), CatalogError> {
     let Some((before, after)) = raw.rsplit_once('@') else {
         return Ok((raw, None));
     };
@@ -70,7 +70,7 @@ pub(super) fn split_openrouter_upstream_pin(
     if is_vertex_revision_tag {
         let is_vertex_context = match trimmed_before.split_once('/') {
             Some((prov_raw, _)) => normalize_provider_id(prov_raw) == "vertex",
-            None => split_openrouter_route_suffix(trimmed_before).1.is_none(),
+            None => parse_openrouter_route_suffix(trimmed_before).1.is_none(),
         };
         if is_vertex_context {
             return Ok((raw, None));
@@ -87,7 +87,14 @@ pub(super) fn split_openrouter_upstream_pin(
             "invalid upstream pin `@{upstream}` in model selector"
         )));
     }
-    Ok((trimmed_before, Some(upstream.to_ascii_lowercase())))
+    Ok((trimmed_before, Some(upstream)))
+}
+
+pub(super) fn split_openrouter_upstream_pin(
+    raw: &str,
+) -> Result<(&str, Option<String>), CatalogError> {
+    let (model, upstream) = parse_openrouter_upstream_pin(raw)?;
+    Ok((model, upstream.map(str::to_ascii_lowercase)))
 }
 
 pub(super) fn split_thinking_suffix(raw: &str) -> (&str, Option<String>) {
@@ -101,15 +108,24 @@ pub(super) fn split_thinking_suffix(raw: &str) -> (&str, Option<String>) {
     (trimmed, None)
 }
 
-pub(super) fn split_openrouter_route_suffix(raw: &str) -> (&str, Option<String>) {
+pub(crate) fn parse_openrouter_route_suffix(raw: &str) -> (&str, Option<&str>) {
     let trimmed = raw.trim();
     if let Some((before, suffix)) = trimmed.rsplit_once(':') {
-        let lower = suffix.trim().to_ascii_lowercase();
-        if !before.trim().is_empty() && KNOWN_OPENROUTER_ROUTE_SUFFIXES.contains(&lower.as_str()) {
-            return (before.trim(), Some(lower));
+        let suffix = suffix.trim();
+        if !before.trim().is_empty()
+            && KNOWN_OPENROUTER_ROUTE_SUFFIXES
+                .iter()
+                .any(|known| suffix.eq_ignore_ascii_case(known))
+        {
+            return (before.trim(), Some(suffix));
         }
     }
     (trimmed, None)
+}
+
+pub(super) fn split_openrouter_route_suffix(raw: &str) -> (&str, Option<String>) {
+    let (model, suffix) = parse_openrouter_route_suffix(raw);
+    (model, suffix.map(str::to_ascii_lowercase))
 }
 
 pub(super) fn pick_role_default_candidate<'pool>(

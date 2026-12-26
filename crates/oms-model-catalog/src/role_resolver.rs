@@ -23,11 +23,13 @@ use crate::{
 
 mod matching;
 
-pub(crate) use matching::revision_spelling_key;
 use matching::{
     best_fuzzy_match, best_substring_match, default_effort_for_role, find_exact_in_provider,
     matches_any_pattern, pick_role_default_candidate, split_openrouter_route_suffix,
     split_openrouter_upstream_pin, split_thinking_suffix,
+};
+pub(crate) use matching::{
+    parse_openrouter_route_suffix, parse_openrouter_upstream_pin, revision_spelling_key,
 };
 
 /// Canonical role selector prefix (`@smol`, `@plan`, etc.).

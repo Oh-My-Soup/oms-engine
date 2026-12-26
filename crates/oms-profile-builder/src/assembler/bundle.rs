@@ -385,12 +385,6 @@ pub fn assemble_profile_bundle_with_kind(
         }
     }
 
-    // `oms-model-catalog` unconditionally depends on `../../../oms-provider-openai` relative to
-    // `oms-engine/crates/oms-model-catalog`. Only link workspace `oms-model-catalog` into
-    // `RuntimeLinkageProbe` when the operator explicitly declared and approved that exact
-    // workspace `oms-provider-openai` crate as `TrustedStatic` (never pulling in the workspace
-    // provider when a custom-path fork was approved, and never silently overwriting an explicit
-    // custom `oms-model-catalog` dependency path).
     if build_kind.is_runtime_linkage_probe()
         && static_tcb_crates
             .iter()
