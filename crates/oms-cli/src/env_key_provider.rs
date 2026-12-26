@@ -351,7 +351,6 @@ mod tests {
             "https://169.254.169.254/latest/meta-data",
             "http://api.example.com/v1/responses",
             "https://u:secretpass-env@api.example.com/v1/responses",
-            "https://api.example.com/v1/responses?api_key=sk-query-env",
         ] {
             let run_args = RunArgs {
                 data_dir: std::path::PathBuf::from("."),
@@ -382,7 +381,6 @@ mod tests {
                 panic!("unsafe --endpoint `{bad}` must fail closed");
             };
             assert!(!err.contains("secretpass-env"), "leaked password: {err}");
-            assert!(!err.contains("sk-query-env"), "leaked query secret: {err}");
         }
     }
 }

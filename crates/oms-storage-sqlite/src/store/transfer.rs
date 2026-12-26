@@ -31,7 +31,7 @@ use tar::{Archive, Builder, EntryType, Header};
 
 use super::SqliteSessionStore;
 use crate::{
-    jsonl_migration::{ParsedV4Document, parse_and_validate_v4_with_external_blobs},
+    jsonl_migration::{ParsedV4Document, UsedSessionId, parse_and_validate_v4_with_external_blobs},
     schema::{
         MoveState, compute_sha256_hex, deterministic_session_uuid, i64_to_u64, now_unix_ms,
         sqlite_err, u64_to_i64, validate_session_uuid,
@@ -89,7 +89,10 @@ pub struct SessionPackReport {
 /// [`SqliteSessionStore::unpack_session_from_file`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionUnpackReport {
+    /// ID of the session in this database.
     pub session_id: SessionId,
+    /// ID of the session in the archive. It differs if this database has used that ID already.
+    pub archived_session_id: SessionId,
     pub session_uuid: String,
     pub active_branch_id: u64,
     pub revision: u64,
@@ -305,6 +308,10 @@ impl SqliteSessionStore {
     /// Verify and unpack a portable single-file session archive into this SQLite store with
     /// strict bounded decompression (`CS-37`), full manifest-vs-JSONL-vs-blob cross-verification,
     /// and a single atomic `BEGIN IMMEDIATE` transaction (never modifying other tenants' blobs).
+    ///
+    /// If this database has used the session ID already, the session gets the next free one, and
+    /// everything that was made from the old ID changes with it. Fails if this database still has
+    /// the same session.
     pub fn unpack_session_archive(
         &self,
         archive_bytes: &[u8],
@@ -352,17 +359,20 @@ impl SqliteSessionStore {
             parse_and_validate_v4_with_external_blobs(&extracted.jsonl_v4, Some(&extracted.blobs))?;
         verify_manifest_matches_parsed_v4(&extracted.manifest, &parsed, &extracted.blobs)?;
 
-        let header = self.import_parsed_v4(
+        let imported = self.import_parsed_v4(
             parsed,
             writer_id,
             lease_epoch,
             Some(&validated_uuid),
             target_scope_override,
+            UsedSessionId::Replace,
         )?;
+        let header = imported.header;
 
         Ok(SessionUnpackReport {
             session_id: header.session_id,
-            session_uuid: validated_uuid,
+            archived_session_id: extracted.manifest.session_id,
+            session_uuid: imported.session_uuid,
             active_branch_id: header.active_branch_id.as_u64(),
             revision: header.revision,
             verified_blob_count: extracted.manifest.blob_digests.len(),

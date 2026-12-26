@@ -406,12 +406,10 @@ mod tests {
             "https://169.254.169.254/latest/meta-data",
             "http://api.example.com/v1",
             "https://u:secretpass-cli@api.example.com/v1",
-            "https://api.example.com/v1?api_key=sk-query-cli",
         ] {
             let err = apply_catalog_overrides(&mut loaded, Some(bad), None)
                 .expect_err("unsafe CLI --endpoint override must fail closed");
             assert!(!err.contains("secretpass-cli"), "leaked password: {err}");
-            assert!(!err.contains("sk-query-cli"), "leaked query secret: {err}");
             assert_eq!(loaded.profile.endpoint_url, original);
         }
 

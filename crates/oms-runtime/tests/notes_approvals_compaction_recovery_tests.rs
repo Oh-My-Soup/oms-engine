@@ -32,7 +32,7 @@ use oms_contracts::{
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_runtime::{
     CompactionPolicyConfig, CompactionRequest, CompactionSummarizer, CompactionSummaryOutput,
-    CompactionSummaryRequest, HandoffCompactionContext, HandoffCompactionDecision,
+    CompactionSummaryRequest, CrashFaultPoint, HandoffCompactionContext, HandoffCompactionDecision,
     HandoffCompactionHook, ProviderCompactionSummarizer, RuntimeError, SessionCoordinator,
     SessionCoordinatorConfig, SessionNotesStore, ToolRegistry, TurnRecoveryPolicy,
 };
@@ -941,9 +941,8 @@ async fn speculative_compaction_fences_lease_advance_redacts_artifact_runs_hook_
 }
 
 #[tokio::test]
-async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_checks_and_no_duplicate_user()
- {
-    // 1. Unacknowledged post-delta stall -> retry_last_turn MUST fail closed!
+async fn retry_last_turn_repeats_failed_provider_calls_but_no_effectful_tools_or_user_messages() {
+    // 1. A stream that stalled after its first text can be retried.
     let store1 = SqliteSessionStore::open_in_memory().unwrap();
     let prov1 = ScriptedProvider::new(
         "p-stall",
@@ -951,7 +950,7 @@ async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_
             Step::PartialDeltaThenHang {
                 prefix: "streamed partial".to_owned(),
             },
-            ok_text_step("must not replay"),
+            ok_text_step("answer after the stall"),
         ],
     );
     let mut coord1 = SessionCoordinator::builder(
@@ -968,12 +967,10 @@ async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_
     .await
     .unwrap();
     assert!(coord1.run_turn("prompt").await.is_err());
-    assert!(
-        coord1.retry_last_turn().await.is_err(),
-        "retry_last_turn must fail closed after unacknowledged post-delta stall"
-    );
+    let retried1 = coord1.retry_last_turn().await.unwrap();
+    assert_eq!(retried1.final_text, "answer after the stall");
 
-    // 2. Unacknowledged disconnect (ConnectionLost) -> retry_last_turn MUST fail closed!
+    // 2. So can a call whose connection was lost.
     let store2 = SqliteSessionStore::open_in_memory().unwrap();
     let prov2 = ScriptedProvider::new(
         "p-disconnect",
@@ -982,7 +979,7 @@ async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_
                 ack: false,
                 error: SdkError::ConnectionLost(oms_wire::WireError::Io("reset".to_owned())),
             },
-            ok_text_step("must not replay"),
+            ok_text_step("answer after the disconnect"),
         ],
     );
     let mut coord2 = SessionCoordinator::builder(
@@ -994,12 +991,10 @@ async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_
     .await
     .unwrap();
     assert!(coord2.run_turn("prompt").await.is_err());
-    assert!(
-        coord2.retry_last_turn().await.is_err(),
-        "retry_last_turn must fail closed after unacknowledged disconnect"
-    );
+    let retried2 = coord2.retry_last_turn().await.unwrap();
+    assert_eq!(retried2.final_text, "answer after the disconnect");
 
-    // 3. Unacknowledged in-flight cancellation -> retry_last_turn MUST fail closed!
+    // 3. So can a call that the user cancelled, without a second copy of the prompt.
     let store3 = SqliteSessionStore::open_in_memory().unwrap();
     let entered = Arc::new(Notify::new());
     let prov3 = ScriptedProvider::new(
@@ -1008,7 +1003,7 @@ async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_
             Step::WaitForCancelWithoutAck {
                 entered: Arc::clone(&entered),
             },
-            ok_text_step("must not replay"),
+            ok_text_step("answer after the cancel"),
         ],
     );
     let mut coord3 = SessionCoordinator::builder(
@@ -1030,10 +1025,39 @@ async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_
         Err(RuntimeError::Cancelled)
     ));
     cancel_task.await.unwrap();
-    assert!(
-        coord3.retry_last_turn().await.is_err(),
-        "retry_last_turn must fail closed after unacknowledged in-flight cancellation"
-    );
+    let retried3 = coord3.retry_last_turn().await.unwrap();
+    assert_eq!(retried3.final_text, "answer after the cancel");
+    let user_msgs3 = coord3
+        .transcript()
+        .iter()
+        .filter(|msg| msg.role == MessageRole::User)
+        .count();
+    assert_eq!(user_msgs3, 1);
+
+    // The same after the process ended during the provider call and the session was opened again.
+    let crashed_store = SqliteSessionStore::open_in_memory().unwrap();
+    let crashed_prov = ScriptedProvider::new("p-crash", vec![ok_text_step("answer after a crash")]);
+    let mut crashed = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(1), SessionId::new(605), BranchId::new(1), "m"),
+        crashed_store.clone(),
+        Arc::clone(&crashed_prov) as Arc<dyn Provider>,
+    )
+    .with_crash_hook(CrashFaultPoint::AfterProviderDispatchCommitBeforeIo)
+    .create_session()
+    .await
+    .unwrap();
+    assert!(crashed.run_turn("prompt").await.is_err());
+    drop(crashed);
+    let (mut reopened, _) = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(2), SessionId::new(605), BranchId::new(1), "m"),
+        crashed_store,
+        Arc::clone(&crashed_prov) as Arc<dyn Provider>,
+    )
+    .recover_session(true)
+    .await
+    .unwrap();
+    let retried_after_crash = reopened.retry_last_turn().await.unwrap();
+    assert_eq!(retried_after_crash.final_text, "answer after a crash");
 
     // 4. Prior turn that recovered cleanly from an acknowledged EmptyStop -> retry_last_turn SUCCEEDS!
     let store4 = SqliteSessionStore::open_in_memory().unwrap();
@@ -1145,10 +1169,13 @@ async fn retry_last_turn_enforces_unacknowledged_outcome_unknown_effectful_read_
         .await
         .unwrap();
         coord.run_turn("invoke bad read").await.unwrap();
-        assert!(
-            coord.retry_last_turn().await.is_err(),
-            "Read-scheduled tool `{tool_name}` with side effects must not be replayed"
-        );
+        match coord.retry_last_turn().await {
+            Err(RuntimeError::RetryRefused { reason, prompt }) => {
+                assert!(reason.contains(&tool_name), "{reason}");
+                assert_eq!(prompt, "invoke bad read");
+            }
+            other => panic!("`{tool_name}` with side effects must not be repeated: {other:?}"),
+        }
     }
 
     // 6. Multi-step turn that ran a pure Read tool batch and failed on step 2 -> retry_last_turn

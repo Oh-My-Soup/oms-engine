@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use oms_memory_local::LocalMemorySystem;
+use oms_memory_local::{LocalMemorySystem, database_has_scope_rows};
 use oms_storage_sqlite::{SqliteSessionStore, canonicalize_project_root};
 use serde::Serialize;
 
@@ -14,6 +14,10 @@ use crate::{
     AdminResult,
     json_output::{print_json, print_line},
 };
+
+/// Database of the `mnemopi` memory backend in the data directory. That backend belongs to another
+/// repository, so its tables cannot be changed here.
+const MNEMOPI_DATABASE: &str = "mnemopi.sqlite";
 
 /// Combined JSON/text summary returned by [`move_project`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -35,6 +39,9 @@ pub struct AdminProjectMoveReport {
 /// Validates filesystem preconditions, session DB move states, and memory DB integrity BEFORE
 /// renaming on disk, uses `oms_platform_user::rename` (with Windows retry, `CS-49`), refuses
 /// symlinked `memory.sqlite`, and rolls back prior steps if any downstream step fails.
+///
+/// Refuses to start if the `mnemopi` backend has memory of the project, which would stay behind
+/// under the old path.
 pub fn move_project(
     data_dir: &Path,
     old_root: &Path,
@@ -125,9 +132,10 @@ pub fn move_project(
     let sessions_db = data_dir.join("sessions.sqlite");
     let store = SqliteSessionStore::open(&sessions_db)
         .map_err(|error| format!("failed to open `{}`: {error}", sessions_db.display()))?;
-    store
+    let old_scope_keys = store
         .validate_move_project_scope(&old_canon, &new_canon)
         .map_err(|error| format!("pre-flight project move validation failed: {error}"))?;
+    refuse_mnemopi_memory(data_dir, &old_canon, &old_scope_keys)?;
 
     let memory_db = data_dir.join("memory.sqlite");
     let memory = open_optional_memory_db_nofollow(&memory_db)?;
@@ -210,6 +218,26 @@ pub fn move_project(
         ))?;
     }
     Ok(report)
+}
+
+fn refuse_mnemopi_memory(
+    data_dir: &Path,
+    old_root: &str,
+    old_scope_keys: &[String],
+) -> AdminResult<()> {
+    let database = data_dir.join(MNEMOPI_DATABASE);
+    if !database.exists() {
+        return Ok(());
+    }
+    let has_memory = database_has_scope_rows(&database, old_scope_keys)
+        .map_err(|error| format!("failed to read `{}`: {error}", database.display()))?;
+    if has_memory {
+        return Err(format!(
+            "cannot move `{old_root}`: its memory is in `{}`, and moving memory of the `mnemopi` backend is not supported yet, so the project would lose it; nothing was changed",
+            database.display()
+        ));
+    }
+    Ok(())
 }
 
 fn open_optional_memory_db_nofollow(memory_db: &Path) -> AdminResult<Option<LocalMemorySystem>> {

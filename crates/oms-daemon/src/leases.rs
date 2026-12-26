@@ -248,7 +248,10 @@ impl SessionLeaseService {
         }
     }
 
-    /// Renew TTL heartbeat for the active holder at the exact current `LeaseEpoch`.
+    /// Renew the lease of `engine_id` at the exact current `LeaseEpoch`.
+    ///
+    /// A lease that ran out, for example while the computer slept, can still be renewed as long as
+    /// nobody has claimed the session since, because a new claim always raises the epoch.
     pub fn heartbeat(
         &self,
         session_id: SessionId,
@@ -274,19 +277,13 @@ impl SessionLeaseService {
                 rec.lease_key, rec.freeze_tx_id
             )));
         }
-        if !rec.is_held_and_valid(now_unix_ms) {
-            return Err(DaemonError::StaleLeaseEpoch(format!(
-                "{} lease has expired or been released",
-                rec.lease_key
-            )));
-        }
         let holder_matches = rec
             .holder
             .as_ref()
             .is_some_and(|holder| holder.engine_id == engine_id);
         if !holder_matches || rec.lease_epoch != lease_epoch {
             return Err(DaemonError::StaleLeaseEpoch(format!(
-                "{} holder/epoch mismatch (expected epoch {}, got {})",
+                "{} was released or has another holder/epoch (expected epoch {}, got {})",
                 rec.lease_key,
                 rec.lease_epoch.as_u64(),
                 lease_epoch.as_u64()
@@ -593,5 +590,31 @@ mod tests {
         after.claim(session, holder(1, 2), 100, 1_010).unwrap();
         let stale = after.validate_mutation(session, EngineId::new(1), old.lease_epoch, 1_011);
         assert!(matches!(stale, Err(DaemonError::StaleLeaseEpoch(_))));
+    }
+
+    #[test]
+    fn a_holder_renews_its_expired_lease_until_somebody_else_claims_the_session() {
+        let service = SessionLeaseService::new();
+        let session = SessionId::new(1);
+        let engine = EngineId::new(1);
+        let lease = service.claim(session, holder(1, 1), 10, 100).unwrap();
+
+        // The computer slept for much longer than the lease lasts.
+        let renewed = service
+            .heartbeat(session, engine, lease.lease_epoch, 10, 5_000)
+            .unwrap();
+        assert_eq!(renewed.lease_epoch, lease.lease_epoch);
+        assert!(renewed.is_held_and_valid(5_009));
+
+        let other = service.claim(session, holder(2, 2), 10, 6_000).unwrap();
+        for now in [6_001, 9_000] {
+            let stale = service.heartbeat(session, engine, lease.lease_epoch, 10, now);
+            assert!(matches!(stale, Err(DaemonError::StaleLeaseEpoch(_))));
+        }
+        service
+            .release(session, EngineId::new(2), other.lease_epoch, 6_002)
+            .unwrap();
+        let released = service.heartbeat(session, EngineId::new(2), other.lease_epoch, 10, 6_003);
+        assert!(matches!(released, Err(DaemonError::StaleLeaseEpoch(_))));
     }
 }

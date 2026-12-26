@@ -26,6 +26,9 @@ const BUSY_PAUSE: Duration = Duration::from_millis(5);
 /// under this unscoped tag (content digest is an identifier, not ambient permission).
 pub const UNSCOPED_BLOB_SCOPE: &str = "unscoped";
 
+/// What [`context_blob_scope`] puts in front of a scope key.
+pub(crate) const CONTEXT_BLOB_SCOPE_PREFIX: &str = "scope:";
+
 /// Session move state gating fenced storage mutations (RFC-0001 §3.2, §4.4 Slot 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MoveState {
@@ -729,7 +732,7 @@ pub(crate) fn validate_session_uuid(raw: &str) -> Result<String, SdkError> {
 
 /// Canonical execution context scope key for scoped blobs & receipt authorization.
 pub fn context_blob_scope(scope: &ExecutionContextScope) -> String {
-    format!("scope:{}", scope.scope_key())
+    format!("{CONTEXT_BLOB_SCOPE_PREFIX}{}", scope.scope_key())
 }
 
 /// Build the canonical content-addressed [`BlobRef`] (`blob:sha256:<hex>`).

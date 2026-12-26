@@ -24,9 +24,11 @@ mod v3_projection;
 mod v4_export;
 mod v4_format;
 mod v4_import;
+mod v4_session_id;
 
 pub use error::JsonlMigrationError;
 pub use title_slot::{JSONL_V3_TITLE_SLOT_BYTES, format_v3_title_slot};
 pub use v3_import::V3ImportReport;
 pub use v4_format::{JSONL_V4_HEADER_TYPE, JSONL_V4_SCHEMA_VERSION};
 pub(crate) use v4_format::{ParsedV4Document, parse_and_validate_v4_with_external_blobs};
+pub(crate) use v4_import::UsedSessionId;

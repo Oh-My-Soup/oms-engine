@@ -432,7 +432,7 @@ fn api_kind_roundtrip_inference_base_url_validation_and_override_semantics() {
         CatalogApiKind::AzureOpenAi
     );
 
-    // 3. Base URL rejects userinfo, non-loopback http, and SSRF cloud metadata hosts.
+    // 3. Base URL rejects userinfo, plain http to public hosts, and SSRF cloud metadata hosts.
     for bad_url in [
         "https://user:secretpass@api.example.com/v1",
         "http://api.example.com/v1",
@@ -662,7 +662,7 @@ presets:
 }
 
 #[test]
-fn base_url_normalization_query_rejection_ssrf_ranges_and_debug_redaction() {
+fn base_url_normalization_ssrf_ranges_and_debug_redaction() {
     // 1. Uppercase scheme/host must normalize so official codex endpoint detection works.
     let uppercase_codex_yaml = r#"
 providers:
@@ -686,9 +686,8 @@ providers:
         oms_provider_openai::OpenAiApiKind::CodexResponses
     );
 
-    // 2. Query strings in baseUrl and extended IPv4/IPv6 SSRF ranges must fail closed.
+    // 2. Extended IPv4/IPv6 SSRF ranges must fail closed.
     for bad_url in [
-        "https://api.example.com/v1?api_key=sk-secret-query-9999",
         "https://0.1.2.3/v1",
         "https://0.127.0.0.1/v1",
         "https://[::169.254.169.254]/v1",
@@ -1310,5 +1309,120 @@ fn nat64_local_use_prefix_rejects_all_rfc6052_embedded_ipv4_layouts() {
             parsed.catalog_models().is_err(),
             "catalog_models must reject RFC 8215 NAT64 local-use URL `{bad_url}`"
         );
+    }
+}
+
+#[test]
+fn plain_http_reaches_private_networks_but_neither_public_nor_metadata_hosts() {
+    let load = |base_url: &str| {
+        let yaml = format!(
+            "providers:\n  own:\n    baseUrl: \"{base_url}\"\n    api: openai-completions\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: m1\n"
+        );
+        let listed = ModelCatalog::parse_yaml(None, &yaml)
+            .unwrap()
+            .catalog_models()
+            .is_ok();
+        let loaded = load_live_model_from_yaml_strs(None, &yaml, Some("own/m1"), None)
+            .map(|live| live.profile.endpoint_url);
+        assert_eq!(listed, loaded.is_ok(), "`{base_url}`");
+        loaded
+    };
+
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "10.0.0.5",
+        "172.16.4.2",
+        "192.168.1.20",
+        "[fd12:3456:789a::1]",
+        "[::ffff:192.168.1.20]",
+        "100.64.0.1",
+        "100.127.255.254",
+        "gpu-box",
+        "gpu-box.local",
+        "gpu-box.lan",
+        "gpu-box.home.arpa",
+        "gpu-box.tail1234.ts.net",
+        "host.docker.internal",
+    ] {
+        let endpoint = load(&format!("http://{host}:11434/v1"))
+            .unwrap_or_else(|error| panic!("`{host}` must load: {error}"));
+        assert!(
+            endpoint.ends_with(":11434/v1/chat/completions"),
+            "{endpoint}"
+        );
+    }
+
+    for host in [
+        "api.example.com",
+        "203.0.113.7",
+        "100.63.255.255",
+        "100.128.0.1",
+        "172.32.0.1",
+        "local.example.com",
+        "[2001:db8::1]",
+    ] {
+        assert!(load(&format!("http://{host}/v1")).is_err(), "`{host}`");
+    }
+
+    for host in [
+        "169.254.169.254",
+        "169.254.0.7",
+        "100.100.100.200",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.azure.internal",
+        "instance-data.ec2.internal",
+        "[fe80::1]",
+        "[fd00:ec2::254]",
+        "[::ffff:169.254.169.254]",
+        "0.0.0.0",
+    ] {
+        for scheme in ["http", "https"] {
+            let base_url = format!("{scheme}://{host}/v1");
+            assert!(load(&base_url).is_err(), "`{base_url}`");
+        }
+    }
+}
+
+#[test]
+fn a_query_in_a_base_url_stays_behind_the_endpoint_path() {
+    let yaml = r#"
+providers:
+  gateway:
+    baseUrl: "https://gateway.example.com/v1/responses?api-version=preview"
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+  root:
+    baseUrl: "https://root.example.com?api-version=preview"
+    api: openai-completions
+    apiKey: "sk-own-0123456789"
+    models:
+      - id: m1
+"#;
+    let entries = ModelCatalog::parse_yaml(None, yaml)
+        .unwrap()
+        .catalog_models()
+        .unwrap();
+    let gateway = entries
+        .iter()
+        .find(|entry| entry.provider_id == "gateway")
+        .unwrap();
+    assert_eq!(gateway.api_kind, CatalogApiKind::OpenAiResponses);
+
+    for (selector, endpoint) in [
+        (
+            "gateway/m1",
+            "https://gateway.example.com/v1/responses?api-version=preview",
+        ),
+        (
+            "root/m1",
+            "https://root.example.com/v1/chat/completions?api-version=preview",
+        ),
+    ] {
+        let loaded = load_live_model_from_yaml_strs(None, yaml, Some(selector), None).unwrap();
+        assert_eq!(loaded.profile.endpoint_url, endpoint);
     }
 }

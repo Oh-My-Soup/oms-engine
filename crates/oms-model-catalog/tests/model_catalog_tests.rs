@@ -953,21 +953,16 @@ fn retarget_endpoint_blocks_ssrf_plaintext_and_redacts_debug_and_errors() {
         "http://169.254.169.254/latest/meta-data",
         "https://169.254.169.254/latest/meta-data",
         "http://api.example.com/v1/chat/completions",
-        "https://api.example.com/v1?api_key=sk-leak-9999",
         "https://user:secretpass-9999@api.example.com/v1/chat/completions",
         "https://[64:ff9b:1:a9fe:a9:fe00:0101:0101]/v1",
     ] {
         let err = loaded
             .retarget_endpoint(forbidden)
-            .expect_err("retarget_endpoint must fail closed on unsafe or secret-bearing URL");
+            .expect_err("retarget_endpoint must fail closed on unsafe or credential-bearing URL");
         let err_msg = err.to_string();
         assert!(
             !err_msg.contains("secretpass-9999"),
             "error leaked userinfo password: {err_msg}"
-        );
-        assert!(
-            !err_msg.contains("sk-leak-9999"),
-            "error leaked query secret: {err_msg}"
         );
         assert_eq!(loaded.profile.endpoint_url, original_url);
     }
@@ -977,8 +972,12 @@ fn retarget_endpoint_blocks_ssrf_plaintext_and_redacts_debug_and_errors() {
         .retarget_endpoint("http://127.0.0.1:8080/v1/chat/completions")
         .expect("loopback http retarget allowed");
     loaded
-        .retarget_endpoint("https://api.example.com/v1/chat/completions")
+        .retarget_endpoint("https://api.example.com/v1/chat/completions?api-version=preview")
         .expect("remote https retarget allowed");
+    assert_eq!(
+        loaded.profile.endpoint_url,
+        "https://api.example.com/v1/chat/completions?api-version=preview"
+    );
 
     // Debug formatting of `ResolvedLiveModelProfile` redacts query strings and embedded userinfo.
     let mut dirty_profile = loaded.profile;

@@ -44,7 +44,8 @@ pub struct GarbageCollectOptions {
     pub dry_run: bool,
     /// When `true`, strip provider replay attachments (`replay_attachments`) and their
     /// unreferenced payload blobs from unleased `Active` sessions (bumping `lease_epoch` and
-    /// clearing `continuation_json`).
+    /// clearing `continuation_json`). Sessions that were used within `blob_grace_period_ms` are
+    /// left alone, because one that was opened without `oms-daemon` has no lease.
     pub strip_replay_payloads: bool,
     /// When `Some(days)` (`days >= 1`), permanently delete unpinned, unleased `Active` sessions
     /// whose `updated_at_unix_ms` is older than `days` days (no archive copy is retained).
@@ -109,6 +110,7 @@ impl SqliteSessionStore {
     ///   for active turns are never destroyed.
     /// - Bumps `lease_epoch` and `revision` and clears `continuation_json` whenever replay
     ///   attachments are stripped from a session (`R13`).
+    ///   Its `updated_at_unix_ms` stays, because maintenance is no use of the session.
     /// - When `options.dry_run` is `true`, computes exact counts/bytes inside a `BEGIN IMMEDIATE`
     ///   transaction and rolls it back so zero bytes are changed.
     pub fn garbage_collect_at(
@@ -197,9 +199,12 @@ impl SqliteSessionStore {
         // 3. Optional stripping of provider replay attachments on remaining unleased `Active` sessions.
         if options.strip_replay_payloads {
             for info in &sessions {
+                let was_used_recently = options.blob_grace_period_ms > 0
+                    && info.updated_at_unix_ms > blob_grace_cutoff_ms;
                 if protected_sessions.contains(&info.session_id)
                     || !info.move_state.permits_mutation()
                     || pruned_session_ids.contains(&info.session_id)
+                    || was_used_recently
                 {
                     continue;
                 }
@@ -295,8 +300,6 @@ impl SqliteSessionStore {
                 let mut updated_header = info.header.clone();
                 updated_header.lease_epoch = next_epoch;
                 updated_header.revision = next_rev;
-                updated_header.updated_at_unix_ms =
-                    now_unix_ms.max(updated_header.updated_at_unix_ms);
                 let header_json = serde_json::to_string(&updated_header).map_err(|error| {
                     SdkError::Internal(format!("failed to serialize SessionHeader: {error}"))
                 })?;

@@ -2,12 +2,13 @@
 //! empty-stop / stream-stall / thinking-loop recovery nudges, and integration with
 //! `oms_provider_support::{ThinkingLoopDetector, StreamMarkupHealer}` (`CS-37`).
 
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 use oms_contracts::{
     ApprovalSeverity, CanonicalMessage, CapabilitySpec, ContentBlock, EffectId,
-    EffectLifecycleState, EngineEvent, ExecutionOwner, MessageRole, ProviderFinishReason,
-    ProviderTurnResult, SchedulingClass, SpeculationClass, TokenUsage, TurnId,
+    EffectLifecycleState, EngineEvent, ExecutionOwner, JournalEntry, MessageRole,
+    ProviderFinishReason, ProviderTurnResult, SchedulingClass, SpeculationClass, TokenUsage,
+    TurnId,
 };
 use oms_provider_support::{
     stream_heal::{StreamHealConfig, StreamMarkupHealer},
@@ -401,8 +402,9 @@ impl SessionCoordinator {
     /// Cooperative-cancellable variant of [`Self::retry_last_turn`].
     ///
     /// - Reconciles any interrupted prior run first.
-    /// - Fails closed (`R13`) if the prior turn left any [`EffectLifecycleState::OutcomeUnknown`]
-    ///   entry or dispatched any non-idempotent (`SchedulingClass != Read`) host tool batch.
+    /// - Fails with [`RuntimeError::RetryRefused`] if a tool that is not a plain read may have run
+    ///   since the last user message (`R13`). A failed, cancelled or interrupted provider call
+    ///   does not block a retry.
     /// - Reuses an already-committed trailing `User` message when the prior turn failed before
     ///   committing an `Assistant` reply (never duplicating back-to-back `User` messages).
     pub async fn retry_last_turn_cancellable(
@@ -440,115 +442,17 @@ impl SessionCoordinator {
         }
         let last_user_prompt = parts.join("\n");
 
-        // Enforce R13 fail-closed safety: never blindly replay after a tool OutcomeUnknown,
-        // crash-recovered OutcomeUnknown, an unresolved post-delta / cancelled / stalled /
-        // disconnected / acknowledged provider OutcomeUnknown, or any tool batch that is not
-        // strictly proven read-only and non-effectful.
         let journal = self.store.load_journal(self.session_id).await?;
-        let mut resolved_provider_seq: BTreeMap<TurnId, u64> = BTreeMap::new();
-        for entry in &journal {
-            if entry.branch_id != self.branch_id || entry.turn_id < last_user_turn_id {
-                continue;
-            }
-            let kind = entry.payload_json.get("kind").and_then(Value::as_str);
-            let is_clean_completion = (kind == Some("provider_response_received")
-                && entry.state == EffectLifecycleState::Completed)
-                || (kind == Some("assistant_turn_recorded")
-                    && entry.state == EffectLifecycleState::Recorded);
-            if is_clean_completion {
-                resolved_provider_seq
-                    .entry(entry.turn_id)
-                    .and_modify(|max_seq| *max_seq = (*max_seq).max(entry.journal_seq))
-                    .or_insert(entry.journal_seq);
-            }
-        }
-
-        for entry in &journal {
-            if entry.branch_id != self.branch_id || entry.turn_id < last_user_turn_id {
-                continue;
-            }
-            if entry.state == EffectLifecycleState::OutcomeUnknown {
-                let kind = entry.payload_json.get("kind").and_then(Value::as_str);
-                if kind == Some("side_question_error") {
-                    continue;
-                }
-                let is_tool_effect = entry.logical_call_id.is_some();
-                let is_crash_recovered = kind == Some("crash_recovery_outcome_unknown");
-                if is_tool_effect || is_crash_recovered {
-                    return Err(RuntimeError::InvalidArgument(format!(
-                        "cannot retry_last_turn: prior turn {} contains an OutcomeUnknown effect (journal_seq {})",
-                        entry.turn_id.as_u64(),
-                        entry.journal_seq
-                    )));
-                }
-                if kind == Some("provider_turn_error") {
-                    // An earlier pre-delta recovery attempt (such as an acknowledged EmptyStop)
-                    // that was cleanly superseded by a later completed response on the same turn
-                    // must not block retrying the completed turn.
-                    let superseded_by_clean_response = resolved_provider_seq
-                        .get(&entry.turn_id)
-                        .is_some_and(|&completed_seq| completed_seq > entry.journal_seq);
-                    if superseded_by_clean_response {
-                        continue;
-                    }
-                    let safe_unacknowledged_rejection =
-                        entry.payload_json.get("acknowledged_at_unix_ms").is_none()
-                            && entry
-                                .payload_json
-                                .get("emitted_any_delta")
-                                .and_then(Value::as_bool)
-                                == Some(false)
-                            && entry.payload_json.get("cancelled").and_then(Value::as_bool)
-                                == Some(false)
-                            && entry
-                                .payload_json
-                                .get("stream_stalled")
-                                .and_then(Value::as_bool)
-                                == Some(false)
-                            && entry
-                                .payload_json
-                                .get("disconnected")
-                                .and_then(Value::as_bool)
-                                == Some(false);
-                    if !safe_unacknowledged_rejection {
-                        return Err(RuntimeError::InvalidArgument(format!(
-                            "cannot retry_last_turn: prior turn {} ended with an unresolved OutcomeUnknown provider error (journal_seq {})",
-                            entry.turn_id.as_u64(),
-                            entry.journal_seq
-                        )));
-                    }
-                } else {
-                    return Err(RuntimeError::InvalidArgument(format!(
-                        "cannot retry_last_turn: prior turn {} contains an OutcomeUnknown effect (journal_seq {})",
-                        entry.turn_id.as_u64(),
-                        entry.journal_seq
-                    )));
-                }
-            }
-            if entry.logical_call_id.is_some()
-                && matches!(
-                    entry.state,
-                    EffectLifecycleState::DispatchCommitted
-                        | EffectLifecycleState::Dispatched
-                        | EffectLifecycleState::Completed
-                        | EffectLifecycleState::Failed
-                )
-            {
-                let tool_name = entry.payload_json.get("tool_name").and_then(Value::as_str);
-                let args = entry.payload_json.get("arguments_json");
-                if !is_replay_safe_read_tool(&self.tools, tool_name, args) {
-                    return Err(RuntimeError::InvalidArgument(format!(
-                        "cannot retry_last_turn: prior turn {} dispatched non-idempotent or effectful tool `{}`",
-                        entry.turn_id.as_u64(),
-                        tool_name.unwrap_or("unknown")
-                    )));
-                }
-            }
+        if let Some(tool_name) = self.find_effectful_tool(&journal, last_user_turn_id) {
+            return Err(RuntimeError::RetryRefused {
+                reason: format!("tool `{tool_name}` may have changed something already"),
+                prompt: last_user_prompt,
+            });
         }
 
         // Only commit a fresh User message when the prior turn already produced a completed final
         // Assistant reply (without pending host tool calls). If the prior turn failed before a
-        // final reply — including after a Read tool batch or after leaving a Developer notice —
+        // final reply, including after a Read tool batch or after leaving a Developer notice,
         // reuse the existing User prompt instead of duplicating it.
         let tail = history
             .get(last_user_idx.saturating_add(1)..)
@@ -573,6 +477,37 @@ impl SessionCoordinator {
             cancel,
         )
         .await
+    }
+
+    /// The first tool since `first_turn` that may have run and is not a plain read.
+    ///
+    /// Entries without a call ID belong to provider calls. Whatever became of those, the tools
+    /// that they asked for have entries of their own, and each one is written before its tool
+    /// starts. A call that was refused, cancelled or failed before that has no such entry.
+    fn find_effectful_tool<'journal>(
+        &self,
+        journal: &'journal [JournalEntry],
+        first_turn: TurnId,
+    ) -> Option<&'journal str> {
+        journal
+            .iter()
+            .filter(|entry| entry.branch_id == self.branch_id && entry.turn_id >= first_turn)
+            .filter(|entry| entry.logical_call_id.is_some())
+            .filter(|entry| {
+                matches!(
+                    entry.state,
+                    EffectLifecycleState::DispatchCommitted
+                        | EffectLifecycleState::Dispatched
+                        | EffectLifecycleState::Completed
+                        | EffectLifecycleState::OutcomeUnknown
+                )
+            })
+            .find_map(|entry| {
+                let tool_name = entry.payload_json.get("tool_name").and_then(Value::as_str);
+                let arguments = entry.payload_json.get("arguments_json");
+                let is_plain_read = is_replay_safe_read_tool(&self.tools, tool_name, arguments);
+                (!is_plain_read).then(|| tool_name.unwrap_or("unknown"))
+            })
     }
 }
 
@@ -669,6 +604,7 @@ pub(super) fn runtime_error_code(err: &RuntimeError) -> &'static str {
         RuntimeError::MaxTurnsExceeded { .. } => "MAX_TURNS_EXCEEDED",
         RuntimeError::CrashInjected(_) => "CRASH_INJECTED",
         RuntimeError::Sdk(SdkError::TimedOut(_)) => "TIMED_OUT",
+        RuntimeError::RetryRefused { .. } => "RETRY_REFUSED",
         _ => "TURN_FAILED",
     }
 }

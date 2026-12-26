@@ -54,24 +54,29 @@ impl SqliteSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
-        let highest_used: i64 = tx
-            .query_row(
-                "SELECT MAX(
-                     COALESCE((SELECT MAX(session_id) FROM sessions), 0),
-                     COALESCE((SELECT MAX(session_id) FROM deleted_sessions), 0),
-                     COALESCE((SELECT MAX(session_id) FROM session_move_tx_history), 0)
-                 )",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_err)?;
-        let minimum = i64_to_u64(highest_used, "session_id")?
-            .checked_add(1)
-            .ok_or(SdkError::Contract(ContractError::IdOverflow(SESSION_ID)))?;
-        let id = allocate_tx(&tx, SESSION_ID, minimum)?;
+        let id = allocate_session_id_tx(&tx)?;
         tx.commit().map_err(sqlite_err)?;
-        Ok(SessionId::new(id))
+        Ok(id)
     }
+}
+
+/// Variant of [`SqliteSessionStore::allocate_session_id`] inside an active transaction.
+pub(crate) fn allocate_session_id_tx(tx: &Transaction<'_>) -> Result<SessionId, SdkError> {
+    let highest_used: i64 = tx
+        .query_row(
+            "SELECT MAX(
+                 COALESCE((SELECT MAX(session_id) FROM sessions), 0),
+                 COALESCE((SELECT MAX(session_id) FROM deleted_sessions), 0),
+                 COALESCE((SELECT MAX(session_id) FROM session_move_tx_history), 0)
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_err)?;
+    let minimum = i64_to_u64(highest_used, "session_id")?
+        .checked_add(1)
+        .ok_or(SdkError::Contract(ContractError::IdOverflow(SESSION_ID)))?;
+    allocate_tx(tx, SESSION_ID, minimum).map(SessionId::new)
 }
 
 /// Advance the monotonic `"session_id"` counter to at least `session_id + 1` inside an active

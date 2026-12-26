@@ -1,8 +1,10 @@
 //! Import of a JSONL v4 export into the store.
 
-use oms_contracts::{ContractError, EngineId, ExecutionContextScope, LeaseEpoch, SessionHeader};
+use oms_contracts::{
+    ContractError, EngineId, ExecutionContextScope, LeaseEpoch, SessionHeader, SessionId,
+};
 use oms_sdk::SdkError;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
     error::JsonlMigrationError,
@@ -19,11 +21,25 @@ use crate::{
         insert_receipt_row_tx, insert_reset_boundary_row_tx, insert_retention_row_tx,
     },
     store::{
-        SqliteSessionStore, advance_id_counters_tx, ensure_session_not_deleted_tx,
-        insert_replay_attachment_tx, insert_session_note_strict_tx, persist_verified_blob_tx,
-        validate_id_counters, verify_blob_persisted_tx,
+        SqliteSessionStore, advance_id_counters_tx, allocate_session_id_tx,
+        ensure_session_not_deleted_tx, insert_replay_attachment_tx, insert_session_note_strict_tx,
+        persist_verified_blob_tx, validate_id_counters, verify_blob_persisted_tx,
     },
 };
+
+/// What to do with an imported session whose ID this database has used already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsedSessionId {
+    Refuse,
+    /// Session IDs count up in each database, so sessions of two computers often have the same.
+    Replace,
+}
+
+/// The session as it is stored now.
+pub(crate) struct ImportedSession {
+    pub(crate) header: SessionHeader,
+    pub(crate) session_uuid: String,
+}
 
 impl SqliteSessionStore {
     /// Atomically validate and import a versioned OMS v2 **JSONL v4** export into this store
@@ -39,7 +55,15 @@ impl SqliteSessionStore {
         lease_epoch: LeaseEpoch,
     ) -> Result<SessionHeader, SdkError> {
         let parsed = parse_and_validate_v4(jsonl_v4)?;
-        self.import_parsed_v4(parsed, writer_id, lease_epoch, None, None)
+        self.import_parsed_v4(
+            parsed,
+            writer_id,
+            lease_epoch,
+            None,
+            None,
+            UsedSessionId::Refuse,
+        )
+        .map(|imported| imported.header)
     }
 
     /// Atomically import an already-validated [`ParsedV4Document`] in a single `BEGIN IMMEDIATE`
@@ -53,7 +77,8 @@ impl SqliteSessionStore {
         lease_epoch: LeaseEpoch,
         session_uuid_override: Option<&str>,
         target_scope_override: Option<ExecutionContextScope>,
-    ) -> Result<SessionHeader, SdkError> {
+        used_session_id: UsedSessionId,
+    ) -> Result<ImportedSession, SdkError> {
         if writer_id.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
                 "writer_id",
@@ -65,28 +90,47 @@ impl SqliteSessionStore {
             )));
         }
 
-        let mut header = parsed.envelope.header;
-        if header.session_id.as_u64() == 0 {
+        if parsed.envelope.header.session_id.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
                 "session_id",
             )));
         }
-        if header.active_branch_id.as_u64() == 0 {
+        if parsed.envelope.header.active_branch_id.as_u64() == 0 {
             return Err(SdkError::Contract(ContractError::ZeroIdentifier(
                 "active_branch_id",
             )));
         }
+
+        // Commit everything atomically inside a single `BEGIN IMMEDIATE` transaction.
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_err)?;
+
+        let imported_id = parsed.envelope.header.session_id;
+        let mut session_uuid = match (session_uuid_override, parsed.envelope.session_uuid.take()) {
+            (Some(raw_uuid), _) => validate_session_uuid(raw_uuid)?,
+            (None, Some(own_uuid)) => own_uuid,
+            (None, None) => deterministic_session_uuid(imported_id),
+        };
+        if used_session_id == UsedSessionId::Replace && is_session_id_used_tx(&tx, imported_id)? {
+            refuse_known_session_tx(
+                &tx,
+                &session_uuid,
+                parsed.envelope.header.created_at_unix_ms,
+            )?;
+            let new_id = allocate_session_id_tx(&tx)?;
+            // A UUID that was made from the old ID can belong to the session that has it here.
+            if session_uuid == deterministic_session_uuid(imported_id) {
+                session_uuid = deterministic_session_uuid(new_id);
+            }
+            parsed.reassign_session_id(new_id)?;
+        }
+
+        let mut header = parsed.envelope.header;
         header.lease_holder = writer_id;
         header.lease_epoch = lease_epoch;
-
         let session_id = header.session_id;
-        let session_uuid = match session_uuid_override {
-            Some(raw_uuid) => validate_session_uuid(raw_uuid)?,
-            None => parsed
-                .envelope
-                .session_uuid
-                .unwrap_or_else(|| deterministic_session_uuid(session_id)),
-        };
 
         let original_context_scope = header.context_scope.clone();
         let original_ctx_blob_scope = context_blob_scope(&original_context_scope);
@@ -133,12 +177,6 @@ impl SqliteSessionStore {
 
         let sess_scope = session_blob_scope(session_id);
         let ctx_scope = context_blob_scope(&header.context_scope);
-
-        // Commit everything atomically inside a single `BEGIN IMMEDIATE` transaction.
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sqlite_err)?;
 
         let exists: Option<i64> = tx
             .query_row(
@@ -276,6 +314,47 @@ impl SqliteSessionStore {
         }
 
         tx.commit().map_err(sqlite_err)?;
-        Ok(header)
+        Ok(ImportedSession {
+            header,
+            session_uuid,
+        })
+    }
+}
+
+fn is_session_id_used_tx(tx: &Transaction<'_>, session_id: SessionId) -> Result<bool, SdkError> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE session_id = ?1)
+             OR EXISTS (SELECT 1 FROM deleted_sessions WHERE session_id = ?1)",
+        params![u64_to_i64(session_id.as_u64(), "session_id")?],
+        |row| row.get(0),
+    )
+    .map_err(sqlite_err)
+}
+
+/// Fail if this database still has the very session that is imported, and not only another one with
+/// the same ID. Sessions of two databases can share their UUID too, but not the creation time.
+fn refuse_known_session_tx(
+    tx: &Transaction<'_>,
+    session_uuid: &str,
+    created_at_unix_ms: u64,
+) -> Result<(), SdkError> {
+    let known: Option<i64> = tx
+        .query_row(
+            "SELECT session_id FROM sessions
+             WHERE session_uuid = ?1
+               AND json_extract(header_json, '$.created_at_unix_ms') = ?2",
+            params![
+                session_uuid,
+                u64_to_i64(created_at_unix_ms, "created_at_unix_ms")?
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    match known {
+        Some(session_id) => Err(SdkError::FenceConflict(format!(
+            "this session already exists here as session {session_id}"
+        ))),
+        None => Ok(()),
     }
 }

@@ -239,6 +239,57 @@ async fn admin_gc_project_move_pack_unpack_and_lease_inspection_succeed_end_to_e
 }
 
 #[test]
+fn a_project_with_mnemopi_memory_is_not_moved() {
+    let root = TestTempDir::new("oms-admin-mnemopi-mv");
+    let data_dir = root.path().join("data");
+    let old_proj = root.path().join("project-old");
+    let new_proj = root.path().join("project-new");
+    for dir in [&data_dir, &old_proj] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let scope_of = |raw_root: &std::path::Path| {
+        let label = canonicalize_project_root(raw_root.to_str().unwrap()).unwrap();
+        ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(label.as_bytes()),
+            label: Some(label),
+        }
+    };
+    // Both backends mark their rows with the same scope key, so a local database can stand in.
+    let mnemopi = LocalMemorySystem::open(data_dir.join("mnemopi.sqlite")).unwrap();
+    let unrelated = scope_of(&root.path().join("project-other"));
+    mnemopi
+        .add_note(&unrelated, "other", "belongs to another project")
+        .unwrap();
+
+    // Memory below the project counts too, if a session was opened there.
+    let nested = scope_of(&old_proj.join("nested"));
+    mnemopi
+        .add_note(&nested, "layout", "crates below nested")
+        .unwrap();
+    let store = SqliteSessionStore::open(data_dir.join("sessions.sqlite")).unwrap();
+    store
+        .create_session(
+            create_test_header(1, &nested),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+
+    for virtual_only in [false, true] {
+        let refusal =
+            move_project(&data_dir, &old_proj, &new_proj, virtual_only, true).unwrap_err();
+        assert!(refusal.contains("mnemopi.sqlite"), "{refusal}");
+        assert!(old_proj.is_dir() && !new_proj.exists());
+        let lease = store.inspect_session_lease(SessionId::new(1)).unwrap();
+        assert_eq!(lease.unwrap().lease_epoch, LeaseEpoch::initial());
+    }
+
+    mnemopi.delete_note(&nested, "layout").unwrap();
+    move_project(&data_dir, &old_proj, &new_proj, false, true).unwrap();
+    assert!(new_proj.is_dir() && !old_proj.exists());
+}
+
+#[test]
 fn build_operational_profile_emits_signed_manifest_and_preserves_signing_and_path_metadata_in_json()
 {
     use oms_admin::build_commands::{

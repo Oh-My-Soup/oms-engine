@@ -2,13 +2,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use oms_contracts::{ContentDigest, ExecutionContextScope};
 use oms_sdk::SdkError;
 use oms_security_runtime::project_scope::{canonicalize_project_root, relocate_context_scope};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use super::{
     LocalMemorySystem, database::sqlite_err, deletion::load_recorded_output_dirs_tx,
@@ -32,6 +34,7 @@ impl LocalMemorySystem {
     /// - Never downgrades `scope_erasures` or `deleted_scopes` tombstones (preserves `MAX`).
     /// - Rebuilds `memory_note_index` for affected target scopes and prunes orphaned blobs on
     ///   target collisions.
+    /// - If both projects have a note under the same key, keeps the one that was updated last.
     pub fn move_project_scope(&self, old_root: &str, new_root: &str) -> Result<usize, SdkError> {
         self.move_project_scope_with_known_scopes(old_root, new_root, &[])
     }
@@ -239,9 +242,10 @@ impl LocalMemorySystem {
             // Phase 2: Merge all `stage_key` rows into final `new_key`s safely on collision.
             let mut affected_target_scopes: BTreeSet<String> = BTreeSet::new();
             for (_, stage_key, new_key, new_json) in &staged {
+                keep_newer_notes_tx(&tx, stage_key, new_key)?;
                 let notes_merged = tx
                     .execute(
-                        "UPDATE OR REPLACE memory_notes
+                        "UPDATE memory_notes
                          SET scope_key = ?1, scope_json = ?2
                          WHERE scope_key = ?3",
                         params![new_key, new_json, stage_key],
@@ -396,6 +400,75 @@ impl LocalMemorySystem {
 
         Ok(relocated_count)
     }
+}
+
+/// Whether the SQLite database of another memory backend has rows for one of `scope_keys`.
+///
+/// [`LocalMemorySystem::move_project_scope`] only knows its own tables. Every backend stores
+/// [`scope_key`] in a column of that name, so this finds memory that a move would leave behind.
+pub fn database_has_scope_rows(path: &Path, scope_keys: &[String]) -> Result<bool, SdkError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sqlite_err)?;
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT tables.name FROM sqlite_schema AS tables
+             JOIN pragma_table_info(tables.name) AS columns ON columns.name = 'scope_key'
+             WHERE tables.type = 'table'",
+        )
+        .map_err(sqlite_err)?
+        .query_map([], |row| row.get(0))
+        .map_err(sqlite_err)?
+        .collect::<Result<_, _>>()
+        .map_err(sqlite_err)?;
+
+    for table in tables {
+        let quoted = table.replace('"', "\"\"");
+        let mut has_rows = conn
+            .prepare(&format!(
+                "SELECT EXISTS (SELECT 1 FROM \"{quoted}\" WHERE scope_key = ?1)"
+            ))
+            .map_err(sqlite_err)?;
+        for key in scope_keys {
+            if has_rows
+                .query_row(params![key], |row| row.get(0))
+                .map_err(sqlite_err)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Of two notes with the same key in `moved_scope` and `target_scope`, delete the older one. If
+/// both have the same age, the target keeps its own.
+fn keep_newer_notes_tx(
+    tx: &Transaction<'_>,
+    moved_scope: &str,
+    target_scope: &str,
+) -> Result<(), SdkError> {
+    tx.execute(
+        "DELETE FROM memory_notes
+         WHERE scope_key = ?2 AND EXISTS (
+             SELECT 1 FROM memory_notes AS moved
+             WHERE moved.scope_key = ?1
+               AND moved.note_key = memory_notes.note_key
+               AND moved.updated_at > memory_notes.updated_at
+         )",
+        params![moved_scope, target_scope],
+    )
+    .map_err(sqlite_err)?;
+    tx.execute(
+        "DELETE FROM memory_notes
+         WHERE scope_key = ?1
+           AND note_key IN (SELECT note_key FROM memory_notes WHERE scope_key = ?2)",
+        params![moved_scope, target_scope],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
 }
 
 fn try_register_relocated_scope(

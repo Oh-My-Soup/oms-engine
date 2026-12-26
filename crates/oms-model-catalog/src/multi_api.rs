@@ -85,7 +85,12 @@ impl CatalogApiKind {
         }
 
         if let Some(url) = base_url {
-            let trimmed = url.trim().trim_end_matches('/');
+            let path_end = url.find(['?', '#']).unwrap_or(url.len());
+            let trimmed = url
+                .get(..path_end)
+                .unwrap_or(url)
+                .trim()
+                .trim_end_matches('/');
             if is_official_codex_endpoint(trimmed)
                 || trimmed.ends_with("/codex/responses")
                 || trimmed.ends_with("/codex")
@@ -167,9 +172,8 @@ impl fmt::Debug for CustomCatalogEntry {
 /// Validate a catalog `baseUrl` or endpoint override fail-closed (`CS-34`, `CS-54`):
 /// - Must parse as a valid absolute URL with a host and no fragment.
 /// - Must NOT embed userinfo (`username`/`password`).
-/// - Must NOT contain a query string.
-/// - Must use `https://`, except `http://` is permitted strictly for loopback hosts
-///   (`localhost`, `127.0.0.0/8`, `::1`).
+/// - Must use `https://`, except `http://` is permitted for hosts of this computer or a private
+///   network, where servers often have no certificate.
 /// - Must NOT target link-local, unspecified, multicast, broadcast, or cloud-metadata SSRF hosts.
 pub fn validate_catalog_base_url(provider_id: &str, raw_url: &str) -> Result<String, CatalogError> {
     let trimmed = raw_url.trim();
@@ -187,11 +191,6 @@ pub fn validate_catalog_base_url(provider_id: &str, raw_url: &str) -> Result<Str
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(CatalogError::InvalidArgument(format!(
             "provider `{provider_id}` baseUrl must not contain embedded credentials"
-        )));
-    }
-    if parsed.query().is_some() {
-        return Err(CatalogError::InvalidArgument(format!(
-            "provider `{provider_id}` baseUrl must not contain a query string"
         )));
     }
     if parsed.fragment().is_some() {
@@ -215,9 +214,9 @@ pub fn validate_catalog_base_url(provider_id: &str, raw_url: &str) -> Result<Str
     match parsed.scheme() {
         "https" => {}
         "http" => {
-            if !is_loopback_host(&host) {
+            if !is_private_network_host(&host) {
                 return Err(CatalogError::PolicyDenied(format!(
-                    "provider `{provider_id}` baseUrl must start with `https://` for non-loopback hosts"
+                    "provider `{provider_id}` baseUrl must start with `https://` for hosts outside of private networks"
                 )));
             }
         }
@@ -251,6 +250,40 @@ fn is_loopback_host(host: &Host<&str>) -> bool {
             ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
         }
     }
+}
+
+/// Whether `host` belongs to this computer or to a private network.
+fn is_private_network_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Domain(domain) => is_private_network_name(domain),
+        Host::Ipv4(ip) => is_private_network_ipv4(*ip),
+        Host::Ipv6(ip) => {
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.to_ipv4_mapped().is_some_and(is_private_network_ipv4)
+        }
+    }
+}
+
+const fn is_private_network_ipv4(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    // 100.64.0.0/10 is shared address space, from which Tailscale numbers its hosts.
+    ip.is_loopback() || ip.is_private() || (first == 100 && second & 0xc0 == 64)
+}
+
+/// A name without a dot is only known to the local resolver. `.ts.net` names belong to Tailscale
+/// networks, and the other suffixes are reserved or in common use for local networks.
+fn is_private_network_name(domain: &str) -> bool {
+    const PRIVATE_SUFFIXES: [&str; 6] = [
+        ".home.arpa",
+        ".internal",
+        ".lan",
+        ".local",
+        ".localhost",
+        ".ts.net",
+    ];
+    let name = domain.trim_end_matches('.').to_ascii_lowercase();
+    !name.contains('.') || PRIVATE_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
 fn is_forbidden_ssrf_host(host: &Host<&str>) -> bool {

@@ -27,6 +27,7 @@ use oms_contracts::{
 };
 use oms_platform_user::private;
 use oms_sdk::{MemorySystem, SdkError};
+pub use project_move::database_has_scope_rows;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -96,15 +97,16 @@ impl LocalMemorySystem {
 
     /// Open a file-backed `LocalMemorySystem` with an explicit [`ModuleIdentity`] and [`TrustClass`].
     ///
-    /// Only this user can open the database file, and symlinked paths or parent directories are
-    /// refused fail-closed with [`SdkError::CapabilityDenied`].
+    /// Only this user can open the database file, and a link in its place or in the place of a
+    /// sidecar file is refused. The directories above it can be links: `/home` is one on some
+    /// systems, and a Windows profile can be a junction.
     pub fn open_with_identity(
         path: impl AsRef<Path>,
         identity: ModuleIdentity,
         trust_class: TrustClass,
     ) -> Result<Self, SdkError> {
         let path = path.as_ref();
-        ensure_non_symlink_parent_dir(path)?;
+        create_missing_parent_dir(path)?;
         prepare_private_sqlite_file(path)?;
 
         let conn = Connection::open_with_flags(
@@ -527,76 +529,19 @@ pub fn scope_key(scope: &ExecutionContextScope) -> String {
     scope.scope_key()
 }
 
-/// Reject symlinked parent directories (including trailing `/` or `/.` segments on POSIX) even
-/// when `parent.is_dir()` would follow the symlink, and create missing private parent directories.
-fn ensure_non_symlink_parent_dir(path: &Path) -> Result<(), SdkError> {
+fn create_missing_parent_dir(path: &Path) -> Result<(), SdkError> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    if parent.as_os_str().is_empty() {
+    if parent.as_os_str().is_empty() || parent.is_dir() {
         return Ok(());
     }
-    let inspect_parent: PathBuf = parent.components().collect();
-    if inspect_parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-
-    // Walk every existing path prefix unconditionally (skipping macOS `/tmp`, `/var`, `/etc`
-    // system symlinks) so neither direct symlinked parents nor nested existing/missing
-    // subdirectories under a symlinked ancestor can bypass refusal.
-    let mut prefix = PathBuf::new();
-    for component in inspect_parent.components() {
-        prefix.push(component.as_os_str());
-        if matches!(
-            component,
-            std::path::Component::RootDir | std::path::Component::Prefix(_)
-        ) {
-            continue;
-        }
-        #[cfg(target_os = "macos")]
-        if matches!(prefix.to_str(), Some("/tmp" | "/var" | "/etc")) {
-            continue;
-        }
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || std::fs::read_link(&prefix).is_ok() {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "refusing SQLite database inside symlinked ancestor directory `{}`",
-                        prefix.display()
-                    )));
-                }
-                if !meta.is_dir() {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "SQLite database ancestor `{}` is not a directory",
-                        prefix.display()
-                    )));
-                }
-            }
-            Err(anc_err) if anc_err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(anc_err) => {
-                return Err(SdkError::Internal(format!(
-                    "failed to stat ancestor directory `{}`: {anc_err}",
-                    prefix.display()
-                )));
-            }
-        }
-    }
-
-    match std::fs::symlink_metadata(&inspect_parent) {
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            private::create_dir_all(&inspect_parent).map_err(|create_err| {
-                SdkError::Internal(format!(
-                    "failed to create parent directory `{}`: {create_err}",
-                    parent.display()
-                ))
-            })
-        }
-        Err(error) => Err(SdkError::Internal(format!(
-            "failed to stat parent directory `{}`: {error}",
+    private::create_dir_all(parent).map_err(|error| {
+        SdkError::Internal(format!(
+            "failed to create parent directory `{}`: {error}",
             parent.display()
-        ))),
-    }
+        ))
+    })
 }
 
 pub(super) fn load_notes_conn(

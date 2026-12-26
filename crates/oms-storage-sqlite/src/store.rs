@@ -50,6 +50,7 @@ mod transfer;
 
 pub use blobs::BlobCollection;
 pub(crate) use blobs::{persist_verified_blob_tx, verify_blob_persisted_tx};
+pub(crate) use branch_copy::copied_injection_id;
 pub use branches::BranchMetadata;
 pub use checkpoints::StoredCheckpoint;
 pub(crate) use database_file::{harden_sqlite_db_files, prepare_private_sqlite_path};
@@ -85,6 +86,7 @@ pub(crate) use session_management::{
 pub(crate) use session_notes::{insert_session_note_strict_tx, load_session_notes_conn};
 pub use session_refs::{SessionRefCandidate, SessionRefError};
 pub use session_summaries::{BranchSummary, SessionSummary};
+pub(crate) use store_counters::allocate_session_id_tx;
 pub use transfer::{
     MAX_ARCHIVE_COMPRESSED_BYTES, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_MEMBER_BYTES,
     MAX_ARCHIVE_UNCOMPRESSED_BYTES, SESSION_ARCHIVE_VERSION, SessionArchiveManifest,

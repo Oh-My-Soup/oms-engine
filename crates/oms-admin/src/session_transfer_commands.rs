@@ -98,6 +98,10 @@ pub fn unpack_session(
             report.session_id
         ))?;
         print_line(format_args!(
+            "  archived_session_id : {}",
+            report.archived_session_id
+        ))?;
+        print_line(format_args!(
             "  session_uuid        : {}",
             report.session_uuid
         ))?;

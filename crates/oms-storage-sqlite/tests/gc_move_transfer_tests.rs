@@ -45,19 +45,20 @@ impl Drop for TestTempDir {
 
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use oms_contracts::{
-    BranchId, CanonicalMessage, ContentBlock, ContentDigest, EffectLifecycleState, EngineId,
-    ExecutionContextScope, JournalEntry, LeaseEpoch, MAX_SESSION_NOTES, MessageRole, ModuleId,
-    ProviderAccountAffinity, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
-    SESSION_SCHEMA_VERSION, SessionHeader, SessionId, SessionNote, SessionNoteId, StorageFence,
-    TurnId,
+    ArtifactDigest, BranchId, CanonicalMessage, ContentBlock, ContentDigest, DeliveryState,
+    EffectLifecycleState, EngineId, ExecutionContextScope, IdempotencyKey, InjectionReceipt,
+    JournalEntry, LeaseEpoch, MAX_SESSION_NOTES, MessageRole, ModuleId, PromptRegion,
+    ProviderAccountAffinity, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, RetentionRecord,
+    RetentionStatus, SESSION_SCHEMA_VERSION, SessionHeader, SessionId, SessionNote, SessionNoteId,
+    StorageFence, TurnId,
 };
 use oms_move_kernel::{MoveTxId, NodeId};
 use oms_sdk::{SdkError, SessionStore};
 use oms_storage_sqlite::{
     DEFAULT_BLOB_GRACE_PERIOD_MS, GarbageCollectOptions, MoveState, SessionArchiveManifest,
-    SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator, context_blob_scope,
-    execute_two_phase_session_move, prepare_dest_move_in, prepare_source_move_out,
-    session_blob_scope,
+    SessionMoveError, SqliteSessionStore, TwoPhaseMoveCoordinator, blob_ref_for_digest,
+    context_blob_scope, execute_two_phase_session_move, prepare_dest_move_in,
+    prepare_source_move_out, session_blob_scope,
 };
 use semver::Version;
 use tar::{Archive, Builder, EntryType, Header};
@@ -207,11 +208,11 @@ async fn gc_dry_run_and_apply_honor_grace_period_leases_epoch_bump_and_cleanup()
             })
             .unwrap();
 
-        // Within the 24h default grace period, the freshly staged orphan blob on sid_active MUST
-        // NOT be destroyed!
+        // Within the 24h default grace period, neither the freshly staged orphan blob nor the
+        // replay payload of sid_active may go: a turn can run there without any daemon lease.
         let within_grace_opts = GarbageCollectOptions {
             dry_run: false,
-            strip_replay_payloads: false,
+            strip_replay_payloads: true,
             delete_older_than_days: None,
             checkpoint_wal: false,
             blob_grace_period_ms: DEFAULT_BLOB_GRACE_PERIOD_MS,
@@ -221,6 +222,9 @@ async fn gc_dry_run_and_apply_honor_grace_period_leases_epoch_bump_and_cleanup()
             .garbage_collect_at(&within_grace_opts, now_ms)
             .unwrap();
         assert_eq!(within_grace_report.unreferenced_blobs_removed, 0);
+        assert_eq!(within_grace_report.stripped_replay_attachments, 0);
+        let untouched_active = store.inspect_session_lease(sid_active).unwrap().unwrap();
+        assert_eq!(untouched_active.lease_epoch, LeaseEpoch::initial());
         assert!(
             store
                 .load_blob_scoped(&orphan_ref, &session_blob_scope(sid_active))
@@ -229,7 +233,7 @@ async fn gc_dry_run_and_apply_honor_grace_period_leases_epoch_bump_and_cleanup()
         );
 
         // Now advance past the 24h grace period and mark sid_cold_leased as daemon-leased.
-        let after_grace_ms = now_ms + DEFAULT_BLOB_GRACE_PERIOD_MS + 1_000;
+        let after_grace_ms = now_ms + DEFAULT_BLOB_GRACE_PERIOD_MS + 60_000;
         let mut leased_set = BTreeSet::new();
         leased_set.insert(sid_cold_leased);
 
@@ -278,6 +282,10 @@ async fn gc_dry_run_and_apply_honor_grace_period_leases_epoch_bump_and_cleanup()
         assert!(
             updated_active.lease_epoch.as_u64() > LeaseEpoch::initial().as_u64(),
             "stripping replay attachments must bump lease_epoch"
+        );
+        assert_eq!(
+            updated_active.updated_at_unix_ms, untouched_active.updated_at_unix_ms,
+            "maintenance must not make a session look recently used"
         );
 
         // Cold unpinned session and its branch-scoped blob were cleaned up; pinned AND leased
@@ -423,6 +431,10 @@ async fn move_project_scope_bumps_lease_epoch_handles_nested_moves_and_blocks_fr
     // Both relocated sessions must have bumped lease_epoch (R13).
     assert!(h1.lease_epoch.as_u64() > LeaseEpoch::initial().as_u64());
     assert!(h2.lease_epoch.as_u64() > LeaseEpoch::initial().as_u64());
+    assert_eq!(
+        h2.updated_at_unix_ms, 10_000,
+        "a move is no use of a session"
+    );
 
     // b1 lives under expected_s1 ONLY (not double-moved into expected_s2), b2 lives under expected_s2.
     assert_eq!(
@@ -1614,4 +1626,193 @@ async fn garbage_collect_delete_records_tombstone_preserves_move_history_and_blo
         Err(SessionMoveError::Storage(SdkError::FenceConflict(_)))
     ));
     assert!(dest.load_header(local_cold_sid).await.unwrap().is_none());
+}
+
+/// A store whose session 5 has a message with `text`, and one of each record that is numbered by
+/// the session ID or by an ID made from it.
+async fn store_with_session_5(text: &str, created_at_unix_ms: u64) -> SqliteSessionStore {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let (session_id, branch_id) = (SessionId::new(5), BranchId::initial());
+    let scope = ExecutionContextScope::Session {
+        session_id,
+        branch_id,
+    };
+    store
+        .create_session(
+            make_header(5, scope.clone(), created_at_unix_ms),
+            EngineId::new(1),
+            LeaseEpoch::initial(),
+        )
+        .unwrap();
+    let mut fence = StorageFence {
+        session_id,
+        branch_id,
+        writer_id: EngineId::new(1),
+        expected_rev: 0,
+        expected_lease_epoch: LeaseEpoch::initial(),
+    };
+
+    let instruction = b"stay in plan mode";
+    let digest = ContentDigest::sha256_of(instruction);
+    let receipt = InjectionReceipt {
+        injection_id: "inj:s5:b1:0123".to_owned(),
+        module_digest: ArtifactDigest::sha256_of(b"mode-gate"),
+        config_digest: ContentDigest::sha256_of(b"config"),
+        renderer_version: Version::new(0, 1, 0),
+        placement: PromptRegion::SessionStartMemory,
+        ordering_key: "01:mode-gate".to_owned(),
+        rendered_content_ref: blob_ref_for_digest(&digest).unwrap(),
+        rendered_content_digest: digest,
+        visibility_scope: scope,
+        delivery_state: DeliveryState::Frozen,
+        delivered_at_unix_ms: None,
+    };
+    fence.expected_rev = store
+        .store_frozen_receipt(&fence, &receipt, instruction)
+        .unwrap();
+    let (submitted_rev, _) = store
+        .transition_injection_receipt(
+            &fence,
+            &receipt.injection_id,
+            DeliveryState::Submitted,
+            None,
+        )
+        .unwrap();
+    fence.expected_rev = submitted_rev;
+    let (acknowledged_rev, acknowledged) = store
+        .transition_injection_receipt(
+            &fence,
+            &receipt.injection_id,
+            DeliveryState::Acknowledged,
+            Some(created_at_unix_ms),
+        )
+        .unwrap();
+    fence.expected_rev = acknowledged_rev;
+
+    let payload_ref = store
+        .store_blob_scoped(
+            &session_blob_scope(session_id),
+            &ContentDigest::sha256_of(text.as_bytes()),
+            text.as_bytes(),
+        )
+        .unwrap();
+    let message = CanonicalMessage {
+        entry_id: 1,
+        parent_entry_id: None,
+        turn_id: TurnId::initial(),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        created_at_unix_ms,
+        injection_receipts: vec![acknowledged],
+    };
+    let journal_payload = serde_json::json!({
+        "kind": "user_message",
+        "middleware_injection_ids": [receipt.injection_id],
+    });
+    let journal_entry = JournalEntry {
+        journal_seq: 1,
+        session_id,
+        branch_id,
+        turn_id: TurnId::initial(),
+        effect_id: None,
+        logical_call_id: None,
+        state: EffectLifecycleState::Recorded,
+        payload_digest: ContentDigest::sha256_of(journal_payload.to_string().as_bytes()),
+        payload_json: journal_payload,
+        recorded_at_unix_ms: created_at_unix_ms,
+    };
+    let retention = RetentionRecord {
+        idempotency_key: IdempotencyKey::new("ret:5:1:1:oms-memory-local").unwrap(),
+        exchange_entry_id: 1,
+        module_id: ModuleId::new("oms-memory-local").unwrap(),
+        session_id,
+        branch_id,
+        status: RetentionStatus::RetentionRequested,
+        payload_ref,
+        created_at_unix_ms,
+        acknowledged_at_unix_ms: None,
+    };
+    fence.expected_rev = store
+        .commit_exchange_atomic(&fence, message, journal_entry, vec![retention])
+        .await
+        .unwrap();
+    store.create_checkpoint(&fence, "start", 1).unwrap();
+    store
+}
+
+#[tokio::test]
+async fn an_archive_whose_session_id_is_used_here_unpacks_under_a_new_one() {
+    let branch_id = BranchId::initial();
+    let local = store_with_session_5("local work", 1_000).await;
+    let remote = store_with_session_5("remote work", 2_000).await;
+    let taken_id = SessionId::new(5);
+    let local_before = local.export_jsonl_v4(taken_id).unwrap();
+    let unpack = |archive: &[u8]| {
+        local.unpack_session_archive(archive, EngineId::new(9), LeaseEpoch::initial(), None)
+    };
+
+    let (remote_archive, _) = remote.pack_session_archive(taken_id).unwrap();
+    let report = unpack(&remote_archive).unwrap();
+    let new_id = report.session_id;
+    assert_eq!(report.archived_session_id, taken_id);
+    assert_ne!(new_id, taken_id);
+    assert_eq!(local.export_jsonl_v4(taken_id).unwrap(), local_before);
+
+    let new_scope = ExecutionContextScope::Session {
+        session_id: new_id,
+        branch_id,
+    };
+    let new_header = local.load_header(new_id).await.unwrap().unwrap();
+    assert_eq!(new_header.context_scope, new_scope);
+    assert_ne!(
+        local.session_uuid(&taken_id).unwrap(),
+        local.session_uuid(&new_id).unwrap()
+    );
+
+    let transcript = local.load_transcript(new_id, branch_id).await.unwrap();
+    assert_eq!(
+        transcript[0].content,
+        vec![ContentBlock::Text {
+            text: "remote work".to_owned()
+        }]
+    );
+    let receipts = local.load_adopted_receipts(new_id, branch_id).unwrap();
+    assert_eq!(receipts.len(), 1);
+    let injection_id = &receipts[0].injection_id;
+    assert_eq!(receipts[0].visibility_scope, new_scope);
+    assert_eq!(transcript[0].injection_receipts[0], receipts[0]);
+    assert_eq!(
+        local.load_receipt_content(injection_id, new_id).unwrap(),
+        b"stay in plan mode"
+    );
+    let journal = local.load_journal(new_id).await.unwrap();
+    assert_eq!(
+        journal[0].payload_json["middleware_injection_ids"],
+        serde_json::json!([injection_id])
+    );
+    let retention = local.load_all_retention(new_id).unwrap();
+    assert_eq!(
+        retention[0].idempotency_key.as_str(),
+        format!("ret:{}:1:1:oms-memory-local", new_id.as_u64())
+    );
+    assert_eq!(
+        local
+            .load_blob_scoped(&retention[0].payload_ref, &session_blob_scope(new_id))
+            .unwrap(),
+        b"remote work"
+    );
+    assert_eq!(
+        local.list_checkpoints(&new_id, &branch_id).unwrap().len(),
+        1
+    );
+
+    // The very same session is not duplicated, but it comes back after it was deleted.
+    let (own_archive, _) = local.pack_session_archive(taken_id).unwrap();
+    let refusal = unpack(&own_archive).unwrap_err();
+    assert!(refusal.to_string().contains("already exists"), "{refusal}");
+    local.delete_session(&taken_id).unwrap();
+    let restored = unpack(&own_archive).unwrap();
+    assert!(restored.session_id > new_id);
 }

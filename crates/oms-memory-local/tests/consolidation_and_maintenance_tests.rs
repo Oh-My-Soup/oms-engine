@@ -1438,54 +1438,86 @@ async fn post_erasure_retained_exchange_clears_deleted_scope_marker_so_consolida
     ));
 }
 
-#[cfg(unix)]
+/// Link the directory `link` to `target`, with what an ordinary user may create on this system.
+fn link_directory(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+
+    #[cfg(windows)]
+    {
+        // `mklink` takes a path with `/` for an option.
+        let native = |path: &std::path::Path| path.to_str().unwrap().replace('/', "\\");
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &native(link), &native(target)])
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+    }
+}
+
 #[test]
-fn local_memory_open_rejects_symlinked_parent_directories_including_trailing_slash_variants() {
-    use std::os::unix::fs::symlink;
+fn a_database_below_a_linked_directory_opens() {
+    let tmp = LocalTempDir::new("oms-mem-linked-dir");
+    let real_dir = tmp.path().join("real");
+    fs::create_dir_all(real_dir.join("existing")).unwrap();
+    let linked_dir = tmp.path().join("linked");
+    link_directory(&real_dir, &linked_dir);
 
-    let tmp = LocalTempDir::new("oms-mem-parent-symlink");
-    let target_dir = tmp.path().join("real_target");
-    let existing_sub = target_dir.join("existing_sub");
-    fs::create_dir_all(&existing_sub).unwrap();
-    let link_dir = tmp.path().join("link_dir");
-    symlink(&target_dir, &link_dir).unwrap();
+    for below in [
+        "memory.sqlite",
+        "existing/memory.sqlite",
+        "new/memory.sqlite",
+    ] {
+        LocalMemorySystem::open(linked_dir.join(below))
+            .unwrap_or_else(|error| panic!("`{below}` must open: {error}"));
+        assert!(real_dir.join(below).is_file(), "`{below}`");
+    }
 
-    // Direct child under symlinked parent directory.
+    // A link in place of the database itself is still refused.
     assert!(matches!(
-        LocalMemorySystem::open(link_dir.join("memory.sqlite")),
+        LocalMemorySystem::open(&linked_dir),
         Err(SdkError::CapabilityDenied(_))
     ));
+}
 
-    // POSIX `.` / trailing-slash parent variants must not dereference the symlink.
-    let dot_parent_db = PathBuf::from(format!("{}/./memory.sqlite", link_dir.display()));
-    assert!(matches!(
-        LocalMemorySystem::open(&dot_parent_db),
-        Err(SdkError::CapabilityDenied(_))
-    ));
-    let trailing_slash_link = PathBuf::from(format!("{}/", link_dir.display()));
-    assert!(matches!(
-        LocalMemorySystem::open(&trailing_slash_link),
-        Err(SdkError::CapabilityDenied(_))
-    ));
+#[test]
+fn a_project_move_keeps_the_newer_of_two_notes_with_the_same_key() {
+    let scope_of = |root: &str| ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(root.as_bytes()),
+        label: Some(root.to_owned()),
+    };
+    let (old, new) = (scope_of("/ws/old"), scope_of("/ws/new"));
+    let memory = LocalMemorySystem::open_in_memory().unwrap();
+    let add = |scope: &ExecutionContextScope, key: &str, content: &str| {
+        memory.add_note(scope, key, content).unwrap();
+        // Notes are ordered by a clock in milliseconds.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    add(&new, "edited in old", "stale target text");
+    add(&old, "edited in old", "fresh moved text");
+    add(&old, "edited in new", "stale moved text");
+    add(&new, "edited in new", "fresh target text");
+    add(&old, "only in old", "moved text");
 
-    // Existing or missing subdirectories under a symlinked ancestor directory must also be denied.
-    assert!(matches!(
-        LocalMemorySystem::open(link_dir.join("existing_sub/memory.sqlite")),
-        Err(SdkError::CapabilityDenied(_))
-    ));
-    assert!(matches!(
-        LocalMemorySystem::open(link_dir.join("nested_new/memory.sqlite")),
-        Err(SdkError::CapabilityDenied(_))
-    ));
-    assert!(matches!(
-        LocalMemorySystem::open(link_dir.join("existing_sub/new_sub/memory.sqlite")),
-        Err(SdkError::CapabilityDenied(_))
-    ));
+    memory.move_project_scope("/ws/old", "/ws/new").unwrap();
 
-    // Nothing new was created inside `target_dir` or `existing_sub`.
-    assert_eq!(fs::read_dir(&existing_sub).unwrap().count(), 0);
-    assert!(!target_dir.join("nested_new").exists());
-    assert!(!target_dir.join("memory.sqlite").exists());
+    let mut notes: Vec<(String, String)> = memory
+        .list_notes(&new)
+        .unwrap()
+        .into_iter()
+        .map(|note| (note.key, note.content))
+        .collect();
+    notes.sort();
+    let expected = [
+        ("edited in new", "fresh target text"),
+        ("edited in old", "fresh moved text"),
+        ("only in old", "moved text"),
+    ]
+    .map(|(key, content)| (key.to_owned(), content.to_owned()));
+    assert_eq!(notes, expected);
+    assert_eq!(memory.list_notes(&old).unwrap(), Vec::new());
+    let diagnosis = memory.diagnose().unwrap();
+    assert!(diagnosis.healthy, "{diagnosis:?}");
 }
 
 #[test]

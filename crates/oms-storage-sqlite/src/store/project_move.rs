@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use super::SqliteSessionStore;
 use crate::schema::{
-    MoveState, context_blob_scope, i64_to_u64, now_unix_ms, sqlite_err, u64_to_i64,
+    CONTEXT_BLOB_SCOPE_PREFIX, MoveState, context_blob_scope, i64_to_u64, sqlite_err, u64_to_i64,
 };
 
 /// Summary report returned by [`SqliteSessionStore::move_project_scope`].
@@ -63,17 +63,26 @@ struct PlannedProjectMove {
 impl SqliteSessionStore {
     /// Pre-flight check verifying that relocating `old_root` -> `new_root` is valid and does not
     /// touch any session in a non-`Active` [`MoveState`].
+    ///
+    /// Returns the keys of all scopes that the sessions have below `old_root`, and of `old_root`
+    /// itself, so that the caller can check other stores for them.
     pub fn validate_move_project_scope(
         &self,
         old_root: &str,
         new_root: &str,
-    ) -> Result<(), SdkError> {
+    ) -> Result<Vec<String>, SdkError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Deferred)
             .map_err(sqlite_err)?;
-        let _plan = plan_project_move_tx(&tx, old_root, new_root, now_unix_ms())?;
-        Ok(())
+        let plan = plan_project_move_tx(&tx, old_root, new_root)?;
+        let scope_keys = plan
+            .scope_blob_remap
+            .keys()
+            .filter_map(|blob_scope| blob_scope.strip_prefix(CONTEXT_BLOB_SCOPE_PREFIX))
+            .map(str::to_owned)
+            .collect();
+        Ok(scope_keys)
     }
 
     /// Transactionally relocate all sessions, blob scopes, injection receipts, and retention
@@ -81,21 +90,20 @@ impl SqliteSessionStore {
     ///
     /// Fails closed if ANY affected session (matched via session header, injection receipt, or
     /// retention outbox) is in a non-`Active` [`MoveState`], and bumps `lease_epoch` and
-    /// `revision` on every affected session (`R13`).
+    /// `revision` on every affected session (`R13`). The sessions keep their `updated_at_unix_ms`,
+    /// or the last used one could not be told from the others any more.
     pub fn move_project_scope(
         &self,
         old_root: &str,
         new_root: &str,
         virtual_only: bool,
     ) -> Result<ProjectMoveReport, SdkError> {
-        let now = now_unix_ms();
-
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
-        let plan = plan_project_move_tx(&tx, old_root, new_root, now)?;
+        let plan = plan_project_move_tx(&tx, old_root, new_root)?;
 
         let sessions_relocated = plan.relocated_session_ids.len();
         for (_sid, sid_i64, header, next_rev, next_epoch) in &plan.session_updates {
@@ -200,7 +208,6 @@ fn plan_project_move_tx(
     tx: &Transaction<'_>,
     old_root: &str,
     new_root: &str,
-    now: u64,
 ) -> Result<PlannedProjectMove, SdkError> {
     let old_norm = canonicalize_project_root(old_root)?;
     let new_norm = canonicalize_project_root(new_root)?;
@@ -412,7 +419,6 @@ fn plan_project_move_tx(
         }
         header.revision = next_rev;
         header.lease_epoch = next_epoch;
-        header.updated_at_unix_ms = now.max(header.updated_at_unix_ms);
         session_updates.push((sid, info.sid_i64, header, next_rev, next_epoch));
     }
 

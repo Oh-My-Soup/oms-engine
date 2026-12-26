@@ -26,7 +26,7 @@ pub use consolidator::{
 };
 pub use memory::{
     LocalMemorySystem, MemoryDiagnosticsReport, MemoryIndexRebuildReport, MemoryMaintenanceStats,
-    MemoryNote, scope_key,
+    MemoryNote, database_has_scope_rows, scope_key,
 };
 pub use planner::{
     FrozenPromptPlan, PromptPlanner, PromptPlannerConfig, RenderedPromptSegment, ReplayResult,
