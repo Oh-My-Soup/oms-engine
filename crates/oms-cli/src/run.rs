@@ -299,7 +299,9 @@ pub(crate) async fn cmd_run(args: RunArgs, json_output: bool) -> CliResult<()> {
         builder = builder.with_redactor(active_redactor);
     }
     if let Some(sock) = resolve_daemon_socket(args.daemon_socket.as_deref()).await {
-        builder = builder.with_daemon_socket(sock);
+        builder = builder
+            .with_daemon_socket(sock)
+            .with_daemon_lease_data_dir(&args.data_dir);
     }
     if args.auto_approve {
         builder = builder.with_approval_channel(Arc::new(AutoApproveTrustedChannel));

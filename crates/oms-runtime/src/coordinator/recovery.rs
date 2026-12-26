@@ -64,6 +64,7 @@ impl SessionCoordinatorBuilder {
         let daemon_lease = if let Some(sock) = &self.daemon_socket {
             let lease = DaemonSessionLease::acquire(
                 sock,
+                self.daemon_lease_data_dir.as_deref(),
                 self.config.session_id,
                 self.config.engine_id,
                 self.daemon_lease_ttl_ms,

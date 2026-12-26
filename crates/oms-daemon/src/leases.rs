@@ -1,6 +1,8 @@
-//! Machine-wide exclusive `session:<id>` lease coordinator (`SessionLeaseService`, RFC-0001 R14).
+//! Machine-wide exclusive session lease coordinator (`SessionLeaseService`, RFC-0001 R14).
 //!
 //! Enforces:
+//! - Optional `data_dir` scoping via [`SessionLeaseKey`] so independent profiles starting at
+//!   `SessionId(1)` never collide while legacy unscoped callers (`session:<id>`) stay compatible
 //! - Strictly monotonic `LeaseEpoch` via checked non-wrapping `checked_next()`
 //! - Exclusive holder identity `(engine_id, pid, started_at_unix_ms)`
 //! - TTL heartbeat & expiry
@@ -10,18 +12,157 @@
 
 use std::{
     collections::BTreeMap,
+    path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use oms_contracts::{EngineId, LeaseEpoch, SessionId};
+use oms_contracts::{ContentDigest, EngineId, LeaseEpoch, SessionId};
 use oms_kernel::{
     FencedWriteGuard, LeaseEpoch as KernelLeaseEpoch, LeaseState as KernelLeaseState,
     MoveState as KernelMoveState, Revision as KernelRevision, WriterId as KernelWriterId,
     check_fenced_cas,
 };
-use serde::{Deserialize, Serialize};
+use oms_security_runtime::project_scope::canonicalize_project_root;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{error::DaemonError, state_store::DaemonStateStore};
+
+/// Maximum permitted UTF-8 byte length of a normalized lease `data_dir` scope key.
+pub const MAX_LEASE_DATA_DIR_BYTES: usize = 4096;
+
+/// Canonicalize a profile `data_dir` string used to scope daemon session leases.
+///
+/// Rejects empty/whitespace strings, embedded NUL bytes, and values exceeding
+/// [`MAX_LEASE_DATA_DIR_BYTES`], and normalizes trailing separators, `.`/`..` segments, and
+/// existing symlinks consistently across Linux, macOS, and Windows.
+pub fn normalize_lease_data_dir(raw: &str) -> Result<String, DaemonError> {
+    if raw.len() > MAX_LEASE_DATA_DIR_BYTES {
+        return Err(DaemonError::InvalidArgument(format!(
+            "lease data_dir exceeds {MAX_LEASE_DATA_DIR_BYTES} bytes"
+        )));
+    }
+    let normalized = canonicalize_project_root(raw).map_err(|error| {
+        DaemonError::InvalidArgument(format!("invalid lease data_dir: {error}"))
+    })?;
+    if normalized.len() > MAX_LEASE_DATA_DIR_BYTES {
+        return Err(DaemonError::InvalidArgument(format!(
+            "normalized lease data_dir exceeds {MAX_LEASE_DATA_DIR_BYTES} bytes"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Validate a `data_dir` value loaded from or written directly to durable storage without
+/// requiring filesystem resolution.
+pub(crate) fn validate_stored_lease_data_dir(raw: &str) -> Result<(), DaemonError> {
+    if raw.trim().is_empty() {
+        return Err(DaemonError::StorageError(
+            "corrupt empty data_dir in session_leases".to_owned(),
+        ));
+    }
+    if raw.bytes().any(|byte| byte == 0) {
+        return Err(DaemonError::StorageError(
+            "corrupt NUL byte in session_leases data_dir".to_owned(),
+        ));
+    }
+    if raw.len() > MAX_LEASE_DATA_DIR_BYTES {
+        return Err(DaemonError::StorageError(format!(
+            "corrupt session_leases data_dir exceeding {MAX_LEASE_DATA_DIR_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Canonical identity of a session lease: `(optional normalized data_dir, session_id)`.
+///
+/// Legacy callers omitting `data_dir` use the unscoped namespace (`session:<id>`). Callers
+/// supplying a `data_dir` scope leases by `(normalized_data_dir, session_id)` so separate
+/// profiles starting at `SessionId(1)` hold independent non-colliding leases while concurrent
+/// writers targeting the same `(data_dir, session_id)` fence each other strictly.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct SessionLeaseKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_dir: Option<String>,
+    session_id: SessionId,
+}
+
+#[derive(Deserialize)]
+struct RawSessionLeaseKey {
+    #[serde(default)]
+    data_dir: Option<String>,
+    session_id: SessionId,
+}
+
+impl<'de> Deserialize<'de> for SessionLeaseKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawSessionLeaseKey::deserialize(deserializer)?;
+        Self::from_parts(raw.data_dir.as_deref(), raw.session_id).map_err(serde::de::Error::custom)
+    }
+}
+
+impl SessionLeaseKey {
+    /// Construct a legacy unscoped lease key (`session:<id>`).
+    pub const fn unscoped(session_id: SessionId) -> Self {
+        Self {
+            data_dir: None,
+            session_id,
+        }
+    }
+
+    /// Construct a `data_dir`-scoped lease key from a filesystem path and `session_id`.
+    pub fn for_dir(data_dir: impl AsRef<Path>, session_id: SessionId) -> Result<Self, DaemonError> {
+        let raw = data_dir.as_ref().to_str().ok_or_else(|| {
+            DaemonError::InvalidArgument("lease data_dir path is not valid UTF-8".to_owned())
+        })?;
+        Self::from_parts(Some(raw), session_id)
+    }
+
+    /// Construct a lease key from an optional raw `data_dir` string and `session_id`.
+    pub fn from_parts(data_dir: Option<&str>, session_id: SessionId) -> Result<Self, DaemonError> {
+        let normalized = data_dir.map(normalize_lease_data_dir).transpose()?;
+        Ok(Self {
+            data_dir: normalized,
+            session_id,
+        })
+    }
+
+    /// Reconstruct a lease key from a persisted SQLite record without re-hitting the filesystem.
+    pub(crate) fn from_persisted(
+        data_dir: Option<String>,
+        session_id: SessionId,
+    ) -> Result<Self, DaemonError> {
+        if let Some(dir) = &data_dir {
+            validate_stored_lease_data_dir(dir)?;
+        }
+        Ok(Self {
+            data_dir,
+            session_id,
+        })
+    }
+
+    /// Session identifier targeted by this lease key.
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    /// Normalized `data_dir` scope, or `None` for a legacy unscoped key.
+    pub fn data_dir(&self) -> Option<&str> {
+        self.data_dir.as_deref()
+    }
+
+    /// Canonical wire/storage lease key string (`session:<id>` or
+    /// `data_dir:<sha256_hex>:session:<id>`).
+    pub fn lease_key(&self) -> String {
+        match &self.data_dir {
+            None => format!("session:{}", self.session_id.as_u64()),
+            Some(dir) => format!(
+                "data_dir:{}:session:{}",
+                ContentDigest::sha256_of(dir.as_bytes()).as_hex(),
+                self.session_id.as_u64()
+            ),
+        }
+    }
+}
 
 /// Identity of the engine process currently holding a session lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,11 +192,13 @@ impl MoveState {
     }
 }
 
-/// Authoritative lease record tracked per `session:<id>`.
+/// Authoritative lease record tracked per [`SessionLeaseKey`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionLeaseRecord {
     pub lease_key: String,
     pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<LeaseHolder>,
     pub lease_epoch: LeaseEpoch,
@@ -69,6 +212,19 @@ impl SessionLeaseRecord {
     /// Returns `true` if a holder currently holds an unexpired lease at `now_unix_ms`.
     pub fn is_held_and_valid(&self, now_unix_ms: u64) -> bool {
         self.holder.is_some() && now_unix_ms < self.expires_at_unix_ms
+    }
+
+    /// Returns `true` if this lease is explicitly scoped to `normalized_data_dir`.
+    pub fn matches_data_dir(&self, normalized_data_dir: &str) -> bool {
+        self.data_dir.as_deref() == Some(normalized_data_dir)
+    }
+
+    /// Returns `true` if this lease applies to `normalized_data_dir`, including legacy unscoped
+    /// records (`data_dir == None`) which are treated conservatively as matching any directory.
+    pub fn applies_to_data_dir(&self, normalized_data_dir: &str) -> bool {
+        self.data_dir
+            .as_deref()
+            .is_none_or(|dir| dir == normalized_data_dir)
     }
 
     /// Project this lease record into the Verus-verified [`oms_kernel::LeaseState`].
@@ -86,7 +242,7 @@ impl SessionLeaseRecord {
 
 /// Machine-wide exclusive session lease coordinator (optionally persisted via [`DaemonStateStore`]).
 pub struct SessionLeaseService {
-    leases: Mutex<BTreeMap<SessionId, SessionLeaseRecord>>,
+    leases: Mutex<BTreeMap<SessionLeaseKey, SessionLeaseRecord>>,
     first_epoch: LeaseEpoch,
     state_store: Option<Arc<DaemonStateStore>>,
 }
@@ -130,7 +286,8 @@ impl SessionLeaseService {
         let mut max_seen = high_water.map_or(0, LeaseEpoch::as_u64);
         for record in persisted {
             max_seen = max_seen.max(record.lease_epoch.as_u64());
-            leases.insert(record.session_id, record);
+            let key = SessionLeaseKey::from_persisted(record.data_dir.clone(), record.session_id)?;
+            leases.insert(key, record);
         }
         let first_epoch = if max_seen == 0 {
             min_first_epoch
@@ -164,24 +321,37 @@ impl SessionLeaseService {
 
     /// Every change below completes all of its checks before it writes, so a panic in another
     /// thread leaves valid records behind.
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<SessionId, SessionLeaseRecord>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<SessionLeaseKey, SessionLeaseRecord>> {
         self.leases.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Canonical lease key `session:<id>`.
-    fn lease_key(session_id: SessionId) -> String {
-        format!("session:{}", session_id.as_u64())
+    /// Claim an exclusive lease on legacy unscoped `session:<id>` for `holder` with duration
+    /// `ttl_ms`.
+    pub fn claim(
+        &self,
+        session_id: SessionId,
+        holder: LeaseHolder,
+        ttl_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<SessionLeaseRecord, DaemonError> {
+        self.claim_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            holder,
+            ttl_ms,
+            now_unix_ms,
+        )
     }
 
-    /// Claim an exclusive lease on `session:<id>` for `holder` with duration `ttl_ms`.
+    /// Claim an exclusive lease on `key` (`(data_dir, session_id)`) for `holder` with duration
+    /// `ttl_ms`.
     ///
     /// - Blocks if `MoveState::Frozen`.
     /// - Blocks with [`DaemonError::LeaseConflict`] if another live holder owns an unexpired lease.
     /// - Advances `LeaseEpoch` strictly monotonically via `checked_next()` whenever ownership
     ///   begins after release or expiry.
-    pub fn claim(
+    pub fn claim_for_key(
         &self,
-        session_id: SessionId,
+        key: &SessionLeaseKey,
         holder: LeaseHolder,
         ttl_ms: u64,
         now_unix_ms: u64,
@@ -195,7 +365,7 @@ impl SessionLeaseService {
         let mut guard = self.lock();
         let expires_at = expiry(now_unix_ms, ttl_ms)?;
 
-        if let Some(rec) = guard.get(&session_id) {
+        if let Some(rec) = guard.get(key) {
             if rec.move_state == MoveState::Frozen {
                 return Err(DaemonError::SessionFrozen(format!(
                     "{} is frozen under tx {:?}",
@@ -230,12 +400,13 @@ impl SessionLeaseService {
                 next
             };
             self.persist_if_backed(&updated, Some(prior_epoch))?;
-            guard.insert(session_id, updated.clone());
+            guard.insert(key.clone(), updated.clone());
             Ok(updated)
         } else {
             let rec = SessionLeaseRecord {
-                lease_key: Self::lease_key(session_id),
-                session_id,
+                lease_key: key.lease_key(),
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 holder: Some(holder),
                 lease_epoch: self.first_epoch,
                 expires_at_unix_ms: expires_at,
@@ -243,18 +414,36 @@ impl SessionLeaseService {
                 freeze_tx_id: None,
             };
             self.persist_if_backed(&rec, None)?;
-            guard.insert(session_id, rec.clone());
+            guard.insert(key.clone(), rec.clone());
             Ok(rec)
         }
     }
 
-    /// Renew the lease of `engine_id` at the exact current `LeaseEpoch`.
-    ///
-    /// A lease that ran out, for example while the computer slept, can still be renewed as long as
-    /// nobody has claimed the session since, because a new claim always raises the epoch.
+    /// Renew the legacy unscoped lease of `engine_id` at the exact current `LeaseEpoch`.
     pub fn heartbeat(
         &self,
         session_id: SessionId,
+        engine_id: EngineId,
+        lease_epoch: LeaseEpoch,
+        ttl_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<SessionLeaseRecord, DaemonError> {
+        self.heartbeat_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            engine_id,
+            lease_epoch,
+            ttl_ms,
+            now_unix_ms,
+        )
+    }
+
+    /// Renew the scoped lease `key` of `engine_id` at the exact current `LeaseEpoch`.
+    ///
+    /// A lease that ran out, for example while the computer slept, can still be renewed as long as
+    /// nobody has claimed the session since, because a new claim always raises the epoch.
+    pub fn heartbeat_for_key(
+        &self,
+        key: &SessionLeaseKey,
         engine_id: EngineId,
         lease_epoch: LeaseEpoch,
         ttl_ms: u64,
@@ -268,8 +457,8 @@ impl SessionLeaseService {
 
         let mut guard = self.lock();
         let rec = guard
-            .get_mut(&session_id)
-            .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
+            .get_mut(key)
+            .ok_or_else(|| DaemonError::LeaseNotFound(key.lease_key()))?;
 
         if rec.move_state == MoveState::Frozen {
             return Err(DaemonError::SessionFrozen(format!(
@@ -294,11 +483,11 @@ impl SessionLeaseService {
         let mut updated = rec.clone();
         updated.expires_at_unix_ms = expiry(now_unix_ms, ttl_ms)?;
         self.persist_if_backed(&updated, Some(prior_epoch))?;
-        guard.insert(session_id, updated.clone());
+        guard.insert(key.clone(), updated.clone());
         Ok(updated)
     }
 
-    /// Release an active lease (preserves high-water `LeaseEpoch` so next claim strictly increments).
+    /// Release an active legacy unscoped lease (preserving high-water `LeaseEpoch`).
     pub fn release(
         &self,
         session_id: SessionId,
@@ -306,10 +495,27 @@ impl SessionLeaseService {
         lease_epoch: LeaseEpoch,
         now_unix_ms: u64,
     ) -> Result<(), DaemonError> {
+        self.release_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            engine_id,
+            lease_epoch,
+            now_unix_ms,
+        )
+    }
+
+    /// Release an active scoped lease `key` (preserving high-water `LeaseEpoch` so the next claim
+    /// strictly increments).
+    pub fn release_for_key(
+        &self,
+        key: &SessionLeaseKey,
+        engine_id: EngineId,
+        lease_epoch: LeaseEpoch,
+        now_unix_ms: u64,
+    ) -> Result<(), DaemonError> {
         let mut guard = self.lock();
         let rec = guard
-            .get_mut(&session_id)
-            .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
+            .get_mut(key)
+            .ok_or_else(|| DaemonError::LeaseNotFound(key.lease_key()))?;
 
         if rec.move_state == MoveState::Frozen {
             return Err(DaemonError::SessionFrozen(format!(
@@ -334,17 +540,33 @@ impl SessionLeaseService {
         updated.holder = None;
         updated.expires_at_unix_ms = now_unix_ms;
         self.persist_if_backed(&updated, Some(prior_epoch))?;
-        guard.insert(session_id, updated);
+        guard.insert(key.clone(), updated);
         Ok(())
     }
 
-    /// Explicit lease takeover: preempts any active holder and strictly increments `LeaseEpoch`
-    /// via `checked_next()`, fencing out the displaced writer immediately!
-    ///
-    /// Blocked while `MoveState::Frozen`.
+    /// Explicit lease takeover on legacy unscoped `session:<id>`.
     pub fn takeover(
         &self,
         session_id: SessionId,
+        new_holder: LeaseHolder,
+        ttl_ms: u64,
+        now_unix_ms: u64,
+    ) -> Result<SessionLeaseRecord, DaemonError> {
+        self.takeover_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            new_holder,
+            ttl_ms,
+            now_unix_ms,
+        )
+    }
+
+    /// Explicit lease takeover on `key`: preempts any active holder and strictly increments
+    /// `LeaseEpoch` via `checked_next()`, fencing out the displaced writer immediately!
+    ///
+    /// Blocked while `MoveState::Frozen`.
+    pub fn takeover_for_key(
+        &self,
+        key: &SessionLeaseKey,
         new_holder: LeaseHolder,
         ttl_ms: u64,
         now_unix_ms: u64,
@@ -358,7 +580,7 @@ impl SessionLeaseService {
         let mut guard = self.lock();
         let expires_at = expiry(now_unix_ms, ttl_ms)?;
 
-        if let Some(rec) = guard.get(&session_id) {
+        if let Some(rec) = guard.get(key) {
             if rec.move_state == MoveState::Frozen {
                 return Err(DaemonError::SessionFrozen(format!(
                     "{} takeover blocked while frozen under tx {:?}",
@@ -375,12 +597,13 @@ impl SessionLeaseService {
             updated.holder = Some(new_holder);
             updated.expires_at_unix_ms = expires_at;
             self.persist_if_backed(&updated, Some(prior_epoch))?;
-            guard.insert(session_id, updated.clone());
+            guard.insert(key.clone(), updated.clone());
             Ok(updated)
         } else {
             let rec = SessionLeaseRecord {
-                lease_key: Self::lease_key(session_id),
-                session_id,
+                lease_key: key.lease_key(),
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 holder: Some(new_holder),
                 lease_epoch: self.first_epoch,
                 expires_at_unix_ms: expires_at,
@@ -388,16 +611,25 @@ impl SessionLeaseService {
                 freeze_tx_id: None,
             };
             self.persist_if_backed(&rec, None)?;
-            guard.insert(session_id, rec.clone());
+            guard.insert(key.clone(), rec.clone());
             Ok(rec)
         }
     }
 
-    /// 2PC move phase 1 (`freeze`): transitions `MoveState::Active -> MoveState::Frozen`,
-    /// blocking mutations, lease transitions, and daemon self-upgrade until [`Self::thaw`].
+    /// 2PC move phase 1 (`freeze`) for legacy unscoped `session:<id>`.
     pub fn freeze(
         &self,
         session_id: SessionId,
+        tx_id: impl Into<String>,
+    ) -> Result<MoveState, DaemonError> {
+        self.freeze_for_key(&SessionLeaseKey::unscoped(session_id), tx_id)
+    }
+
+    /// 2PC move phase 1 (`freeze`) for `key`: transitions `MoveState::Active -> MoveState::Frozen`,
+    /// blocking mutations, lease transitions, and daemon self-upgrade until [`Self::thaw_for_key`].
+    pub fn freeze_for_key(
+        &self,
+        key: &SessionLeaseKey,
         tx_id: impl Into<String>,
     ) -> Result<MoveState, DaemonError> {
         let tx_id = tx_id.into();
@@ -409,8 +641,8 @@ impl SessionLeaseService {
 
         let mut guard = self.lock();
         let rec = guard
-            .get_mut(&session_id)
-            .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
+            .get_mut(key)
+            .ok_or_else(|| DaemonError::LeaseNotFound(key.lease_key()))?;
 
         match rec.move_state {
             MoveState::Active => {
@@ -419,7 +651,7 @@ impl SessionLeaseService {
                 updated.move_state = MoveState::Frozen;
                 updated.freeze_tx_id = Some(tx_id);
                 self.persist_if_backed(&updated, Some(prior_epoch))?;
-                guard.insert(session_id, updated);
+                guard.insert(key.clone(), updated);
                 Ok(MoveState::Frozen)
             }
             MoveState::Frozen => {
@@ -435,13 +667,22 @@ impl SessionLeaseService {
         }
     }
 
-    /// 2PC move phase 2 (`thaw`): unfreezes a frozen session for matching `tx_id`,
-    /// re-enabling mutations and daemon self-upgrade.
+    /// 2PC move phase 2 (`thaw`) for legacy unscoped `session:<id>`.
     pub fn thaw(&self, session_id: SessionId, tx_id: &str) -> Result<MoveState, DaemonError> {
+        self.thaw_for_key(&SessionLeaseKey::unscoped(session_id), tx_id)
+    }
+
+    /// 2PC move phase 2 (`thaw`) for `key`: unfreezes a frozen session for matching `tx_id`,
+    /// re-enabling mutations and daemon self-upgrade.
+    pub fn thaw_for_key(
+        &self,
+        key: &SessionLeaseKey,
+        tx_id: &str,
+    ) -> Result<MoveState, DaemonError> {
         let mut guard = self.lock();
         let rec = guard
-            .get_mut(&session_id)
-            .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
+            .get_mut(key)
+            .ok_or_else(|| DaemonError::LeaseNotFound(key.lease_key()))?;
 
         if rec.move_state != MoveState::Frozen {
             return Ok(MoveState::Active);
@@ -458,12 +699,12 @@ impl SessionLeaseService {
         updated.move_state = MoveState::Active;
         updated.freeze_tx_id = None;
         self.persist_if_backed(&updated, Some(prior_epoch))?;
-        guard.insert(session_id, updated);
+        guard.insert(key.clone(), updated);
         Ok(MoveState::Active)
     }
 
-    /// Validate whether `(engine_id, lease_epoch)` is admitted to mutate `session_id` at `now_unix_ms`
-    /// using the Verus-verified [`oms_kernel::check_fenced_cas`] predicate!
+    /// Validate whether `(engine_id, lease_epoch)` is admitted to mutate legacy unscoped
+    /// `session_id` at `now_unix_ms`.
     pub fn validate_mutation(
         &self,
         session_id: SessionId,
@@ -471,10 +712,27 @@ impl SessionLeaseService {
         lease_epoch: LeaseEpoch,
         now_unix_ms: u64,
     ) -> Result<LeaseEpoch, DaemonError> {
+        self.validate_mutation_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            engine_id,
+            lease_epoch,
+            now_unix_ms,
+        )
+    }
+
+    /// Validate whether `(engine_id, lease_epoch)` is admitted to mutate `key` at `now_unix_ms`
+    /// using the Verus-verified [`oms_kernel::check_fenced_cas`] predicate!
+    pub fn validate_mutation_for_key(
+        &self,
+        key: &SessionLeaseKey,
+        engine_id: EngineId,
+        lease_epoch: LeaseEpoch,
+        now_unix_ms: u64,
+    ) -> Result<LeaseEpoch, DaemonError> {
         let guard = self.lock();
         let rec = guard
-            .get(&session_id)
-            .ok_or_else(|| DaemonError::LeaseNotFound(Self::lease_key(session_id)))?;
+            .get(key)
+            .ok_or_else(|| DaemonError::LeaseNotFound(key.lease_key()))?;
 
         let kernel_lease = rec.to_kernel_lease_state(now_unix_ms);
         let kernel_move = rec.move_state.to_kernel_move_state();
@@ -502,14 +760,34 @@ impl SessionLeaseService {
         }
     }
 
-    /// Inspect the current lease record for `session_id`, if any.
+    /// Inspect the current lease record for legacy unscoped `session_id`, if any.
     pub fn inspect(&self, session_id: SessionId) -> Option<SessionLeaseRecord> {
-        self.lock().get(&session_id).cloned()
+        self.inspect_for_key(&SessionLeaseKey::unscoped(session_id))
     }
 
-    /// List all tracked session lease records in deterministic `session_id ASC` order.
+    /// Inspect the current lease record for `key`, if any.
+    pub fn inspect_for_key(&self, key: &SessionLeaseKey) -> Option<SessionLeaseRecord> {
+        self.lock().get(key).cloned()
+    }
+
+    /// List all tracked session lease records in deterministic `(data_dir, session_id)` order.
     pub fn list_leases(&self) -> Vec<SessionLeaseRecord> {
         self.lock().values().cloned().collect()
+    }
+
+    /// List all tracked session lease records matching `data_dir` (`None` lists legacy unscoped
+    /// records; `Some(dir)` normalizes `dir` and lists records scoped to that directory).
+    pub fn list_leases_for_dir(
+        &self,
+        data_dir: Option<&str>,
+    ) -> Result<Vec<SessionLeaseRecord>, DaemonError> {
+        let normalized = data_dir.map(normalize_lease_data_dir).transpose()?;
+        Ok(self
+            .lock()
+            .values()
+            .filter(|record| record.data_dir == normalized)
+            .cloned()
+            .collect())
     }
 
     /// Returns `true` if any tracked session is currently in [`MoveState::Frozen`].
@@ -616,5 +894,60 @@ mod tests {
             .unwrap();
         let released = service.heartbeat(session, EngineId::new(2), other.lease_epoch, 10, 6_003);
         assert!(matches!(released, Err(DaemonError::StaleLeaseEpoch(_))));
+    }
+
+    #[test]
+    fn leases_scoped_by_data_dir_isolate_same_session_id_and_fence_within_same_dir() {
+        let service = SessionLeaseService::new();
+        let session = SessionId::new(1);
+        let key_alpha = SessionLeaseKey::from_parts(Some("/profiles/alpha"), session).unwrap();
+        let key_alpha_slash =
+            SessionLeaseKey::from_parts(Some("/profiles/alpha/"), session).unwrap();
+        let key_beta = SessionLeaseKey::from_parts(Some("/profiles/beta"), session).unwrap();
+        assert_eq!(key_alpha, key_alpha_slash);
+        assert_ne!(key_alpha, key_beta);
+
+        let lease_alpha = service
+            .claim_for_key(&key_alpha, holder(1, 101), 1_000, 100)
+            .unwrap();
+        let lease_beta = service
+            .claim_for_key(&key_beta, holder(2, 202), 1_000, 100)
+            .unwrap();
+        assert_eq!(lease_alpha.data_dir.as_deref(), Some("/profiles/alpha"));
+        assert_eq!(lease_beta.data_dir.as_deref(), Some("/profiles/beta"));
+        assert_ne!(lease_alpha.lease_key, lease_beta.lease_key);
+
+        // A competing writer targeting the same data_dir (even with a trailing slash) conflicts.
+        let conflict = service.claim_for_key(&key_alpha_slash, holder(3, 303), 1_000, 200);
+        assert!(matches!(conflict, Err(DaemonError::LeaseConflict(_))));
+
+        // Takeover in alpha fences alpha's old holder without touching beta's active lease.
+        let taken = service
+            .takeover_for_key(&key_alpha, holder(3, 303), 1_000, 250)
+            .unwrap();
+        assert!(taken.lease_epoch > lease_alpha.lease_epoch);
+        assert!(matches!(
+            service.validate_mutation_for_key(
+                &key_alpha,
+                EngineId::new(1),
+                lease_alpha.lease_epoch,
+                260
+            ),
+            Err(DaemonError::StaleLeaseEpoch(_))
+        ));
+        assert_eq!(
+            service
+                .validate_mutation_for_key(&key_beta, EngineId::new(2), lease_beta.lease_epoch, 260)
+                .unwrap(),
+            lease_beta.lease_epoch
+        );
+
+        // Invalid data_dir inputs fail closed.
+        for bad in ["", "   ", "/profiles/\0bad"] {
+            assert!(matches!(
+                SessionLeaseKey::from_parts(Some(bad), session),
+                Err(DaemonError::InvalidArgument(_))
+            ));
+        }
     }
 }

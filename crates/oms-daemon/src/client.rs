@@ -11,7 +11,7 @@ use crate::{
     auth_broker::{AuthSnapshotResponse, RedactedCredentialEntry, StoredCredentialInput},
     coordination::{MutexLeaseRecord, TranscriptIndexEntry},
     error::DaemonError,
-    leases::{LeaseHolder, MoveState, SessionLeaseRecord},
+    leases::{LeaseHolder, MoveState, SessionLeaseKey, SessionLeaseRecord},
     proc_supervisor::ProcUnitSnapshot,
     protocol::{
         DaemonRequest, DaemonResponse, decode_json_frame, encode_json_frame, read_ipc_frame,
@@ -106,9 +106,34 @@ impl DaemonClient {
         holder: LeaseHolder,
         ttl_ms: u64,
     ) -> Result<SessionLeaseRecord, DaemonError> {
+        self.claim_lease_for_key(&SessionLeaseKey::unscoped(session_id), holder, ttl_ms)
+            .await
+    }
+
+    /// Claim an exclusive session lease scoped to `(data_dir, session_id)` so independent
+    /// profiles sharing one per-user daemon do not collide on `SessionId(1)`.
+    pub async fn acquire_session_lease_for_dir(
+        &mut self,
+        data_dir: impl AsRef<Path>,
+        session_id: SessionId,
+        holder: LeaseHolder,
+        ttl_ms: u64,
+    ) -> Result<SessionLeaseRecord, DaemonError> {
+        let key = SessionLeaseKey::for_dir(data_dir, session_id)?;
+        self.claim_lease_for_key(&key, holder, ttl_ms).await
+    }
+
+    /// Claim an exclusive session lease for a canonical [`SessionLeaseKey`].
+    pub async fn claim_lease_for_key(
+        &mut self,
+        key: &SessionLeaseKey,
+        holder: LeaseHolder,
+        ttl_ms: u64,
+    ) -> Result<SessionLeaseRecord, DaemonError> {
         match self
             .call(&DaemonRequest::LeaseClaim {
-                session_id,
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 holder,
                 ttl_ms,
             })
@@ -129,9 +154,27 @@ impl DaemonClient {
         lease_epoch: LeaseEpoch,
         ttl_ms: u64,
     ) -> Result<SessionLeaseRecord, DaemonError> {
+        self.heartbeat_lease_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            engine_id,
+            lease_epoch,
+            ttl_ms,
+        )
+        .await
+    }
+
+    /// Renew an active session lease for a canonical [`SessionLeaseKey`].
+    pub async fn heartbeat_lease_for_key(
+        &mut self,
+        key: &SessionLeaseKey,
+        engine_id: EngineId,
+        lease_epoch: LeaseEpoch,
+        ttl_ms: u64,
+    ) -> Result<SessionLeaseRecord, DaemonError> {
         match self
             .call(&DaemonRequest::LeaseHeartbeat {
-                session_id,
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 engine_id,
                 lease_epoch,
                 ttl_ms,
@@ -152,9 +195,25 @@ impl DaemonClient {
         engine_id: EngineId,
         lease_epoch: LeaseEpoch,
     ) -> Result<(), DaemonError> {
+        self.release_lease_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            engine_id,
+            lease_epoch,
+        )
+        .await
+    }
+
+    /// Release an active session lease for a canonical [`SessionLeaseKey`].
+    pub async fn release_lease_for_key(
+        &mut self,
+        key: &SessionLeaseKey,
+        engine_id: EngineId,
+        lease_epoch: LeaseEpoch,
+    ) -> Result<(), DaemonError> {
         match self
             .call(&DaemonRequest::LeaseRelease {
-                session_id,
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 engine_id,
                 lease_epoch,
             })
@@ -175,9 +234,27 @@ impl DaemonClient {
         ttl_ms: u64,
         reason: impl Into<String>,
     ) -> Result<SessionLeaseRecord, DaemonError> {
+        self.takeover_lease_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            new_holder,
+            ttl_ms,
+            reason,
+        )
+        .await
+    }
+
+    /// Take over an active session lease for a canonical [`SessionLeaseKey`].
+    pub async fn takeover_lease_for_key(
+        &mut self,
+        key: &SessionLeaseKey,
+        new_holder: LeaseHolder,
+        ttl_ms: u64,
+        reason: impl Into<String>,
+    ) -> Result<SessionLeaseRecord, DaemonError> {
         match self
             .call(&DaemonRequest::LeaseTakeover {
-                session_id,
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 new_holder,
                 ttl_ms,
                 reason: reason.into(),
@@ -197,9 +274,20 @@ impl DaemonClient {
         session_id: SessionId,
         tx_id: impl Into<String>,
     ) -> Result<MoveState, DaemonError> {
+        self.freeze_session_for_key(&SessionLeaseKey::unscoped(session_id), tx_id)
+            .await
+    }
+
+    /// Freeze a session lease for 2PC move using a canonical [`SessionLeaseKey`].
+    pub async fn freeze_session_for_key(
+        &mut self,
+        key: &SessionLeaseKey,
+        tx_id: impl Into<String>,
+    ) -> Result<MoveState, DaemonError> {
         match self
             .call(&DaemonRequest::LeaseFreeze {
-                session_id,
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 tx_id: tx_id.into(),
             })
             .await?
@@ -217,9 +305,20 @@ impl DaemonClient {
         session_id: SessionId,
         tx_id: impl Into<String>,
     ) -> Result<MoveState, DaemonError> {
+        self.thaw_session_for_key(&SessionLeaseKey::unscoped(session_id), tx_id)
+            .await
+    }
+
+    /// Thaw a frozen session lease using a canonical [`SessionLeaseKey`].
+    pub async fn thaw_session_for_key(
+        &mut self,
+        key: &SessionLeaseKey,
+        tx_id: impl Into<String>,
+    ) -> Result<MoveState, DaemonError> {
         match self
             .call(&DaemonRequest::LeaseThaw {
-                session_id,
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 tx_id: tx_id.into(),
             })
             .await?
@@ -240,14 +339,35 @@ impl DaemonClient {
         Ok(record)
     }
 
+    /// Inspect a session lease for a canonical [`SessionLeaseKey`].
+    pub async fn inspect_lease_for_key(
+        &mut self,
+        key: &SessionLeaseKey,
+    ) -> Result<Option<SessionLeaseRecord>, DaemonError> {
+        let (record, _server_now) = self.inspect_lease_for_key_with_server_time(key).await?;
+        Ok(record)
+    }
+
     /// Inspect a session lease alongside the daemon's authoritative lease-clock timestamp
     /// (`server_now_unix_ms`) so callers evaluate validity in the daemon's exact clock domain.
     pub async fn inspect_lease_with_server_time(
         &mut self,
         session_id: SessionId,
     ) -> Result<(Option<SessionLeaseRecord>, Option<u64>), DaemonError> {
+        self.inspect_lease_for_key_with_server_time(&SessionLeaseKey::unscoped(session_id))
+            .await
+    }
+
+    /// Inspect a scoped session lease alongside the daemon's authoritative lease-clock timestamp.
+    pub async fn inspect_lease_for_key_with_server_time(
+        &mut self,
+        key: &SessionLeaseKey,
+    ) -> Result<(Option<SessionLeaseRecord>, Option<u64>), DaemonError> {
         match self
-            .call(&DaemonRequest::LeaseInspect { session_id })
+            .call(&DaemonRequest::LeaseInspect {
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
+            })
             .await?
         {
             DaemonResponse::LeaseInspected {
@@ -267,9 +387,25 @@ impl DaemonClient {
         engine_id: EngineId,
         lease_epoch: LeaseEpoch,
     ) -> Result<LeaseEpoch, DaemonError> {
+        self.validate_mutation_for_key(
+            &SessionLeaseKey::unscoped(session_id),
+            engine_id,
+            lease_epoch,
+        )
+        .await
+    }
+
+    /// Validate whether `(engine_id, lease_epoch)` may mutate the session identified by `key`.
+    pub async fn validate_mutation_for_key(
+        &mut self,
+        key: &SessionLeaseKey,
+        engine_id: EngineId,
+        lease_epoch: LeaseEpoch,
+    ) -> Result<LeaseEpoch, DaemonError> {
         match self
             .call(&DaemonRequest::LeaseValidateMutation {
-                session_id,
+                session_id: key.session_id(),
+                data_dir: key.data_dir().map(str::to_owned),
                 engine_id,
                 lease_epoch,
             })

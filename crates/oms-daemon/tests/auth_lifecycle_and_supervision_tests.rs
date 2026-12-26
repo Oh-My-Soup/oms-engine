@@ -703,6 +703,7 @@ fn state_store_enforces_exclusive_lock_and_epoch_cas_for_leases_and_mutexes() {
     let lease_e1 = SessionLeaseRecord {
         lease_key: "session:91".to_owned(),
         session_id: sid,
+        data_dir: None,
         holder: Some(LeaseHolder {
             engine_id: EngineId::new(1),
             pid: 1001,

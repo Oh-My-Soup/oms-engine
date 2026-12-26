@@ -5,7 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use oms_daemon::{DaemonClient, MoveState as DaemonMoveState};
+use oms_daemon::{DaemonClient, MoveState as DaemonMoveState, normalize_lease_data_dir};
 use oms_storage_sqlite::{GarbageCollectOptions, GarbageCollectReport, SqliteSessionStore};
 
 use crate::{
@@ -76,9 +76,24 @@ pub async fn run_gc_with_daemon(
             .list_leases_with_server_time()
             .await
             .map_err(|error| format!("failed to query daemon leases for GC: {error}"))?;
+        let normalized_data_dir = data_dir
+            .to_str()
+            .map(normalize_lease_data_dir)
+            .transpose()
+            .map_err(|error| {
+                format!(
+                    "failed normalizing --data-dir `{}` for lease-aware GC: {error}",
+                    data_dir.display()
+                )
+            })?;
         let now = effective_lease_eval_time(server_now, now_unix_ms());
         for lease in leases {
-            if lease.is_held_and_valid(now) || lease.move_state == DaemonMoveState::Frozen {
+            let matches_dir = normalized_data_dir
+                .as_deref()
+                .is_none_or(|dir| lease.applies_to_data_dir(dir));
+            if matches_dir
+                && (lease.is_held_and_valid(now) || lease.move_state == DaemonMoveState::Frozen)
+            {
                 effective.active_leased_sessions.insert(lease.session_id);
             }
         }
@@ -154,6 +169,7 @@ mod tests {
         let record = SessionLeaseRecord {
             lease_key: "session:1".to_owned(),
             session_id: SessionId::new(1),
+            data_dir: None,
             holder: Some(LeaseHolder {
                 engine_id: EngineId::new(1),
                 pid: 99,

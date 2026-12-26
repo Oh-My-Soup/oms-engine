@@ -1,8 +1,11 @@
 //! Finds out whether a call touches a folder that the user restricted. Works on text alone.
 //!
-//! Tools report their paths in their capabilities. A module in a sandbox cannot do that for a
-//! single call, so the string arguments of every call are checked too. A call of a module that can
-//! use files counts as restricted if it names no path, or a folder with a restricted one below it.
+//! Tools report their paths in their capabilities. Modules in a sandbox cannot do that for a
+//! single call, and built-in workspace-scanning tools (such as `grep`, `glob`, `workspace_tree`,
+//! `list_dir`, `ast_grep`, `ast_edit`, or `git`) can traverse unreported files below a directory
+//! or root, so the string arguments of every call are checked too. Any call that can reach
+//! unreported files counts as restricted if it names no path, or names a folder with a restricted
+//! one below it.
 //!
 //! Names are compared without case and in every spelling that the system accepts for one file. On
 //! Linux two folders whose names differ only in case are then both restricted. A path in a form

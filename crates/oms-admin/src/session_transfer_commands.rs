@@ -7,7 +7,7 @@ use std::{
 };
 
 use oms_contracts::{ExecutionContextScope, LeaseEpoch, SessionId};
-use oms_daemon::DaemonClient;
+use oms_daemon::{DaemonClient, SessionLeaseKey};
 use oms_platform_user::private;
 use oms_storage_sqlite::{
     SessionPackReport, SessionUnpackReport, SqliteSessionStore, StoredSessionLeaseStatus,
@@ -163,12 +163,33 @@ pub async fn inspect_session_leases(
             .find(|row| row.session_id == session_id)
             .cloned();
         let (daemon_rec, server_now) = match daemon_client.as_mut() {
-            Some(client) => client
-                .inspect_lease_with_server_time(session_id)
-                .await
-                .map_err(|error| {
-                    format!("failed to inspect daemon lease for session {session_id}: {error}")
-                })?,
+            Some(client) => {
+                let scoped_key =
+                    SessionLeaseKey::for_dir(data_dir, session_id).map_err(|error| {
+                        format!(
+                            "invalid --data-dir `{}` for daemon lease inspection: {error}",
+                            data_dir.display()
+                        )
+                    })?;
+                let (scoped_rec, scoped_now) = client
+                    .inspect_lease_for_key_with_server_time(&scoped_key)
+                    .await
+                    .map_err(|error| {
+                        format!("failed to inspect daemon lease for session {session_id}: {error}")
+                    })?;
+                if scoped_rec.is_some() {
+                    (scoped_rec, scoped_now)
+                } else {
+                    client
+                        .inspect_lease_with_server_time(session_id)
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "failed to inspect daemon lease for session {session_id}: {error}"
+                            )
+                        })?
+                }
+            }
             None => (None, None),
         };
         let eval_now = server_now.unwrap_or_else(now_unix_ms);

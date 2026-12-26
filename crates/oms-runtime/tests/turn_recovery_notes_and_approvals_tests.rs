@@ -2046,3 +2046,95 @@ async fn compaction_mode_remote_fails_closed_across_policy_coordinator_speculati
     assert_eq!(coord.transcript().len(), transcript_before);
     assert_eq!(coord.observed_rev(), rev_before);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_coordinators_in_distinct_data_dirs_hold_non_colliding_daemon_leases() {
+    use oms_daemon::{DaemonClient, DaemonServer, DaemonServices, SessionLeaseKey};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("runtime-scoped-lease.sock");
+    let dir_a = tmp.path().join("profile-a");
+    let dir_b = tmp.path().join("profile-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let sid = SessionId::new(1);
+    let store_a = SqliteSessionStore::open_in_memory().unwrap();
+    let store_b = SqliteSessionStore::open_in_memory().unwrap();
+    let provider_a = MockProvider::new(vec![plain_text_step("profile A ok")]);
+    let provider_b = MockProvider::new(vec![plain_text_step("profile B ok")]);
+
+    let mut coord_a = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(1), sid, BranchId::new(1), "gpt-5-mini"),
+        store_a,
+        Arc::clone(&provider_a) as Arc<dyn Provider>,
+    )
+    .with_daemon_socket(handle.socket_path())
+    .with_daemon_lease_data_dir(&dir_a)
+    .with_daemon_lease_ttl_ms(60_000)
+    .create_session()
+    .await
+    .unwrap();
+
+    let mut coord_b = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(2), sid, BranchId::new(1), "gpt-5-mini"),
+        store_b,
+        Arc::clone(&provider_b) as Arc<dyn Provider>,
+    )
+    .with_daemon_socket(handle.socket_path())
+    .with_daemon_lease_data_dir(&dir_b)
+    .with_daemon_lease_ttl_ms(60_000)
+    .create_session()
+    .await
+    .unwrap();
+
+    // A competing coordinator in `dir_a` with the same `session_id = 1` MUST fail closed.
+    let competing = SessionCoordinator::builder(
+        SessionCoordinatorConfig::new(EngineId::new(3), sid, BranchId::new(1), "gpt-5-mini"),
+        SqliteSessionStore::open_in_memory().unwrap(),
+        MockProvider::new(Vec::new()) as Arc<dyn Provider>,
+    )
+    .with_daemon_socket(handle.socket_path())
+    .with_daemon_lease_data_dir(&dir_a)
+    .with_daemon_lease_ttl_ms(60_000)
+    .create_session()
+    .await;
+    assert!(
+        matches!(competing, Err(RuntimeError::FenceConflict(_))),
+        "competing coordinator in the same data_dir must hit FenceConflict"
+    );
+
+    assert_eq!(
+        coord_a.run_turn("hi A").await.unwrap().final_text,
+        "profile A ok"
+    );
+    assert_eq!(
+        coord_b.run_turn("hi B").await.unwrap().final_text,
+        "profile B ok"
+    );
+
+    // Releasing A leaves B's scoped lease intact.
+    coord_a.release_daemon_lease().await.unwrap();
+    let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+    let key_a = SessionLeaseKey::for_dir(&dir_a, sid).unwrap();
+    let key_b = SessionLeaseKey::for_dir(&dir_b, sid).unwrap();
+    let (rec_a, now_a) = client
+        .inspect_lease_for_key_with_server_time(&key_a)
+        .await
+        .unwrap();
+    let (rec_b, now_b) = client
+        .inspect_lease_for_key_with_server_time(&key_b)
+        .await
+        .unwrap();
+    assert!(!rec_a.unwrap().is_held_and_valid(now_a.unwrap()));
+    assert!(rec_b.unwrap().is_held_and_valid(now_b.unwrap()));
+
+    coord_b.release_daemon_lease().await.unwrap();
+    drop(client);
+    handle.shutdown().await;
+}

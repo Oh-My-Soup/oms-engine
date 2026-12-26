@@ -4,27 +4,29 @@
 //! cross-session transcript metadata index so state survives daemon restart cleanly without
 //! weakening lease fencing (`R14`, `CS-34`, `CS-37`).
 
+mod schema;
+
 use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
-    thread,
-    time::{Duration, Instant},
 };
 
 use oms_contracts::{ContentDigest, LeaseEpoch, SessionId};
 use oms_platform_user::private;
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+use self::schema::{
+    EpochWriteCheck, configure_and_init, i64_to_u64, move_state_from_db, move_state_to_db,
+    resolve_cas_target_epoch, sqlite_err, u64_to_i64,
+};
 use crate::{
     coordination::{MutexLeaseRecord, TranscriptIndexEntry},
     error::DaemonError,
-    leases::{LeaseHolder, MoveState, SessionLeaseRecord},
+    leases::{LeaseHolder, SessionLeaseRecord, validate_stored_lease_data_dir},
     lifecycle::DaemonLockFile,
 };
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-const BUSY_PAUSE: Duration = Duration::from_millis(5);
 const META_HIGH_WATER_EPOCH: &str = "high_water_lease_epoch";
 const META_HIGH_WATER_MUTEX_EPOCH: &str = "high_water_mutex_epoch";
 const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
@@ -32,13 +34,6 @@ const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
 /// Serialized process lock guarding private database creation so closing a file descriptor
 /// never drops POSIX locks held by a concurrent SQLite handle in the same process.
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
-
-#[derive(Clone, Copy)]
-enum EpochWriteCheck {
-    RequireAbsent,
-    MatchStored(LeaseEpoch),
-    Monotonic,
-}
 
 /// Durable private (`0600`) SQLite WAL state store backing `oms-daemon`.
 ///
@@ -86,7 +81,7 @@ impl DaemonStateStore {
         let lock = DaemonLockFile::acquire(&lock_path)?;
         prepare_private_sqlite_file(path)?;
 
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
@@ -94,7 +89,7 @@ impl DaemonStateStore {
         )
         .map_err(sqlite_err)?;
 
-        configure_and_init(&conn, true)?;
+        configure_and_init(&mut conn, true)?;
         harden_sqlite_sidecars(path)?;
 
         Ok(Self {
@@ -106,8 +101,8 @@ impl DaemonStateStore {
 
     /// Open an isolated in-memory daemon state database for deterministic tests.
     pub fn open_in_memory() -> Result<Self, DaemonError> {
-        let conn = Connection::open_in_memory().map_err(sqlite_err)?;
-        configure_and_init(&conn, false)?;
+        let mut conn = Connection::open_in_memory().map_err(sqlite_err)?;
+        configure_and_init(&mut conn, false)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: None,
@@ -136,27 +131,29 @@ impl DaemonStateStore {
         load_meta_epoch(&conn, META_HIGH_WATER_MUTEX_EPOCH)
     }
 
-    /// Load all persisted [`SessionLeaseRecord`] entries in deterministic `session_id ASC` order.
+    /// Load all persisted [`SessionLeaseRecord`] entries in deterministic `(data_dir, session_id)`
+    /// order.
     pub fn load_all_leases(&self) -> Result<Vec<SessionLeaseRecord>, DaemonError> {
         let conn = self.lock_conn();
         let mut stmt = conn
             .prepare(
-                "SELECT session_id, lease_key, holder_json, lease_epoch, expires_at_unix_ms, move_state, freeze_tx_id
+                "SELECT lease_key, data_dir, session_id, holder_json, lease_epoch, expires_at_unix_ms, move_state, freeze_tx_id
                  FROM session_leases
-                 ORDER BY session_id ASC",
+                 ORDER BY data_dir ASC, session_id ASC",
             )
             .map_err(sqlite_err)?;
 
         let rows = stmt
             .query_map([], |row| {
                 Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, i64>(3)?,
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                     row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })
             .map_err(sqlite_err)?;
@@ -164,14 +161,23 @@ impl DaemonStateStore {
         let mut records = Vec::new();
         for row in rows {
             let (
-                raw_session_id,
                 lease_key,
+                data_dir,
+                raw_session_id,
                 holder_json,
                 raw_epoch,
                 raw_expires_at,
                 move_state_str,
                 freeze_tx_id,
             ) = row.map_err(sqlite_err)?;
+            if lease_key.trim().is_empty() || lease_key.bytes().any(|byte| byte == 0) {
+                return Err(DaemonError::StorageError(
+                    "corrupt empty or NUL lease_key in session_leases".to_owned(),
+                ));
+            }
+            if let Some(dir) = &data_dir {
+                validate_stored_lease_data_dir(dir)?;
+            }
             let session_num = i64_to_u64(raw_session_id, "session_id")?;
             let epoch_num = i64_to_u64(raw_epoch, "lease_epoch")?;
             if session_num == 0 || epoch_num == 0 {
@@ -190,6 +196,7 @@ impl DaemonStateStore {
             records.push(SessionLeaseRecord {
                 lease_key,
                 session_id: SessionId::new(session_num),
+                data_dir,
                 holder,
                 lease_epoch: LeaseEpoch::new(epoch_num),
                 expires_at_unix_ms,
@@ -201,9 +208,9 @@ impl DaemonStateStore {
     }
 
     /// Atomically persist a [`SessionLeaseRecord`] with compare-and-swap fencing against the
-    /// stored row's `lease_epoch` and advance the durable high-water epoch.
+    /// stored row's `lease_epoch` (keyed by `lease_key`) and advance the durable high-water epoch.
     ///
-    /// - When `expected_prior_epoch` is `None`, inserts only if no row exists for `session_id`
+    /// - When `expected_prior_epoch` is `None`, inserts only if no row exists for `lease_key`
     ///   (failing closed with [`DaemonError::StaleLeaseEpoch`] if another writer already created
     ///   one).
     /// - When `expected_prior_epoch` is `Some(expected)`, updates only if the persisted row's
@@ -233,6 +240,16 @@ impl DaemonStateStore {
         record: &SessionLeaseRecord,
         epoch_check: EpochWriteCheck,
     ) -> Result<(), DaemonError> {
+        if record.lease_key.trim().is_empty() || record.lease_key.bytes().any(|byte| byte == 0) {
+            return Err(DaemonError::InvalidArgument(
+                "lease_key must be non-empty and must not contain NUL bytes".to_owned(),
+            ));
+        }
+        if let Some(dir) = &record.data_dir {
+            validate_stored_lease_data_dir(dir).map_err(|error| {
+                DaemonError::InvalidArgument(format!("invalid lease data_dir: {error}"))
+            })?;
+        }
         let sid_i64 = u64_to_i64(record.session_id.as_u64(), "session_id")?;
         let epoch_i64 = u64_to_i64(record.lease_epoch.as_u64(), "lease_epoch")?;
         let expires_i64 = u64_to_i64(record.expires_at_unix_ms, "expires_at_unix_ms")?;
@@ -255,8 +272,8 @@ impl DaemonStateStore {
             load_meta_epoch(&tx, META_HIGH_WATER_EPOCH)?.map_or(0, LeaseEpoch::as_u64);
         let stored_epoch_opt: Option<i64> = tx
             .query_row(
-                "SELECT lease_epoch FROM session_leases WHERE session_id = ?1",
-                params![sid_i64],
+                "SELECT lease_epoch FROM session_leases WHERE lease_key = ?1",
+                params![record.lease_key],
                 |row| row.get(0),
             )
             .optional()
@@ -268,11 +285,12 @@ impl DaemonStateStore {
             None => {
                 tx.execute(
                     "INSERT INTO session_leases
-                        (session_id, lease_key, holder_json, lease_epoch, expires_at_unix_ms, move_state, freeze_tx_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        (lease_key, data_dir, session_id, holder_json, lease_epoch, expires_at_unix_ms, move_state, freeze_tx_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
-                        sid_i64,
                         record.lease_key,
+                        record.data_dir,
+                        sid_i64,
                         holder_json,
                         epoch_i64,
                         expires_i64,
@@ -286,16 +304,18 @@ impl DaemonStateStore {
                 let updated = tx
                     .execute(
                         "UPDATE session_leases
-                         SET lease_key = ?2,
-                             holder_json = ?3,
-                             lease_epoch = ?4,
-                             expires_at_unix_ms = ?5,
-                             move_state = ?6,
-                             freeze_tx_id = ?7
-                         WHERE session_id = ?1 AND lease_epoch = ?8",
+                         SET data_dir = ?2,
+                             session_id = ?3,
+                             holder_json = ?4,
+                             lease_epoch = ?5,
+                             expires_at_unix_ms = ?6,
+                             move_state = ?7,
+                             freeze_tx_id = ?8
+                         WHERE lease_key = ?1 AND lease_epoch = ?9",
                         params![
-                            sid_i64,
                             record.lease_key,
+                            record.data_dir,
+                            sid_i64,
                             holder_json,
                             epoch_i64,
                             expires_i64,
@@ -751,154 +771,4 @@ fn harden_sqlite_sidecars(path: &Path) -> Result<(), DaemonError> {
         }
     }
     Ok(())
-}
-
-fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
-    let start = Instant::now();
-    loop {
-        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
-            Err(error) if is_locked(&error) && start.elapsed() < BUSY_TIMEOUT => {
-                thread::sleep(BUSY_PAUSE);
-            }
-            switched => return switched,
-        }
-    }
-}
-
-fn is_locked(error: &rusqlite::Error) -> bool {
-    matches!(
-        error.sqlite_error_code(),
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    )
-}
-
-fn configure_and_init(conn: &Connection, expect_wal: bool) -> Result<(), DaemonError> {
-    let mode = enable_wal(conn).map_err(sqlite_err)?;
-    if expect_wal && !mode.eq_ignore_ascii_case("wal") {
-        return Err(DaemonError::StorageError(format!(
-            "failed to enable WAL mode for daemon state store; got `{mode}`"
-        )));
-    }
-    conn.execute_batch(
-        "PRAGMA synchronous = FULL;
-         PRAGMA fullfsync = ON;
-         PRAGMA checkpoint_fullfsync = ON;
-         PRAGMA foreign_keys = ON;
-         PRAGMA secure_delete = ON;
-         PRAGMA busy_timeout = 5000;
-
-         BEGIN IMMEDIATE;
-
-         CREATE TABLE IF NOT EXISTS daemon_meta (
-             key   TEXT PRIMARY KEY,
-             value TEXT NOT NULL
-         );
-
-         CREATE TABLE IF NOT EXISTS session_leases (
-             session_id         INTEGER PRIMARY KEY CHECK (session_id >= 1),
-             lease_key          TEXT NOT NULL,
-             holder_json        TEXT,
-             lease_epoch        INTEGER NOT NULL CHECK (lease_epoch >= 1),
-             expires_at_unix_ms INTEGER NOT NULL CHECK (expires_at_unix_ms >= 0),
-             move_state         TEXT NOT NULL CHECK (move_state IN ('active', 'frozen')),
-             freeze_tx_id       TEXT
-         );
-
-         CREATE TABLE IF NOT EXISTS named_mutexes (
-             name                TEXT PRIMARY KEY,
-             holder_id           TEXT,
-             lease_epoch         INTEGER NOT NULL CHECK (lease_epoch >= 1),
-             acquired_at_unix_ms INTEGER NOT NULL CHECK (acquired_at_unix_ms >= 0),
-             expires_at_unix_ms  INTEGER NOT NULL CHECK (expires_at_unix_ms >= 0)
-         );
-
-         CREATE TABLE IF NOT EXISTS transcript_index (
-             session_id         INTEGER PRIMARY KEY CHECK (session_id >= 1),
-             workspace_root     TEXT NOT NULL,
-             title              TEXT,
-             message_count      INTEGER NOT NULL DEFAULT 0 CHECK (message_count >= 0),
-             updated_at_unix_ms INTEGER NOT NULL CHECK (updated_at_unix_ms >= 0),
-             digest_hex         TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_transcript_index_workspace
-             ON transcript_index (workspace_root, updated_at_unix_ms DESC);
-
-         COMMIT;",
-    )
-    .map_err(sqlite_err)?;
-    Ok(())
-}
-
-const fn move_state_to_db(state: MoveState) -> &'static str {
-    match state {
-        MoveState::Active => "active",
-        MoveState::Frozen => "frozen",
-    }
-}
-
-fn move_state_from_db(raw: &str) -> Result<MoveState, DaemonError> {
-    match raw {
-        "active" => Ok(MoveState::Active),
-        "frozen" => Ok(MoveState::Frozen),
-        other => Err(DaemonError::StorageError(format!(
-            "corrupt move_state `{other}` in session_leases"
-        ))),
-    }
-}
-
-fn u64_to_i64(value: u64, field: &str) -> Result<i64, DaemonError> {
-    i64::try_from(value).map_err(|_err| {
-        DaemonError::InvalidArgument(format!("field `{field}` value {value} exceeds i64::MAX"))
-    })
-}
-
-fn i64_to_u64(value: i64, field: &str) -> Result<u64, DaemonError> {
-    u64::try_from(value).map_err(|_err| {
-        DaemonError::StorageError(format!("corrupt negative `{field}` value {value}"))
-    })
-}
-
-fn resolve_cas_target_epoch(
-    label: &str,
-    new_epoch_i64: i64,
-    epoch_check: EpochWriteCheck,
-    stored_epoch_opt: Option<i64>,
-) -> Result<Option<i64>, DaemonError> {
-    match epoch_check {
-        EpochWriteCheck::RequireAbsent => match stored_epoch_opt {
-            None => Ok(None),
-            Some(stored_epoch) => Err(DaemonError::StaleLeaseEpoch(format!(
-                "{label} already exists in state store at epoch {stored_epoch}"
-            ))),
-        },
-        EpochWriteCheck::MatchStored(expected) => {
-            let expected_i64 = u64_to_i64(expected.as_u64(), "expected_lease_epoch")?;
-            if new_epoch_i64 < expected_i64 {
-                return Err(DaemonError::StaleLeaseEpoch(format!(
-                    "{label} cannot regress epoch from {expected_i64} to {new_epoch_i64}"
-                )));
-            }
-            if stored_epoch_opt != Some(expected_i64) {
-                return Err(DaemonError::StaleLeaseEpoch(format!(
-                    "{label} CAS failed: expected stored epoch {expected_i64}, found {stored_epoch_opt:?}"
-                )));
-            }
-            Ok(Some(expected_i64))
-        }
-        EpochWriteCheck::Monotonic => match stored_epoch_opt {
-            None => Ok(None),
-            Some(stored_epoch) => {
-                if new_epoch_i64 < stored_epoch {
-                    return Err(DaemonError::StaleLeaseEpoch(format!(
-                        "{label} stale write epoch {new_epoch_i64} behind stored epoch {stored_epoch}"
-                    )));
-                }
-                Ok(Some(stored_epoch))
-            }
-        },
-    }
-}
-
-fn sqlite_err<E: std::fmt::Display>(error: E) -> DaemonError {
-    DaemonError::StorageError(format!("daemon sqlite error: {error}"))
 }

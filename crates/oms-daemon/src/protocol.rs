@@ -34,39 +34,55 @@ pub enum DaemonRequest {
     Ping,
     LeaseClaim {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
         holder: LeaseHolder,
         ttl_ms: u64,
     },
     LeaseHeartbeat {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
         engine_id: EngineId,
         lease_epoch: LeaseEpoch,
         ttl_ms: u64,
     },
     LeaseRelease {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
         engine_id: EngineId,
         lease_epoch: LeaseEpoch,
     },
     LeaseTakeover {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
         new_holder: LeaseHolder,
         ttl_ms: u64,
         reason: String,
     },
     LeaseFreeze {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
         tx_id: String,
     },
     LeaseThaw {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
         tx_id: String,
     },
     LeaseInspect {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
     },
     LeaseValidateMutation {
         session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
         engine_id: EngineId,
         lease_epoch: LeaseEpoch,
     },
@@ -408,5 +424,43 @@ mod tests {
             let error = decode_json_frame::<DaemonRequest>(request.as_bytes()).unwrap_err();
             assert!(!error.to_string().contains("rt-secret"), "{error}");
         }
+    }
+
+    #[test]
+    fn lease_requests_omit_none_data_dir_and_accept_legacy_frames_without_data_dir() {
+        let legacy_json = br#"{"op":"lease_inspect","session_id":7}"#;
+        let decoded: DaemonRequest = decode_json_frame(legacy_json).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonRequest::LeaseInspect {
+                session_id,
+                data_dir: None,
+            } if session_id == SessionId::new(7)
+        ));
+
+        let encoded = encode_json_frame(&DaemonRequest::LeaseInspect {
+            session_id: SessionId::new(7),
+            data_dir: None,
+        })
+        .unwrap();
+        let text = String::from_utf8(encoded).unwrap();
+        assert!(
+            !text.contains("data_dir"),
+            "None data_dir must stay omitted on the wire for backwards compatibility: {text}"
+        );
+
+        let scoped = encode_json_frame(&DaemonRequest::LeaseInspect {
+            session_id: SessionId::new(7),
+            data_dir: Some("/profiles/alpha".to_owned()),
+        })
+        .unwrap();
+        let decoded_scoped: DaemonRequest = decode_json_frame(&scoped).unwrap();
+        assert!(matches!(
+            decoded_scoped,
+            DaemonRequest::LeaseInspect {
+                session_id,
+                data_dir: Some(ref dir),
+            } if session_id == SessionId::new(7) && dir == "/profiles/alpha"
+        ));
     }
 }

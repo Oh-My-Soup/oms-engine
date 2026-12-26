@@ -245,3 +245,83 @@ fn move_project_rejects_symlinked_source_even_with_trailing_slash_or_dot() {
     );
     assert!(!dst.exists(), "destination must not be created");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_and_lease_inspection_isolate_scoped_daemon_leases_between_data_dirs() {
+    let tmp = TempDir::new("sc");
+    let dir_a = tmp.path().join("a");
+    let dir_b = tmp.path().join("b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let sid = SessionId::new(1);
+    for dir in [&dir_a, &dir_b] {
+        let store = SqliteSessionStore::open(dir.join("sessions.sqlite")).unwrap();
+        store
+            .create_session(
+                create_test_header(1),
+                EngineId::new(1),
+                LeaseEpoch::initial(),
+            )
+            .unwrap();
+    }
+
+    let sock_path = tmp.path().join("d.sock");
+    let handle = DaemonServer::bind(&sock_path, DaemonServices::new())
+        .unwrap()
+        .spawn();
+
+    let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+    client
+        .acquire_session_lease_for_dir(
+            &dir_a,
+            sid,
+            LeaseHolder {
+                engine_id: EngineId::new(1),
+                pid: std::process::id(),
+                started_at_unix_ms: 1,
+            },
+            60_000,
+        )
+        .await
+        .unwrap();
+    drop(client);
+
+    let inspected_a = inspect_session_leases(&dir_a, &[1], Some(handle.socket_path()), false)
+        .await
+        .unwrap();
+    assert_eq!(inspected_a.len(), 1);
+    assert!(inspected_a[0].daemon_held);
+
+    let inspected_b = inspect_session_leases(&dir_b, &[1], Some(handle.socket_path()), false)
+        .await
+        .unwrap();
+    assert_eq!(inspected_b.len(), 1);
+    assert!(
+        !inspected_b[0].daemon_held,
+        "dir_a scoped lease must not bleed into dir_b lease inspection"
+    );
+
+    let gc_opts = GarbageCollectOptions {
+        dry_run: false,
+        delete_older_than_days: Some(1),
+        ..GarbageCollectOptions::default()
+    };
+    let gc_a = run_gc_with_daemon(&dir_a, &gc_opts, Some(handle.socket_path()), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        gc_a.deleted_sessions, 0,
+        "dir_a session 1 must stay protected by its scoped lease"
+    );
+
+    let gc_b = run_gc_with_daemon(&dir_b, &gc_opts, Some(handle.socket_path()), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        gc_b.deleted_sessions, 1,
+        "dir_b session 1 must not be falsely pinned by dir_a's scoped lease"
+    );
+
+    handle.shutdown().await;
+}

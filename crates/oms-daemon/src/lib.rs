@@ -41,7 +41,10 @@ pub use coordination::{
     MutexRegistry, TranscriptBroker, TranscriptIndexEntry,
 };
 pub use error::{DaemonError, DaemonErrorCode};
-pub use leases::{LeaseHolder, MoveState, SessionLeaseRecord, SessionLeaseService};
+pub use leases::{
+    LeaseHolder, MAX_LEASE_DATA_DIR_BYTES, MoveState, SessionLeaseKey, SessionLeaseRecord,
+    SessionLeaseService, normalize_lease_data_dir,
+};
 pub use lifecycle::{
     DAEMON_DIR_ENV, DEFAULT_AUTO_SPAWN_TIMEOUT, DaemonAutoSpawnBuilder, DaemonAutoSpawnConfig,
     DaemonLockFile, DaemonLockInfo, IdleExitController, daemon_socket_path_in, default_daemon_dir,
