@@ -11,7 +11,11 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{error::CatalogError, pricing::ModelPricing};
+use crate::{
+    error::CatalogError,
+    pricing::ModelPricing,
+    role_resolver::{parse_openrouter_route_suffix, parse_openrouter_upstream_pin},
+};
 
 /// Raw compile-time JSON bytes of the curated bundled catalog.
 pub const BUNDLED_MODELS_JSON: &str = include_str!("bundled_models.json");
@@ -274,6 +278,31 @@ impl BundledCatalog {
             })
     }
 
+    /// Look up a bundled model after removing request-only routing decorations.
+    ///
+    /// `OpenRouter` requests may carry an outer `openrouter/` prefix, an `@upstream` pin, or a
+    /// documented route suffix such as `:free`; none of those decorations change model
+    /// capabilities. Unknown decorations remain part of the ID and therefore fail closed.
+    pub fn find_model_for_request(
+        &self,
+        provider: &str,
+        request_model_id: &str,
+    ) -> Option<&CatalogModel> {
+        let canonical = normalize_provider_id(provider);
+        let mut model_id = request_model_id.trim();
+        if let Some((prefix, rest)) = model_id.split_once('/') {
+            if normalize_provider_id(prefix) == canonical {
+                model_id = rest.trim();
+            }
+        }
+        if canonical == "openrouter" {
+            let (without_upstream, _upstream) = parse_openrouter_upstream_pin(model_id).ok()?;
+            let (without_route, _route) = parse_openrouter_route_suffix(without_upstream);
+            model_id = without_route;
+        }
+        self.find_model(&canonical, model_id)
+    }
+
     /// Unique canonical provider IDs present in this catalog in declaration order.
     pub fn provider_ids(&self) -> Vec<&str> {
         let mut seen = Vec::new();
@@ -330,4 +359,98 @@ pub fn bundled_catalog_fingerprint() -> &'static str {
 /// Compute lowercase hex SHA-256 digest of `bytes`.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bundled_catalog;
+
+    fn request_model_id(provider: &str, request: &str) -> Option<&'static str> {
+        bundled_catalog()
+            .find_model_for_request(provider, request)
+            .map(|model| model.id.as_str())
+    }
+
+    #[test]
+    fn request_lookup_accepts_matching_provider_prefixes() {
+        assert_eq!(
+            request_model_id("anthropic", "anthropic/claude-sonnet-4-6"),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            request_model_id("amazon-bedrock", "bedrock/anthropic.claude-sonnet-4-6-v1"),
+            Some("anthropic.claude-sonnet-4-6-v1")
+        );
+        assert_eq!(
+            request_model_id("openrouter", "openrouter/anthropic/claude-sonnet-4-6"),
+            Some("anthropic/claude-sonnet-4-6")
+        );
+        assert_eq!(
+            request_model_id("anthropic", "openai/claude-sonnet-4-6"),
+            None
+        );
+    }
+
+    #[test]
+    fn request_lookup_accepts_documented_openrouter_routing() {
+        for suffix in ["nitro", "free", "floor", "online", "exacto", "extended"] {
+            let request = format!("anthropic/claude-sonnet-4-6:{suffix}");
+            assert_eq!(
+                request_model_id("openrouter", &request),
+                Some("anthropic/claude-sonnet-4-6")
+            );
+        }
+        assert_eq!(
+            request_model_id("openrouter", "anthropic/claude-sonnet-4-6@anthropic"),
+            Some("anthropic/claude-sonnet-4-6")
+        );
+        assert_eq!(
+            request_model_id(
+                "openrouter",
+                "openrouter/anthropic/claude-sonnet-4-6:free@anthropic"
+            ),
+            Some("anthropic/claude-sonnet-4-6")
+        );
+    }
+
+    #[test]
+    fn request_lookup_rejects_unknown_or_invalid_openrouter_routing() {
+        assert_eq!(
+            request_model_id("openrouter", "anthropic/claude-sonnet-4-6:unrecognized"),
+            None
+        );
+        assert_eq!(
+            request_model_id("openrouter", "anthropic/claude-sonnet-4-6@bad upstream"),
+            None
+        );
+        assert_eq!(
+            request_model_id("openrouter", "anthropic/claude-sonnet-4-6@"),
+            None
+        );
+
+        let overlong = format!("anthropic/claude-sonnet-4-6@{}", "a".repeat(65));
+        assert_eq!(request_model_id("openrouter", &overlong), None);
+    }
+
+    #[test]
+    fn request_lookup_preserves_ollama_colon_tags() {
+        assert_eq!(request_model_id("ollama", "qwen3:32b"), Some("qwen3:32b"));
+        assert_eq!(
+            request_model_id("ollama", "ollama/llama3.3:70b"),
+            Some("llama3.3:70b")
+        );
+    }
+
+    #[test]
+    fn request_lookup_rejects_unknown_models() {
+        assert_eq!(
+            request_model_id("anthropic", "anthropic/claude-unknown"),
+            None
+        );
+        assert_eq!(
+            request_model_id("openrouter", "acme/not-bundled:free@acme"),
+            None
+        );
+        assert_eq!(request_model_id("unknown-provider", "gpt-5.4"), None);
+    }
 }

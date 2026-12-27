@@ -6,25 +6,52 @@ rust-version = "1.100.1"
 license = "MIT"
 description = "Loads the OMS model catalog and sets up the credential broker for the chosen model"
 
+[features]
+default = ["provider-building"]
+provider-building = [
+    "dep:oms-platform-fs-safe",
+    "dep:oms-platform-user",
+    "dep:oms-provider-openai",
+    "dep:oms-sdk",
+    "dep:oms-security-runtime",
+    "dep:rusqlite",
+    "dep:url",
+]
+
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
-oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
-oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
-oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
-oms-provider-openai = { path = "../../../oms-provider-openai" }
-oms-security-runtime = { path = "../oms-security-runtime" }
+oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe", optional = true }
+oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user", optional = true }
+oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk", optional = true }
+oms-provider-openai = { path = "../../../oms-provider-openai", optional = true }
+oms-security-runtime = { path = "../oms-security-runtime", optional = true }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 sha2 = "0.10"
 thiserror = "2"
-url = "2"
+url = { version = "2", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
+
+[[test]]
+name = "bundled_catalog_tests"
+path = "tests/bundled_catalog_tests.rs"
+required-features = ["provider-building"]
+
+[[test]]
+name = "model_catalog_tests"
+path = "tests/model_catalog_tests.rs"
+required-features = ["provider-building"]
+
+[[test]]
+name = "multi_api_and_presets_tests"
+path = "tests/multi_api_and_presets_tests.rs"
+required-features = ["provider-building"]
 
 [lints]
 workspace = true
