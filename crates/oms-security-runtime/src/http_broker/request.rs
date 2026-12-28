@@ -20,6 +20,7 @@ pub(super) struct AuthorizedResponse {
     pub(super) response: Response,
     pub(super) headers: BTreeMap<String, String>,
     pub(super) final_url: String,
+    pub(super) final_method: Method,
     pub(super) redirect_count: u8,
     pub(super) timeout: Duration,
 }
@@ -121,6 +122,7 @@ impl ScopedHttpCredentialBroker {
                     headers: joined_headers(response.headers()),
                     response,
                     final_url: hop.url.to_string(),
+                    final_method: hop.method,
                     redirect_count,
                     timeout,
                 });
