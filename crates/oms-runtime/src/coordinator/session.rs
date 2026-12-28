@@ -36,6 +36,7 @@ use super::{
     daemon_lease::DaemonSessionLease,
     events::ObserverLosses,
     late_evidence::LateEvidence,
+    recovery::StaleMoveForkOrigin,
     request_plan::project_message,
     retention::RetentionWorker,
     retry_fallback::RetryFallbackChain,
@@ -47,6 +48,7 @@ use crate::{
     error::{CrashFaultPoint, RuntimeError},
     kernel_bridge::content_digest_from_json,
     tool_host::ToolRegistry,
+    xdev::LazyToolCatalog,
 };
 
 /// The `(run_id, turn_id)` that a coordinator is executing.
@@ -121,6 +123,8 @@ pub struct SessionCoordinator {
     pub(super) redactor: Option<StreamingLiteralRedactor>,
     pub(super) event_tx: broadcast::Sender<EngineEvent>,
     pub(super) tools: ToolRegistry,
+    pub(super) lazy_tool_catalog: Option<LazyToolCatalog>,
+    pub(super) forced_fork_origin: Option<StaleMoveForkOrigin>,
     pub(super) host_caps: Arc<dyn HostCapProxy>,
     pub(super) compaction_policy: CompactionPolicyConfig,
     pub(super) compaction_summarizer: Option<ConfiguredCompactionSummarizer>,
@@ -252,6 +256,25 @@ impl SessionCoordinator {
 
     pub fn tools(&self) -> &ToolRegistry {
         &self.tools
+    }
+
+    /// Optional [`LazyToolCatalog`] mounted for `xd://` lazy tool resolution in this session.
+    pub const fn lazy_tool_catalog(&self) -> Option<&LazyToolCatalog> {
+        self.lazy_tool_catalog.as_ref()
+    }
+
+    /// If recovering a moved session triggered an automatic forced fork, returns metadata
+    /// identifying the original moved session and destination label.
+    pub const fn forced_fork_origin(&self) -> Option<&StaleMoveForkOrigin> {
+        self.forced_fork_origin.as_ref()
+    }
+
+    /// Top-level eager tool descriptors advertised in [`oms_contracts::ProviderRequestPlan::tools`].
+    ///
+    /// Tools mounted as [`oms_contracts::MountMode::LazyXdev`] stay omitted from eager schemas
+    /// and are resolved on demand through [`crate::xdev::XdevDispatcher`].
+    pub(super) fn provider_tool_descriptors(&self) -> Vec<oms_contracts::ToolDescriptor> {
+        self.tools.eager_descriptors()
     }
 
     pub fn continuation(&self) -> Option<&Continuation> {

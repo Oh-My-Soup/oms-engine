@@ -9,15 +9,22 @@ mod record;
 mod restore;
 
 use oms_contracts::{
-    AuthorizationBinding, BatchId, ConflictFootprint, EffectId, InjectionReceipt,
-    ProviderTurnResult, RunId, ToolCallSpec, ToolOutcome, ToolResultBlock, TurnId,
+    AuthorizationBinding, BatchId, ConflictFootprint, EffectId, EffectLifecycleState,
+    ExecutionOwner, InjectionReceipt, LogicalCallId, ProviderCallId, ProviderFinishReason,
+    ProviderTurnResult, RunId, TokenUsage, ToolCallSpec, ToolOutcome, ToolResultBlock, TurnId,
 };
 use oms_kernel::{ApprovalBinding, ContributionRecord, FrontierScheduler, TurnBatch};
 use oms_sdk::CancelSignal;
 pub(super) use restore::InterruptedExchange;
+use serde_json::Value;
 
 use super::{approval::ResolvedCall, session::SessionCoordinator};
-use crate::{error::RuntimeError, tool_host::RegisteredTool};
+use crate::{
+    error::RuntimeError,
+    kernel_bridge::from_kernel_effect_state,
+    tool_host::RegisteredTool,
+    xdev::{ResolvedLazyTool, XdevDispatchOutcome},
+};
 
 pub(super) struct BatchExecutionOutcome {
     pub(super) ordered_results: Vec<ToolResultBlock>,
@@ -132,6 +139,118 @@ impl SessionCoordinator {
             approval_invalidations: batch.approval_invalidations,
             broker_stale_epoch_rejections: batch.broker_stale_epoch_rejections,
         })
+    }
+
+    /// Funnel a resolved lazy `xd://` tool invocation through the EXACT
+    /// `Proposed -> Prepared -> Authorized -> DispatchCommitted -> Dispatched -> Terminal`
+    /// Verus-kernel, approval, capability, and pre-I/O revalidation pipeline (`R13`).
+    pub(crate) async fn execute_authorized_xdev_call(
+        &mut self,
+        resolved: &ResolvedLazyTool,
+        arguments_json: Value,
+        cancel: CancelSignal,
+    ) -> Result<XdevDispatchOutcome, RuntimeError> {
+        let turn_id = self.allocate_turn_id()?;
+        let dispatch_effect_id = self.allocate_effect_id()?;
+        let tool_id = resolved.registered.descriptor.tool_id.clone();
+        let synthetic_turn = ProviderTurnResult {
+            response_id: None,
+            assistant_content: Vec::new(),
+            tool_calls: vec![ToolCallSpec {
+                logical_call_id: LogicalCallId::new(1),
+                provider_call_id: Some(ProviderCallId::new(format!(
+                    "xdev:{}",
+                    dispatch_effect_id.as_u64()
+                ))?),
+                provider_item_id: None,
+                tool_name: tool_id.clone(),
+                arguments_json,
+                execution_owner: ExecutionOwner::Host,
+            }],
+            finish_reason: ProviderFinishReason::ToolCalls,
+            usage: TokenUsage::default(),
+            continuation: None,
+            replay_attachments: Vec::new(),
+        };
+
+        let mut lifecycle_trace = Vec::with_capacity(6);
+        let mut batch = self.propose_batch(turn_id, dispatch_effect_id, &synthetic_turn)?;
+        push_kernel_state(&batch, &mut lifecycle_trace);
+
+        if cancel.is_cancelled() {
+            self.cancel_proposed(&mut batch, 0).await?;
+            push_kernel_state(&batch, &mut lifecycle_trace);
+        } else if let Some(prepared) = self.prepare_call(&mut batch, 0).await? {
+            push_kernel_state(&batch, &mut lifecycle_trace);
+            self.authorize_call(&mut batch, 0, prepared, cancel.clone())
+                .await?;
+            push_kernel_state(&batch, &mut lifecycle_trace);
+        } else {
+            push_kernel_state(&batch, &mut lifecycle_trace);
+        }
+
+        let authorized = batch.slot(0)?.authorized.is_some();
+        self.commit_dispatches(&mut batch, &cancel).await?;
+        let state_after_commit = kernel_slot_state(&batch);
+        let dispatch_committed =
+            state_after_commit == Some(EffectLifecycleState::DispatchCommitted);
+        if let Some(state) = state_after_commit {
+            push_distinct_state(&mut lifecycle_trace, state);
+        }
+
+        self.run_calls(&mut batch, &cancel).await?;
+        let slot = batch.slot(0)?;
+        let effect_id = slot.effect_id;
+        let logical_call_id = slot.spec.logical_call_id;
+        let outcome = slot.outcome.clone().ok_or_else(missing_batch_slot)?;
+        let terminal = outcome_lifecycle_state(&outcome);
+        push_distinct_state(&mut lifecycle_trace, terminal);
+        push_kernel_state(&batch, &mut lifecycle_trace);
+
+        self.persist_id_counters_best_effort().await;
+
+        Ok(XdevDispatchOutcome {
+            uri: resolved.uri.clone(),
+            tool_id,
+            mount_mode: resolved.mount_mode,
+            turn_id,
+            effect_id,
+            logical_call_id,
+            outcome,
+            lifecycle_trace,
+            authorized,
+            dispatch_committed,
+        })
+    }
+}
+
+fn kernel_slot_state(batch: &ToolBatch) -> Option<EffectLifecycleState> {
+    batch
+        .kernel
+        .calls()
+        .first()
+        .map(|call| from_kernel_effect_state(call.state))
+}
+
+fn push_kernel_state(batch: &ToolBatch, trace: &mut Vec<EffectLifecycleState>) {
+    if let Some(state) = kernel_slot_state(batch) {
+        push_distinct_state(trace, state);
+    }
+}
+
+fn push_distinct_state(trace: &mut Vec<EffectLifecycleState>, state: EffectLifecycleState) {
+    if trace.last().copied() != Some(state) {
+        trace.push(state);
+    }
+}
+
+const fn outcome_lifecycle_state(outcome: &ToolOutcome) -> EffectLifecycleState {
+    match outcome {
+        ToolOutcome::Completed { .. } => EffectLifecycleState::Completed,
+        ToolOutcome::Failed { .. } => EffectLifecycleState::Failed,
+        ToolOutcome::Denied { .. } => EffectLifecycleState::Denied,
+        ToolOutcome::Cancelled { .. } => EffectLifecycleState::Cancelled,
+        ToolOutcome::OutcomeUnknown { .. } => EffectLifecycleState::OutcomeUnknown,
     }
 }
 

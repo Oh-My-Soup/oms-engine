@@ -45,6 +45,7 @@ use crate::{
     error::{CrashFaultPoint, RuntimeError},
     kernel_bridge::unbounded_authority_layers,
     tool_host::ToolRegistry,
+    xdev::LazyToolCatalog,
 };
 
 /// Default prompt byte budget for [`PromptPlanner::plan`].
@@ -134,6 +135,7 @@ pub struct SessionCoordinatorBuilder {
     model_request_options: ModelRequestOptions,
     pub(super) epochs: LiveEpochFence,
     pub(super) daemon_socket: Option<PathBuf>,
+    pub(super) daemon_lease_data_dir: Option<PathBuf>,
     pub(super) daemon_lease_ttl_ms: u64,
     memory: Option<Arc<dyn MemorySystem>>,
     local_memory: Option<Arc<LocalMemorySystem>>,
@@ -147,6 +149,7 @@ pub struct SessionCoordinatorBuilder {
     redactor: Option<StreamingLiteralRedactor>,
     event_tx: Option<broadcast::Sender<EngineEvent>>,
     tools: ToolRegistry,
+    lazy_tool_catalog: Option<LazyToolCatalog>,
     host_caps: Option<Arc<dyn HostCapProxy>>,
     compaction_policy: CompactionPolicyConfig,
     compaction_summarizer: Option<ConfiguredCompactionSummarizer>,
@@ -174,6 +177,7 @@ impl SessionCoordinatorBuilder {
             model_request_options: ModelRequestOptions::default(),
             epochs: LiveEpochFence::initial(),
             daemon_socket: None,
+            daemon_lease_data_dir: None,
             daemon_lease_ttl_ms: DEFAULT_DAEMON_LEASE_TTL_MS,
             memory: None,
             local_memory: None,
@@ -187,6 +191,7 @@ impl SessionCoordinatorBuilder {
             redactor: None,
             event_tx: None,
             tools: ToolRegistry::new(),
+            lazy_tool_catalog: None,
             host_caps: None,
             compaction_policy: CompactionPolicyConfig::default(),
             compaction_summarizer: None,
@@ -221,6 +226,13 @@ impl SessionCoordinatorBuilder {
     /// when creating or recovering the session so storage GC observes the active session (`R14`).
     pub fn with_daemon_socket(mut self, socket: impl Into<PathBuf>) -> Self {
         self.daemon_socket = Some(socket.into());
+        self
+    }
+
+    /// Scope the `oms-daemon` session lease claimed via [`Self::with_daemon_socket`] to `data_dir`
+    /// so independent profiles starting at `SessionId(1)` do not collide.
+    pub fn with_daemon_lease_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.daemon_lease_data_dir = Some(data_dir.into());
         self
     }
 
@@ -307,6 +319,13 @@ impl SessionCoordinatorBuilder {
 
     pub fn with_tools(mut self, tools: ToolRegistry) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Attach a [`LazyToolCatalog`] for on-demand `xd://` lazy tool resolution while preserving
+    /// full runtime approval and capability admission (`R13`).
+    pub fn with_lazy_tool_catalog(mut self, catalog: LazyToolCatalog) -> Self {
+        self.lazy_tool_catalog = Some(catalog);
         self
     }
 
@@ -417,6 +436,7 @@ impl SessionCoordinatorBuilder {
         let daemon_lease = if let Some(sock) = &self.daemon_socket {
             let lease = DaemonSessionLease::acquire(
                 sock,
+                self.daemon_lease_data_dir.as_deref(),
                 self.config.session_id,
                 self.config.engine_id,
                 self.daemon_lease_ttl_ms,
@@ -587,6 +607,8 @@ impl SessionCoordinatorBuilder {
             redactor: self.redactor,
             event_tx,
             tools: self.tools,
+            lazy_tool_catalog: self.lazy_tool_catalog,
+            forced_fork_origin: None,
             host_caps,
             compaction_policy: self.compaction_policy,
             compaction_summarizer,

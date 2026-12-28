@@ -28,7 +28,7 @@ impl SessionCoordinator {
         &self,
         contributions: Vec<oms_contracts::PromptContribution>,
     ) -> Result<oms_memory_local::FrozenPromptPlan, RuntimeError> {
-        let tool_defs = self.tools.descriptors();
+        let tool_defs = self.provider_tool_descriptors();
         let loader = self.contribution_loader.clone();
         let store_clone = self.store.clone();
         let sid = self.session_id;

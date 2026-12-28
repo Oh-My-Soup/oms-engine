@@ -424,6 +424,16 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), SdkError> {
             was_moved_out   INTEGER NOT NULL DEFAULT 0 CHECK (was_moved_out IN (0, 1))
         );
 
+        -- 18. Durable stale-move markers (`session moved --to <destination_label>`).
+        --     Blocks in-place mutation of moved lineages and forces automatic fork on resume.
+        CREATE TABLE IF NOT EXISTS session_stale_move_markers (
+            session_id        INTEGER PRIMARY KEY,
+            destination_label TEXT NOT NULL,
+            marked_at_unix_ms INTEGER NOT NULL CHECK (marked_at_unix_ms >= 0),
+            marked_revision   INTEGER NOT NULL CHECK (marked_revision >= 0),
+            FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+        );
+
         COMMIT;",
     )
     .map_err(sqlite_err)?;

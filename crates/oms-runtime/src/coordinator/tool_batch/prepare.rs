@@ -18,6 +18,7 @@ use crate::{
         to_kernel_effect_id, to_kernel_execution_owner, to_kernel_turn_id, validate_json_schema,
     },
     tool_host::RegisteredTool,
+    xdev::{XDEV_SCHEME_PREFIX, resolve_lazy_tool},
 };
 
 /// A call with its final arguments, ready for the policy decision.
@@ -41,10 +42,26 @@ impl SessionCoordinator {
         let call_count = turn_result.tool_calls.len();
         let mut proposals = Vec::with_capacity(call_count);
         let mut effect_ids = Vec::with_capacity(call_count);
+        let mut canonical_names = Vec::with_capacity(call_count);
 
         for (idx, spec) in turn_result.tool_calls.iter().enumerate() {
             let effect_id = self.allocate_effect_id()?;
             effect_ids.push(effect_id);
+
+            // If a provider invokes a lazy `xd://` URI directly and a catalog is attached,
+            // canonicalize to the registered `tool_id` BEFORE entering `Proposed -> Prepared ->
+            // Authorized -> DispatchCommitted` so denied_tools, policy, and approval bindings
+            // always apply to the canonical tool identity (`R13`).
+            let resolved_tool_name = if spec.tool_name.starts_with(XDEV_SCHEME_PREFIX) {
+                match self.lazy_tool_catalog.as_ref().and_then(|catalog| {
+                    resolve_lazy_tool(&spec.tool_name, catalog, &self.tools).ok()
+                }) {
+                    Some(resolved) => resolved.registered.descriptor.tool_id,
+                    None => spec.tool_name.clone(),
+                }
+            } else {
+                spec.tool_name.clone()
+            };
 
             let native_call_id = if spec.execution_owner == ExecutionOwner::Host {
                 canonical_native_call_id(spec.provider_call_id.as_ref())
@@ -65,12 +82,13 @@ impl SessionCoordinator {
 
             proposals.push(CallProposal {
                 effect_id: to_kernel_effect_id(effect_id),
-                tool_id: canonical_tool_id(&spec.tool_name),
-                op_digest: canonical_op_digest(&spec.tool_name, &spec.arguments_json),
+                tool_id: canonical_tool_id(&resolved_tool_name),
+                op_digest: canonical_op_digest(&resolved_tool_name, &spec.arguments_json),
                 execution_owner: to_kernel_execution_owner(spec.execution_owner),
                 requires_response: spec.execution_owner == ExecutionOwner::Host,
                 native_call_id,
             });
+            canonical_names.push(resolved_tool_name);
         }
 
         // Verified `TurnBatch::propose_batch` validates `validate_native_correlation` (`B4`)
@@ -84,15 +102,16 @@ impl SessionCoordinator {
         )?;
 
         let mut slots = Vec::with_capacity(call_count);
-        for ((original, call), effect_id) in turn_result
+        for (((original, call), effect_id), canonical_name) in turn_result
             .tool_calls
             .iter()
             .zip(kernel.calls())
             .zip(effect_ids)
+            .zip(canonical_names)
         {
             let mut spec = original.clone();
             spec.logical_call_id = from_kernel_logical_call_id(call.logical_call_id);
-            spec.tool_name = self.redact_tool_name(spec.tool_name);
+            spec.tool_name = self.redact_tool_name(canonical_name);
             if spec.execution_owner == ExecutionOwner::Host {
                 publish_event(
                     &self.event_tx,

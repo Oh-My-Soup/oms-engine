@@ -9,6 +9,7 @@ description = "Store, session, daemon and build commands shared by the OMS comma
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
+oms-platform-fs-safe = { path = "../../../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-user = { path = "../../../oms-platform/crates/oms-platform-user" }
 oms-move-kernel = { path = "../oms-move-kernel" }
 oms-memory-local = { path = "../oms-memory-local" }

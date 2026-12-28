@@ -398,7 +398,9 @@ pub(crate) async fn cmd_tui(args: TuiArgs) -> CliResult<()> {
             .with_event_sender(coord_event_tx)
             .with_approval_channel(approval_impl);
         if let Some(sock) = resolve_daemon_socket(args.daemon_socket.as_deref()).await {
-            builder = builder.with_daemon_socket(sock);
+            builder = builder
+                .with_daemon_socket(sock)
+                .with_daemon_lease_data_dir(&data_dir);
         }
 
         let mut coordinator = if should_recover {

@@ -75,10 +75,12 @@ pub struct ApprovalPolicyConfig {
     pub channel_kind: ApprovalChannel,
     /// Folders that ALWAYS force an uncacheable prompt (even under `Yolo`), relative to the
     /// workspace root or absolute. The paths that a tool reports in its capabilities are checked,
-    /// and every string argument that is a path. A call of a sandboxed module that can use files
-    /// but names no path, or a folder with a restricted one below it, counts as restricted if this
-    /// list is not empty. Names are compared without case. Symlinks are not followed, and the text
-    /// of a shell command is not searched for paths.
+    /// and every string argument that is a path. Any call that can touch files outside a single
+    /// reported path (such as a sandboxed module with filesystem access, or a built-in tool with
+    /// root-scoped, directory-listing, subdirectory, or write filesystem capabilities) counts as
+    /// restricted if it names no path or names a folder with a restricted one below it, whenever
+    /// this list is not empty. Names are compared without case. Symlinks are not followed, and the
+    /// text of a shell command is not searched for paths.
     pub restricted_paths: Vec<String>,
     /// Absolute path of the workspace root. Needed to compare absolute paths with relative ones:
     /// without it, a relative entry of `restricted_paths` restricts every absolute path.
@@ -219,22 +221,66 @@ impl SessionCoordinator {
     }
 }
 
-/// Whether the call can use files, and its module cannot report which ones.
+/// Whether the call can use files whose individual paths are not reported to the policy check.
+///
+/// Confined modules cannot report per-call paths, so any filesystem access (or filesystem-capable
+/// sandbox) counts. Built-in (`TrustedStatic`) tools can report per-call capabilities, so a call
+/// that only reads a single concrete `subpath` without directory listing or subdirectory access
+/// reports its exact file; any broader filesystem capability (root-scoped `subpath: None` or root,
+/// directory listing, subdirectory traversal, `FsWrite`, or delegating one) can reach unreported
+/// files and must name safe paths just like confined modules.
 fn uses_unreported_files(registered: &RegisteredTool, call: &ResolvedCall) -> bool {
-    let sandbox_uses_files = match &registered.backend {
-        ToolBackend::TrustedStatic(_) => return false,
+    match &registered.backend {
+        ToolBackend::TrustedStatic(_) => call
+            .capabilities
+            .iter()
+            .any(static_capability_uses_unreported_files),
         ToolBackend::ConfinedRpc(handle) => {
-            handle.sandbox_has_fs_access() || handle.sandbox_severity() > ApprovalSeverity::Low
+            handle.sandbox_has_fs_access()
+                || handle.sandbox_severity() > ApprovalSeverity::Low
+                || call.capabilities.iter().any(capability_uses_files)
         }
-        ToolBackend::ConfinedWasm(_) => false,
-    };
-    sandbox_uses_files
-        || call.capabilities.iter().any(|capability| {
-            matches!(
-                capability,
-                CapabilitySpec::FsRead { .. } | CapabilitySpec::FsWrite { .. }
-            )
-        })
+        ToolBackend::ConfinedWasm(_) => call.capabilities.iter().any(capability_uses_files),
+    }
+}
+
+fn capability_uses_files(capability: &CapabilitySpec) -> bool {
+    match capability {
+        CapabilitySpec::FsRead { .. } | CapabilitySpec::FsWrite { .. } => true,
+        CapabilitySpec::Delegate { delegatable, .. } => {
+            delegatable.iter().any(capability_uses_files)
+        }
+        CapabilitySpec::ProcessSpawn { .. }
+        | CapabilitySpec::NetworkConnect { .. }
+        | CapabilitySpec::SecretUse { .. }
+        | CapabilitySpec::SessionRead { .. }
+        | CapabilitySpec::SessionAppend { .. }
+        | CapabilitySpec::ArtifactRead { .. } => false,
+    }
+}
+
+fn static_capability_uses_unreported_files(capability: &CapabilitySpec) -> bool {
+    match capability {
+        CapabilitySpec::FsRead {
+            subpath,
+            constraints,
+            ..
+        } => {
+            subpath.as_ref().is_none_or(RelativeResourcePath::is_root)
+                || constraints.allow_list_dir
+                || constraints.allow_subdirectories
+        }
+        CapabilitySpec::FsWrite { .. } => true,
+        CapabilitySpec::Delegate { delegatable, .. } => delegatable
+            .iter()
+            .any(static_capability_uses_unreported_files),
+        CapabilitySpec::ProcessSpawn { .. }
+        | CapabilitySpec::NetworkConnect { .. }
+        | CapabilitySpec::SecretUse { .. }
+        | CapabilitySpec::SessionRead { .. }
+        | CapabilitySpec::SessionAppend { .. }
+        | CapabilitySpec::ArtifactRead { .. } => false,
+    }
 }
 
 /// Severity that an approval prompt shows. What the tool reports can raise it, but not lower it.

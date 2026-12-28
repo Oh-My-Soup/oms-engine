@@ -11,9 +11,9 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, BranchId, CapabilitySpec,
-    ConflictFootprint, ContentBlock, ExecutionContextScope, MiddlewareProposal, MountMode,
-    PromptContribution, ResourceHandleId, SchedulingClass, SessionId, SpeculationClass,
-    ToolDescriptor, ToolInvocation, ToolOutcome, ToolOutput,
+    ConflictFootprint, ContentBlock, ExecutionContextScope, FsConstraints, MiddlewareProposal,
+    MountMode, PromptContribution, RelativeResourcePath, ResourceHandleId, SchedulingClass,
+    SessionId, SpeculationClass, ToolDescriptor, ToolInvocation, ToolOutcome, ToolOutput,
 };
 use oms_kernel::ApprovalMode;
 use oms_runtime::{
@@ -615,4 +615,398 @@ fn the_digest_of_a_built_in_tool_depends_on_its_build_and_its_descriptor() {
     assert_eq!(digest("app 1", &tool), digest("app 1", &tool));
     assert_ne!(digest("app 1", &tool), digest("app 2", &tool));
     assert_ne!(digest("app 1", &tool), digest("app 1", &changed));
+}
+
+#[derive(Clone, Copy)]
+enum BuiltinFsKind {
+    /// Single-file read (`read_file`): concrete subpath, no directory listing or recursion.
+    SingleFileRead,
+    /// Recursive directory scan (`grep`, `glob`, `workspace_tree`, `ast_grep`).
+    RecursiveRead,
+    /// Shallow directory listing (`list_dir`): `allow_list_dir: true, allow_subdirectories: false`.
+    ListDir,
+    /// Multi-file AST edit (`ast_edit`): recursive read + write.
+    AstEdit,
+    /// Workspace VCS (`git`): `ProcessSpawn` + workspace-root `FsRead` with no per-call subpath.
+    WorkspaceGit,
+}
+
+#[derive(Clone)]
+struct BuiltinFsTool {
+    tool_id: String,
+    kind: BuiltinFsKind,
+    runs: Arc<AtomicUsize>,
+}
+
+impl BuiltinFsTool {
+    fn new(tool_id: &str, kind: BuiltinFsKind) -> Self {
+        Self {
+            tool_id: tool_id.to_owned(),
+            kind,
+            runs: Arc::default(),
+        }
+    }
+
+    fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+
+    fn single_subpath(arguments: &Value) -> Option<RelativeResourcePath> {
+        let raw = arguments.get("path").and_then(Value::as_str)?;
+        let parsed = RelativeResourcePath::parse(raw).ok()?;
+        (!parsed.is_root()).then_some(parsed)
+    }
+}
+
+#[async_trait]
+impl Tool for BuiltinFsTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        let workspace = ResourceHandleId::new("workspace").unwrap();
+        let required_capabilities = match self.kind {
+            BuiltinFsKind::SingleFileRead => vec![CapabilitySpec::FsRead {
+                root_handle: workspace,
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(65_536),
+                    allow_list_dir: false,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            BuiltinFsKind::RecursiveRead => vec![CapabilitySpec::FsRead {
+                root_handle: workspace,
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            BuiltinFsKind::ListDir => vec![CapabilitySpec::FsRead {
+                root_handle: workspace,
+                subpath: None,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            BuiltinFsKind::AstEdit => vec![
+                CapabilitySpec::FsRead {
+                    root_handle: workspace.clone(),
+                    subpath: None,
+                    constraints: FsConstraints {
+                        max_read_bytes: None,
+                        allow_list_dir: true,
+                        allow_subdirectories: true,
+                        allowed_extensions: Vec::new(),
+                    },
+                },
+                CapabilitySpec::FsWrite {
+                    root_handle: workspace,
+                    subpath: None,
+                    max_write_bytes: None,
+                },
+            ],
+            BuiltinFsKind::WorkspaceGit => vec![
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![ResourceHandleId::new("git").unwrap()],
+                    allow_network: false,
+                },
+                CapabilitySpec::FsRead {
+                    root_handle: workspace,
+                    subpath: None,
+                    constraints: FsConstraints {
+                        max_read_bytes: None,
+                        allow_list_dir: true,
+                        allow_subdirectories: true,
+                        allowed_extensions: Vec::new(),
+                    },
+                },
+            ],
+        };
+        ToolDescriptor {
+            tool_id: self.tool_id.clone(),
+            description: "built-in filesystem regression tool".to_owned(),
+            input_schema_json: json!({ "type": "object" }),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities,
+        }
+    }
+
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let workspace = ResourceHandleId::new("workspace").unwrap();
+        let subpath = Self::single_subpath(arguments);
+        Ok(match self.kind {
+            BuiltinFsKind::SingleFileRead => vec![CapabilitySpec::FsRead {
+                root_handle: workspace,
+                subpath,
+                constraints: FsConstraints {
+                    max_read_bytes: Some(65_536),
+                    allow_list_dir: false,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            BuiltinFsKind::RecursiveRead => vec![CapabilitySpec::FsRead {
+                root_handle: workspace,
+                subpath,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: true,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            BuiltinFsKind::ListDir => vec![CapabilitySpec::FsRead {
+                root_handle: workspace,
+                subpath,
+                constraints: FsConstraints {
+                    max_read_bytes: None,
+                    allow_list_dir: true,
+                    allow_subdirectories: false,
+                    allowed_extensions: Vec::new(),
+                },
+            }],
+            BuiltinFsKind::AstEdit => vec![
+                CapabilitySpec::FsRead {
+                    root_handle: workspace.clone(),
+                    subpath: subpath.clone(),
+                    constraints: FsConstraints {
+                        max_read_bytes: None,
+                        allow_list_dir: true,
+                        allow_subdirectories: true,
+                        allowed_extensions: Vec::new(),
+                    },
+                },
+                CapabilitySpec::FsWrite {
+                    root_handle: workspace,
+                    subpath,
+                    max_write_bytes: None,
+                },
+            ],
+            BuiltinFsKind::WorkspaceGit => vec![
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![ResourceHandleId::new("git").unwrap()],
+                    allow_network: false,
+                },
+                CapabilitySpec::FsRead {
+                    root_handle: workspace,
+                    subpath: None,
+                    constraints: FsConstraints {
+                        max_read_bytes: None,
+                        allow_list_dir: true,
+                        allow_subdirectories: true,
+                        allowed_extensions: Vec::new(),
+                    },
+                },
+            ],
+        })
+    }
+
+    async fn execute(
+        &self,
+        _invocation: ToolInvocation,
+        _ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolOutput::text("ok"))
+    }
+}
+
+struct ScopeApprovingChannel {
+    scope: ExecutionContextScope,
+    requests: std::sync::Mutex<Vec<ApprovalRequest>>,
+}
+
+impl ScopeApprovingChannel {
+    fn new(scope: ExecutionContextScope) -> Arc<Self> {
+        Arc::new(Self {
+            scope,
+            requests: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl TrustedApprovalChannel for ScopeApprovingChannel {
+    async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
+        self.requests.lock().unwrap().push(req.clone());
+        Ok(ApprovalDecision::ApprovedForScope {
+            binding: req.binding,
+            scope: self.scope.clone(),
+            decided_at_unix_ms: 1,
+        })
+    }
+}
+
+#[tokio::test]
+async fn builtin_workspace_scanning_tools_require_restricted_path_approval_under_yolo() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let mut cfg = config();
+    cfg.approval_policy = ApprovalPolicyConfig {
+        mode: ApprovalMode::Yolo,
+        restricted_paths: vec!["secrets".to_owned()],
+        ..ApprovalPolicyConfig::default()
+    };
+
+    let grep = BuiltinFsTool::new("grep", BuiltinFsKind::RecursiveRead);
+    let glob = BuiltinFsTool::new("glob", BuiltinFsKind::RecursiveRead);
+    let workspace_tree = BuiltinFsTool::new("workspace_tree", BuiltinFsKind::RecursiveRead);
+    let list_dir = BuiltinFsTool::new("list_dir", BuiltinFsKind::ListDir);
+    let ast_grep = BuiltinFsTool::new("ast_grep", BuiltinFsKind::RecursiveRead);
+    let ast_edit = BuiltinFsTool::new("ast_edit", BuiltinFsKind::AstEdit);
+    let git = BuiltinFsTool::new("git", BuiltinFsKind::WorkspaceGit);
+    let read_file = BuiltinFsTool::new("read_file", BuiltinFsKind::SingleFileRead);
+
+    let mut tools = ToolRegistry::new();
+    for tool in [
+        &grep,
+        &glob,
+        &workspace_tree,
+        &list_dir,
+        &ast_grep,
+        &ast_edit,
+        &git,
+        &read_file,
+    ] {
+        tools.register_static(Arc::new(tool.clone())).unwrap();
+    }
+
+    let channel = RecordingChannel::new(false);
+    let batch = vec![
+        // Unscoped / root-level workspace-scanning calls MUST prompt even under ApprovalMode::Yolo.
+        ("grep", json!({ "pattern": "API_KEY" })),
+        ("grep", json!({ "pattern": "API_KEY", "path": "." })),
+        ("glob", json!({ "pattern": "*.key" })),
+        ("workspace_tree", json!({})),
+        ("list_dir", json!({})),
+        ("ast_grep", json!({ "pattern": "fn $NAME()" })),
+        ("ast_edit", json!({ "ops": [] })),
+        ("git", json!({ "operation": "status" })),
+        ("read_file", json!({ "path": "secrets/token.txt" })),
+        // Explicitly scoped calls outside `secrets` MUST still pass under Yolo without prompts.
+        ("grep", json!({ "pattern": "fn", "path": "public" })),
+        ("glob", json!({ "pattern": "*.rs", "path": "public" })),
+        ("workspace_tree", json!({ "path": "public" })),
+        ("list_dir", json!({ "path": "public" })),
+        (
+            "ast_grep",
+            json!({ "pattern": "fn $NAME()", "path": "public" }),
+        ),
+        ("ast_edit", json!({ "ops": [], "path": "public/app.rs" })),
+        ("read_file", json!({ "path": "public/readme.md" })),
+    ];
+
+    let mut coordinator = configured_session(cfg, &store, vec![batch])
+        .with_tools(tools)
+        .with_approval_channel(Arc::clone(&channel) as _)
+        .create_session()
+        .await
+        .unwrap();
+
+    let results = outcomes(&mut coordinator).await;
+    for (idx, outcome) in results[..9].iter().enumerate() {
+        assert_eq!(
+            denial(outcome),
+            "the user said no",
+            "restricted/unscoped call #{idx} must require interactive approval under Yolo"
+        );
+    }
+    for (idx, outcome) in results[9..].iter().enumerate() {
+        assert!(
+            matches!(outcome, ToolOutcome::Completed { .. }),
+            "safe scoped call #{idx} should complete without prompt, got {outcome:?}"
+        );
+    }
+
+    assert_eq!(channel.requests().len(), 9);
+    assert_eq!(git.runs(), 0);
+    assert_eq!(grep.runs(), 1);
+    assert_eq!(glob.runs(), 1);
+    assert_eq!(workspace_tree.runs(), 1);
+    assert_eq!(list_dir.runs(), 1);
+    assert_eq!(ast_grep.runs(), 1);
+    assert_eq!(ast_edit.runs(), 1);
+    assert_eq!(read_file.runs(), 1);
+}
+
+#[tokio::test]
+async fn builtin_directory_tools_over_parent_of_restricted_path_prompt_and_never_cache() {
+    let store = SqliteSessionStore::open_in_memory().unwrap();
+    let mut cfg = config();
+    cfg.approval_policy = ApprovalPolicyConfig {
+        mode: ApprovalMode::Yolo,
+        restricted_paths: vec!["src/secrets".to_owned()],
+        ..ApprovalPolicyConfig::default()
+    };
+
+    let grep = BuiltinFsTool::new("grep", BuiltinFsKind::RecursiveRead);
+    let glob = BuiltinFsTool::new("glob", BuiltinFsKind::RecursiveRead);
+    let workspace_tree = BuiltinFsTool::new("workspace_tree", BuiltinFsKind::RecursiveRead);
+    let list_dir = BuiltinFsTool::new("list_dir", BuiltinFsKind::ListDir);
+    let ast_grep = BuiltinFsTool::new("ast_grep", BuiltinFsKind::RecursiveRead);
+    let ast_edit = BuiltinFsTool::new("ast_edit", BuiltinFsKind::AstEdit);
+    let read_file = BuiltinFsTool::new("read_file", BuiltinFsKind::SingleFileRead);
+
+    let mut tools = ToolRegistry::new();
+    for tool in [
+        &grep,
+        &glob,
+        &workspace_tree,
+        &list_dir,
+        &ast_grep,
+        &ast_edit,
+        &read_file,
+    ] {
+        tools.register_static(Arc::new(tool.clone())).unwrap();
+    }
+
+    let channel = ScopeApprovingChannel::new(cfg.context_scope.clone());
+    let batch = vec![
+        ("grep", json!({ "pattern": "x", "path": "src" })),
+        // Repeating the exact same call must NOT reuse a cached scope approval.
+        ("grep", json!({ "pattern": "x", "path": "src" })),
+        ("glob", json!({ "pattern": "*.rs", "path": "src" })),
+        ("workspace_tree", json!({ "path": "src" })),
+        ("list_dir", json!({ "path": "src" })),
+        (
+            "ast_grep",
+            json!({ "pattern": "fn $F()", "paths": ["public", "src"] }),
+        ),
+        ("ast_edit", json!({ "ops": [], "path": "src" })),
+        // Single-file read of a sibling file inside `src/` is safe and must NOT prompt.
+        ("read_file", json!({ "path": "src/main.rs" })),
+    ];
+
+    let mut coordinator = configured_session(cfg, &store, vec![batch])
+        .with_tools(tools)
+        .with_approval_channel(Arc::clone(&channel) as _)
+        .create_session()
+        .await
+        .unwrap();
+
+    let results = outcomes(&mut coordinator).await;
+    assert!(
+        results
+            .iter()
+            .all(|outcome| matches!(outcome, ToolOutcome::Completed { .. })),
+        "{results:?}"
+    );
+    assert_eq!(
+        channel.count(),
+        7,
+        "all 7 parent-directory scanning calls (including duplicate grep) must prompt uncacheably"
+    );
+    assert_eq!(read_file.runs(), 1);
 }

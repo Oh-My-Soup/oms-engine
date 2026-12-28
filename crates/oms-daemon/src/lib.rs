@@ -26,6 +26,7 @@ pub mod protocol;
 pub mod server;
 pub mod slots;
 pub mod state_store;
+pub mod worker_host;
 
 pub use auth_broker::{
     AuthBrokerService, AuthSnapshotResponse, CredentialRefresher, DEFAULT_REFRESH_TIMEOUT,
@@ -41,7 +42,10 @@ pub use coordination::{
     MutexRegistry, TranscriptBroker, TranscriptIndexEntry,
 };
 pub use error::{DaemonError, DaemonErrorCode};
-pub use leases::{LeaseHolder, MoveState, SessionLeaseRecord, SessionLeaseService};
+pub use leases::{
+    LeaseHolder, MAX_LEASE_DATA_DIR_BYTES, MoveState, SessionLeaseKey, SessionLeaseProbeReport,
+    SessionLeaseRecord, SessionLeaseService, normalize_lease_data_dir,
+};
 pub use lifecycle::{
     DAEMON_DIR_ENV, DEFAULT_AUTO_SPAWN_TIMEOUT, DaemonAutoSpawnBuilder, DaemonAutoSpawnConfig,
     DaemonLockFile, DaemonLockInfo, IdleExitController, daemon_socket_path_in, default_daemon_dir,
@@ -58,3 +62,11 @@ pub use protocol::{DaemonRequest, DaemonResponse, MAX_IPC_FRAME, read_ipc_frame,
 pub use server::{DaemonServer, DaemonServerHandle, DaemonServices};
 pub use slots::{ProviderSlotBroker, SlotGrant, SlotLaneSnapshot, format_lane_key};
 pub use state_store::DaemonStateStore;
+pub use worker_host::{
+    DEFAULT_MAX_CONCURRENT_WORKER_REQUESTS, DEFAULT_MAX_WORKER_PAYLOAD_BYTES,
+    DEFAULT_WORKER_REQUEST_TIMEOUT, DEFAULT_WORKER_SHUTDOWN_DRAIN_TIMEOUT, DaemonWorkerModule,
+    HARD_MAX_CONCURRENT_WORKER_REQUESTS, HARD_MAX_WORKER_PAYLOAD_BYTES, MAX_OPS_PER_WORKER,
+    MAX_WORKER_MODULES, MAX_WORKER_NAME_BYTES, MAX_WORKER_OP_BYTES, WorkerDescriptor,
+    WorkerDispatchRouter, WorkerHealth, WorkerHealthStatus, WorkerHostError, WorkerRequest,
+    WorkerResponse, WorkerRouterConfig,
+};

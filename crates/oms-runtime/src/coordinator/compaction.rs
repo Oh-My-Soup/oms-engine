@@ -937,7 +937,7 @@ impl SessionCoordinator {
             attempt_id: self.next_attempt_id,
             model: self.model.clone(),
             messages,
-            tools: self.tools.descriptors(),
+            tools: self.provider_tool_descriptors(),
             rendered_contributions: Vec::new(),
             replay_attachments: self.replay_attachments.clone(),
             continuation: None,

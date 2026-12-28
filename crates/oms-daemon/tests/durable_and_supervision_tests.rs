@@ -915,6 +915,7 @@ fn state_store_fails_closed_on_corrupt_high_water_epoch_and_wal_symlinks() {
     let err = reopened.save_lease(&oms_daemon::SessionLeaseRecord {
         lease_key: "session:1".to_owned(),
         session_id: SessionId::new(1),
+        data_dir: None,
         holder: Some(sample_holder(1, 1234)),
         lease_epoch: LeaseEpoch::initial(),
         expires_at_unix_ms: 99_999,
@@ -1220,4 +1221,223 @@ async fn rotating_log_buffer_rejects_ancestor_symlink_and_exited_unit_kills_gran
         nz_gc_dead,
         "grandchild process {nz_gc_pid} must be killed before leader is reaped"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_leases_scoped_by_data_dir_do_not_collide_across_profiles_and_survive_restart() {
+    use oms_daemon::{SessionLeaseKey, UnavailableRefresher};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("scoped-daemon.sqlite");
+    let sock_path = tmp.path().join("scoped-daemon.sock");
+    let profile_a = tmp.path().join("profile-a");
+    let profile_b = tmp.path().join("profile-b");
+    std::fs::create_dir_all(&profile_a).unwrap();
+    std::fs::create_dir_all(&profile_b).unwrap();
+
+    let sid = SessionId::new(1);
+    let key_a = SessionLeaseKey::for_dir(&profile_a, sid).unwrap();
+    let key_b = SessionLeaseKey::for_dir(&profile_b, sid).unwrap();
+    let profile_a_trailing = PathBuf::from(format!("{}/", profile_a.display()));
+
+    let epoch_a_taken;
+    let epoch_b;
+    let epoch_unscoped;
+    {
+        let state_store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
+        let services =
+            DaemonServices::for_user_persistent(state_store, Arc::new(UnavailableRefresher))
+                .unwrap();
+        let handle = DaemonServer::bind(&sock_path, services).unwrap().spawn();
+        let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+
+        // Two distinct profiles and a legacy unscoped caller all claim session_id = 1 cleanly.
+        let lease_a = client
+            .acquire_session_lease_for_dir(&profile_a, sid, sample_holder(1, 1001), 60_000)
+            .await
+            .unwrap();
+        let lease_b = client
+            .acquire_session_lease_for_dir(&profile_b, sid, sample_holder(2, 2002), 60_000)
+            .await
+            .unwrap();
+        let lease_unscoped = client
+            .claim_lease(sid, sample_holder(3, 3003), 60_000)
+            .await
+            .unwrap();
+        epoch_b = lease_b.lease_epoch;
+        epoch_unscoped = lease_unscoped.lease_epoch;
+
+        assert_ne!(lease_a.lease_key, lease_b.lease_key);
+        assert_eq!(lease_unscoped.lease_key, "session:1");
+        assert_eq!(lease_unscoped.data_dir, None);
+        assert_eq!(lease_a.data_dir.as_deref(), key_a.data_dir());
+        assert_eq!(lease_b.data_dir.as_deref(), key_b.data_dir());
+
+        // Same (data_dir, session_id = 1) with trailing slash MUST collide and fence cleanly!
+        let conflict = client
+            .acquire_session_lease_for_dir(&profile_a_trailing, sid, sample_holder(4, 4004), 60_000)
+            .await;
+        assert!(
+            matches!(conflict, Err(DaemonError::LeaseConflict(_))),
+            "competing writer for the same data_dir must conflict: {conflict:?}"
+        );
+
+        // Takeover in profile_a fences out holder 1 while leaving profile_b and unscoped intact.
+        let taken = client
+            .takeover_lease_for_key(&key_a, sample_holder(4, 4004), 60_000, "takeover-a")
+            .await
+            .unwrap();
+        epoch_a_taken = taken.lease_epoch;
+        assert!(epoch_a_taken > lease_a.lease_epoch);
+
+        let stale = client
+            .validate_mutation_for_key(&key_a, EngineId::new(1), lease_a.lease_epoch)
+            .await;
+        assert!(matches!(stale, Err(DaemonError::StaleLeaseEpoch(_))));
+
+        assert_eq!(
+            client
+                .validate_mutation_for_key(&key_b, EngineId::new(2), epoch_b)
+                .await
+                .unwrap(),
+            epoch_b
+        );
+        assert_eq!(
+            client
+                .validate_mutation(sid, EngineId::new(3), epoch_unscoped)
+                .await
+                .unwrap(),
+            epoch_unscoped
+        );
+
+        // Freezing profile_a blocks profile_a mutations while profile_b remains active.
+        assert_eq!(
+            client
+                .freeze_session_for_key(&key_a, "tx-move-a")
+                .await
+                .unwrap(),
+            MoveState::Frozen
+        );
+        assert!(matches!(
+            client
+                .validate_mutation_for_key(&key_a, EngineId::new(4), epoch_a_taken)
+                .await,
+            Err(DaemonError::SessionFrozen(_))
+        ));
+        let renewed_b = client
+            .heartbeat_lease_for_key(&key_b, EngineId::new(2), epoch_b, 60_000)
+            .await
+            .unwrap();
+        assert_eq!(renewed_b.lease_epoch, epoch_b);
+
+        drop(client);
+        handle.shutdown().await;
+    }
+
+    // Restart daemon on the same SQLite DB and verify all three leases survive independently.
+    {
+        let state_store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
+        let services =
+            DaemonServices::for_user_persistent(state_store, Arc::new(UnavailableRefresher))
+                .unwrap();
+        let handle = DaemonServer::bind(&sock_path, services).unwrap().spawn();
+        let mut client = DaemonClient::connect(handle.socket_path()).await.unwrap();
+
+        let all = client.list_leases().await.unwrap();
+        assert_eq!(all.len(), 3, "all three session_id=1 scopes must persist");
+
+        let restored_a = client.inspect_lease_for_key(&key_a).await.unwrap().unwrap();
+        assert_eq!(restored_a.lease_epoch, epoch_a_taken);
+        assert_eq!(restored_a.move_state, MoveState::Frozen);
+        assert_eq!(restored_a.freeze_tx_id.as_deref(), Some("tx-move-a"));
+
+        let restored_b = client.inspect_lease_for_key(&key_b).await.unwrap().unwrap();
+        assert_eq!(restored_b.lease_epoch, epoch_b);
+        assert_eq!(restored_b.move_state, MoveState::Active);
+
+        let restored_unscoped = client.inspect_lease(sid).await.unwrap().unwrap();
+        assert_eq!(restored_unscoped.lease_epoch, epoch_unscoped);
+        assert_eq!(restored_unscoped.data_dir, None);
+
+        // Thaw & release profile_a; profile_b stays held.
+        assert_eq!(
+            client
+                .thaw_session_for_key(&key_a, "tx-move-a")
+                .await
+                .unwrap(),
+            MoveState::Active
+        );
+        client
+            .release_lease_for_key(&key_a, EngineId::new(4), epoch_a_taken)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .validate_mutation_for_key(&key_b, EngineId::new(2), epoch_b)
+                .await
+                .unwrap(),
+            epoch_b
+        );
+
+        drop(client);
+        handle.shutdown().await;
+    }
+}
+
+#[test]
+fn legacy_v1_session_leases_schema_migrates_in_place_and_accepts_scoped_leases() {
+    use oms_daemon::{SessionLeaseKey, SessionLeaseService};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("legacy-v1.sqlite");
+
+    // Seed a legacy v1 daemon.sqlite whose `session_leases` table has `session_id INTEGER PRIMARY KEY`
+    // and no `data_dir` column.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TABLE daemon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE session_leases (
+                     session_id         INTEGER PRIMARY KEY CHECK (session_id >= 1),
+                     lease_key          TEXT NOT NULL,
+                     holder_json        TEXT,
+                     lease_epoch        INTEGER NOT NULL CHECK (lease_epoch >= 1),
+                     expires_at_unix_ms INTEGER NOT NULL CHECK (expires_at_unix_ms >= 0),
+                     move_state         TEXT NOT NULL CHECK (move_state IN ('active', 'frozen')),
+                     freeze_tx_id       TEXT
+                 );
+                 INSERT INTO daemon_meta (key, value) VALUES ('high_water_lease_epoch', '5');
+                 INSERT INTO session_leases VALUES
+                     (1, 'session:1', NULL, 4, 1000, 'active', NULL),
+                     (2, 'session:2', NULL, 5, 2000, 'frozen', 'tx-legacy');",
+            )
+            .unwrap();
+    }
+
+    let store = Arc::new(DaemonStateStore::open(&db_path).unwrap());
+    let service =
+        SessionLeaseService::with_state_store(Arc::clone(&store), LeaseEpoch::new(1)).unwrap();
+
+    let legacy_one = service.inspect(SessionId::new(1)).unwrap();
+    assert_eq!(legacy_one.lease_key, "session:1");
+    assert_eq!(legacy_one.data_dir, None);
+    assert_eq!(legacy_one.lease_epoch, LeaseEpoch::new(4));
+
+    let legacy_two = service.inspect(SessionId::new(2)).unwrap();
+    assert_eq!(legacy_two.move_state, MoveState::Frozen);
+    assert_eq!(legacy_two.freeze_tx_id.as_deref(), Some("tx-legacy"));
+
+    // Scoped leases for session_id = 1 in two distinct profiles persist alongside migrated session:1.
+    let key_a = SessionLeaseKey::from_parts(Some("/profiles/a"), SessionId::new(1)).unwrap();
+    let key_b = SessionLeaseKey::from_parts(Some("/profiles/b"), SessionId::new(1)).unwrap();
+    let claimed_a = service
+        .claim_for_key(&key_a, sample_holder(10, 10), 60_000, 10_000)
+        .unwrap();
+    let claimed_b = service
+        .claim_for_key(&key_b, sample_holder(20, 20), 60_000, 10_000)
+        .unwrap();
+    assert!(claimed_a.lease_epoch.as_u64() > 5);
+    assert!(claimed_b.lease_epoch.as_u64() > 5);
+    assert_eq!(store.load_all_leases().unwrap().len(), 4);
 }

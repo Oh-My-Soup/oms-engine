@@ -408,7 +408,7 @@ impl SessionCoordinator {
                 attempt_id,
                 model: target_model,
                 messages: projected_messages,
-                tools: self.tools.descriptors(),
+                tools: self.provider_tool_descriptors(),
                 rendered_contributions: run.contributions.for_request(),
                 replay_attachments: self.replay_attachments.clone(),
                 continuation: self.continuation.clone(),

@@ -289,6 +289,32 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Deterministically sorted [`ToolDescriptor`]s of callable tools mounted eagerly
+    /// (`TopLevel` / [`crate::xdev::MountMode::Eager`]) for the top-level provider tool surface.
+    pub fn eager_descriptors(&self) -> Vec<ToolDescriptor> {
+        self.tools
+            .values()
+            .filter(|registered| {
+                registered.stop_reason().is_none()
+                    && registered.descriptor.mount_mode == oms_contracts::MountMode::TopLevel
+            })
+            .map(|registered| registered.descriptor.clone())
+            .collect()
+    }
+
+    /// Deterministically sorted [`ToolDescriptor`]s of callable tools mounted lazily
+    /// ([`crate::xdev::MountMode::LazyXdev`]).
+    pub fn lazy_descriptors(&self) -> Vec<ToolDescriptor> {
+        self.tools
+            .values()
+            .filter(|registered| {
+                registered.stop_reason().is_none()
+                    && registered.descriptor.mount_mode == oms_contracts::MountMode::LazyXdev
+            })
+            .map(|registered| registered.descriptor.clone())
+            .collect()
+    }
+
     /// Number of registered tools.
     pub fn len(&self) -> usize {
         self.tools.len()
