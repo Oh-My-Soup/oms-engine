@@ -61,12 +61,14 @@ struct MockWorker {
     peak_active: AtomicUsize,
     calls: AtomicUsize,
     shutdown_called: AtomicBool,
+    shutdown_completed: AtomicBool,
     post_shutdown_entries: AtomicUsize,
     gate: Option<Arc<Notify>>,
     entered: Option<Arc<Notify>>,
     barrier: Option<Arc<Barrier>>,
     sleep_for: Option<Duration>,
     shutdown_sleep_for: Option<Duration>,
+    shutdown_error: Option<&'static str>,
     oversized_response: bool,
     spoof_response_worker: Option<&'static str>,
     spoof_response_op: Option<&'static str>,
@@ -81,12 +83,14 @@ impl MockWorker {
             peak_active: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             shutdown_called: AtomicBool::new(false),
+            shutdown_completed: AtomicBool::new(false),
             post_shutdown_entries: AtomicUsize::new(0),
             gate: None,
             entered: None,
             barrier: None,
             sleep_for: None,
             shutdown_sleep_for: None,
+            shutdown_error: None,
             oversized_response: false,
             spoof_response_worker: None,
             spoof_response_op: None,
@@ -168,6 +172,13 @@ impl DaemonWorkerModule for MockWorker {
         self.shutdown_called.store(true, Ordering::SeqCst);
         if let Some(delay) = self.shutdown_sleep_for {
             tokio::time::sleep(delay).await;
+        }
+        self.shutdown_completed.store(true, Ordering::SeqCst);
+        if let Some(message) = self.shutdown_error {
+            return Err(WorkerHostError::ShutdownFailure {
+                worker: self.name.to_owned(),
+                message: message.to_owned(),
+            });
         }
         Ok(())
     }
@@ -600,4 +611,145 @@ async fn worker_router_shutdown_shares_single_drain_deadline_across_slow_workers
         elapsed < Duration::from_millis(350),
         "6 slow workers must share one 80ms drain deadline (elapsed: {elapsed:?})"
     );
+}
+
+#[tokio::test]
+async fn worker_router_shutdown_invokes_all_modules_after_drain_deadline_exhausted() {
+    let config = WorkerRouterConfig {
+        max_payload_bytes: 1_024,
+        max_concurrent_requests: 4,
+        request_timeout: Duration::from_secs(5),
+        shutdown_drain_timeout: Duration::from_millis(50),
+        fail_fast_when_overloaded: true,
+    };
+    let router = Arc::new(WorkerDispatchRouter::with_config(config).unwrap());
+
+    let gate = Arc::new(Notify::new());
+    let entered = Arc::new(Notify::new());
+
+    let mut stuck_worker = MockWorker::new("stuck", &["hold"]);
+    stuck_worker.gate = Some(Arc::clone(&gate));
+    stuck_worker.entered = Some(Arc::clone(&entered));
+    stuck_worker.shutdown_sleep_for = Some(Duration::from_millis(10));
+    let stuck_worker = Arc::new(stuck_worker);
+
+    let mut cleanup_a = MockWorker::new("cleanup-a", &["ping"]);
+    cleanup_a.shutdown_sleep_for = Some(Duration::from_millis(10));
+    let cleanup_a = Arc::new(cleanup_a);
+
+    let mut cleanup_b = MockWorker::new("cleanup-b", &["ping"]);
+    cleanup_b.shutdown_sleep_for = Some(Duration::from_millis(10));
+    cleanup_b.shutdown_error = Some("secondary module shutdown error");
+    let cleanup_b = Arc::new(cleanup_b);
+
+    router.register(stuck_worker.clone()).unwrap();
+    router.register(cleanup_a.clone()).unwrap();
+    router.register(cleanup_b.clone()).unwrap();
+
+    // Register the `entered` waiter before spawning so the in-flight entry notification cannot race.
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+
+    let inflight_task = {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.dispatch("stuck", "hold", json!({})).await })
+    };
+    entered_wait.await;
+    assert_eq!(router.in_flight_count(), 1);
+
+    // In-flight request blocks beyond `shutdown_drain_timeout` (50ms), exhausting the drain phase;
+    // every registered module must STILL get its own bounded shutdown phase and complete cleanup,
+    // while the first error (drain timeout) is preserved.
+    let shutdown_err = router.shutdown().await.unwrap_err();
+    match shutdown_err {
+        WorkerHostError::ShutdownFailure { worker, message } => {
+            assert_eq!(
+                worker, "*",
+                "drain timeout must be preserved as first error"
+            );
+            assert!(
+                message.contains("draining"),
+                "expected drain timeout message, got `{message}`"
+            );
+        }
+        other => panic!("expected drain ShutdownFailure, got {other:?}"),
+    }
+
+    for (label, worker) in [
+        ("stuck", &stuck_worker),
+        ("cleanup-a", &cleanup_a),
+        ("cleanup-b", &cleanup_b),
+    ] {
+        assert!(
+            worker.shutdown_called.load(Ordering::SeqCst),
+            "module `{label}` must record a shutdown call even after drain timeout"
+        );
+        assert!(
+            worker.shutdown_completed.load(Ordering::SeqCst),
+            "module `{label}` must complete async shutdown inside its dedicated phase budget"
+        );
+    }
+
+    gate.notify_waiters();
+    inflight_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn worker_router_shutdown_runs_modules_concurrently_and_preserves_first_module_error() {
+    let config = WorkerRouterConfig {
+        max_payload_bytes: 1_024,
+        max_concurrent_requests: 4,
+        request_timeout: Duration::from_secs(2),
+        shutdown_drain_timeout: Duration::from_millis(80),
+        fail_fast_when_overloaded: true,
+    };
+    let router = WorkerDispatchRouter::with_config(config).unwrap();
+
+    let mut worker_a = MockWorker::new("a-ok", &["noop"]);
+    worker_a.shutdown_sleep_for = Some(Duration::from_millis(15));
+    let worker_a = Arc::new(worker_a);
+
+    let mut worker_b = MockWorker::new("b-err", &["noop"]);
+    worker_b.shutdown_sleep_for = Some(Duration::from_millis(15));
+    worker_b.shutdown_error = Some("b-err cleanup failed");
+    let worker_b = Arc::new(worker_b);
+
+    let mut worker_c = MockWorker::new("c-hung", &["noop"]);
+    worker_c.shutdown_sleep_for = Some(Duration::from_secs(5));
+    let worker_c = Arc::new(worker_c);
+
+    let mut worker_d = MockWorker::new("d-fast-err", &["noop"]);
+    worker_d.shutdown_error = Some("d-fast-err cleanup failed");
+    let worker_d = Arc::new(worker_d);
+
+    router.register(worker_a.clone()).unwrap();
+    router.register(worker_b.clone()).unwrap();
+    router.register(worker_c.clone()).unwrap();
+    router.register(worker_d.clone()).unwrap();
+
+    let started = std::time::Instant::now();
+    let result = router.shutdown().await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        result,
+        Err(WorkerHostError::ShutdownFailure {
+            worker: "b-err".to_owned(),
+            message: "b-err cleanup failed".to_owned(),
+        }),
+        "first failing worker in deterministic registration order must be preserved"
+    );
+    assert!(
+        elapsed < Duration::from_millis(350),
+        "concurrent module shutdown phase must complete under one 80ms deadline (elapsed: {elapsed:?})"
+    );
+    assert!(worker_a.shutdown_called.load(Ordering::SeqCst));
+    assert!(worker_a.shutdown_completed.load(Ordering::SeqCst));
+    assert!(worker_b.shutdown_called.load(Ordering::SeqCst));
+    assert!(worker_b.shutdown_completed.load(Ordering::SeqCst));
+    assert!(worker_c.shutdown_called.load(Ordering::SeqCst));
+    assert!(!worker_c.shutdown_completed.load(Ordering::SeqCst));
+    assert!(worker_d.shutdown_called.load(Ordering::SeqCst));
+    assert!(worker_d.shutdown_completed.load(Ordering::SeqCst));
 }

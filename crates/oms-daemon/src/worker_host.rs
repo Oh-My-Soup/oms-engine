@@ -27,6 +27,7 @@ use serde_json::Value;
 use thiserror::Error;
 use tokio::{
     sync::{Notify, Semaphore},
+    task::JoinSet,
     time::{Instant, timeout, timeout_at},
 };
 
@@ -208,7 +209,8 @@ pub struct WorkerRouterConfig {
     pub max_concurrent_requests: usize,
     /// Hard per-request timeout deadline covering concurrency wait and handler execution.
     pub request_timeout: Duration,
-    /// Maximum time to wait for in-flight requests to drain and workers to shut down.
+    /// Maximum time to wait for in-flight requests to drain, and the separate bounded phase
+    /// deadline allocated to concurrent worker module shutdown.
     pub shutdown_drain_timeout: Duration,
     /// When `true`, reject immediately with [`WorkerHostError::Overloaded`] if all concurrency
     /// permits are occupied; when `false`, queue up to the remaining `request_timeout` budget.
@@ -557,12 +559,15 @@ impl WorkerDispatchRouter {
         results
     }
 
-    /// Initiate clean shutdown:
+    /// Initiate clean shutdown in two separate bounded phases:
     /// 1. Immediately reject all new dispatches with [`WorkerHostError::ShuttingDown`].
     /// 2. Close the semaphore to wake and reject queued waiters.
-    /// 3. Drain all currently executing in-flight requests up to `shutdown_drain_timeout`.
-    /// 4. Invoke [`DaemonWorkerModule::shutdown`] on every registered worker (always attempting
-    ///    all workers and returning the first error encountered, if any).
+    /// 3. Phase 1 (drain): wait for currently executing in-flight requests to drain up to
+    ///    `shutdown_drain_timeout`.
+    /// 4. Phase 2 (module cleanup): launch [`DaemonWorkerModule::shutdown`] concurrently across
+    ///    every registered worker under its own fresh `shutdown_drain_timeout` phase deadline so
+    ///    an exhausted drain deadline (or a slow worker) never starves module cleanup, preserving
+    ///    the first error encountered.
     pub async fn shutdown(&self) -> Result<(), WorkerHostError> {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.concurrency.close();
@@ -601,21 +606,50 @@ impl WorkerDispatchRouter {
                 .collect()
         };
 
-        // Share the single `drain_deadline` across all worker shutdown calls so multiple slow
-        // workers cannot multiply shutdown latency beyond `shutdown_drain_timeout`.
-        for (name, module) in modules {
-            let outcome = match timeout_at(drain_deadline, module.shutdown()).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(error)) => Err(error),
-                Err(_elapsed) => Err(WorkerHostError::ShutdownFailure {
-                    worker: name,
-                    message: "worker shutdown timed out".to_owned(),
-                }),
-            };
-            if let Err(error) = outcome {
-                if first_error.is_none() {
-                    first_error = Some(error);
+        if !modules.is_empty() {
+            // Give module shutdown its own bounded phase deadline decoupled from `drain_deadline`
+            // and launch all shutdown futures concurrently so neither an exhausted drain deadline
+            // nor a hung sibling worker can starve module cleanup.
+            let module_shutdown_deadline = Instant::now()
+                .checked_add(self.config.shutdown_drain_timeout)
+                .unwrap_or_else(Instant::now);
+            let mut shutdown_tasks = JoinSet::new();
+            for (index, (name, module)) in modules.into_iter().enumerate() {
+                shutdown_tasks.spawn(async move {
+                    let outcome =
+                        match timeout_at(module_shutdown_deadline, module.shutdown()).await {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(error)) => Err(error),
+                            Err(_elapsed) => Err(WorkerHostError::ShutdownFailure {
+                                worker: name,
+                                message: "worker shutdown timed out".to_owned(),
+                            }),
+                        };
+                    (index, outcome)
+                });
+            }
+
+            let mut module_errors = BTreeMap::new();
+            let mut join_error: Option<WorkerHostError> = None;
+            while let Some(joined) = shutdown_tasks.join_next().await {
+                match joined {
+                    Ok((index, Err(error))) => {
+                        module_errors.insert(index, error);
+                    }
+                    Ok((_index, Ok(()))) => {}
+                    Err(error) => {
+                        if join_error.is_none() {
+                            join_error = Some(WorkerHostError::ShutdownFailure {
+                                worker: "*".to_owned(),
+                                message: format!("worker shutdown task failed: {error}"),
+                            });
+                        }
+                    }
                 }
+            }
+
+            if first_error.is_none() {
+                first_error = module_errors.into_values().next().or(join_error);
             }
         }
 

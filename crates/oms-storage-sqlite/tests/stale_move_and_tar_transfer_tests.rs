@@ -588,3 +588,63 @@ fn confined_archive_io_rejects_intermediate_ancestor_and_dangling_parent_symlink
         Err(SdkError::CapabilityDenied(_))
     ));
 }
+
+#[test]
+fn pack_session_to_file_creates_missing_parents_with_private_mode_and_rejects_dir_leaf() {
+    let dir = TestTempDir::new("oms-pack-nested-private");
+    let source = SqliteSessionStore::open(dir.path().join("source.sqlite")).unwrap();
+    let sid = SessionId::new(21);
+    let _blob = seed_session_with_message_and_blob(&source, sid);
+
+    let nested_archive = dir
+        .path()
+        .join("exports")
+        .join("nested")
+        .join("session.tar.gz");
+    let report = source.pack_session_to_file(sid, &nested_archive).unwrap();
+    assert_eq!(report.session_id, sid);
+    assert!(nested_archive.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::symlink_metadata(&nested_archive)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "packed archive must have 0o600 permissions");
+
+        // Widening the existing file and repacking must tighten permissions back to 0o600.
+        fs::set_permissions(&nested_archive, fs::Permissions::from_mode(0o644)).unwrap();
+        source.pack_session_to_file(sid, &nested_archive).unwrap();
+        let overwritten_mode = fs::symlink_metadata(&nested_archive)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            overwritten_mode, 0o600,
+            "overwritten packed archive must preserve 0o600 permissions"
+        );
+    }
+
+    // Round-trip unpack from the newly created nested directory succeeds.
+    let dest = SqliteSessionStore::open(dir.path().join("dest.sqlite")).unwrap();
+    let unpacked = dest
+        .unpack_session_from_file(
+            &nested_archive,
+            EngineId::new(4),
+            LeaseEpoch::initial(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(unpacked.session_id, sid);
+
+    // Packing directly onto an existing directory fails closed with InvalidArgument.
+    assert!(matches!(
+        source.pack_session_to_file(sid, &dir.path().join("exports")),
+        Err(SdkError::InvalidArgument(_))
+    ));
+}
