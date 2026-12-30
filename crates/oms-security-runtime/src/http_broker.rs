@@ -28,9 +28,12 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{HttpBrokerRequest, HttpBrokerResponse, RedirectPolicy, SecretHandleId};
-use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, SdkError};
+use oms_sdk::{
+    HttpBrokerStreamResponse, HttpCredentialBroker, PinnedHttpBodyWriter, PinnedHttpResponseHead,
+    PinnedHttpResponseStream, PinnedHttpStreamError, SdkError,
+};
 use reqwest::Response;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use url::{Host, Url};
 
 use self::request::{AuthorizedResponse, lost_response};
@@ -339,6 +342,111 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
         self.read_bounded_response(authorized).await
     }
 
+    fn supports_pinned_http_stream(&self) -> bool {
+        true
+    }
+
+    async fn execute_http_pinned_stream(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+        max_response_bytes: usize,
+    ) -> Result<PinnedHttpResponseStream, SdkError> {
+        // Match buffered pinned dispatch validation before constructing a transport.
+        self.validate_epochs(&req)?;
+        if pinned_addrs.is_empty() {
+            return Err(SdkError::InvalidArgument(
+                "execute_http_pinned_stream requires at least one pinned socket address".to_owned(),
+            ));
+        }
+        if matches!(
+            req.redirect_policy,
+            RedirectPolicy::AllowListedOrigins { .. }
+        ) {
+            return Err(SdkError::CapabilityDenied(
+                "execute_http_pinned_stream denies cross-origin redirect policies because pinned socket addresses only cover the initial host"
+                    .to_owned(),
+            ));
+        }
+
+        let url = Url::parse(&req.url).map_err(|err| {
+            SdkError::InvalidArgument(
+                self.scrub_diagnostic(&format!("invalid HTTP request URL: {err}")),
+            )
+        })?;
+        let _origin = canonical_origin(&url)?;
+        let expected_port = url.port_or_known_default().ok_or_else(|| {
+            SdkError::InvalidArgument("URL is missing a resolvable port".to_owned())
+        })?;
+        let host = url
+            .host()
+            .ok_or_else(|| SdkError::InvalidArgument("URL is missing a host".to_owned()))?;
+        validate_pinned_addrs(&host, expected_port, pinned_addrs)?;
+
+        let mut client_builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Host::Domain(domain) = host {
+            client_builder = client_builder.resolve_to_addrs(domain, pinned_addrs);
+        }
+        let pinned_client = client_builder.build().map_err(|err| {
+            SdkError::Internal(self.scrub_diagnostic(&format!(
+                "failed to construct pinned HTTP broker client: {err}"
+            )))
+        })?;
+
+        let timeout = Duration::from_millis(if req.timeout_ms == 0 {
+            DEFAULT_TIMEOUT_MS
+        } else {
+            req.timeout_ms
+        });
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+        let authorized = tokio::time::timeout_at(
+            deadline,
+            self.send_authorized_request_with_client(&pinned_client, req, true),
+        )
+        .await
+        .map_err(|_| {
+            SdkError::TimedOut(format!(
+                "pinned HTTP request exceeded absolute deadline of {}ms",
+                timeout.as_millis()
+            ))
+        })??;
+        let AuthorizedResponse {
+            response,
+            headers,
+            final_url,
+            final_method,
+            redirect_count,
+            ..
+        } = authorized;
+        let head = PinnedHttpResponseHead {
+            status: response.status().as_u16(),
+            headers,
+            final_url,
+            redirect_count,
+        };
+        let effective_limit = self.max_response_bytes.min(max_response_bytes);
+        let (writer, stream) = if final_method == reqwest::Method::HEAD {
+            PinnedHttpResponseStream::channel_without_body(
+                head,
+                effective_limit,
+                STREAM_QUEUE_CHUNKS,
+            )
+        } else {
+            PinnedHttpResponseStream::channel(head, effective_limit, STREAM_QUEUE_CHUNKS)
+        };
+        if !writer.is_closed() {
+            tokio::spawn(
+                self.clone()
+                    .forward_pinned_chunks(response, deadline, writer),
+            );
+        }
+        Ok(stream)
+    }
+
     async fn execute_http_stream(
         &self,
         req: HttpBrokerRequest,
@@ -349,6 +457,7 @@ impl HttpCredentialBroker for ScopedHttpCredentialBroker {
             final_url,
             redirect_count,
             timeout,
+            ..
         } = self
             .send_authorized_request_with_client(&self.client, req, true)
             .await?;
@@ -489,6 +598,84 @@ impl ScopedHttpCredentialBroker {
             reason = "the send fails only when the consumer of the stream is gone"
         )]
         let _ = tx.send(Err(error)).await;
+    }
+
+    /// Forward a pinned response directly into the source-bounded writer. Every source chunk is
+    /// admitted before it is copied into the queue, and no further upstream read is started after
+    /// the consumer closes, the absolute deadline expires, or a framing/size error terminates the
+    /// writer.
+    async fn forward_pinned_chunks(
+        self,
+        mut response: Response,
+        deadline: Instant,
+        mut writer: PinnedHttpBodyWriter,
+    ) {
+        loop {
+            if writer.is_closed() {
+                return;
+            }
+            let next = tokio::select! {
+                () = writer.closed() => return,
+                chunk = tokio::time::timeout_at(deadline, response.chunk()) => chunk,
+            };
+            match next {
+                Ok(Ok(Some(chunk))) => {
+                    match tokio::time::timeout_at(deadline, writer.send_chunk(&chunk)).await {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false) | Err(_)) => {
+                            drop(response);
+                            return;
+                        }
+                        Err(_) => {
+                            drop(response);
+                            let _send_before_deadline = tokio::time::timeout_at(
+                                deadline,
+                                writer.send_error(PinnedHttpStreamError::TimedOut(
+                                    "pinned HTTP response exceeded its absolute deadline"
+                                        .to_owned(),
+                                )),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {
+                    drop(response);
+                    if tokio::time::timeout_at(deadline, writer.finish())
+                        .await
+                        .is_err()
+                    {
+                        // Dropping without End fails closed at the consumer. The absolute
+                        // deadline has already elapsed, so do not wait on backpressure.
+                    }
+                    return;
+                }
+                Ok(Err(err)) => {
+                    let message = self.scrub_diagnostic(&format!(
+                        "HTTP broker failed reading pinned streaming chunk: {err}"
+                    ));
+                    drop(response);
+                    let _send_before_deadline = tokio::time::timeout_at(
+                        deadline,
+                        writer.send_error(PinnedHttpStreamError::Sdk(lost_response(&err, message))),
+                    )
+                    .await;
+                    return;
+                }
+                Err(_) => {
+                    drop(response);
+                    let _send_before_deadline = tokio::time::timeout_at(
+                        deadline,
+                        writer.send_error(PinnedHttpStreamError::TimedOut(
+                            "pinned HTTP response exceeded its absolute deadline".to_owned(),
+                        )),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -870,6 +1057,429 @@ mod tests {
         assert!(
             raw_http.contains(&format!("x-api-key: {secret_val}")),
             "expected injected secret header on pinned request, got:\n{raw_http}"
+        );
+    }
+
+    fn uncredentialed_pinned_request(addr: SocketAddr, timeout_ms: u64) -> HttpBrokerRequest {
+        use std::collections::BTreeMap;
+
+        use oms_contracts::{CapabilityEpoch, LeaseEpoch, PolicyEpoch};
+
+        HttpBrokerRequest {
+            method: "GET".to_owned(),
+            url: format!("http://pinned-stream.invalid:{}/v1/test", addr.port()),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+            secret_handle: None,
+            credential_header: None,
+            credential_prefix: None,
+            credential_scope: None,
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms,
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        }
+    }
+
+    async fn spawn_raw_response(
+        pieces: Vec<(Vec<u8>, Duration)>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut buf).await.unwrap_or(0);
+                if count == 0 {
+                    return;
+                }
+                request.extend_from_slice(&buf[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            for (bytes, delay) in pieces {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if stream.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (addr, task)
+    }
+
+    async fn spawn_redirected_response(
+        body: Vec<u8>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+
+        async fn read_request_line(stream: &mut TcpStream) -> String {
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let count = stream.read(&mut buf).await.unwrap_or(0);
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            String::from_utf8_lossy(&request)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let first_line = read_request_line(&mut first).await;
+            first
+                .write_all(
+                    b"HTTP/1.1 303 See Other\r\nLocation: /v1/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            drop(first);
+
+            let (mut final_hop, _) = listener.accept().await.unwrap();
+            let final_line = read_request_line(&mut final_hop).await;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            final_hop.write_all(headers.as_bytes()).await.unwrap();
+            final_hop.write_all(&body).await.unwrap();
+            vec![first_line, final_line]
+        });
+        (addr, task)
+    }
+
+    async fn spawn_backpressured_response() -> (SocketAddr, tokio::task::JoinHandle<bool>) {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let count = socket.read(&mut buf).await.unwrap_or(0);
+                if count == 0 {
+                    return true;
+                }
+                request.extend_from_slice(&buf[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            if socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .is_err()
+            {
+                return true;
+            }
+
+            let payload = vec![b'x'; 64 * 1024];
+            for _ in 0..256 {
+                if socket.write_all(b"10000\r\n").await.is_err()
+                    || socket.write_all(&payload).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    return true;
+                }
+            }
+            matches!(socket.read(&mut buf).await, Ok(0) | Err(_))
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn pinned_stream_enforces_chunked_source_cap_and_accepts_exact_cap() {
+        let exact = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nABCD\r\n4\r\nEFGH\r\n0\r\n\r\n";
+        let (exact_addr, exact_server) =
+            spawn_raw_response(vec![(exact.to_vec(), Duration::ZERO)]).await;
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let exact_stream = broker
+            .execute_http_pinned_stream(
+                uncredentialed_pinned_request(exact_addr, 2_000),
+                &[exact_addr],
+                8,
+            )
+            .await
+            .unwrap();
+        let exact_response = exact_stream
+            .collect_bounded(8, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(exact_response.body, b"ABCDEFGH");
+        exact_server.await.unwrap();
+
+        let oversized = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nABCD\r\n4\r\nEFGH\r\n0\r\n\r\n";
+        let (oversized_addr, oversized_server) =
+            spawn_raw_response(vec![(oversized.to_vec(), Duration::ZERO)]).await;
+        let oversized_stream = broker
+            .execute_http_pinned_stream(
+                uncredentialed_pinned_request(oversized_addr, 2_000),
+                &[oversized_addr],
+                7,
+            )
+            .await
+            .unwrap();
+        let error = oversized_stream
+            .collect_bounded(7, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PinnedHttpStreamError::ResponseTooLarge { limit_bytes: 7, .. }
+        ));
+        oversized_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_stream_rejects_declared_oversize_and_underflow() {
+        let declared_oversize =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n123456789";
+        let (oversize_addr, oversize_server) =
+            spawn_raw_response(vec![(declared_oversize.to_vec(), Duration::ZERO)]).await;
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let oversize_stream = broker
+            .execute_http_pinned_stream(
+                uncredentialed_pinned_request(oversize_addr, 2_000),
+                &[oversize_addr],
+                8,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            oversize_stream
+                .collect_bounded(8, Duration::from_secs(1))
+                .await,
+            Err(PinnedHttpStreamError::ResponseTooLarge { limit_bytes: 8, .. })
+        ));
+        oversize_server.await.unwrap();
+
+        let underflow = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nabc";
+        let (underflow_addr, underflow_server) =
+            spawn_raw_response(vec![(underflow.to_vec(), Duration::ZERO)]).await;
+        let underflow_stream = broker
+            .execute_http_pinned_stream(
+                uncredentialed_pinned_request(underflow_addr, 2_000),
+                &[underflow_addr],
+                16,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            underflow_stream
+                .collect_bounded(16, Duration::from_secs(1))
+                .await,
+            Err(PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_)))
+        ));
+        underflow_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_stream_propagates_network_failure_after_prefix() {
+        let header_and_prefix = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n";
+        let truncated_next_chunk = b"5\r\nxy";
+        let (addr, server) = spawn_raw_response(vec![
+            (header_and_prefix.to_vec(), Duration::ZERO),
+            (truncated_next_chunk.to_vec(), Duration::from_millis(25)),
+        ])
+        .await;
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let stream = broker
+            .execute_http_pinned_stream(uncredentialed_pinned_request(addr, 2_000), &[addr], 64)
+            .await
+            .unwrap();
+        let (_head, mut body) = stream.into_parts();
+        let mut prefix = Vec::new();
+        let failure = loop {
+            match body.next_chunk().await {
+                Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
+                Ok(None) => panic!("truncated source must not signal successful End"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(prefix, b"abcxy");
+        assert!(matches!(
+            failure,
+            PinnedHttpStreamError::Sdk(SdkError::ConnectionLost(_))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_stream_uses_final_redirect_method_for_body_framing_and_limits() {
+        let body = b"redirect-body".to_vec();
+        let (valid_addr, valid_server) = spawn_redirected_response(body.clone()).await;
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let mut valid_request = uncredentialed_pinned_request(valid_addr, 2_000);
+        valid_request.method = "HEAD".to_owned();
+        valid_request.redirect_policy = RedirectPolicy::SameOriginOnly;
+        let response = broker
+            .execute_http_pinned_stream(valid_request, &[valid_addr], body.len())
+            .await
+            .unwrap()
+            .collect_bounded(body.len(), Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(response.body, body);
+        assert_eq!(response.redirect_count, 1);
+        assert!(response.final_url.ends_with("/v1/final"));
+        let request_lines = valid_server.await.unwrap();
+        assert!(request_lines[0].starts_with("HEAD "));
+        assert!(request_lines[1].starts_with("GET "));
+
+        let oversized_body = b"too-large".to_vec();
+        let (oversized_addr, oversized_server) =
+            spawn_redirected_response(oversized_body.clone()).await;
+        let mut oversized_request = uncredentialed_pinned_request(oversized_addr, 2_000);
+        oversized_request.method = "HEAD".to_owned();
+        oversized_request.redirect_policy = RedirectPolicy::SameOriginOnly;
+        let error = broker
+            .execute_http_pinned_stream(oversized_request, &[oversized_addr], 8)
+            .await
+            .unwrap()
+            .collect_bounded(8, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PinnedHttpStreamError::ResponseTooLarge { limit_bytes: 8, .. }
+        ));
+        let request_lines = oversized_server.await.unwrap();
+        assert!(request_lines[0].starts_with("HEAD "));
+        assert!(request_lines[1].starts_with("GET "));
+    }
+
+    #[tokio::test]
+    async fn pinned_stream_treats_lowercase_head_as_body_bearing_wire_method() {
+        let response =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nbody-data";
+        let (addr, server) = spawn_raw_response(vec![(response.to_vec(), Duration::ZERO)]).await;
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let mut request = uncredentialed_pinned_request(addr, 2_000);
+        request.method = "head".to_owned();
+        let collected = broker
+            .execute_http_pinned_stream(request, &[addr], 9)
+            .await
+            .unwrap()
+            .collect_bounded(9, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(collected.body, b"body-data");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_stream_deadline_closes_upstream_while_consumer_queue_is_full() {
+        let (addr, server) = spawn_backpressured_response().await;
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let stream = broker
+            .execute_http_pinned_stream(
+                uncredentialed_pinned_request(addr, 500),
+                &[addr],
+                32 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+
+        let socket_closed = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("absolute deadline must close a backpressured upstream socket")
+            .unwrap();
+        assert!(socket_closed);
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn pinned_stream_consumer_drop_cancels_backpressured_source() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let successful_writes = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::clone(&successful_writes);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            loop {
+                let count = socket.read(&mut buf).await.unwrap_or(0);
+                if count == 0 || buf[..count].windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let payload = vec![b'x'; 8 * 1024];
+            for _ in 0..256 {
+                if socket.write_all(b"2000\r\n").await.is_err()
+                    || socket.write_all(&payload).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+                writes.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let stream = broker
+            .execute_http_pinned_stream(
+                uncredentialed_pinned_request(addr, 2_000),
+                &[addr],
+                4 * 1024 * 1024,
+            )
+            .await
+            .unwrap();
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("consumer drop must close upstream promptly")
+            .unwrap();
+        assert!(
+            successful_writes.load(Ordering::SeqCst) < 256,
+            "consumer drop must stop the source before it writes the full response"
         );
     }
 }
